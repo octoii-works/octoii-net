@@ -1,19 +1,38 @@
-# Octoii Tunnel
+# Octoii Net
 
-Octoii Tunnel is a project for connecting applications across devices over end-to-end encrypted links.
+**Peer identity, pairing, and encrypted application networking.**
 
-## Scope
+An application can enroll a device once and reach it as its address changes.
+Octoii Net is designed to authenticate the peer, find a usable path, and
+carry application data without a virtual network interface or system route changes.
 
-This repository will deliver two components that share a versioned relay protocol.
+## Components
 
-- **Tunnel SDK** lets applications connect to a peer by identity, open reliable streams, and negotiate optional datagrams.
-- **Relay Server** forwards encrypted traffic when peers cannot connect directly. Operators will be able to run their own relay.
+- **Identity and trust** binds device keys to locally approved peers. Optional
+  cryptographic operations verify signatures and protect short secrets for
+  a specific recipient without opening a network connection.
+- **Tunnel SDK** establishes encrypted application connections, serves reliable
+  streams, and negotiates optional datagrams. It reports when a path change
+  preserves the connection and when the application must reconnect.
+- **Relay Server** forwards encrypted packets when peers cannot connect directly.
+  Operators can self-host it. The relay can observe routing metadata and traffic
+  patterns, but endpoint traffic keys stay on the devices.
 
-Applications own their payload formats and authorization policies. The tunnel operates at the application layer without creating a virtual network interface.
+This repository targets two deliverables, an embeddable SDK and a standalone
+relay. Applications decide what a connected peer can do. They also own storage
+formats, group membership, key rotation, and synchronization.
+
+## Draft RFCs
+
+1. [Endpoints and authenticated connections](docs/rfcs/0001-endpoints-and-connections.md)
+2. [Adaptive paths and blind relay](docs/rfcs/0002-paths-and-relay.md)
+3. [Device trust and cryptographic operations](docs/rfcs/0003-device-trust.md)
 
 ## Status
 
-Planning stage. No SDK or server is available from this repository yet. The [archived Rust implementation](https://github.com/octoii-works/octoii-tunnel.archive) remains available for reference.
+Design stage. No SDK, relay binary, or production cryptographic profile is
+available yet. The first milestone is an authenticated direct connection
+between two enrolled peers.
 
 ## License
 
