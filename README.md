@@ -61,7 +61,44 @@ relay](relay/README.md). Both use the experimental `octoii-relay.draft1`
 profile. Run `zig build exp-relay-switch` with Go 1.26+ to test both
 transports and relay failure against a separate relay process.
 
-## Paired relay prototype
+## Sharing one relay registration
+
+An endpoint can initiate and accept connections through one authenticated
+WSS connection. Call `attachRelayPeers` once before traffic starts. The local
+endpoint needs a listener, an ALPN admission policy and a trusted key for
+each remote endpoint. The relay operator must allow the endpoint keys.
+
+```zig
+const peers = [_]net.RelayPeer{
+    .{ .remote = b_key, .listen_address = b_listener, .dial_address = b_source },
+    .{ .remote = c_key, .listen_address = c_listener, .dial_address = c_source, .initial = .direct },
+};
+for (peers) |peer| {
+    try endpoint.enrollPeer(peer.remote, &.{.{ .address = peer.listen_address }});
+}
+try endpoint.attachRelayPeers(relay_config, &peers);
+var conn = try endpoint.connect(b_key, "example/v1");
+defer conn.close();
+```
+
+Both addresses describe the **remote** peer. Use its listening address
+when dialing and its outgoing UDP source address when accepting. For a
+relay-only pair these can be distinct logical addresses that never receive
+UDP. Use unique addresses within each role. All listening addresses must
+use one IP family, and outgoing source addresses must match the family of
+the local listener. The [three-endpoint example](experiments/relay/mesh.zig) uses
+`prepareOutbound` to learn the source port on loopback.
+
+After both hosts have verified and coordinated a route change, use
+`try endpoint.selectPeerPath(c_key, .relay)` to move only C's traffic.
+A global `selectPath` is ambiguous with several peers. The SDK does not
+perform ICE, automatic route validation or relay re-registration.
+
+Run `zig build exp-relay-mesh` for simultaneous dials, independent path
+selection, revocation and relay shutdown. See the
+[transport experiments](experiments/README.md) for test conditions.
+
+## Single-peer compatibility API
 
 Use a dedicated endpoint for each side of a pair. The host supplies a
 resolved relay address and its TLS service name. Both endpoint keys must
@@ -92,9 +129,8 @@ A wildcard bind address does not tell you the public address.
 
 The initial path defaults to `.relay`. Only call `selectPath(.direct)` or
 `selectPath(.relay)` after the host has verified the route and coordinated
-the change with the peer. This prototype supports one binding per endpoint.
-It does not validate alternative routes, perform ICE or reconnect a failed
-registration. Use a new endpoint to register again after relay loss.
+the change with the peer. This API binds one peer and one direction.
+Use a new endpoint to register again after relay loss.
 [Experiment details](experiments/README.md) cover limits and failure cases.
 
 ## License

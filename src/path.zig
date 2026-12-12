@@ -1,6 +1,6 @@
-// One externally selected carrier for a dedicated peer. Routing and queue
-// access are serialized by the engine mutex. No network I/O on the WSS
-// connection runs under that lock.
+// Externally selected carriers for one or more peers. Routing and queue
+// access are serialized by each engine's mutex. No network I/O on the WSS
+// connection runs under an engine lock.
 const std = @import("std");
 const openssl = @import("openssl.zig");
 const Address = std.Io.net.IpAddress;
@@ -8,11 +8,73 @@ const PeerId = @import("identity.zig").PeerId;
 const Tracker = @import("budget.zig").BudgetTracker;
 
 pub const Kind = enum { direct, relay };
+
 pub const Packet = struct {
     bytes: [2048]u8 = undefined,
     len: usize,
     expires: i96,
 };
+
+pub const Cid = struct {
+    bytes: [20]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const Cid) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    pub fn eqlSlice(self: *const Cid, other: []const u8) bool {
+        return self.len > 0 and self.len == other.len and std.mem.eql(u8, self.slice(), other);
+    }
+
+    pub fn matchesIncomingHeader(self: *const Cid, hdr: QuicHeader) bool {
+        if (self.len == 0) return false;
+        return switch (hdr) {
+            .long => |lh| self.eqlSlice(lh.dcid.slice()),
+            .short => |sh| sh.dcid_prefix.len >= self.len and
+                std.mem.eql(u8, sh.dcid_prefix[0..self.len], self.slice()),
+        };
+    }
+};
+
+/// Unencrypted RFC 9000 §17.2/§17.3 QUIC v1 header prefix used solely for local
+/// direction demultiplexing between ListenerEngine and ClientEngine over a
+/// shared single-WSS relay. Adds zero wire fields.
+pub const QuicHeader = union(enum) {
+    long: struct {
+        /// 0 = Initial, 1 = 0-RTT, 2 = Handshake, 3 = Retry
+        pkt_type: u2,
+        dcid: Cid,
+        scid: Cid,
+    },
+    short: struct {
+        /// Bytes starting at offset 1 (where the 1-RTT DCID begins).
+        dcid_prefix: []const u8,
+    },
+};
+
+pub fn parseQuicHeader(datagram: []const u8) ?QuicHeader {
+    if (datagram.len < 2) return null;
+    if ((datagram[0] & 0x80) != 0) {
+        if (datagram.len < 7) return null;
+        const dcid_len = datagram[5];
+        if (dcid_len > 20 or 7 + @as(usize, dcid_len) > datagram.len) return null;
+        const scid_len = datagram[6 + @as(usize, dcid_len)];
+        const scid_start = 7 + @as(usize, dcid_len);
+        if (scid_len > 20 or scid_start + @as(usize, scid_len) > datagram.len) return null;
+
+        var dcid = Cid{ .len = dcid_len };
+        if (dcid_len > 0) @memcpy(dcid.bytes[0..dcid_len], datagram[6 .. 6 + @as(usize, dcid_len)]);
+        var scid = Cid{ .len = scid_len };
+        if (scid_len > 0) @memcpy(scid.bytes[0..scid_len], datagram[scid_start .. scid_start + @as(usize, scid_len)]);
+        return .{ .long = .{
+            .pkt_type = @truncate((datagram[0] >> 4) & 0x03),
+            .dcid = dcid,
+            .scid = scid,
+        } };
+    }
+    return .{ .short = .{ .dcid_prefix = datagram[1..] } };
+}
 
 pub const Route = struct {
     logical: Address,
@@ -21,16 +83,18 @@ pub const Route = struct {
     tracker: *Tracker,
     opening: bool = true,
     failed: bool = false,
+    revoked: bool = false,
     packets: [32]Packet = undefined,
     head: usize = 0,
     count: usize = 0,
 
     pub fn accepts(self: *const Route, peer: PeerId) bool {
+        if (self.revoked) return false;
         return self.peer.eql(peer) and (self.active != .relay or !self.failed);
     }
 
     fn enqueue(self: *Route, io: std.Io, bytes: []const u8) void {
-        if (self.failed or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
+        if (self.failed or self.revoked or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
         const p = &self.packets[(self.head + self.count) % self.packets.len];
         @memcpy(p.bytes[0..bytes.len], bytes);
         p.len = bytes.len;
@@ -55,33 +119,90 @@ pub const Route = struct {
 pub const Port = struct {
     socket: std.Io.net.Socket,
     closed: bool = false,
-    route: ?*Route = null,
+    routes: []*Route = &.{},
+    /// When true (legacy dedicated single-peer `attachRelay`), packets whose address
+    /// does not match any bound route are dropped instead of falling through to UDP.
+    strict_routes: bool = false,
 
     pub fn close(self: *Port, io: std.Io) void {
         if (!self.closed) self.socket.close(io);
         self.closed = true;
     }
 
+    pub fn findRouteByAddress(self: *const Port, addr: Address) ?*Route {
+        for (self.routes) |route| {
+            if (route.logical.eql(&addr)) return route;
+        }
+        return null;
+    }
+
+    pub fn findRouteByPeer(self: *const Port, peer: PeerId) ?*Route {
+        for (self.routes) |route| {
+            if (route.peer.eql(peer)) return route;
+        }
+        return null;
+    }
+
     pub fn flush(self: *const Port, io: std.Io, pair: *openssl.DgramPair) void {
+        self.flushCaptureCid(io, pair, null, null);
+    }
+
+    /// Drain outgoing QUIC datagrams from `pair` to either the matching relay
+    /// route queue or UDP socket. When `capture_addr` and `capture_scid` are
+    /// provided, captures the first outgoing Long Header SCID sent to
+    /// `capture_addr` so the caller can bind it to its `PendingDial`/`ConnectionState`.
+    pub fn flushCaptureCid(
+        self: *const Port,
+        io: std.Io,
+        pair: *openssl.DgramPair,
+        capture_addr: ?Address,
+        capture_scid: ?*Cid,
+    ) void {
         if (self.closed) return;
         var buf: [2048]u8 = undefined;
         while (pair.drainDatagram(&buf)) |packet| {
             const dst = packet.dest orelse continue;
-            if (self.route) |route| {
-                if (!route.logical.eql(&dst)) continue;
-                if (route.active == .relay) {
-                    route.enqueue(io, buf[0..packet.len]);
+            const data = buf[0..packet.len];
+
+            if (capture_scid) |out_cid| {
+                if (out_cid.len == 0) {
+                    const addr_matches = if (capture_addr) |ca| ca.eql(&dst) else true;
+                    if (addr_matches) {
+                        if (parseQuicHeader(data)) |hdr| {
+                            switch (hdr) {
+                                .long => |lh| if (lh.scid.len > 0) {
+                                    out_cid.* = lh.scid;
+                                },
+                                .short => {},
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (self.routes.len > 0) {
+                if (self.findRouteByAddress(dst)) |route| {
+                    if (route.revoked) continue;
+                    if (route.active == .relay) {
+                        route.enqueue(io, data);
+                        continue;
+                    }
+                } else if (self.strict_routes) {
                     continue;
                 }
             }
-            self.socket.send(io, &dst, buf[0..packet.len]) catch {};
+            self.socket.send(io, &dst, data) catch {};
         }
     }
 
     pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage) void {
         if (self.closed) return;
-        if (self.route) |route| {
-            if (route.active != .direct or !route.logical.eql(&msg.from)) return;
+        if (self.routes.len > 0) {
+            if (self.findRouteByAddress(msg.from)) |route| {
+                if (route.active != .direct or route.revoked) return;
+            } else if (self.strict_routes) {
+                return;
+            }
         }
         _ = pair.injectDatagram(msg.data, msg.from) catch {};
     }
@@ -104,4 +225,33 @@ test "relay queue drops whole datagrams and refunds shared budget on path change
     r.active = .direct;
     try std.testing.expect(r.accepts(r.peer));
     try std.testing.expect(!r.accepts(.{ .bytes = @splat(2) }));
+}
+
+test "QUIC header parser and per-connection Cid matching distinguish directions" {
+    var cli_init = [_]u8{
+        0xC0, 0x00, 0x00, 0x00, 0x01, // Long Header, Initial, QUIC v1
+        0x04, 0x11, 0x22, 0x33, 0x44, // DCID len 4
+        0x08, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, // SCID len 8
+    };
+    const init_hdr = parseQuicHeader(&cli_init).?;
+    const local_cid = init_hdr.long.scid;
+    try std.testing.expectEqual(@as(u8, 8), local_cid.len);
+
+    // Server -> Client 1-RTT packet carrying client's SCID matches client CID.
+    const to_client_1rtt = [_]u8{ 0x40, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xDE, 0xAD };
+    try std.testing.expect(local_cid.matchesIncomingHeader(parseQuicHeader(&to_client_1rtt).?));
+
+    // Peer's outbound packet addressed to our listener SCID does NOT match client CID.
+    const to_listener_1rtt = [_]u8{ 0x40, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xBE, 0xEF };
+    try std.testing.expect(!local_cid.matchesIncomingHeader(parseQuicHeader(&to_listener_1rtt).?));
+}
+
+test "truncated QUIC connection IDs never match an active dial" {
+    const cid = Cid{ .len = 8, .bytes = @splat(0xab) };
+    const initial = [_]u8{ 0xc0, 0, 0, 0, 1, 8, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 2, 1, 2 };
+    for (0..initial.len) |len| try std.testing.expect(parseQuicHeader(initial[0..len]) == null);
+    try std.testing.expect(cid.matchesIncomingHeader(parseQuicHeader(&initial).?));
+    try std.testing.expect(!cid.matchesIncomingHeader(parseQuicHeader(&.{ 0x40, 0xab }).?));
+    try std.testing.expect(parseQuicHeader(&.{ 0xc0, 0, 0, 0, 1, 21, 0 }) == null);
+    try std.testing.expect(parseQuicHeader(&.{ 0xc0, 0, 0, 0, 1, 0, 21 }) == null);
 }

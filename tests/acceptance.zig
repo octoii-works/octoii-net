@@ -1403,3 +1403,61 @@ test "shutdown cancels a relay registration blocked on the server TLS response" 
         try std.testing.expectEqual(0, snap.queued_bytes);
     }
 }
+
+test "multi-peer relay rejects ambiguous bindings before registration" {
+    var ep = try initEndpoint(.borrowed, .{ .listen_address = .{ .ip4 = .loopback(0) } });
+    defer ep.deinit();
+    _ = try ep.prepareOutbound(.ip4);
+    // No service at this address is needed. Validate before attempting TLS.
+    const cfg = net.RelayConfig{ .address = .{ .ip4 = .loopback(1) }, .server_name = "localhost" };
+    const first = net.RelayPeer{
+        .remote = (try net.Identity.fromSeed(@splat(0x31))).peerId(),
+        .listen_address = .{ .ip4 = .loopback(5000) },
+        .dial_address = .{ .ip4 = .loopback(5001) },
+    };
+    const second = net.RelayPeer{
+        .remote = (try net.Identity.fromSeed(@splat(0x32))).peerId(),
+        .listen_address = .{ .ip4 = .loopback(6000) },
+        .dial_address = .{ .ip4 = .loopback(6001) },
+    };
+    const before = ep.budgetSnapshot();
+    var conflict = second;
+    conflict.remote = first.remote;
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(cfg, &.{ first, conflict }));
+    conflict = second;
+    conflict.listen_address = first.listen_address;
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(cfg, &.{ first, conflict }));
+    conflict = second;
+    conflict.dial_address = first.dial_address;
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(cfg, &.{ first, conflict }));
+    try std.testing.expectError(error.NoRoute, ep.selectPath(.relay));
+    const after = ep.budgetSnapshot();
+    try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
+    try std.testing.expectEqual(before.active_workers, after.active_workers);
+    try std.testing.expectEqual(before.active_timers, after.active_timers);
+    try std.testing.expectEqual(before.queued_bytes, after.queued_bytes);
+}
+
+test "multi-peer registration rolls back both port bindings when worker budget is exhausted" {
+    const config = net.Config{ .listen_address = .{ .ip4 = .loopback(0) }, .limits = .{ .max_workers = 3 } };
+    var ep = try initEndpoint(.borrowed, config);
+    defer ep.deinit();
+    _ = try ep.prepareOutbound(.ip4);
+    const before = ep.budgetSnapshot();
+    const peer = net.RelayPeer{
+        .remote = (try net.Identity.fromSeed(@splat(0x33))).peerId(),
+        .listen_address = .{ .ip4 = .loopback(5000) },
+        .dial_address = .{ .ip4 = .loopback(5001) },
+    };
+    for (0..2) |_| {
+        try std.testing.expectError(error.ResourceExhausted, ep.attachRelayPeers(.{
+            .address = .{ .ip4 = .loopback(1) },
+            .server_name = "localhost",
+        }, &.{peer}));
+        try std.testing.expectError(error.NoRoute, ep.selectPeerPath(peer.remote, .direct));
+        const after = ep.budgetSnapshot();
+        try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
+        try std.testing.expectEqual(before.active_workers, after.active_workers);
+        try std.testing.expectEqual(before.active_timers, after.active_timers);
+    }
+}

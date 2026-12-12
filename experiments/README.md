@@ -97,3 +97,38 @@ Run `(cd experiments/relay && go test -race ./...)` separately for the
 independent Go client checks. Host-directed loopback switching does not
 demonstrate automatic path validation, native QUIC migration, NAT traversal,
 mobile runtime behavior, or recovery after the relay disappears.
+
+## Three endpoints sharing a relay
+
+Run `zig build exp-relay-mesh` with the same prerequisites. The harness
+launches the standalone Go CLI with a three-peer limit. A loopback TCP
+forwarder counts connections without terminating TLS. The readiness check
+bypasses this counter. A successful run requires exactly three connections
+to the relay, including any attempts to reconnect.
+
+A and C own their runtimes. B borrows the test process's runtime. Each
+endpoint dials the other two concurrently and accepts connections by
+authenticated key. Six streams carry distinct byte sequences in both
+directions across the following checks.
+
+1. A–B and B–C use the relay while A–C starts on UDP. B–C has no usable
+   direct address. A fourth, offline destination exercises frame `04`.
+2. A creates and closes 72 additional connections to C before switching
+   their original streams to the relay. This checks that older live
+   connections remain routable despite a succession of newer ones.
+3. A revokes B. The two A–B connections must terminate locally, new dials
+   must fail, and the existing A–C and B–C streams must continue.
+4. A–C returns to UDP. When the CLI stops, both B–C streams must report
+   connection loss and both A–C streams must still exchange bytes.
+
+Each endpoint reserves one listener worker, one outbound UDP worker, one
+relay worker and a temporary TCP connect worker during registration. The
+current implementation allocates two 32-packet queues per peer (about
+128 KiB of payload capacity per peer) under the endpoint's memory limit.
+The relay reads the same draft1 frames as in the single-pair case. The SDK
+uses the QUIC destination connection ID to route replies to active outbound
+connections and lets the listener handle new inbound connections. The ID
+only selects an engine. The inner handshake authenticates the peer.
+
+The host supplies all addresses and synchronizes the path changes. This
+does not test discovery, NAT rebinding, automatic failover or public networks.

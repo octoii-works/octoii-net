@@ -30,6 +30,16 @@ pub const RelayBinding = struct {
     initial: path.Kind = .relay,
 };
 
+/// Multi-peer bidirectional relay route entry. Both addresses belong to the remote
+/// peer: `listen_address` is the peer's listener tuple (for outbound dials), and
+/// `dial_address` is the peer's `prepareOutbound` source tuple (for inbound traffic).
+pub const RelayPeer = struct {
+    remote: PeerId,
+    listen_address: std.Io.net.IpAddress,
+    dial_address: std.Io.net.IpAddress,
+    initial: path.Kind = .relay,
+};
+
 pub const Config = struct {
     /// Local Ed25519 identity. When `null`, generated automatically via the runtime's `std.Io`.
     identity: ?Identity = null,
@@ -230,6 +240,7 @@ const ListenerEngine = struct {
 const PendingDial = struct {
     ssl: ?*c.SSL,
     peer_id: PeerId,
+    local_cid: path.Cid = .{},
     state: enum { handshaking, connected, failed } = .handshaking,
     err: ?ConnectError = null,
 };
@@ -327,6 +338,9 @@ const ConnectionState = struct {
     streams: std.ArrayListUnmanaged(*StreamState) = .empty,
     incoming_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
     published: bool = false,
+    /// Client-side QUIC local SCID captured on the Initial packet for direction
+    /// demultiplexing over a shared dual-role WSS relay.
+    local_cid: path.Cid = .{},
 
     fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -567,7 +581,7 @@ const EndpointState = struct {
 
     listener: ?*ListenerEngine = null,
     client_init_mutex: std.Io.Mutex = .init,
-    relay_owner: ?TransportOwner = null,
+    relay_session: ?*RelaySession = null,
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,
     group: std.Io.Group = .init,
@@ -739,14 +753,9 @@ const EndpointState = struct {
 
         // Wait for all active API calls and user callbacks to exit cleanly.
         self.waitForActiveOps();
-        if (self.relay_owner) |owner| {
-            owner.mutex().lockUncancelable(self.io);
-            const route = owner.port().route.?;
-            route.clear();
-            owner.port().route = null;
-            self.allocator().destroy(route);
-            owner.mutex().unlock(self.io);
-            self.relay_owner = null;
+        if (self.relay_session) |session| {
+            self.relay_session = null;
+            session.detachAndFree(self);
         }
 
         // Clear protocol accept queues (dropping queue refs).
@@ -1096,20 +1105,56 @@ pub const Endpoint = struct {
 
         var registration = RelayRegistration{ .config = config };
         {
-            // Do not hold the endpoint locks over DNS, TCP or TLS work.
-            // Reserving the port first also prevents a concurrent direct dial
-            // from starting on behalf of a relay-only caller.
             st.client_init_mutex.lockUncancelable(st.io);
             defer st.client_init_mutex.unlock(st.io);
             if (st.isClosing()) return error.EndpointClosed;
-            if (st.relay_owner != null) return error.RelayAlreadyAttached;
+            if (st.relay_session != null) return error.RelayAlreadyAttached;
             if (binding.role == .dialer and st.client_v4 != null and st.client_v6 != null) return error.PortBusy;
+
             owner.mutex().lockUncancelable(st.io);
             defer owner.mutex().unlock(st.io);
             switch (owner) {
                 .client => |eng| if (eng.connections.items.len != 0 or eng.pending_dials.items.len != 0) return error.PortBusy,
                 .listener => |eng| if (eng.connections.items.len != 0 or eng.pending.items.len != 0) return error.PortBusy,
             }
+
+            const alloc = st.allocator();
+            const session = try alloc.create(RelaySession);
+            errdefer alloc.destroy(session);
+
+            const route_storage = try alloc.alloc(path.Route, 1);
+            errdefer alloc.free(route_storage);
+            route_storage[0] = .{
+                .logical = binding.logical,
+                .peer = binding.remote,
+                .active = .relay,
+                .failed = true,
+                .tracker = &st.tracker,
+            };
+
+            const ptrs = try alloc.alloc(*path.Route, 1);
+            errdefer alloc.free(ptrs);
+            ptrs[0] = &route_storage[0];
+
+            const peer_slots = try alloc.alloc(RelayPeerSlot, 1);
+            errdefer alloc.free(peer_slots);
+            peer_slots[0] = .{
+                .peer = binding.remote,
+                .initial = binding.initial,
+                .listener_route = if (binding.role == .listener) &route_storage[0] else null,
+                .client_route = if (binding.role == .dialer) &route_storage[0] else null,
+            };
+
+            session.* = .{
+                .listener = if (owner == .listener) owner.listener else null,
+                .client = if (owner == .client) owner.client else null,
+                .strict_routes = true,
+                .listener_routes = if (binding.role == .listener) ptrs else &.{},
+                .client_routes = if (binding.role == .dialer) ptrs else &.{},
+                .route_storage = route_storage,
+                .peers = peer_slots,
+            };
+
             try st.tracker.reserveWorker();
             errdefer st.tracker.releaseWorker();
             // One temporary TCP connect task, joined before open returns.
@@ -1117,38 +1162,222 @@ pub const Endpoint = struct {
             errdefer st.tracker.releaseWorker();
             try st.tracker.reserveTimer();
             errdefer st.tracker.releaseTimer();
-            const route = try st.allocator().create(path.Route);
-            errdefer st.allocator().destroy(route);
-            route.* = .{ .logical = binding.logical, .peer = binding.remote, .active = .relay, .failed = true, .tracker = &st.tracker };
-            owner.port().route = route;
-            errdefer owner.port().route = null;
-            try st.group.concurrent(st.io, relayPump, .{ st, owner, &registration, route, binding.initial });
-            st.relay_owner = owner;
+
+            owner.port().routes = ptrs;
+            owner.port().strict_routes = true;
+            errdefer {
+                owner.port().routes = &.{};
+                owner.port().strict_routes = false;
+            }
+
+            try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
+            st.relay_session = session;
         }
-        // Shutdown cancels and joins the registration worker. The borrowed
-        // config and completion slot stay alive until the worker acknowledges.
         registration.ready.waitUncancelable(st.io);
         if (st.isClosing()) return error.EndpointClosed;
         if (registration.failure) |err| return err;
     }
 
-    /// Explicit host selection. In-flight packets may be lost at the switch.
-    /// No stream bytes are replayed and a dead relay never selects UDP.
+    /// Attach one WSS relay session serving multiple peers in both listener and
+    /// outbound dialer directions simultaneously. Rejects empty slices, self-routing,
+    /// duplicate peers, zero ports, mismatched address families, and same-role
+    /// address collisions with `error.InvalidRoute`.
+    pub fn attachRelayPeers(self: *Endpoint, config: relay.Config, peers: []const RelayPeer) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+
+        if (peers.len == 0) return error.InvalidRoute;
+        const listener_eng = st.listener orelse return error.NotListening;
+        const listener_family = std.meta.activeTag(listener_eng.port.socket.address);
+        const client_family = std.meta.activeTag(peers[0].listen_address);
+
+        for (peers, 0..) |p, i| {
+            if (p.remote.eql(st.id.peerId())) return error.InvalidRoute;
+            if (st.isPeerRevoked(p.remote)) return error.PeerRevoked;
+            if (p.listen_address.getPort() == 0 or p.dial_address.getPort() == 0) return error.InvalidRoute;
+            if (std.meta.activeTag(p.dial_address) != listener_family) return error.InvalidRoute;
+            if (std.meta.activeTag(p.listen_address) != client_family) return error.InvalidRoute;
+            for (peers[0..i]) |prev| {
+                if (p.remote.eql(prev.remote)) return error.InvalidRoute;
+                if (p.listen_address.eql(&prev.listen_address)) return error.InvalidRoute;
+                if (p.dial_address.eql(&prev.dial_address)) return error.InvalidRoute;
+            }
+        }
+
+        const client_eng = try ensureClientEngine(st, client_family);
+
+        var registration = RelayRegistration{ .config = config };
+        {
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
+            if (st.relay_session != null) return error.RelayAlreadyAttached;
+
+            const alloc = st.allocator();
+            const session = try alloc.create(RelaySession);
+            errdefer alloc.destroy(session);
+
+            const route_storage = try alloc.alloc(path.Route, peers.len * 2);
+            errdefer alloc.free(route_storage);
+            const listener_ptrs = try alloc.alloc(*path.Route, peers.len);
+            errdefer alloc.free(listener_ptrs);
+            const client_ptrs = try alloc.alloc(*path.Route, peers.len);
+            errdefer alloc.free(client_ptrs);
+            const peer_slots = try alloc.alloc(RelayPeerSlot, peers.len);
+            errdefer alloc.free(peer_slots);
+
+            for (peers, 0..) |p, idx| {
+                const lr = &route_storage[idx * 2];
+                const cr = &route_storage[idx * 2 + 1];
+                lr.* = .{
+                    .logical = p.dial_address,
+                    .peer = p.remote,
+                    .active = .relay,
+                    .failed = true,
+                    .tracker = &st.tracker,
+                };
+                cr.* = .{
+                    .logical = p.listen_address,
+                    .peer = p.remote,
+                    .active = .relay,
+                    .failed = true,
+                    .tracker = &st.tracker,
+                };
+                listener_ptrs[idx] = lr;
+                client_ptrs[idx] = cr;
+                peer_slots[idx] = .{
+                    .peer = p.remote,
+                    .initial = p.initial,
+                    .listener_route = lr,
+                    .client_route = cr,
+                };
+            }
+
+            session.* = .{
+                .listener = listener_eng,
+                .client = client_eng,
+                .strict_routes = false,
+                .listener_routes = listener_ptrs,
+                .client_routes = client_ptrs,
+                .route_storage = route_storage,
+                .peers = peer_slots,
+            };
+
+            try st.tracker.reserveWorker();
+            errdefer st.tracker.releaseWorker();
+            // One temporary TCP connect task, joined before open returns.
+            try st.tracker.reserveWorker();
+            errdefer st.tracker.releaseWorker();
+            try st.tracker.reserveTimer();
+            errdefer st.tracker.releaseTimer();
+
+            // Install routes on both ports one mutex at a time.
+            {
+                listener_eng.mutex.lockUncancelable(st.io);
+                defer listener_eng.mutex.unlock(st.io);
+                if (listener_eng.connections.items.len != 0 or listener_eng.pending.items.len != 0) return error.PortBusy;
+                listener_eng.port.routes = listener_ptrs;
+                listener_eng.port.strict_routes = false;
+            }
+            errdefer {
+                listener_eng.mutex.lockUncancelable(st.io);
+                listener_eng.port.routes = &.{};
+                listener_eng.port.strict_routes = false;
+                listener_eng.mutex.unlock(st.io);
+            }
+            {
+                client_eng.mutex.lockUncancelable(st.io);
+                defer client_eng.mutex.unlock(st.io);
+                if (client_eng.connections.items.len != 0 or client_eng.pending_dials.items.len != 0) return error.PortBusy;
+                client_eng.port.routes = client_ptrs;
+                client_eng.port.strict_routes = false;
+            }
+            errdefer {
+                client_eng.mutex.lockUncancelable(st.io);
+                client_eng.port.routes = &.{};
+                client_eng.port.strict_routes = false;
+                client_eng.mutex.unlock(st.io);
+            }
+
+            try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
+            st.relay_session = session;
+        }
+        registration.ready.waitUncancelable(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+        if (registration.failure) |err| return err;
+    }
+
+    /// Explicit host selection for a specific peer in an attached relay session.
+    /// Switches both listener and dialer routes for `peer` without disturbing
+    /// other peers. A dead relay never allows selecting `.relay`.
+    pub fn selectPeerPath(self: *Endpoint, peer: PeerId, kind: path.Kind) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+        if (st.isPeerRevoked(peer)) return error.PeerRevoked;
+
+        st.client_init_mutex.lockUncancelable(st.io);
+        // Keep the registration alive and serialize both directions with
+        // competing path selections, failed registration and WSS teardown.
+        defer st.client_init_mutex.unlock(st.io);
+        const session = st.relay_session orelse return error.NoRoute;
+        const slot = session.findPeerSlot(peer) orelse return error.NoRoute;
+
+        // Validate registration/health state before mutating either direction.
+        if (slot.listener_route) |lr| {
+            const l = session.listener.?;
+            l.mutex.lockUncancelable(st.io);
+            const opening = lr.opening;
+            const failed = lr.failed;
+            const revoked = lr.revoked;
+            l.mutex.unlock(st.io);
+            if (revoked) return error.PeerRevoked;
+            if (opening) return error.RegistrationPending;
+            if (kind == .relay and failed) return error.ConnectionLost;
+        }
+        if (slot.client_route) |cr| {
+            const cl = session.client.?;
+            cl.mutex.lockUncancelable(st.io);
+            const opening = cr.opening;
+            const failed = cr.failed;
+            const revoked = cr.revoked;
+            cl.mutex.unlock(st.io);
+            if (revoked) return error.PeerRevoked;
+            if (opening) return error.RegistrationPending;
+            if (kind == .relay and failed) return error.ConnectionLost;
+        }
+
+        if (slot.listener_route) |lr| {
+            const l = session.listener.?;
+            l.mutex.lockUncancelable(st.io);
+            if (lr.active != kind) lr.clear();
+            lr.active = kind;
+            l.mutex.unlock(st.io);
+        }
+        if (slot.client_route) |cr| {
+            const cl = session.client.?;
+            cl.mutex.lockUncancelable(st.io);
+            if (cr.active != kind) cr.clear();
+            cr.active = kind;
+            cl.mutex.unlock(st.io);
+        }
+    }
+
+    /// Explicit host selection for a single-peer relay binding.
+    /// Returns `error.AmbiguousPeer` when more than one peer is bound.
     pub fn selectPath(self: *Endpoint, kind: path.Kind) !void {
         const st = self.state orelse return error.EndpointClosed;
         if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
-        st.client_init_mutex.lockUncancelable(st.io);
-        const maybe_owner = st.relay_owner;
-        st.client_init_mutex.unlock(st.io);
-        const owner = maybe_owner orelse return error.NoRoute;
-        owner.mutex().lockUncancelable(st.io);
-        defer owner.mutex().unlock(st.io);
-        const route = owner.port().route orelse return error.NoRoute;
-        if (route.opening) return error.RegistrationPending;
-        if (kind == .relay and route.failed) return error.ConnectionLost;
-        if (route.active != kind) route.clear();
-        route.active = kind;
+        const only_peer = blk: {
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            const session = st.relay_session orelse return error.NoRoute;
+            if (session.peers.len != 1) return error.AmbiguousPeer;
+            break :blk session.peers[0].peer;
+        };
+        return self.selectPeerPath(only_peer, kind);
     }
 
     pub fn listenAddress(self: *const Endpoint) ?std.Io.net.IpAddress {
@@ -1197,6 +1426,8 @@ pub const Endpoint = struct {
     /// prevents new streams, terminates all matching connections immediately, and wakes waiters.
     pub fn revokePeer(self: *Endpoint, peer_id: PeerId) void {
         const st = self.state orelse return;
+        if (!st.beginOp()) return;
+        defer st.endOp();
 
         var to_close: std.ArrayListUnmanaged(*ConnectionState) = .empty;
         defer to_close.deinit(st.backing_allocator);
@@ -1249,6 +1480,31 @@ pub const Endpoint = struct {
             conn.release();
         }
 
+        // Mark only this peer's relay routes revoked and clear its pending relay queues.
+        {
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            if (st.relay_session) |session| {
+                if (session.findPeerSlot(peer_id)) |slot| {
+                    if (slot.listener_route) |lr| {
+                        const l = session.listener.?;
+                        l.mutex.lockUncancelable(st.io);
+                        lr.revoked = true;
+                        lr.clear();
+                        l.cond.broadcast(st.io);
+                        l.mutex.unlock(st.io);
+                    }
+                    if (slot.client_route) |cr| {
+                        const cl = session.client.?;
+                        cl.mutex.lockUncancelable(st.io);
+                        cr.revoked = true;
+                        cr.clear();
+                        cl.cond.broadcast(st.io);
+                        cl.mutex.unlock(st.io);
+                    }
+                }
+            }
+        }
         // Wake any pending outbound dials on shared client engines so they observe revocation promptly.
         for (st.clientEngines()) |maybe_cl| {
             if (maybe_cl) |cl| {
@@ -1625,8 +1881,12 @@ fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) C
         .ip4 => &st.client_v4,
         .ip6 => &st.client_v6,
     };
-    if (st.relay_owner) |owner| {
-        if (owner == .client and owner.client.family != family) return error.NoRoute;
+    if (st.relay_session) |session| {
+        if (session.strict_routes) {
+            if (session.client) |cl| {
+                if (cl.family != family) return error.NoRoute;
+            }
+        }
     }
     if (slot.*) |existing| return existing;
 
@@ -1715,6 +1975,20 @@ fn dialSingleCandidateDualCancel(
         .ip4 => .ip4,
         .ip6 => .ip6,
     };
+
+    // Never allow a known relay peer to bypass its bound relay family via an alternate IP family.
+    {
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        if (st.relay_session) |session| {
+            if (session.findPeerSlot(peer_id)) |slot| {
+                if (slot.client_route != null) {
+                    if (session.client.?.family != family) return error.NoRoute;
+                }
+            }
+        }
+    }
+
     const eng = try ensureClientEngine(st, family);
 
     const peer_bio_addr = openssl.ipAddressToBioAddr(remote_addr) catch return error.OpenSslError;
@@ -1723,6 +1997,17 @@ fn dialSingleCandidateDualCancel(
     var dial = PendingDial{
         .ssl = null,
         .peer_id = peer_id,
+    };
+    // Ensure `&dial` is always detached from `eng.pending_dials` before stack frame exits.
+    var dial_registered = false;
+    defer if (dial_registered or dial.ssl != null) {
+        eng.mutex.lockUncancelable(st.io);
+        if (dial_registered) removePendingDialLocked(eng, &dial);
+        if (dial.ssl) |s| {
+            closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
+            dial.ssl = null;
+        }
+        eng.mutex.unlock(st.io);
     };
 
     var observed_rev_seq = st.revocation_seq.load(.acquire);
@@ -1733,18 +2018,20 @@ fn dialSingleCandidateDualCancel(
         var locked = true;
         defer {
             if (!locked) eng.mutex.lockUncancelable(st.io);
-            removePendingDialLocked(eng, &dial);
-            if (dial.ssl) |s| {
-                closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
-                dial.ssl = null;
-            }
             eng.mutex.unlock(st.io);
         }
 
         if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
 
-        if (eng.port.route) |route| {
-            if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
+        if (eng.port.routes.len > 0) {
+            if (eng.port.findRouteByPeer(peer_id)) |route| {
+                // Known relay peer MUST dial its bound logical address and must be routable.
+                if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
+            } else if (eng.port.strict_routes) {
+                return error.NoRoute;
+            } else if (eng.port.findRouteByAddress(remote_addr) != null) {
+                return error.NoRoute;
+            }
         }
         const domain_ssl = eng.domain_ssl.?;
         const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
@@ -1759,9 +2046,14 @@ fn dialSingleCandidateDualCancel(
         openssl.setClientExpectedPeer(ssl, peer_id) catch return error.OpenSslError;
         if (c.SSL_set1_initial_peer_addr(ssl, peer_bio_addr) != 1) return error.OpenSslError;
 
-        eng.pending_dials.append(alloc, &dial) catch return error.OutOfMemory;
+        eng.pending_dials.append(alloc, &dial) catch {
+            closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
+            dial.ssl = null;
+            return error.OutOfMemory;
+        };
+        dial_registered = true;
 
-        // Kick off initial ClientHello immediately without waiting for pump tick.
+        // Kick off initial ClientHello immediately and capture its local SCID atomically under `eng.mutex`.
         const init_rc = c.SSL_connect(ssl);
         if (init_rc == 1) {
             dial.state = .connected;
@@ -1773,7 +2065,7 @@ fn dialSingleCandidateDualCancel(
             }
         }
         _ = c.SSL_handle_events(domain_ssl);
-        (TransportOwner{ .client = eng }).flushOutgoingLocked(st.io);
+        eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid);
         eng.cond.broadcast(st.io);
 
         while (dial.state == .handshaking) {
@@ -1824,8 +2116,8 @@ fn dialSingleCandidateDualCancel(
             .err => |f| return if (f == .identity_mismatch) error.IdentityMismatch else error.CertificateInvalid,
         }
 
-        // Transfer SSL ownership out of `dial` before unlocking `eng.mutex`.
-        removePendingDialLocked(eng, &dial);
+        // Transfer SSL ownership out of `dial`, keeping `&dial` registered briefly
+        // until `conn` is published so `dial.local_cid` remains visible to relay demux.
         dial.ssl = null;
         connected_ssl = ready_ssl;
     }
@@ -1862,17 +2154,17 @@ fn dialSingleCandidateDualCancel(
         .peer_id = peer_id,
         .alpn_len = @intCast(alpn.len),
         .published = true,
+        .local_cid = dial.local_cid,
     };
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
 
     try st.registerOwnedConnection(conn);
     errdefer st.unregisterOwnedConnection(conn);
 
-    // Publish atomically to the pump and revocation registry. Until both
-    // lists have capacity the dial still owns the SSL and its budget.
+    // Publish atomically to the pump and revocation registry while detaching `&dial`.
     eng.mutex.lockUncancelable(st.io);
     defer eng.mutex.unlock(st.io);
-    if (eng.port.route) |route| {
+    if (eng.port.findRouteByPeer(peer_id)) |route| {
         if (!route.accepts(peer_id)) return error.ConnectionLost;
     }
     try eng.connections.ensureUnusedCapacity(alloc, 1);
@@ -1888,6 +2180,8 @@ fn dialSingleCandidateDualCancel(
         if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
         try st.all_connections.append(alloc, conn);
         eng.connections.appendAssumeCapacity(conn);
+        removePendingDialLocked(eng, &dial);
+        dial_registered = false;
     }
 
     // Ownership transferred cleanly to ConnectionState!
@@ -1926,26 +2220,120 @@ fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
     return error.ConnectionLost;
 }
 
+const RelayPeerSlot = struct {
+    peer: PeerId,
+    initial: path.Kind,
+    listener_route: ?*path.Route = null,
+    client_route: ?*path.Route = null,
+};
+
+const RelaySession = struct {
+    listener: ?*ListenerEngine = null,
+    client: ?*ClientEngine = null,
+    strict_routes: bool = false,
+    listener_routes: []*path.Route = &.{},
+    client_routes: []*path.Route = &.{},
+    route_storage: []path.Route = &.{},
+    peers: []RelayPeerSlot = &.{},
+
+    fn findPeerSlot(self: *const RelaySession, peer: PeerId) ?*const RelayPeerSlot {
+        for (self.peers) |*slot| {
+            if (slot.peer.eql(peer)) return slot;
+        }
+        return null;
+    }
+
+    fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
+        const alloc = ep.allocator();
+        if (self.listener) |l| {
+            l.mutex.lockUncancelable(ep.io);
+            for (self.listener_routes) |r| r.clear();
+            l.port.routes = &.{};
+            l.port.strict_routes = false;
+            l.mutex.unlock(ep.io);
+        }
+        if (self.client) |cl| {
+            cl.mutex.lockUncancelable(ep.io);
+            for (self.client_routes) |r| r.clear();
+            cl.port.routes = &.{};
+            cl.port.strict_routes = false;
+            cl.mutex.unlock(ep.io);
+        }
+        if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
+        if (self.client_routes.len > 0) alloc.free(self.client_routes);
+        if (self.route_storage.len > 0) alloc.free(self.route_storage);
+        if (self.peers.len > 0) alloc.free(self.peers);
+        alloc.destroy(self);
+    }
+};
+
 const RelayRegistration = struct {
     config: relay.Config,
     ready: std.Io.Event = .unset,
     failure: ?anyerror = null,
 };
 
-fn relayPump(ep: *EndpointState, owner: TransportOwner, registration: *RelayRegistration, route: *path.Route, initial: path.Kind) void {
+fn matchesActiveClientCidLocked(cl: *const ClientEngine, peer: PeerId, hdr: path.QuicHeader) bool {
+    // Retry packets (Long Header type 3) are exclusively Server -> Client.
+    switch (hdr) {
+        .long => |lh| if (lh.pkt_type == 3) return true,
+        .short => {},
+    }
+    for (cl.pending_dials.items) |d| {
+        if (d.peer_id.eql(peer) and d.local_cid.matchesIncomingHeader(hdr)) return true;
+    }
+    for (cl.connections.items) |conn| {
+        if (!conn.closed and conn.peer_id.eql(peer) and conn.local_cid.matchesIncomingHeader(hdr)) return true;
+    }
+    return false;
+}
+
+fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerId) void {
+    const slot = session.findPeerSlot(peer) orelse return;
     const io = ep.io;
-    const mutex = owner.mutex();
-    const opened = relay.Client.open(ep.allocator(), io, registration.config, &ep.cert_bundle);
+
+    if (slot.client_route) |cr| {
+        const cl = session.client.?;
+        cl.mutex.lockUncancelable(io);
+        if (cr.active == .relay) {
+            cr.clear();
+            for (cl.connections.items) |conn| {
+                if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
+            }
+            for (cl.pending_dials.items) |d| {
+                if (d.peer_id.eql(peer) and d.state == .handshaking) {
+                    d.state = .failed;
+                    d.err = error.NoRoute;
+                }
+            }
+            cl.cond.broadcast(io);
+        }
+        cl.mutex.unlock(io);
+    }
+    if (slot.listener_route) |lr| {
+        const l = session.listener.?;
+        l.mutex.lockUncancelable(io);
+        if (lr.active == .relay) {
+            lr.clear();
+            for (l.connections.items) |conn| {
+                if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
+            }
+            l.cond.broadcast(io);
+        }
+        l.mutex.unlock(io);
+    }
+}
+
+fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
+    const io = ep.io;
+    const opened = relay.Client.openCancelable(ep.allocator(), io, registration.config, &ep.cert_bundle, &ep.closing);
     ep.tracker.releaseTimer();
     ep.tracker.releaseWorker();
     const client = opened catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
-        mutex.lockUncancelable(io);
-        owner.port().route = null;
-        ep.relay_owner = null;
-        mutex.unlock(io);
+        if (ep.relay_session == session) ep.relay_session = null;
+        session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
-        ep.allocator().destroy(route);
         ep.tracker.releaseWorker();
         registration.failure = err;
         registration.ready.set(io);
@@ -1953,54 +2341,181 @@ fn relayPump(ep: *EndpointState, owner: TransportOwner, registration: *RelayRegi
     };
     defer ep.tracker.releaseWorker();
     defer client.close();
-    mutex.lockUncancelable(io);
-    route.opening = false;
-    route.failed = false;
-    route.active = initial;
-    mutex.unlock(io);
-    registration.ready.set(io);
-    defer {
-        mutex.lockUncancelable(io);
-        defer mutex.unlock(io);
-        route.failed = true;
-        route.clear();
-        if (!ep.isClosing() and route.active == .relay) {
-            switch (owner) {
-                inline else => |eng| for (eng.connections.items) |conn| conn.closeLocked(error.ConnectionLost, false),
+
+    // Activate all peer routes on each attached engine (one mutex at a time).
+    if (session.listener) |l| {
+        l.mutex.lockUncancelable(io);
+        for (session.peers) |slot| {
+            if (slot.listener_route) |lr| {
+                lr.opening = false;
+                lr.failed = false;
+                lr.active = slot.initial;
             }
-            if (owner == .client) {
-                for (owner.client.pending_dials.items) |d| {
-                    d.state = .failed;
-                    d.err = error.ConnectionLost;
+        }
+        l.mutex.unlock(io);
+    }
+    if (session.client) |cl| {
+        cl.mutex.lockUncancelable(io);
+        for (session.peers) |slot| {
+            if (slot.client_route) |cr| {
+                cr.opening = false;
+                cr.failed = false;
+                cr.active = slot.initial;
+            }
+        }
+        cl.mutex.unlock(io);
+    }
+    registration.ready.set(io);
+
+    // Serialize route failure with host selection. Direct routes survive.
+    defer {
+        ep.client_init_mutex.lockUncancelable(io);
+        defer ep.client_init_mutex.unlock(io);
+        if (session.listener) |l| {
+            l.mutex.lockUncancelable(io);
+            for (session.peers) |slot| {
+                if (slot.listener_route) |lr| {
+                    lr.failed = true;
+                    lr.clear();
+                    if (!ep.isClosing() and lr.active == .relay) {
+                        for (l.connections.items) |conn| {
+                            if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
+                        }
+                    }
                 }
             }
+            l.cond.broadcast(io);
+            l.mutex.unlock(io);
         }
-        owner.cond().broadcast(io);
+        if (session.client) |cl| {
+            cl.mutex.lockUncancelable(io);
+            for (session.peers) |slot| {
+                if (slot.client_route) |cr| {
+                    cr.failed = true;
+                    cr.clear();
+                    if (!ep.isClosing() and cr.active == .relay) {
+                        for (cl.connections.items) |conn| {
+                            if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
+                        }
+                        for (cl.pending_dials.items) |d| {
+                            if (d.peer_id.eql(slot.peer) and d.state == .handshaking) {
+                                d.state = .failed;
+                                d.err = error.ConnectionLost;
+                            }
+                        }
+                    }
+                }
+            }
+            cl.cond.broadcast(io);
+            cl.mutex.unlock(io);
+        }
     }
+
+    var rr_cursor: usize = 0;
+    const peer_count = session.peers.len;
+
     while (!ep.isClosing()) {
-        // Service reads even under sustained outbound load. All WebSocket
-        // calls are outside the engine lock and owned by this single task.
-        for (0..8) |_| {
-            mutex.lockUncancelable(io);
-            const maybe_packet = route.pop();
-            mutex.unlock(io);
-            const pkt = maybe_packet orelse break;
+        // Fair round-robin outbound drain across all peers & both directions (up to 8 packets/tick).
+        // All WebSocket I/O runs outside engine locks.
+        const max_slots = peer_count * 2;
+        var sent_this_tick: usize = 0;
+        var empty_streak: usize = 0;
+        while (sent_this_tick < 8 and empty_streak < max_slots) {
+            const idx = rr_cursor;
+            rr_cursor = (rr_cursor + 1) % max_slots;
+            const slot = &session.peers[idx / 2];
+            const is_client_dir = (idx % 2) == 1;
+
+            var maybe_pkt: ?path.Packet = null;
+            if (is_client_dir) {
+                if (slot.client_route) |cr| {
+                    const cl = session.client.?;
+                    cl.mutex.lockUncancelable(io);
+                    maybe_pkt = cr.pop();
+                    cl.mutex.unlock(io);
+                }
+            } else {
+                if (slot.listener_route) |lr| {
+                    const l = session.listener.?;
+                    l.mutex.lockUncancelable(io);
+                    maybe_pkt = lr.pop();
+                    l.mutex.unlock(io);
+                }
+            }
+
+            const pkt = maybe_pkt orelse {
+                empty_streak += 1;
+                continue;
+            };
+            empty_streak = 0;
             if (std.Io.Clock.awake.now(io).nanoseconds >= pkt.expires) continue;
-            client.send(route.peer, pkt.bytes[0..pkt.len]) catch return;
+            client.send(slot.peer, pkt.bytes[0..pkt.len]) catch return;
+            sent_this_tick += 1;
         }
+
         const event = (client.poll(2) catch return) orelse continue;
-        mutex.lockUncancelable(io);
-        defer mutex.unlock(io);
-        if (route.active != .relay or ep.isClosing()) continue;
+        if (ep.isClosing()) break;
+
         switch (event) {
             .packet => |pkt| {
-                if (!pkt.peer.eql(route.peer) or pkt.data.len > 2048) continue;
-                const pair = switch (owner) {
-                    inline else => |eng| &eng.dgram_pair,
-                };
-                _ = pair.injectDatagram(pkt.data, route.logical) catch continue;
+                if (pkt.data.len > 2048) continue;
+                const slot = session.findPeerSlot(pkt.peer) orelse continue;
+
+                // Single-role legacy binding: inject directly into the sole bound engine.
+                if (slot.client_route == null) {
+                    if (slot.listener_route) |lr| {
+                        const l = session.listener.?;
+                        l.mutex.lockUncancelable(io);
+                        if (lr.active == .relay and !lr.revoked and !ep.isClosing()) {
+                            _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
+                        }
+                        l.mutex.unlock(io);
+                    }
+                    continue;
+                }
+                if (slot.listener_route == null) {
+                    const cr = slot.client_route.?;
+                    const cl = session.client.?;
+                    cl.mutex.lockUncancelable(io);
+                    if (cr.active == .relay and !cr.revoked and !ep.isClosing()) {
+                        _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                    }
+                    cl.mutex.unlock(io);
+                    continue;
+                }
+
+                // Dual-role multi-peer demux using active outbound client CIDs (zero wire fields,
+                // zero blind packet duplication). Packets matching an active client CID (or Retry)
+                // go to ClientEngine; all others go to ListenerEngine (which handles new Initials
+                // and active server connections, and safely drops unknown CIDs).
+                const hdr = path.parseQuicHeader(pkt.data) orelse continue;
+                const cr = slot.client_route.?;
+                const cl = session.client.?;
+                var handled_by_client = false;
+                {
+                    cl.mutex.lockUncancelable(io);
+                    if (matchesActiveClientCidLocked(cl, slot.peer, hdr)) {
+                        handled_by_client = true;
+                        if (cr.active == .relay and !cr.revoked and !ep.isClosing()) {
+                            _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                        }
+                    }
+                    cl.mutex.unlock(io);
+                }
+                if (!handled_by_client) {
+                    const lr = slot.listener_route.?;
+                    const l = session.listener.?;
+                    l.mutex.lockUncancelable(io);
+                    if (lr.active == .relay and !lr.revoked and !ep.isClosing()) {
+                        _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
+                    }
+                    l.mutex.unlock(io);
+                }
             },
-            .unavailable => |peer| if (peer.eql(route.peer)) return,
+            .unavailable => |peer| {
+                // Only affect the unreachable peer; keep WSS session alive for all other peers!
+                handlePeerUnavailable(ep, session, peer);
+            },
         }
     }
 }
@@ -2201,8 +2716,12 @@ fn listenerLoop(ep: *EndpointState) void {
                     },
                 };
 
-                if (l.port.route) |route| {
-                    if (!route.accepts(peer_id)) {
+                if (l.port.routes.len > 0) {
+                    const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
+                        route.accepts(peer_id)
+                    else
+                        !l.port.strict_routes;
+                    if (!allowed_on_port) {
                         ep.tracker.releaseHandshake(null);
                         closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
                         continue;
@@ -2315,41 +2834,26 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     }
     defer ep.endOp();
 
-    // Check revocation & fetch protocol admission policy.
-    var proto_cfg: ProtocolConfig = undefined;
+    // The listener may acquire ep.mutex from its ALPN callback. Drop
+    // ep.mutex before freeing a rejected connection under the listener lock.
     var pre_epoch: u64 = 0;
-    {
+    const policy: ?ProtocolConfig = blk: {
         ep.mutex.lockUncancelable(ep.io);
         defer ep.mutex.unlock(ep.io);
-        if (ep.isClosing()) {
-            l.mutex.lockUncancelable(ep.io);
-            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-            l.mutex.unlock(ep.io);
-            return;
-        }
+        if (ep.isClosing()) break :blk null;
         if (ep.peers.get(peer_id.bytes)) |pe| {
-            if (pe.revoked) {
-                l.mutex.lockUncancelable(ep.io);
-                closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-                l.mutex.unlock(ep.io);
-                return;
-            }
+            if (pe.revoked) break :blk null;
             pre_epoch = pe.revocation_epoch;
         }
-        const pentry = ep.protocols.get(alpn) orelse {
-            l.mutex.lockUncancelable(ep.io);
-            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-            l.mutex.unlock(ep.io);
-            return;
-        };
-        if (pentry.removed) {
-            l.mutex.lockUncancelable(ep.io);
-            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-            l.mutex.unlock(ep.io);
-            return;
-        }
-        proto_cfg = pentry.config;
-    }
+        const entry = ep.protocols.get(alpn) orelse break :blk null;
+        break :blk if (entry.removed) null else entry.config;
+    };
+    const proto_cfg = policy orelse {
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+        return;
+    };
 
     // Invoke application admission callback outside all SDK locks.
     const start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
@@ -2404,8 +2908,12 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
 
     // Register in listener and endpoint, rechecking closing & revocation fence atomically.
     l.mutex.lockUncancelable(ep.io);
-    if (l.port.route) |route| {
-        if (!route.accepts(peer_id)) {
+    if (l.port.routes.len > 0) {
+        const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
+            route.accepts(peer_id)
+        else
+            !l.port.strict_routes;
+        if (!allowed_on_port) {
             l.mutex.unlock(ep.io);
             conn.release();
             conn.release();

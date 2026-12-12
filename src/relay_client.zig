@@ -52,6 +52,7 @@ pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     io_timeout_ms: u32,
+    closing: ?*const std.atomic.Value(bool),
 
     tcp: std.Io.net.Stream,
     ssl_ctx: *c.SSL_CTX,
@@ -75,6 +76,18 @@ pub const Client = struct {
         config: Config,
         bundle: *const @import("openssl.zig").CertBundle,
     ) !*Client {
+        return openCancelable(allocator, io, config, bundle, null);
+    }
+
+    /// The optional stop flag belongs to the endpoint until the worker joins.
+    pub fn openCancelable(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        config: Config,
+        bundle: *const CertBundle,
+        closing: ?*const std.atomic.Value(bool),
+    ) !*Client {
+        if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
         try ws.validateHost(config.server_name);
         try ws.validatePath(config.path);
@@ -83,7 +96,7 @@ pub const Client = struct {
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
 
-        const tcp = try connectTcpWithDeadline(io, config.address, deadline_ns);
+        const tcp = try connectTcpWithDeadline(io, config.address, deadline_ns, closing);
         errdefer tcp.close(io);
 
         const ssl_ctx = try createTlsClientCtx(bundle, config.ca_file);
@@ -121,6 +134,7 @@ pub const Client = struct {
             .allocator = allocator,
             .io = io,
             .io_timeout_ms = config.timeout_ms,
+            .closing = closing,
             .tcp = tcp,
             .ssl_ctx = ssl_ctx,
             .ssl = ssl,
@@ -141,6 +155,11 @@ pub const Client = struct {
         return self;
     }
 
+    fn checkCanceled(self: *Client) error{Canceled}!void {
+        if (self.closing) |stop| if (stop.load(.acquire)) return error.Canceled;
+        try self.io.checkCancel();
+    }
+
     /// Immediately release all local resources and close TCP without waiting for peer.
     pub fn close(self: *Client) void {
         const allocator = self.allocator;
@@ -152,7 +171,7 @@ pub const Client = struct {
 
     /// Encode and send one RFC 0002 `0x02 || dst(32) || data` payload within a bounded timeout.
     pub fn send(self: *Client, dst: PeerId, data: []const u8) !void {
-        self.io.checkCancel() catch return error.Canceled;
+        try self.checkCanceled();
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
         const frame = try ws.encodeSendFrame(&self.tx_buf, dst, data, mask);
@@ -166,7 +185,7 @@ pub const Client = struct {
     /// incomplete TLS/WebSocket bytes. Any returned `packet.data` slice stays valid only
     /// until the next call on `self`.
     pub fn poll(self: *Client, timeout_ms: u32) !?Event {
-        self.io.checkCancel() catch return error.Canceled;
+        try self.checkCanceled();
         const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
         const deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
 
@@ -241,7 +260,7 @@ pub const Client = struct {
 
     fn driveTlsHandshake(self: *Client, deadline_ns: i96) !void {
         while (true) {
-            self.io.checkCancel() catch return error.Canceled;
+            try self.checkCanceled();
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
                 return error.DeadlineExceeded;
             }
@@ -302,7 +321,7 @@ pub const Client = struct {
 
     fn waitForRegistration(self: *Client, deadline_ns: i96) !void {
         while (true) {
-            self.io.checkCancel() catch return error.Canceled;
+            try self.checkCanceled();
             const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
             if (now_ns >= deadline_ns) return error.DeadlineExceeded;
 
@@ -336,7 +355,7 @@ pub const Client = struct {
     fn tlsWriteAll(self: *Client, data: []const u8, deadline_ns: i96) !void {
         var offset: usize = 0;
         while (offset < data.len) {
-            self.io.checkCancel() catch return error.Canceled;
+            try self.checkCanceled();
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
                 return error.DeadlineExceeded;
             }
@@ -363,7 +382,7 @@ pub const Client = struct {
 
     fn tlsReadSome(self: *Client, dst: []u8, deadline_ns: i96) !usize {
         while (true) {
-            self.io.checkCancel() catch return error.Canceled;
+            try self.checkCanceled();
             if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
                 return error.DeadlineExceeded;
             }
@@ -401,42 +420,62 @@ pub const Client = struct {
     }
 
     fn pumpNetToRbio(self: *Client, deadline_ns: i96) !bool {
-        var iov = [1][]u8{&self.net_scratch};
-        const timeout: std.Io.Timeout = .{
-            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
-        };
-        const op_res = self.io.operateTimeout(.{ .net_read = .{
-            .socket_handle = self.tcp.socket.handle,
-            .data = &iov,
-        } }, timeout) catch |err| switch (err) {
-            error.Timeout => return error.DeadlineExceeded,
-            error.Canceled => return error.Canceled,
-            else => return error.ConnectionLost,
-        };
-        const read_res = op_res.net_read catch return error.ConnectionLost;
-        if (read_res.data_len == 0) return false;
+        while (true) {
+            try self.checkCanceled();
+            const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
 
-        var offset: usize = 0;
-        while (offset < read_res.data_len) {
-            const w = c.BIO_write(self.rbio, &self.net_scratch[offset], @intCast(read_res.data_len - offset));
-            if (w <= 0) return error.OpenSslError;
-            offset += @intCast(w);
+            // Cap each poll slice to 20ms so task cancellation is always observed promptly
+            // even if SIG.IO raced before entering posix.poll.
+            const slice_deadline_ns = @min(deadline_ns, now_ns + 20 * std.time.ns_per_ms);
+            var iov = [1][]u8{&self.net_scratch};
+            const timeout: std.Io.Timeout = .{
+                .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = slice_deadline_ns } },
+            };
+            const op_res = self.io.operateTimeout(.{ .net_read = .{
+                .socket_handle = self.tcp.socket.handle,
+                .data = &iov,
+            } }, timeout) catch |err| switch (err) {
+                error.Timeout => {
+                    if (slice_deadline_ns >= deadline_ns) return error.DeadlineExceeded;
+                    continue;
+                },
+                error.Canceled => return error.Canceled,
+                else => return error.ConnectionLost,
+            };
+            const read_res = op_res.net_read catch return error.ConnectionLost;
+            if (read_res.data_len == 0) return false;
+
+            var offset: usize = 0;
+            while (offset < read_res.data_len) {
+                const w = c.BIO_write(self.rbio, &self.net_scratch[offset], @intCast(read_res.data_len - offset));
+                if (w <= 0) return error.OpenSslError;
+                offset += @intCast(w);
+            }
+            return true;
         }
-        return true;
     }
 
     fn tcpWriteAll(self: *Client, bytes: []const u8, deadline_ns: i96) !void {
         var offset: usize = 0;
         while (offset < bytes.len) {
+            try self.checkCanceled();
+            const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+
+            const slice_deadline_ns = @min(deadline_ns, now_ns + 20 * std.time.ns_per_ms);
             var iov = [1][]const u8{bytes[offset..]};
             const timeout: std.Io.Timeout = .{
-                .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
+                .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = slice_deadline_ns } },
             };
             const op_res = self.io.operateTimeout(.{ .net_write = .{
                 .socket_handle = self.tcp.socket.handle,
                 .data = &iov,
             } }, timeout) catch |err| switch (err) {
-                error.Timeout => return error.DeadlineExceeded,
+                error.Timeout => {
+                    if (slice_deadline_ns >= deadline_ns) return error.DeadlineExceeded;
+                    continue;
+                },
                 error.Canceled => return error.Canceled,
                 else => return error.ConnectionLost,
             };
@@ -451,7 +490,7 @@ pub const Client = struct {
 /// paired with `std.Io.Event.waitTimeout`. Never falls back to an unbounded
 /// connect if concurrency is unavailable (returns `error.ConcurrencyUnavailable`),
 /// and always closes any socket that succeeded concurrently with timeout/cancel.
-fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns: i96) !std.Io.net.Stream {
+fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns: i96, closing: ?*const std.atomic.Value(bool)) !std.Io.net.Stream {
     var done: std.Io.Event = .unset;
     var fut = try io.concurrent(struct {
         fn run(
@@ -468,16 +507,23 @@ fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns
         }
     }.run, .{ address, io, &done });
 
-    const timeout: std.Io.Timeout = .{
-        .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
-    };
-    done.waitTimeout(io, timeout) catch |err| {
-        if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
-        return switch (err) {
-            error.Timeout => error.DeadlineExceeded,
-            error.Canceled => error.Canceled,
+    while (true) {
+        const now = std.Io.Clock.awake.now(io).nanoseconds;
+        const stopping = if (closing) |flag| flag.load(.acquire) else false;
+        if (stopping or now >= deadline_ns) {
+            if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
+            return if (stopping) error.Canceled else error.DeadlineExceeded;
+        }
+        const wake = @min(deadline_ns, now + 20 * std.time.ns_per_ms);
+        done.waitTimeout(io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake } } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => {
+                if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
+                return error.Canceled;
+            },
         };
-    };
+        break;
+    }
 
     return fut.await(io) catch |err| switch (err) {
         error.Timeout => error.DeadlineExceeded,

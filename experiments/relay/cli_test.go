@@ -15,11 +15,51 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 var endpoints = flag.String("endpoints", "", "compiled Zig endpoint probe")
+
+var checkLinks = flag.Bool("check-links", false, "require one relay transport for each of three endpoints")
+
+// Count TCP connections without terminating TLS or inspecting endpoint data.
+// The CLI readiness check goes directly to the server and is not counted.
+func countLinks(t *testing.T, target string) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n atomic.Int32
+	var tasks sync.WaitGroup
+	tasks.Go(func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n.Add(1)
+			tasks.Go(func() {
+				defer client.Close()
+				server, err := net.DialTimeout("tcp4", target, time.Second)
+				if err != nil {
+					return
+				}
+				defer server.Close()
+				tasks.Go(func() {
+					_, _ = io.Copy(server, client)
+					server.Close()
+				})
+				_, _ = io.Copy(client, server)
+			})
+		}
+	})
+	t.Cleanup(func() { ln.Close(); tasks.Wait() })
+	return ln.Addr().String(), &n
+}
 
 // Exercise the actual CLI with temporary credentials and an independent TLS client.
 func TestStandalone(t *testing.T) {
@@ -84,7 +124,7 @@ func TestStandalone(t *testing.T) {
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	cmd := exec.CommandContext(ctx, exe, "-listen", addr, "-tls-cert", crt, "-tls-key", keyfile, "-allow-file", allowed, "-max-pending-upgrades", "1")
+	cmd := exec.CommandContext(ctx, exe, "-listen", addr, "-tls-cert", crt, "-tls-key", keyfile, "-allow-file", allowed, "-max-pending-upgrades", "1", "-max-live-peers", "3")
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -108,6 +148,10 @@ func TestStandalone(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if *endpoints != "" {
+		var links *atomic.Int32
+		if *checkLinks {
+			addr, links = countLinks(t, addr)
+		}
 		_, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			t.Fatal(err)
@@ -139,6 +183,12 @@ func TestStandalone(t *testing.T) {
 		}
 		if err := cmdZig.Wait(); err != nil {
 			t.Fatal(err)
+		}
+		if links != nil {
+			if got := links.Load(); got != 3 {
+				t.Fatalf("expected 3 relay TCP connections, got %d", got)
+			}
+			t.Log("observed exactly three relay TCP connections")
 		}
 		return
 	} else {

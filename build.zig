@@ -79,19 +79,25 @@ pub fn build(b: *std.Build) void {
     );
     exp_path_mig_step.dependOn(&run_path_mig.step);
 
-    const endpoints = b.createModule(.{
-        .root_source_file = b.path("experiments/relay/endpoints.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "octoii_net", .module = mod }},
-    });
-    configureOpenSslLink(b, endpoints, openssl_prefix);
-    const probe = b.addExecutable(.{ .name = "relay-endpoints", .root_module = endpoints });
-    const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
-    relay.setCwd(b.path("experiments/relay"));
-    relay.addArtifactArg(probe);
-    b.step("exp-relay-switch", "Exercise a QUIC stream across UDP and loopback WSS routes").dependOn(&relay.step);
+    for ([_]struct { name: []const u8, source: []const u8, description: []const u8 }{
+        .{ .name = "exp-relay-switch", .source = "experiments/relay/endpoints.zig", .description = "Exercise a QUIC stream across UDP and loopback WSS routes" },
+        .{ .name = "exp-relay-mesh", .source = "experiments/relay/mesh.zig", .description = "Exercise three simultaneous relay peers, mixed routes, and revocation" },
+    }) |experiment| {
+        const endpoints = b.createModule(.{
+            .root_source_file = b.path(experiment.source),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "octoii_net", .module = mod }},
+        });
+        configureOpenSslLink(b, endpoints, openssl_prefix);
+        const probe = b.addExecutable(.{ .name = experiment.name, .root_module = endpoints });
+        const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
+        relay.setCwd(b.path("experiments/relay"));
+        relay.addArtifactArg(probe);
+        if (std.mem.eql(u8, experiment.name, "exp-relay-mesh")) relay.addArg("-check-links");
+        b.step(experiment.name, experiment.description).dependOn(&relay.step);
+    }
 }
 
 fn configureOpenSslLink(b: *std.Build, mod: *std.Build.Module, prefix: ?[]const u8) void {
