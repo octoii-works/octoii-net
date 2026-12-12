@@ -1,4 +1,5 @@
 const std = @import("std");
+const Port = @import("path.zig").Port;
 const identity = @import("identity.zig");
 const budget = @import("budget.zig");
 const openssl = @import("openssl.zig");
@@ -203,8 +204,7 @@ const PendingInbound = struct {
 };
 
 const ListenerEngine = struct {
-    socket: std.Io.net.Socket,
-    socket_closed: bool = false,
+    port: Port,
     alpn_policy: openssl.AlpnPolicy,
     server_ctx: *c.SSL_CTX,
     listener_ssl: ?*c.SSL,
@@ -228,8 +228,7 @@ const PendingDial = struct {
 /// outbound connections to arbitrary peers with per-connection certificate pinning.
 const ClientEngine = struct {
     family: std.Io.net.IpAddress.Family,
-    socket: std.Io.net.Socket,
-    socket_closed: bool = false,
+    port: Port,
     client_ctx: *c.SSL_CTX,
     domain_ssl: ?*c.SSL,
     dgram_pair: openssl.DgramPair,
@@ -260,24 +259,8 @@ const TransportOwner = union(enum) {
     }
 
     fn flushOutgoingLocked(self: TransportOwner, io: std.Io) void {
-        var buf: [2048]u8 = undefined;
         switch (self) {
-            .listener => |l| {
-                if (l.socket_closed) return;
-                while (l.dgram_pair.drainDatagram(&buf)) |pkt| {
-                    if (pkt.dest) |dest| {
-                        l.socket.send(io, &dest, buf[0..pkt.len]) catch {};
-                    }
-                }
-            },
-            .client => |cl| {
-                if (cl.socket_closed) return;
-                while (cl.dgram_pair.drainDatagram(&buf)) |pkt| {
-                    if (pkt.dest) |dest| {
-                        cl.socket.send(io, &dest, buf[0..pkt.len]) catch {};
-                    }
-                }
-            },
+            inline else => |eng| eng.port.flush(io, &eng.dgram_pair),
         }
     }
 };
@@ -786,10 +769,7 @@ const EndpointState = struct {
                 c.SSL_free(lssl);
                 l.listener_ssl = null;
             }
-            if (!l.socket_closed) {
-                l.socket.close(self.io);
-                l.socket_closed = true;
-            }
+            l.port.close(self.io);
             l.mutex.unlock(self.io);
 
             if (l.worker_reserved) {
@@ -815,10 +795,7 @@ const EndpointState = struct {
                     c.SSL_free(dssl);
                     cl.domain_ssl = null;
                 }
-                if (!cl.socket_closed) {
-                    cl.socket.close(self.io);
-                    cl.socket_closed = true;
-                }
+                cl.port.close(self.io);
                 cl.cond.broadcast(self.io);
                 cl.mutex.unlock(self.io);
 
@@ -880,7 +857,7 @@ const EndpointState = struct {
             l.pending.deinit(alloc);
             l.connections.deinit(alloc);
             if (l.listener_ssl) |lssl| c.SSL_free(lssl);
-            if (!l.socket_closed) l.socket.close(self.io);
+            l.port.close(self.io);
             l.dgram_pair.deinit();
             c.SSL_CTX_free(l.server_ctx);
             alloc.destroy(l);
@@ -893,7 +870,7 @@ const EndpointState = struct {
                 cl.pending_dials.deinit(alloc);
                 cl.connections.deinit(alloc);
                 if (cl.domain_ssl) |dssl| c.SSL_free(dssl);
-                if (!cl.socket_closed) cl.socket.close(self.io);
+                cl.port.close(self.io);
                 cl.dgram_pair.deinit();
                 c.SSL_CTX_free(cl.client_ctx);
                 alloc.destroy(cl);
@@ -1007,7 +984,7 @@ pub const Endpoint = struct {
         errdefer sock.close(state.io);
 
         eng.* = .{
-            .socket = sock,
+            .port = .{ .socket = sock },
             .alpn_policy = .{
                 .ctx = state,
                 .match_fn = EndpointState.matchRegisteredAlpn,
@@ -1064,10 +1041,20 @@ pub const Endpoint = struct {
         return self.state.?.id.peerId();
     }
 
+    /// Prepare the same UDP port used by subsequent dials of this family.
+    /// The bound address may be wildcard. This does not discover a NAT mapping.
+    pub fn prepareOutbound(self: *Endpoint, family: std.Io.net.IpAddress.Family) ConnectError!std.Io.net.IpAddress {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+        const engine = try ensureClientEngine(st, family);
+        return engine.port.socket.address;
+    }
+
     pub fn listenAddress(self: *const Endpoint) ?std.Io.net.IpAddress {
         const st = self.state orelse return null;
         const l = st.listener orelse return null;
-        return l.socket.address;
+        return l.port.socket.address;
     }
 
     pub fn budgetSnapshot(self: *const Endpoint) BudgetSnapshot {
@@ -1575,7 +1562,7 @@ fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) C
 
     eng.* = .{
         .family = family,
-        .socket = sock,
+        .port = .{ .socket = sock },
         .client_ctx = client_ctx,
         .domain_ssl = domain_ssl,
         .dgram_pair = dgram_pair,
@@ -1834,7 +1821,7 @@ fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
     var rx_buf: [2048]u8 = undefined;
 
     while (!ep.isClosing()) {
-        const recv_res = eng.socket.receiveTimeout(ep.io, &rx_buf, .{
+        const recv_res = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
             .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
         });
 
@@ -1849,14 +1836,14 @@ fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
         };
 
         if (recv_res) |msg| {
-            _ = eng.dgram_pair.injectDatagram(msg.data, msg.from) catch {};
+            eng.port.inject(&eng.dgram_pair, msg);
             // Drain a bounded burst of queued datagrams (fairness cap: 32 packets/tick).
             var burst: usize = 0;
             while (burst < 32) : (burst += 1) {
-                const extra = eng.socket.receiveTimeout(ep.io, &rx_buf, .{
+                const extra = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
                     .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
                 }) catch break;
-                _ = eng.dgram_pair.injectDatagram(extra.data, extra.from) catch {};
+                eng.port.inject(&eng.dgram_pair, extra);
             }
         } else |err| switch (err) {
             error.Timeout => {},
@@ -1927,7 +1914,7 @@ fn listenerLoop(ep: *EndpointState) void {
     var rx_buf: [2048]u8 = undefined;
 
     while (!ep.isClosing()) {
-        const recv_res = l.socket.receiveTimeout(ep.io, &rx_buf, .{
+        const recv_res = l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
             .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
         });
 
@@ -1938,12 +1925,12 @@ fn listenerLoop(ep: *EndpointState) void {
         }
 
         if (recv_res) |msg| {
-            _ = l.dgram_pair.injectDatagram(msg.data, msg.from) catch {};
+            l.port.inject(&l.dgram_pair, msg);
             // Drain any burst of already-buffered datagrams.
-            while (l.socket.receiveTimeout(ep.io, &rx_buf, .{
+            while (l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
                 .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
             })) |extra| {
-                _ = l.dgram_pair.injectDatagram(extra.data, extra.from) catch {};
+                l.port.inject(&l.dgram_pair, extra);
             } else |_| {}
         } else |err| switch (err) {
             error.Timeout => {},

@@ -63,25 +63,28 @@ mobile memory use, compressed app size and Android remain unmeasured.
 
 Run `zig build exp-relay-switch` with Go 1.26+ and the Zig prerequisites
 above. The Go module downloads its pinned WebSocket dependency on first use.
-Run `(cd experiments/relay && go test -race ./...)` for the fixture's
-unregistered-client and malformed-frame cases.
+Run `(cd experiments/relay && go test -race ./...)` to check rejection of
+unregistered clients and malformed frames. This also builds the standalone
+relay with cgo disabled and tests a real subprocess with temporary TLS
+credentials, two pinned peers and one pending-upgrade slot.
 
-One Zig process creates two SDK endpoints. A Go loopback UDP proxy supplies a
-stable address to both ends. In UDP mode it forwards datagrams directly. In
-WSS mode each datagram must cross two mutually authenticated WebSocket links
-through a local test server before the proxy releases it. The server routes
-by the pinned client identity using draft1 registration, send and delivery
-frames. The two client fixtures use the same test identities as the endpoints.
-A plaintext marker check detects accidental exposure of the test string only.
+The SDK keeps the logical QUIC addresses stable. Two Zig endpoints exchange
+UDP packets directly during direct phases. The test selects one prearranged
+alternate mapping per socket under the engine lock. During relay phases the
+SDK redirects those packets to a local Go bridge and rejects direct packets
+from the mapped address. The bridge forwards each datagram through two WSS
+connections to the [Go relay handler](../relay/README.md) and checks the
+sender key and payload before injection. A plaintext marker check detects
+accidental exposure of the test string only.
 
 Each run dials once and opens one bidirectional stream. The harness tests
 UDP → WSS → UDP and WSS → UDP → WSS, each with and without dropping the
-first packet larger than 512 bytes per direction after each switch. Each
-phase checks 64 KiB per direction at the expected offsets. Both ends then
+first packet larger than 512 bytes per direction on switching to WSS.
+Each phase checks 64 KiB per direction at the expected offsets. Both ends
 require FIN with no trailing bytes. A 25-second deadline bounds each run.
 
-The proxy controls both routes and serializes packets. These results do not
-establish native QUIC migration, autonomous probing, NAT traversal, throughput
-or interoperability with a deployed relay. The fixture uses public test seeds
-and lacks production quotas, lease handling and unavailable indications.
-Never expose it as a service.
+Only the experiment installs mappings. It uses fixed public test identities,
+a dedicated loopback socket pair and an out-of-band control pipe. Do not use
+these keys or the bridge outside this experiment. These results do not
+establish automatic path validation, native QUIC migration, NAT traversal,
+throughput or recovery after the relay disappears.

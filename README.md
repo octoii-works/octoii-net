@@ -56,9 +56,12 @@ The Zig SDK is a prototype. Run `zig build test` with Zig 0.17.1 and OpenSSL
 3.6.3 to exercise authenticated QUIC connections over loopback. If OpenSSL
 is outside the default paths, pass `-Dopenssl-prefix=/path/to/openssl`.
 
-The [transport experiments](experiments/README.md) include a loopback WSS
-relay fixture. Automatic route selection and a standalone relay are still
-pending. The wire profiles remain drafts.
+The [standalone Go relay](relay/README.md) serves the experimental
+`octoii-relay.draft1` protocol. Run `zig build exp-relay-switch` with Go
+1.26+ to test a live QUIC stream across UDP and WSS on loopback. The
+[transport experiments](experiments/README.md) supply the WSS client bridge
+and select routes explicitly. Native SDK relay dialing and automatic route
+selection remain pending. The wire profiles are drafts.
 
 ## License
 

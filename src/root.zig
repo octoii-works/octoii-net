@@ -34,5 +34,6 @@ pub const StreamReadError = endpoint.StreamReadError;
 pub const StreamWriteError = endpoint.StreamWriteError;
 
 test {
+    _ = @import("path.zig");
     @import("std").testing.refAllDecls(@This());
 }
