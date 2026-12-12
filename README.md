@@ -36,7 +36,10 @@ defer endpoint.deinit();
 ```
 
 Hosts that manage their own runtime can opt into `initWithRuntime`.
-Both modes enforce the same resource limits. See the
+Both modes enforce the same resource limits. Close streams and connections
+when finished. After `shutdown()` you can still close outstanding handles.
+`deinit()` reclaims the remaining state and invalidates every child handle.
+Do not use or close those handles after it returns. See the
 [SDK runtime decision](docs/adr/0001-sdk-runtime.md) for stream examples
 and shutdown rules.
 
@@ -49,9 +52,13 @@ and shutdown rules.
 
 ## Status
 
-Design stage. No SDK, relay binary, or production cryptographic profile is
-available yet. The first milestone is an authenticated direct connection
-between two enrolled peers.
+The Zig SDK is a prototype. Run `zig build test` with Zig 0.17.1 and OpenSSL
+3.6.3 to exercise authenticated QUIC connections over loopback. If OpenSSL
+is outside the default paths, pass `-Dopenssl-prefix=/path/to/openssl`.
+
+The [transport experiments](experiments/README.md) include a loopback WSS
+relay fixture. Automatic route selection and a standalone relay are still
+pending. The wire profiles remain drafts.
 
 ## License
 

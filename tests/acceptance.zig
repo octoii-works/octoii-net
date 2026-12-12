@@ -1,0 +1,1355 @@
+const std = @import("std");
+const net = @import("octoii_net");
+
+const RuntimeMode = enum {
+    owned,
+    borrowed,
+};
+
+fn initEndpoint(mode: RuntimeMode, config: net.Config) !net.Endpoint {
+    return switch (mode) {
+        .owned => net.Endpoint.init(config),
+        .borrowed => net.Endpoint.initWithRuntime(.{
+            .allocator = std.testing.allocator,
+            .io = std.testing.io,
+        }, config),
+    };
+}
+
+fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+    return .admit;
+}
+
+fn denyAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+    return .deny;
+}
+
+fn readExact(stream: *net.Stream, out: []u8, timeout_ms: u32) !void {
+    var got: usize = 0;
+    while (got < out.len) {
+        const n = try stream.readWithOptions(out[got..], .{ .timeout_ms = timeout_ms });
+        if (n == 0) return error.UnexpectedEof;
+        got += n;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §4.1: Fail initialization at each acquisition
+// ---------------------------------------------------------------------------
+
+test "RFC 0004: fail initialization at each acquisition leaks nothing and preserves host facilities" {
+    // Client-only endpoint: fail at every single allocation point.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const id = try net.Identity.fromSeed(@splat(0x10));
+            var ep = try net.Endpoint.initWithRuntime(.{
+                .allocator = alloc,
+                .io = std.testing.io,
+            }, .{
+                .identity = id,
+            });
+            ep.deinit();
+        }
+    }.run, .{});
+
+    // Listener-enabled endpoint (UDP socket + OpenSSL server ctx + worker task):
+    // fail at every single allocation point.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const id = try net.Identity.fromSeed(@splat(0x11));
+            var ep = try net.Endpoint.initWithRuntime(.{
+                .allocator = alloc,
+                .io = std.testing.io,
+            }, .{
+                .identity = id,
+                .listen_address = .{ .ip4 = .loopback(0) },
+            });
+            ep.deinit();
+        }
+    }.run, .{});
+
+    // Verify borrowed host facilities remain completely usable after failed init attempts.
+    const probe = try std.testing.allocator.alloc(u8, 64);
+    std.testing.allocator.free(probe);
+    try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+
+    // Invalid limits rejected identically in both owned and borrowed modes.
+    for ([_]RuntimeMode{ .owned, .borrowed }) |mode| {
+        try std.testing.expectError(error.InvalidLimits, initEndpoint(mode, .{
+            .limits = .{ .max_connections = 0 },
+        }));
+        try std.testing.expectError(error.InvalidLimits, initEndpoint(mode, .{
+            .limits = .{ .max_tracked_memory = 128 },
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0001 §6.1 & RFC 0004 §4.2: Two ALPNs on one listener, per-ALPN admission,
+// unknown protocol fails closed, run in BOTH owned and borrowed runtime modes.
+// ---------------------------------------------------------------------------
+
+fn exerciseTwoAlpnsAndAdmission(mode: RuntimeMode) !void {
+    const server_id = try net.Identity.fromSeed(@splat(0x21));
+    const client_id = try net.Identity.fromSeed(@splat(0x22));
+
+    var server = try initEndpoint(mode, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+
+    var denied_handler_called = std.atomic.Value(bool).init(false);
+    const DeniedHandler = struct {
+        fn onConn(ctx: ?*anyopaque, conn: net.Connection) void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(ctx.?));
+            flag.store(true, .release);
+            var c = conn;
+            c.close();
+        }
+    };
+
+    try server.registerProtocol("files/v1", .{ .admission_fn = admitAll });
+    try server.registerProtocol("chat/v1", .{ .admission_fn = admitAll });
+    try server.registerProtocol("shell/v1", .{
+        .admission_fn = denyAll,
+        .handler_fn = DeniedHandler.onConn,
+        .handler_ctx = &denied_handler_called,
+    });
+
+    const server_addr = server.listenAddress().?;
+
+    var client = try initEndpoint(mode, .{
+        .identity = client_id,
+    });
+    defer client.deinit();
+
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server_addr }});
+
+    // 1. Admitted ALPN "files/v1" succeeds and exchanges real QUIC stream data.
+    {
+        var conn = try client.connect(server_id.peerId(), "files/v1");
+        defer conn.close();
+        try std.testing.expect(conn.peerId().eql(server_id.peerId()));
+        try std.testing.expectEqualStrings("files/v1", conn.alpn());
+
+        var srv_conn = try server.acceptConnectionWithOptions("files/v1", .{ .timeout_ms = 3000 });
+        defer srv_conn.close();
+        try std.testing.expect(srv_conn.peerId().eql(client_id.peerId()));
+        try std.testing.expectEqualStrings("files/v1", srv_conn.alpn());
+
+        var c_stream = try conn.openStream();
+        defer c_stream.close();
+        try c_stream.writeAll("hello-files");
+        try c_stream.finishWrite();
+
+        var s_stream = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer s_stream.close();
+        var buf: [64]u8 = undefined;
+        try readExact(&s_stream, buf[0.."hello-files".len], 3000);
+        try std.testing.expectEqualStrings("hello-files", buf[0.."hello-files".len]);
+        // Clean FIN observed as 0 bytes.
+        try std.testing.expectEqual(@as(usize, 0), try s_stream.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+
+        try s_stream.writeAll("ack-files");
+        try s_stream.finishWrite();
+
+        try readExact(&c_stream, buf[0.."ack-files".len], 3000);
+        try std.testing.expectEqualStrings("ack-files", buf[0.."ack-files".len]);
+        try std.testing.expectEqual(@as(usize, 0), try c_stream.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+    }
+
+    // 2. Second admitted ALPN "chat/v1" routes strictly to "chat/v1", never "files/v1".
+    {
+        var conn = try client.connect(server_id.peerId(), "chat/v1");
+        defer conn.close();
+        var srv_conn = try server.acceptConnectionWithOptions("chat/v1", .{ .timeout_ms = 3000 });
+        defer srv_conn.close();
+        try std.testing.expectEqualStrings("chat/v1", srv_conn.alpn());
+
+        // "files/v1" queue must NOT receive the "chat/v1" connection.
+        try std.testing.expectError(
+            error.DeadlineExceeded,
+            server.acceptConnectionWithOptions("files/v1", .{ .timeout_ms = 50 }),
+        );
+    }
+
+    // 3. Unknown ALPN must fail closed with ProtocolMismatch.
+    try std.testing.expectError(
+        error.ProtocolMismatch,
+        client.connectWithOptions(server_id.peerId(), "unknown/v9", .{ .timeout_ms = 3000 }),
+    );
+
+    // 4. Valid client, denied ALPN ("shell/v1"): no handler invoked, connection terminated.
+    {
+        if (client.connectWithOptions(server_id.peerId(), "shell/v1", .{ .timeout_ms = 1500 })) |conn_val| {
+            // In QUIC, client handshake can finish just before server's post-handshake admission close arrives;
+            // opening/reading must fail closed once server closes, and handler MUST NOT be invoked.
+            var conn = conn_val;
+            defer conn.close();
+            if (conn.openStream()) |s_val| {
+                var s = s_val;
+                defer s.close();
+                var rbuf: [16]u8 = undefined;
+                const read_res = s.readWithOptions(&rbuf, .{ .timeout_ms = 1500 });
+                try std.testing.expect(std.meta.isError(read_res));
+            } else |_| {}
+        } else |_| {}
+        try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+        try std.testing.expect(!denied_handler_called.load(.acquire));
+    }
+
+    // Budgets must return cleanly to 0 active connections/streams after close.
+    try std.testing.expectEqual(@as(u32, 0), client.budgetSnapshot().active_connections);
+    try std.testing.expectEqual(@as(u32, 0), client.budgetSnapshot().active_streams);
+}
+
+test "RFC 0001 & 0004: two ALPNs and per-ALPN admission (owned runtime)" {
+    try exerciseTwoAlpnsAndAdmission(.owned);
+}
+
+test "RFC 0001 & 0004: two ALPNs and per-ALPN admission (borrowed host runtime)" {
+    try exerciseTwoAlpnsAndAdmission(.borrowed);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0001 §6.2 & RFC 0003 §5: Wrong key rejected, invalid cert rejected,
+// and address change with retained key succeeds.
+// ---------------------------------------------------------------------------
+
+fn exerciseIdentityPinningAndAddressChange(mode: RuntimeMode) !void {
+    const server_id = try net.Identity.fromSeed(@splat(0x31));
+    const wrong_id = try net.Identity.fromSeed(@splat(0x32));
+    const client_id = try net.Identity.fromSeed(@splat(0x33));
+
+    var server1 = try initEndpoint(mode, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server1.deinit();
+    try server1.registerProtocol("pin/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(mode, .{ .identity = client_id });
+    defer client.deinit();
+
+    // Correct address, wrong expected key -> IdentityMismatch, no dispatch on server.
+    try client.enrollPeer(wrong_id.peerId(), &.{.{ .address = server1.listenAddress().? }});
+    try std.testing.expectError(
+        error.IdentityMismatch,
+        client.connectWithOptions(wrong_id.peerId(), "pin/v1", .{ .timeout_ms = 3000 }),
+    );
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        server1.acceptConnectionWithOptions("pin/v1", .{ .timeout_ms = 50 }),
+    );
+
+    // Server presenting a forbidden CA:TRUE certificate -> rejected during handshake.
+    var bad_ca_server = try initEndpoint(mode, .{
+        .identity = wrong_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .cert_spec = .{ .is_ca = true },
+    });
+    defer bad_ca_server.deinit();
+    try bad_ca_server.registerProtocol("pin/v1", .{ .admission_fn = admitAll });
+    try client.updatePeerCandidates(wrong_id.peerId(), &.{.{ .address = bad_ca_server.listenAddress().? }});
+    try std.testing.expectError(
+        error.CertificateInvalid,
+        client.connectWithOptions(wrong_id.peerId(), "pin/v1", .{ .timeout_ms = 3000 }),
+    );
+
+    // Address change while retaining same peer key (RFC 0003 §5).
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server1.listenAddress().? }});
+    {
+        var c1 = try client.connect(server_id.peerId(), "pin/v1");
+        defer c1.close();
+        var s1 = try server1.acceptConnectionWithOptions("pin/v1", .{ .timeout_ms = 3000 });
+        defer s1.close();
+    }
+
+    // Start a second server on a new ephemeral UDP port with the SAME identity.
+    var server2 = try initEndpoint(mode, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server2.deinit();
+    try server2.registerProtocol("pin/v1", .{ .admission_fn = admitAll });
+
+    try client.updatePeerCandidates(server_id.peerId(), &.{.{ .address = server2.listenAddress().? }});
+    {
+        var c2 = try client.connect(server_id.peerId(), "pin/v1");
+        defer c2.close();
+        var s2 = try server2.acceptConnectionWithOptions("pin/v1", .{ .timeout_ms = 3000 });
+        defer s2.close();
+        try std.testing.expect(s2.peerId().eql(client_id.peerId()));
+    }
+}
+
+test "RFC 0001 & 0003: identity pinning, bad cert rejection, address change (owned)" {
+    try exerciseIdentityPinningAndAddressChange(.owned);
+}
+
+test "RFC 0001 & 0003: identity pinning, bad cert rejection, address change (borrowed)" {
+    try exerciseIdentityPinningAndAddressChange(.borrowed);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §4.3: Caller buffer reuse immediately after write returns
+// ---------------------------------------------------------------------------
+
+test "RFC 0004: caller buffer may be overwritten immediately after writeAll returns" {
+    const server_id = try net.Identity.fromSeed(@splat(0x41));
+    const client_id = try net.Identity.fromSeed(@splat(0x42));
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("buf/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.owned, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "buf/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("buf/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var c_stream = try conn.openStream();
+    defer c_stream.close();
+
+    var payload: [16 * 1024]u8 = undefined;
+    for (&payload, 0..) |*b, idx| b.* = @truncate(idx *% 31 +% 7);
+
+    try c_stream.writeAll(&payload);
+    // Immediately clobber caller buffer before the peer has even accepted/read the stream!
+    @memset(&payload, 0xFF);
+    try c_stream.finishWrite();
+
+    var s_stream = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer s_stream.close();
+
+    var received: [16 * 1024]u8 = undefined;
+    try readExact(&s_stream, &received, 3000);
+    for (received, 0..) |b, idx| {
+        try std.testing.expectEqual(@as(u8, @truncate(idx *% 31 +% 7)), b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0001 §6.5: Half-close FIN vs Reset RST + Unidirectional stream
+// ---------------------------------------------------------------------------
+
+test "RFC 0001: half-close FIN, stream reset distinction, and unidirectional streams" {
+    const server_id = try net.Identity.fromSeed(@splat(0x51));
+    const client_id = try net.Identity.fromSeed(@splat(0x52));
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("streams/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "streams/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("streams/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // 1. Half-close client->server while server->client drains cleanly.
+    {
+        var cs = try conn.openStream();
+        defer cs.close();
+        try cs.writeAll("req");
+        try cs.finishWrite();
+
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        var buf: [32]u8 = undefined;
+        try readExact(&ss, buf[0..3], 3000);
+        try std.testing.expectEqualStrings("req", buf[0..3]);
+        try std.testing.expectEqual(@as(usize, 0), try ss.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+
+        // Reverse direction still works after peer FIN!
+        try ss.writeAll("reverse-payload");
+        try ss.finishWrite();
+
+        try readExact(&cs, buf[0.."reverse-payload".len], 3000);
+        try std.testing.expectEqualStrings("reverse-payload", buf[0.."reverse-payload".len]);
+        try std.testing.expectEqual(@as(usize, 0), try cs.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+    }
+
+    // 2. Reset must be distinguishable from FIN (`error.StreamReset` vs `0`).
+    {
+        var cs = try conn.openStream();
+        defer cs.close();
+        try cs.writeAll("partial");
+
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        var buf: [32]u8 = undefined;
+        try readExact(&ss, buf[0..7], 3000);
+
+        cs.reset(42);
+        try std.testing.expectError(error.StreamReset, ss.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+    }
+
+    // 3. Unidirectional stream.
+    {
+        var uni_tx = try conn.openUniStream();
+        defer uni_tx.close();
+        try std.testing.expect(uni_tx.isUnidirectional());
+        var dummy: [8]u8 = undefined;
+        try std.testing.expectError(error.WrongDirection, uni_tx.read(&dummy));
+
+        try uni_tx.writeAll("one-way");
+        try uni_tx.finishWrite();
+
+        var uni_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer uni_rx.close();
+        try std.testing.expect(uni_rx.isUnidirectional());
+        try std.testing.expectError(error.WrongDirection, uni_rx.write("nope"));
+
+        var buf: [32]u8 = undefined;
+        try readExact(&uni_rx, buf[0..7], 3000);
+        try std.testing.expectEqualStrings("one-way", buf[0..7]);
+        try std.testing.expectEqual(@as(usize, 0), try uni_rx.readWithOptions(&buf, .{ .timeout_ms = 3000 }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0001 §6.4: Simultaneous candidate racing & dial cancellation
+// ---------------------------------------------------------------------------
+
+test "RFC 0001: candidate racing selects one winner and dial cancellation releases budgets" {
+    const server_id = try net.Identity.fromSeed(@splat(0x61));
+    const client_id = try net.Identity.fromSeed(@splat(0x62));
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("race/v1", .{ .admission_fn = admitAll });
+
+    // Bind a silent UDP socket that never responds (simulates blackhole candidate).
+    const blackhole = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer blackhole.close(std.testing.io);
+
+    var client = try initEndpoint(.borrowed, .{ .identity = client_id });
+    defer client.deinit();
+
+    // Race dead candidate + real server candidate -> must win cleanly.
+    try client.enrollPeer(server_id.peerId(), &.{
+        .{ .address = blackhole.address },
+        .{ .address = server.listenAddress().? },
+    });
+    {
+        var conn = try client.connectWithOptions(server_id.peerId(), "race/v1", .{ .timeout_ms = 3000 });
+        defer conn.close();
+        var srv_conn = try server.acceptConnectionWithOptions("race/v1", .{ .timeout_ms = 3000 });
+        defer srv_conn.close();
+        try std.testing.expectEqual(@as(u32, 0), client.budgetSnapshot().active_handshakes);
+        try std.testing.expectEqual(@as(u32, 1), client.budgetSnapshot().active_connections);
+    }
+
+    // Cancel a dial to an unreachable candidate -> wakes promptly with Canceled and releases budget.
+    var token = net.CancelToken{};
+    var cancel_group: std.Io.Group = .init;
+    try cancel_group.concurrent(std.testing.io, struct {
+        fn trigger(tok: *net.CancelToken) void {
+            std.testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
+            tok.cancel();
+        }
+    }.trigger, .{&token});
+    defer cancel_group.cancel(std.testing.io);
+
+    try std.testing.expectError(error.Canceled, client.connectWithOptions(server_id.peerId(), "race/v1", .{
+        .timeout_ms = 5000,
+        .cancel = &token,
+        .candidates = &.{.{ .address = blackhole.address }},
+    }));
+    try std.testing.expectEqual(@as(u32, 0), client.budgetSnapshot().active_handshakes);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0001 §6.3: Revoke during admission handshake and during active transfer
+// ---------------------------------------------------------------------------
+
+test "RFC 0001: revoke during admission fences publication and revoke during transfer wakes waiters" {
+    const server_id = try net.Identity.fromSeed(@splat(0x71));
+    const client_id = try net.Identity.fromSeed(@splat(0x72));
+
+    const Gate = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+
+        fn admit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.entered.store(true, .release);
+            while (!self.proceed.load(.acquire)) {
+                std.testing.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{};
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("rev-hs/v1", .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+    });
+    try server.registerProtocol("rev-xfer/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // Part A: Revoke while server admission callback is in flight.
+    {
+        var dial_group: std.Io.Group = .init;
+        var dial_conn: ?net.Connection = null;
+        try dial_group.concurrent(std.testing.io, struct {
+            fn dial(ep: *net.Endpoint, pid: net.PeerId, out: *?net.Connection) void {
+                if (ep.connectWithOptions(pid, "rev-hs/v1", .{ .timeout_ms = 3000 })) |c| {
+                    out.* = c;
+                } else |_| {}
+            }
+        }.dial, .{ &client, server_id.peerId(), &dial_conn });
+
+        // Wait until admission callback is entered.
+        var waited: usize = 0;
+        while (!gate.entered.load(.acquire) and waited < 500) : (waited += 1) {
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(gate.entered.load(.acquire));
+
+        // Revoke peer BEFORE admission returns `.admit`!
+        server.revokePeer(client_id.peerId());
+        gate.proceed.store(true, .release);
+
+        try dial_group.await(std.testing.io);
+        if (dial_conn) |*dc| dc.close();
+
+        // Revocation fence MUST prevent late publication to application!
+        try std.testing.expectError(
+            error.DeadlineExceeded,
+            server.acceptConnectionWithOptions("rev-hs/v1", .{ .timeout_ms = 100 }),
+        );
+    }
+
+    // Part B: Revoke during active transfer wakes blocked reader with PeerRevoked.
+    const client2_id = try net.Identity.fromSeed(@splat(0x73));
+    var client2 = try initEndpoint(.borrowed, .{ .identity = client2_id });
+    defer client2.deinit();
+    try client2.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var c2 = try client2.connect(server_id.peerId(), "rev-xfer/v1");
+    defer c2.close();
+    var s2 = try server.acceptConnectionWithOptions("rev-xfer/v1", .{ .timeout_ms = 3000 });
+    defer s2.close();
+
+    var cs = try c2.openStream();
+    defer cs.close();
+    try cs.writeAll("hi");
+    var ss = try s2.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer ss.close();
+    var b: [8]u8 = undefined;
+    try readExact(&ss, b[0..2], 3000);
+
+    // Block on server stream read; revoke client2 from another task.
+    var revoke_group: std.Io.Group = .init;
+    try revoke_group.concurrent(std.testing.io, struct {
+        fn run(ep: *net.Endpoint, pid: net.PeerId) void {
+            std.testing.io.sleep(.fromMilliseconds(30), .awake) catch {};
+            ep.revokePeer(pid);
+        }
+    }.run, .{ &server, client2_id.peerId() });
+    defer revoke_group.cancel(std.testing.io);
+
+    try std.testing.expectError(error.PeerRevoked, ss.readWithOptions(&b, .{ .timeout_ms = 3000 }));
+    try std.testing.expectError(error.PeerRevoked, s2.openStream());
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §4.4 & RFC 0001 §6.6: Stalled reader + queue bounds + writer cancel
+// + interactive stream progress on same connection
+// ---------------------------------------------------------------------------
+
+test "RFC 0001 & 0004: stalled reader bounds queue, writer cancel releases, interactive stream progresses" {
+    const server_id = try net.Identity.fromSeed(@splat(0x81));
+    const client_id = try net.Identity.fromSeed(@splat(0x82));
+
+    const small_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 48 * 1024,
+        .max_streams_per_connection = 8,
+        .max_total_streams = 16,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = small_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("flow/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = small_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "flow/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("flow/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // Open bulk stream whose reader will deliberately stall.
+    var bulk_tx = try conn.openStream();
+    defer bulk_tx.close();
+    try bulk_tx.writeAll("B");
+    var bulk_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer bulk_rx.close();
+    // Do NOT read further from `bulk_rx` -> reader is stalled!
+
+    // Open interactive stream on the SAME connection.
+    var inter_tx = try conn.openStream();
+    defer inter_tx.close();
+    try inter_tx.writeAll("ping");
+    var inter_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer inter_rx.close();
+    var ibuf: [16]u8 = undefined;
+    try readExact(&inter_rx, ibuf[0..4], 3000);
+    try std.testing.expectEqualStrings("ping", ibuf[0..4]);
+
+    // Flood `bulk_tx` in background until it blocks on backpressure.
+    var write_cancel = net.CancelToken{};
+    var writer_err: ?net.StreamWriteError = null;
+    var writer_group: std.Io.Group = .init;
+    try writer_group.concurrent(std.testing.io, struct {
+        fn pump(s: *net.Stream, tok: *const net.CancelToken, err_out: *?net.StreamWriteError) void {
+            const chunk: [4096]u8 = @splat(0xAA);
+            var i: usize = 0;
+            while (i < 512) : (i += 1) {
+                s.writeAllWithOptions(&chunk, .{ .cancel = tok }) catch |e| {
+                    err_out.* = e;
+                    return;
+                };
+            }
+        }
+    }.pump, .{ &bulk_tx, &write_cancel, &writer_err });
+
+    // Give bulk writer time to saturate flow control and queue bounds.
+    try std.testing.io.sleep(.fromMilliseconds(80), .awake);
+
+    // Queue bounds MUST hold strictly under pressure!
+    const snap = client.budgetSnapshot();
+    try std.testing.expect(snap.queued_bytes <= small_limits.max_queued_bytes);
+    try std.testing.expect(snap.active_streams <= small_limits.max_total_streams);
+
+    // Interactive stream on the SAME connection MUST still make progress!
+    try inter_tx.writeAll("fast-msg");
+    try readExact(&inter_rx, ibuf[0..8], 3000);
+    try std.testing.expectEqualStrings("fast-msg", ibuf[0..8]);
+    try inter_rx.writeAll("fast-ack");
+    try readExact(&inter_tx, ibuf[0..8], 3000);
+    try std.testing.expectEqualStrings("fast-ack", ibuf[0..8]);
+
+    // Cancel blocked bulk writer -> must wake promptly with Canceled.
+    write_cancel.cancel();
+    try writer_group.await(std.testing.io);
+    try std.testing.expectEqual(@as(?net.StreamWriteError, error.Canceled), writer_err);
+
+    // Closing streams releases all queued byte reservations cleanly.
+    bulk_tx.close();
+    inter_tx.close();
+    try std.testing.expectEqual(@as(usize, 0), client.budgetSnapshot().queued_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §4.5: Close/shutdown during dial, read, and admission callback
+// ---------------------------------------------------------------------------
+
+fn exerciseShutdownDuringActiveWork(mode: RuntimeMode) !void {
+    const server_id = try net.Identity.fromSeed(@splat(0x91));
+    const client_id = try net.Identity.fromSeed(@splat(0x92));
+
+    const SlowAdmit = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        finished: std.atomic.Value(bool) = .init(false),
+
+        fn cb(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.entered.store(true, .release);
+            std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+            self.finished.store(true, .release);
+            return .admit;
+        }
+    };
+    var slow = SlowAdmit{};
+
+    var server = try initEndpoint(mode, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("cb/v1", .{
+        .admission_fn = SlowAdmit.cb,
+        .admission_ctx = &slow,
+    });
+    try server.registerProtocol("read/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(mode, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // Establish one connection with a blocked reader on the client side.
+    var conn = try client.connect(server_id.peerId(), "read/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("read/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var cs = try conn.openStream();
+    defer cs.close();
+    try cs.writeAll("x");
+    var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer ss.close();
+    var tmp: [4]u8 = undefined;
+    try readExact(&ss, tmp[0..1], 3000);
+
+    // Silent socket for a dial that will be in progress when client shuts down.
+    const silent = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer silent.close(std.testing.io);
+
+    var dial_err: ?net.ConnectError = null;
+    var read_err: ?net.StreamReadError = null;
+
+    var g: std.Io.Group = .init;
+    try g.concurrent(std.testing.io, struct {
+        fn run(ep: *net.Endpoint, pid: net.PeerId, addr: std.Io.net.IpAddress, out: *?net.ConnectError) void {
+            if (ep.connectWithOptions(pid, "read/v1", .{
+                .timeout_ms = 5000,
+                .candidates = &.{.{ .address = addr }},
+            })) |c_val| {
+                var c = c_val;
+                c.close();
+            } else |e| {
+                out.* = e;
+            }
+        }
+    }.run, .{ &client, server_id.peerId(), silent.address, &dial_err });
+
+    try g.concurrent(std.testing.io, struct {
+        fn run(s: *net.Stream, out: *?net.StreamReadError) void {
+            var buf: [16]u8 = undefined;
+            if (s.readWithOptions(&buf, .{ .timeout_ms = 5000 })) |_| {} else |e| {
+                out.* = e;
+            }
+        }
+    }.run, .{ &cs, &read_err });
+
+    // Also trigger the slow admission callback on `server`.
+    var client2 = try initEndpoint(mode, .{ .identity = try net.Identity.fromSeed(@splat(0x93)) });
+    defer client2.deinit();
+    try client2.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var g2: std.Io.Group = .init;
+    try g2.concurrent(std.testing.io, struct {
+        fn run(ep: *net.Endpoint, pid: net.PeerId) void {
+            if (ep.connectWithOptions(pid, "cb/v1", .{ .timeout_ms = 3000 })) |c_val| {
+                var c = c_val;
+                c.close();
+            } else |_| {}
+        }
+    }.run, .{ &client2, server_id.peerId() });
+
+    // Wait until slow admission callback is actively running.
+    var waits: usize = 0;
+    while (!slow.entered.load(.acquire) and waits < 400) : (waits += 1) {
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(slow.entered.load(.acquire));
+
+    // Shutdown client during active dial + read.
+    client.shutdown();
+    try g.await(std.testing.io);
+    try std.testing.expectEqual(@as(?net.ConnectError, error.EndpointClosed), dial_err);
+    try std.testing.expectEqual(@as(?net.StreamReadError, error.EndpointClosed), read_err);
+
+    // Close children and deinit server WHILE admission callback is still running:
+    // `deinit()` MUST wait for the callback to finish before returning!
+    ss.close();
+    srv_conn.close();
+    server.deinit();
+    try std.testing.expect(slow.finished.load(.acquire));
+
+    try g2.await(std.testing.io);
+}
+
+test "RFC 0004: shutdown during dial, read, and admission callback (owned)" {
+    try exerciseShutdownDuringActiveWork(.owned);
+}
+
+test "RFC 0004: shutdown during dial, read, and admission callback (borrowed)" {
+    try exerciseShutdownDuringActiveWork(.borrowed);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §4.6: Close one of two endpoints sharing host facilities
+// ---------------------------------------------------------------------------
+
+test "RFC 0004: closing one of two endpoints sharing host runtime leaves the other working" {
+    const rt = net.Runtime{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+    };
+
+    const id_a = try net.Identity.fromSeed(@splat(0xA1));
+    const id_b = try net.Identity.fromSeed(@splat(0xA2));
+    const id_c = try net.Identity.fromSeed(@splat(0xA3));
+
+    var ep_a = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    var ep_b = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = id_b,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep_b.deinit();
+    try ep_b.registerProtocol("shared/v1", .{ .admission_fn = admitAll });
+
+    // Close ep_a completely while ep_b shares the exact same allocator + std.Io.
+    ep_a.deinit();
+
+    var ep_c = try net.Endpoint.initWithRuntime(rt, .{ .identity = id_c });
+    defer ep_c.deinit();
+    try ep_c.enrollPeer(id_b.peerId(), &.{.{ .address = ep_b.listenAddress().? }});
+
+    var conn = try ep_c.connect(id_b.peerId(), "shared/v1");
+    defer conn.close();
+    var srv_conn = try ep_b.acceptConnectionWithOptions("shared/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var s_tx = try conn.openStream();
+    defer s_tx.close();
+    try s_tx.writeAll("still-alive");
+    var s_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer s_rx.close();
+    var buf: [32]u8 = undefined;
+    try readExact(&s_rx, buf[0..11], 3000);
+    try std.testing.expectEqualStrings("still-alive", buf[0..11]);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §2 & §3: Parent close invalidates child safely + Hybrid PQ KEX
+// ---------------------------------------------------------------------------
+
+test "RFC 0004: closing parent Connection invalidates child Stream safely and Hybrid PQ KEX works" {
+    const server_id = try net.Identity.fromSeed(@splat(0xB1));
+    const client_id = try net.Identity.fromSeed(@splat(0xB2));
+
+    var server = try initEndpoint(.owned, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .require_hybrid_kex = true,
+        .limits = .{
+            .max_streams_per_connection = 2,
+            .max_total_streams = 4,
+        },
+    });
+    defer server.deinit();
+    try server.registerProtocol("pq/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.owned, .{
+        .identity = client_id,
+        .require_hybrid_kex = true,
+        .limits = .{
+            .max_streams_per_connection = 2,
+            .max_total_streams = 4,
+        },
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "pq/v1");
+    var srv_conn = try server.acceptConnectionWithOptions("pq/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // Enforce max_streams_per_connection == 2.
+    var s1 = try conn.openStream();
+    defer s1.close();
+    var s2 = try conn.openStream();
+    defer s2.close();
+    try std.testing.expectError(error.ResourceExhausted, conn.openStream());
+
+    // Deliberately close parent `conn` BEFORE child `s1`/`s2` (RFC 0004 §2).
+    conn.close();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.ConnectionClosed, s1.read(&buf));
+    try std.testing.expectError(error.ConnectionClosed, s2.write("x"));
+}
+
+// ---------------------------------------------------------------------------
+// ADR 0001: Constrained host runtime and connection/worker budget enforcement
+// ---------------------------------------------------------------------------
+
+test "ADR 0001: constrained host runtime enforces connection/worker limits and tracks peaks" {
+    var constrained_io = std.Io.Threaded.init(std.testing.allocator, .{
+        .concurrent_limit = .limited(2),
+    });
+    defer constrained_io.deinit();
+
+    const rt = net.Runtime{
+        .allocator = std.testing.allocator,
+        .io = constrained_io.io(),
+    };
+
+    const server_id = try net.Identity.fromSeed(@splat(0xC1));
+    const client_id = try net.Identity.fromSeed(@splat(0xC2));
+
+    var server = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_workers = 2,
+            .max_connections = 2,
+            .max_connections_per_peer = 2,
+        },
+    });
+    defer server.deinit();
+    try server.registerProtocol("cap/v1", .{ .admission_fn = admitAll });
+
+    var client = try net.Endpoint.init(.{
+        .identity = client_id,
+        .limits = .{
+            .max_workers = 2,
+            .max_connections = 1,
+            .max_connections_per_peer = 1,
+        },
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // First connection succeeds.
+    var c1 = try client.connect(server_id.peerId(), "cap/v1");
+    var s1 = try server.acceptConnectionWithOptions("cap/v1", .{ .timeout_ms = 3000 });
+
+    // Second connection hits client's `max_connections = 1` cleanly.
+    try std.testing.expectError(
+        error.ResourceExhausted,
+        client.connectWithOptions(server_id.peerId(), "cap/v1", .{ .timeout_ms = 1000 }),
+    );
+
+    const mid_snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 1), mid_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 1), mid_snap.peak_connections);
+    try std.testing.expect(mid_snap.peak_tracked_memory_bytes > 0);
+    try std.testing.expect(mid_snap.peak_workers <= 2);
+
+    // Closing c1 returns capacity so a fresh connection succeeds.
+    c1.close();
+    s1.close();
+    try std.testing.expectEqual(@as(u32, 0), client.budgetSnapshot().active_connections);
+
+    var c2 = try client.connect(server_id.peerId(), "cap/v1");
+    defer c2.close();
+    var s2 = try server.acceptConnectionWithOptions("cap/v1", .{ .timeout_ms = 3000 });
+    defer s2.close();
+    try std.testing.expect(s2.peerId().eql(client_id.peerId()));
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004 §2: Endpoint.deinit must reclaim unclosed Connection/Stream handles
+// without leaking, while Endpoint.shutdown still allows handle close() before deinit().
+// ---------------------------------------------------------------------------
+
+fn exerciseUnclosedHandlesAtDeinit(mode: RuntimeMode) !void {
+    const server_id = try net.Identity.fromSeed(@splat(0xD1));
+    const client_id = try net.Identity.fromSeed(@splat(0xD2));
+
+    var server = try initEndpoint(mode, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("unclosed/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(mode, .{
+        .identity = client_id,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // Intentionally DO NOT call `.close()` on connections or streams before `deinit()`.
+    var c1 = try client.connect(server_id.peerId(), "unclosed/v1");
+    var s1 = try server.acceptConnectionWithOptions("unclosed/v1", .{ .timeout_ms = 3000 });
+    var tx1 = try c1.openStream();
+    try tx1.writeAll("leak-check");
+    var rx1 = try s1.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    var buf: [16]u8 = undefined;
+    try readExact(&rx1, buf[0..10], 3000);
+
+    // Also leave a second connection with an unaccepted stream & no close() calls.
+    var c2 = try client.connect(server_id.peerId(), "unclosed/v1");
+    var s2 = try server.acceptConnectionWithOptions("unclosed/v1", .{ .timeout_ms = 3000 });
+    var tx2 = try c2.openStream();
+    try tx2.writeAll("x");
+    _ = &s2;
+
+    // `defer client.deinit()` and `defer server.deinit()` must reclaim EVERY resource with 0 leaks.
+}
+
+test "RFC 0004: Endpoint.deinit reclaims unclosed connections and streams without leaking (owned)" {
+    try exerciseUnclosedHandlesAtDeinit(.owned);
+}
+
+test "RFC 0004: Endpoint.deinit reclaims unclosed connections and streams without leaking (borrowed)" {
+    try exerciseUnclosedHandlesAtDeinit(.borrowed);
+}
+
+test "RFC 0004: Endpoint.shutdown still allows closing Connection/Stream handles before deinit" {
+    for ([_]RuntimeMode{ .owned, .borrowed }) |mode| {
+        const server_id = try net.Identity.fromSeed(@splat(0xD3));
+        const client_id = try net.Identity.fromSeed(@splat(0xD4));
+
+        var server = try initEndpoint(mode, .{
+            .identity = server_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer server.deinit();
+        try server.registerProtocol("shut-close/v1", .{ .admission_fn = admitAll });
+
+        var client = try initEndpoint(mode, .{ .identity = client_id });
+        defer client.deinit();
+        try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+        var c_conn = try client.connect(server_id.peerId(), "shut-close/v1");
+        var s_conn = try server.acceptConnectionWithOptions("shut-close/v1", .{ .timeout_ms = 3000 });
+        var tx = try c_conn.openStream();
+        try tx.writeAll("hi");
+        var rx = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        var buf: [4]u8 = undefined;
+        try readExact(&rx, buf[0..2], 3000);
+
+        // Shutdown endpoints FIRST; handles must remain safely closable before `deinit()`.
+        client.shutdown();
+        server.shutdown();
+
+        try std.testing.expectError(error.EndpointClosed, tx.write("z"));
+        try std.testing.expectError(error.EndpointClosed, rx.read(&buf));
+
+        // Explicit close AFTER shutdown and BEFORE deinit must not UAF or double-free.
+        tx.close();
+        rx.close();
+        c_conn.close();
+        s_conn.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared single-socket, single-worker multi-outbound QUIC regression tests:
+// >= 9 outbound connections, multiple distinct peers, close one leaving the
+// rest healthy, plus concurrent mixed-outcome pin/cert/cancel isolation.
+// ---------------------------------------------------------------------------
+
+fn exerciseSharedOutboundMultiPeer(mode: RuntimeMode) !void {
+    const srv_ids = [3]net.Identity{
+        try net.Identity.fromSeed(@splat(0xE1)),
+        try net.Identity.fromSeed(@splat(0xE2)),
+        try net.Identity.fromSeed(@splat(0xE3)),
+    };
+    const cli_id = try net.Identity.fromSeed(@splat(0xE4));
+
+    var servers: [3]net.Endpoint = undefined;
+    var servers_init: usize = 0;
+    defer for (0..servers_init) |i| servers[i].deinit();
+
+    for (0..3) |i| {
+        servers[i] = try initEndpoint(mode, .{
+            .identity = srv_ids[i],
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = .{ .max_connections = 16, .max_connections_per_peer = 16 },
+        });
+        servers_init += 1;
+        try servers[i].registerProtocol("multi/v1", .{ .admission_fn = admitAll });
+    }
+
+    // Client strictly limited to `max_workers = 1` to prove ALL 10 outbound
+    // connections share ONE UDP socket and ONE worker!
+    var client = try initEndpoint(mode, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_workers = 1,
+            .max_connections = 16,
+            .max_connections_per_peer = 8,
+            .max_handshakes = 16,
+            .max_handshakes_per_peer = 8,
+        },
+    });
+    defer client.deinit();
+
+    for (0..3) |i| {
+        try client.enrollPeer(srv_ids[i].peerId(), &.{.{ .address = servers[i].listenAddress().? }});
+    }
+
+    const total = 10; // >= 9 outbound connections across 3 distinct peers (4 + 3 + 3)
+    const target_idx = [total]usize{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0 };
+
+    var out_conns: [total]net.Connection = @splat(.{ .state = null });
+    defer for (&out_conns) |*c| c.close();
+    var in_conns: [total]net.Connection = @splat(.{ .state = null });
+    defer for (&in_conns) |*c| c.close();
+
+    // Open all 10 outbound connections across 3 different peers.
+    for (0..total) |i| {
+        const si = target_idx[i];
+        out_conns[i] = try client.connect(srv_ids[si].peerId(), "multi/v1");
+        in_conns[i] = try servers[si].acceptConnectionWithOptions("multi/v1", .{ .timeout_ms = 3000 });
+        try std.testing.expect(out_conns[i].peerId().eql(srv_ids[si].peerId()));
+        try std.testing.expect(in_conns[i].peerId().eql(cli_id.peerId()));
+    }
+
+    // Verify 10 active connections multiplexed on strictly 1 client worker!
+    const snap_all = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, total), snap_all.active_connections);
+    try std.testing.expectEqual(@as(u32, 1), snap_all.active_workers);
+    try std.testing.expectEqual(@as(u32, 1), snap_all.peak_workers);
+    try std.testing.expectEqual(@as(u32, 0), snap_all.active_handshakes);
+
+    // Phase 1: Bidirectional echo on all 10 connections simultaneously.
+    for (0..total) |i| {
+        var tx = try out_conns[i].openStream();
+        defer tx.close();
+        var msg = [2]u8{ 'A', @intCast('0' + i) };
+        try tx.writeAll(&msg);
+        try tx.finishWrite();
+
+        var rx = try in_conns[i].acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer rx.close();
+        var buf: [4]u8 = undefined;
+        try readExact(&rx, buf[0..2], 3000);
+        try std.testing.expectEqualSlices(u8, &msg, buf[0..2]);
+
+        try rx.writeAll("ok");
+        try rx.finishWrite();
+        try readExact(&tx, buf[0..2], 3000);
+        try std.testing.expectEqualStrings("ok", buf[0..2]);
+    }
+
+    // Close ONE outbound connection (#4, targeting server 1) and verify ALL other 9 keep working!
+    out_conns[4].close();
+    in_conns[4].close();
+    try std.testing.expectEqual(@as(u32, total - 1), client.budgetSnapshot().active_connections);
+    try std.testing.expectEqual(@as(u32, 1), client.budgetSnapshot().active_workers);
+
+    for (0..total) |i| {
+        if (i == 4) continue;
+        var tx = try out_conns[i].openStream();
+        defer tx.close();
+        var msg = [2]u8{ 'B', @intCast('0' + i) };
+        try tx.writeAll(&msg);
+        try tx.finishWrite();
+
+        var rx = try in_conns[i].acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer rx.close();
+        var buf: [4]u8 = undefined;
+        try readExact(&rx, buf[0..2], 3000);
+        try std.testing.expectEqualSlices(u8, &msg, buf[0..2]);
+
+        try rx.writeAll("go");
+        try rx.finishWrite();
+        try readExact(&tx, buf[0..2], 3000);
+        try std.testing.expectEqualStrings("go", buf[0..2]);
+    }
+}
+
+test "Shared outbound: 10 connections across 3 peers on 1 socket/worker, close one keeps rest healthy (owned)" {
+    try exerciseSharedOutboundMultiPeer(.owned);
+}
+
+test "Shared outbound: 10 connections across 3 peers on 1 socket/worker, close one keeps rest healthy (borrowed)" {
+    try exerciseSharedOutboundMultiPeer(.borrowed);
+}
+
+test "Shared outbound: concurrent dials isolate per-connection peer pins, cert errors, and cancellation" {
+    const id_a = try net.Identity.fromSeed(@splat(0xF1));
+    const id_b = try net.Identity.fromSeed(@splat(0xF2));
+    const id_ca = try net.Identity.fromSeed(@splat(0xF3));
+    const id_cli = try net.Identity.fromSeed(@splat(0xF4));
+
+    var srv_a = try initEndpoint(.borrowed, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_a.deinit();
+    try srv_a.registerProtocol("iso/v1", .{ .admission_fn = admitAll });
+
+    var srv_b = try initEndpoint(.borrowed, .{
+        .identity = id_b,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_b.deinit();
+    try srv_b.registerProtocol("iso/v1", .{ .admission_fn = admitAll });
+
+    var srv_ca = try initEndpoint(.borrowed, .{
+        .identity = id_ca,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .cert_spec = .{ .is_ca = true },
+    });
+    defer srv_ca.deinit();
+    try srv_ca.registerProtocol("iso/v1", .{ .admission_fn = admitAll });
+
+    const blackhole = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer blackhole.close(std.testing.io);
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = id_cli,
+        .limits = .{ .max_workers = 1, .max_handshakes = 8, .max_connections = 8 },
+    });
+    defer client.deinit();
+
+    var conn_a: ?net.Connection = null;
+    defer if (conn_a) |*c| c.close();
+    var conn_b: ?net.Connection = null;
+    defer if (conn_b) |*c| c.close();
+    var err_a: ?net.ConnectError = null;
+    var err_b: ?net.ConnectError = null;
+    var err_wrong_pin: ?net.ConnectError = null;
+    var err_ca: ?net.ConnectError = null;
+    var err_cancel: ?net.ConnectError = null;
+
+    var cancel_tok = net.CancelToken{};
+
+    const Dialer = struct {
+        fn run(
+            ep: *net.Endpoint,
+            pid: net.PeerId,
+            addr: std.Io.net.IpAddress,
+            tok: ?*const net.CancelToken,
+            conn_out: ?*?net.Connection,
+            err_out: *?net.ConnectError,
+        ) void {
+            if (ep.connectWithOptions(pid, "iso/v1", .{
+                .timeout_ms = 3000,
+                .cancel = tok,
+                .candidates = &.{.{ .address = addr }},
+            })) |c| {
+                if (conn_out) |slot| {
+                    slot.* = c;
+                } else {
+                    var tmp = c;
+                    tmp.close();
+                }
+            } else |e| {
+                err_out.* = e;
+            }
+        }
+    };
+
+    // Launch all 5 heterogeneous dials concurrently on ONE shared ClientEngine (max_workers = 1)!
+    var g: std.Io.Group = .init;
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_a.peerId(), srv_a.listenAddress().?, null, &conn_a, &err_a });
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_b.peerId(), srv_b.listenAddress().?, null, &conn_b, &err_b });
+    // Wrong pin: dialing srv_a's address expecting id_b's key!
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_b.peerId(), srv_a.listenAddress().?, null, null, &err_wrong_pin });
+    // Invalid CA cert: dialing srv_ca expecting id_ca!
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_ca.peerId(), srv_ca.listenAddress().?, null, null, &err_ca });
+    // Canceled blackhole dial!
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_a.peerId(), blackhole.address, &cancel_tok, null, &err_cancel });
+    try g.concurrent(std.testing.io, struct {
+        fn trigger(t: *net.CancelToken) void {
+            std.testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
+            t.cancel();
+        }
+    }.trigger, .{&cancel_tok});
+
+    try g.await(std.testing.io);
+
+    try std.testing.expectEqual(@as(?net.ConnectError, null), err_a);
+    try std.testing.expectEqual(@as(?net.ConnectError, null), err_b);
+    try std.testing.expect(conn_a != null);
+    try std.testing.expect(conn_b != null);
+    try std.testing.expectEqual(@as(?net.ConnectError, error.IdentityMismatch), err_wrong_pin);
+    try std.testing.expectEqual(@as(?net.ConnectError, error.CertificateInvalid), err_ca);
+    try std.testing.expectEqual(@as(?net.ConnectError, error.Canceled), err_cancel);
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 1), snap.active_workers);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+    try std.testing.expectEqual(@as(u32, 2), snap.active_connections);
+
+    // Confirm both valid connections transfer data cleanly and srv_a saw ONLY 1 accepted connection.
+    var sa = try srv_a.acceptConnectionWithOptions("iso/v1", .{ .timeout_ms = 3000 });
+    defer sa.close();
+    var sb = try srv_b.acceptConnectionWithOptions("iso/v1", .{ .timeout_ms = 3000 });
+    defer sb.close();
+
+    // Wrong-pin attempt to srv_a must NOT have been dispatched!
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        srv_a.acceptConnectionWithOptions("iso/v1", .{ .timeout_ms = 50 }),
+    );
+
+    var ta = try conn_a.?.openStream();
+    defer ta.close();
+    try ta.writeAll("peerA");
+    var ra = try sa.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer ra.close();
+    var buf: [8]u8 = undefined;
+    try readExact(&ra, buf[0..5], 3000);
+    try std.testing.expectEqualStrings("peerA", buf[0..5]);
+
+    var tb = try conn_b.?.openStream();
+    defer tb.close();
+    try tb.writeAll("peerB");
+    var rb = try sb.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer rb.close();
+    try readExact(&rb, buf[0..5], 3000);
+    try std.testing.expectEqualStrings("peerB", buf[0..5]);
+}
+
+test "outbound pumps are shared within each IP family and released on shutdown" {
+    var v4 = try initEndpoint(.borrowed, .{ .listen_address = .{ .ip4 = .loopback(0) } });
+    defer v4.deinit();
+    var v6 = try initEndpoint(.borrowed, .{ .listen_address = .{ .ip6 = .loopback(0) } });
+    defer v6.deinit();
+    var client = try initEndpoint(.borrowed, .{ .limits = .{ .max_workers = 2 } });
+    defer client.deinit();
+    for ([_]*net.Endpoint{ &v4, &v6 }) |server| {
+        try server.registerProtocol("dual/v1", .{ .admission_fn = admitAll });
+        try client.enrollPeer(server.peerId(), &.{.{ .address = server.listenAddress().? }});
+    }
+    try std.testing.expectEqual(0, client.budgetSnapshot().active_workers);
+    for ([_]*net.Endpoint{ &v4, &v6, &v4, &v6 }, 0..) |server, i| {
+        var conn = try client.connect(server.peerId(), "dual/v1");
+        defer conn.close();
+        var other = try server.acceptConnectionWithOptions("dual/v1", .{ .timeout_ms = 3000 });
+        defer other.close();
+        try std.testing.expectEqual(@as(u32, if (i == 0) 1 else 2), client.budgetSnapshot().active_workers);
+    }
+    client.shutdown();
+    try std.testing.expectEqual(0, client.budgetSnapshot().active_workers);
+}

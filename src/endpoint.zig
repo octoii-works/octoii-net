@@ -1,0 +1,2806 @@
+const std = @import("std");
+const identity = @import("identity.zig");
+const budget = @import("budget.zig");
+const openssl = @import("openssl.zig");
+const c = openssl.c;
+
+pub const PeerId = identity.PeerId;
+pub const Identity = identity.Identity;
+pub const AddressCandidate = identity.AddressCandidate;
+pub const CandidateOrigin = identity.CandidateOrigin;
+pub const Limits = budget.Limits;
+pub const BudgetSnapshot = budget.BudgetSnapshot;
+
+/// ADR 0001: Host-provided runtime facilities for `Endpoint.initWithRuntime`.
+/// Borrowed until `Endpoint.deinit()` returns; never destroyed by the SDK.
+pub const Runtime = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+};
+
+pub const Config = struct {
+    /// Local Ed25519 identity. When `null`, generated automatically via the runtime's `std.Io`.
+    identity: ?Identity = null,
+    /// Optional UDP address to bind and accept incoming QUIC connections on.
+    listen_address: ?std.Io.net.IpAddress = null,
+    /// Finite resource limits enforced identically in both `init` and `initWithRuntime`.
+    limits: Limits = .{},
+    /// RFC 0001 §3: If true, require hybrid PQ key exchange (`X25519MLKEM768`).
+    require_hybrid_kex: bool = false,
+    /// Certificate generation profile. Defaults to compliant RFC 0001 §3.1 leaf.
+    cert_spec: openssl.CertSpec = .{},
+};
+
+/// Lightweight cooperative cancellation token usable alongside native `std.Io` cancellation.
+pub const CancelToken = struct {
+    canceled: std.atomic.Value(bool) = .init(false),
+
+    pub fn cancel(self: *CancelToken) void {
+        self.canceled.store(true, .release);
+    }
+
+    pub fn isCanceled(self: *const CancelToken) bool {
+        return self.canceled.load(.acquire);
+    }
+};
+
+pub const AdmissionDecision = enum {
+    admit,
+    deny,
+};
+
+pub const AdmissionFn = *const fn (ctx: ?*anyopaque, peer_id: PeerId, alpn: []const u8) AdmissionDecision;
+pub const ConnectionHandlerFn = *const fn (ctx: ?*anyopaque, conn: Connection) void;
+
+pub const ProtocolConfig = struct {
+    admission_fn: AdmissionFn,
+    admission_ctx: ?*anyopaque = null,
+    handler_fn: ?ConnectionHandlerFn = null,
+    handler_ctx: ?*anyopaque = null,
+};
+
+pub const ConnectOptions = struct {
+    timeout_ms: ?u32 = null,
+    cancel: ?*const CancelToken = null,
+    /// Optional candidate list overriding enrolled candidates for this dial.
+    candidates: ?[]const AddressCandidate = null,
+};
+
+pub const IoOptions = struct {
+    timeout_ms: ?u32 = null,
+    cancel: ?*const CancelToken = null,
+};
+
+pub const InitError = error{
+    InvalidLimits,
+    OutOfMemory,
+    OpenSslError,
+    ResourceExhausted,
+    ConcurrencyUnavailable,
+} || std.Io.net.IpAddress.BindError;
+
+pub const ConnectError = error{
+    InvalidAlpn,
+    EndpointClosed,
+    PeerRevoked,
+    NoRoute,
+    IdentityMismatch,
+    CertificateInvalid,
+    ProtocolMismatch,
+    AdmissionDenied,
+    ResourceExhausted,
+    DeadlineExceeded,
+    Canceled,
+    ConnectionLost,
+    OutOfMemory,
+    OpenSslError,
+};
+
+pub const AcceptError = error{
+    InvalidAlpn,
+    ProtocolNotRegistered,
+    EndpointClosed,
+    DeadlineExceeded,
+    Canceled,
+};
+
+pub const StreamOpenError = error{
+    EndpointClosed,
+    ConnectionClosed,
+    PeerRevoked,
+    ConnectionLost,
+    ResourceExhausted,
+    OutOfMemory,
+    OpenSslError,
+};
+
+pub const StreamAcceptError = error{
+    EndpointClosed,
+    ConnectionClosed,
+    PeerRevoked,
+    ConnectionLost,
+    DeadlineExceeded,
+    Canceled,
+};
+
+pub const StreamReadError = error{
+    EndpointClosed,
+    ConnectionClosed,
+    PeerRevoked,
+    ConnectionLost,
+    StreamClosed,
+    StreamReset,
+    WrongDirection,
+    DeadlineExceeded,
+    Canceled,
+};
+
+pub const StreamWriteError = error{
+    EndpointClosed,
+    ConnectionClosed,
+    PeerRevoked,
+    ConnectionLost,
+    StreamClosed,
+    StreamReset,
+    WrongDirection,
+    ResourceExhausted,
+    DeadlineExceeded,
+    Canceled,
+};
+
+/// Stable heap-allocated runtime owned exclusively by an `Endpoint` created via `Endpoint.init`.
+const OwnedRuntime = struct {
+    safe_alloc: std.heap.SafeAllocator,
+    threaded: std.Io.Threaded,
+
+    fn create(max_workers: u32) error{OutOfMemory}!*OwnedRuntime {
+        const self = try std.heap.page_allocator.create(OwnedRuntime);
+        errdefer std.heap.page_allocator.destroy(self);
+
+        self.safe_alloc = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
+        errdefer _ = self.safe_alloc.deinit();
+
+        // Allow endpoint workers plus headroom for any internal test/callback concurrency.
+        const limit = @max(max_workers, 2);
+        self.threaded = std.Io.Threaded.init(self.safe_alloc.allocator(), .{
+            .concurrent_limit = .limited(limit),
+        });
+        return self;
+    }
+
+    fn runtime(self: *OwnedRuntime) Runtime {
+        return .{
+            .allocator = self.safe_alloc.allocator(),
+            .io = self.threaded.io(),
+        };
+    }
+
+    fn destroy(self: *OwnedRuntime) void {
+        self.threaded.deinit();
+        const leaks = self.safe_alloc.deinit();
+        std.debug.assert(leaks == 0);
+        std.heap.page_allocator.destroy(self);
+    }
+};
+
+const PeerEntry = struct {
+    candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty,
+    revoked: bool = false,
+    revocation_epoch: u64 = 0,
+};
+
+const ProtocolEntry = struct {
+    alpn: []u8,
+    config: ProtocolConfig,
+    accept_queue: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    removed: bool = false,
+};
+
+const PendingInbound = struct {
+    ssl: *c.SSL,
+    started_at_ns: i96,
+    handshaking: bool = true,
+};
+
+const ListenerEngine = struct {
+    socket: std.Io.net.Socket,
+    socket_closed: bool = false,
+    alpn_policy: openssl.AlpnPolicy,
+    server_ctx: *c.SSL_CTX,
+    listener_ssl: ?*c.SSL,
+    dgram_pair: openssl.DgramPair,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    pending: std.ArrayListUnmanaged(PendingInbound) = .empty,
+    connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    worker_reserved: bool = false,
+};
+
+const PendingDial = struct {
+    ssl: ?*c.SSL,
+    peer_id: PeerId,
+    state: enum { handshaking, connected, failed } = .handshaking,
+    err: ?ConnectError = null,
+};
+
+/// Shared single-socket, single-worker QUIC outbound client domain (OpenSSL 3.5+
+/// `SSL_new_listener` + `SSL_new_from_listener`) multiplexing many concurrent
+/// outbound connections to arbitrary peers with per-connection certificate pinning.
+const ClientEngine = struct {
+    family: std.Io.net.IpAddress.Family,
+    socket: std.Io.net.Socket,
+    socket_closed: bool = false,
+    client_ctx: *c.SSL_CTX,
+    domain_ssl: ?*c.SSL,
+    dgram_pair: openssl.DgramPair,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    pending_dials: std.ArrayListUnmanaged(*PendingDial) = .empty,
+    connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    worker_reserved: bool = false,
+    rr_cursor: usize = 0,
+};
+
+const TransportOwner = union(enum) {
+    listener: *ListenerEngine,
+    client: *ClientEngine,
+
+    fn mutex(self: TransportOwner) *std.Io.Mutex {
+        return switch (self) {
+            .listener => |l| &l.mutex,
+            .client => |cl| &cl.mutex,
+        };
+    }
+
+    fn cond(self: TransportOwner) *std.Io.Condition {
+        return switch (self) {
+            .listener => |l| &l.cond,
+            .client => |cl| &cl.cond,
+        };
+    }
+
+    fn flushOutgoingLocked(self: TransportOwner, io: std.Io) void {
+        var buf: [2048]u8 = undefined;
+        switch (self) {
+            .listener => |l| {
+                if (l.socket_closed) return;
+                while (l.dgram_pair.drainDatagram(&buf)) |pkt| {
+                    if (pkt.dest) |dest| {
+                        l.socket.send(io, &dest, buf[0..pkt.len]) catch {};
+                    }
+                }
+            },
+            .client => |cl| {
+                if (cl.socket_closed) return;
+                while (cl.dgram_pair.drainDatagram(&buf)) |pkt| {
+                    if (pkt.dest) |dest| {
+                        cl.socket.send(io, &dest, buf[0..pkt.len]) catch {};
+                    }
+                }
+            },
+        }
+    }
+};
+
+const StreamState = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    conn: *ConnectionState,
+    ssl: ?*c.SSL,
+    stream_id: u64,
+    unidirectional: bool,
+    can_read: bool,
+    can_write: bool,
+    write_concluded: bool = false,
+    closed_local: bool = false,
+    remote_reset: bool = false,
+    remote_fin: bool = false,
+    tracked_queued_bytes: usize = 0,
+    budget_held: bool = true,
+
+    fn retain(self: *StreamState) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *StreamState) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const cs = self.conn;
+            const ep = cs.endpoint;
+            ep.unregisterOwnedStream(self);
+            ep.allocator().destroy(self);
+            cs.release();
+        }
+    }
+};
+
+const ConnectionState = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    endpoint: *EndpointState,
+    owner: TransportOwner,
+    ssl: ?*c.SSL,
+    peer_id: PeerId,
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8,
+    closed: bool = false,
+    terminal_err: ?anyerror = null,
+    active_streams: u32 = 0,
+    budget_held: bool = true,
+    streams: std.ArrayListUnmanaged(*StreamState) = .empty,
+    incoming_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
+    published: bool = false,
+
+    fn retain(self: *ConnectionState) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *ConnectionState) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.endpoint.unregisterOwnedConnection(self);
+            self.freeResources();
+        }
+    }
+
+    fn alpnSlice(self: *const ConnectionState) []const u8 {
+        return self.alpn_buf[0..self.alpn_len];
+    }
+
+    fn closeLocked(self: *ConnectionState, terminal_err: ?anyerror, rapid_quic_close: bool) void {
+        if (self.closed) {
+            if (self.terminal_err == null and terminal_err != null) {
+                self.terminal_err = terminal_err;
+            }
+            return;
+        }
+        self.closed = true;
+        if (terminal_err) |e| self.terminal_err = e;
+
+        // Invalidate all child streams and release their stream & queue budgets.
+        for (self.streams.items) |st| {
+            if (st.tracked_queued_bytes > 0) {
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+            }
+            if (st.ssl) |s| {
+                c.SSL_free(s);
+                st.ssl = null;
+            }
+            if (st.budget_held) {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                st.budget_held = false;
+            }
+            st.closed_local = true;
+        }
+
+        // Drop incoming_streams queue references (unaccepted streams).
+        for (self.incoming_streams.items) |st| {
+            st.release();
+        }
+        self.incoming_streams.clearRetainingCapacity();
+
+        if (self.ssl) |s| {
+            if (rapid_quic_close) {
+                const args = c.SSL_SHUTDOWN_EX_ARGS{
+                    .quic_error_code = 0,
+                    .quic_reason = null,
+                };
+                _ = c.SSL_shutdown_ex(
+                    s,
+                    c.SSL_SHUTDOWN_FLAG_RAPID | c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH,
+                    &args,
+                    @sizeOf(c.SSL_SHUTDOWN_EX_ARGS),
+                );
+                _ = c.SSL_handle_events(s);
+                self.owner.flushOutgoingLocked(self.endpoint.io);
+            }
+            c.SSL_free(s);
+            self.ssl = null;
+        }
+
+        if (self.budget_held) {
+            self.endpoint.tracker.releaseConnection(self.peer_id);
+            self.budget_held = false;
+        }
+
+        self.owner.cond().broadcast(self.endpoint.io);
+    }
+
+    fn detachStreamsLocked(self: *ConnectionState) void {
+        // Release the connection's own stream list refs; callers holding Stream handles
+        // keep their StreamState alive until `stream.close()`.
+        while (self.streams.items.len > 0) {
+            const st = self.streams.pop().?;
+            st.release();
+        }
+    }
+
+    fn syncStreamWriteUsageLocked(self: *ConnectionState, st: *StreamState) void {
+        const s = st.ssl orelse {
+            if (st.tracked_queued_bytes > 0) {
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+            }
+            return;
+        };
+        var used: u64 = 0;
+        if (c.SSL_get_value_uint(s, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_STREAM_WRITE_BUF_USED, &used) == 1) {
+            const used_usize: usize = @intCast(used);
+            if (used_usize < st.tracked_queued_bytes) {
+                const delta = st.tracked_queued_bytes - used_usize;
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, delta);
+            }
+        }
+    }
+
+    fn pollIncomingStreamsLocked(self: *ConnectionState) void {
+        if (self.closed) return;
+        const conn_ssl = self.ssl orelse return;
+        const alloc = self.endpoint.allocator();
+
+        while (c.SSL_accept_stream(conn_ssl, c.SSL_ACCEPT_STREAM_NO_BLOCK)) |stream_ssl| {
+            self.endpoint.tracker.reserveStream(&self.active_streams) catch {
+                // Stream limit exhausted: reset incoming stream without leaking.
+                const rargs = c.SSL_STREAM_RESET_ARGS{ .quic_error_code = 1 };
+                _ = c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS));
+                c.SSL_free(stream_ssl);
+                continue;
+            };
+            const st = alloc.create(StreamState) catch {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                continue;
+            };
+            const stype = c.SSL_get_stream_type(stream_ssl);
+            // 1 ref for `self.streams`, 1 ref for `self.incoming_streams` (transferred to caller on accept).
+            st.* = .{
+                .refs = .init(2),
+                .conn = self,
+                .ssl = stream_ssl,
+                .stream_id = c.SSL_get_stream_id(stream_ssl),
+                .unidirectional = (stype != c.SSL_STREAM_TYPE_BIDI),
+                .can_read = (stype & c.SSL_STREAM_TYPE_READ) != 0,
+                .can_write = (stype & c.SSL_STREAM_TYPE_WRITE) != 0,
+            };
+            self.retain(); // held by StreamState until StreamState is destroyed
+            self.streams.append(alloc, st) catch {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.incoming_streams.append(alloc, st) catch {
+                _ = self.streams.pop();
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.endpoint.registerOwnedStream(st) catch {
+                _ = self.incoming_streams.pop();
+                _ = self.streams.pop();
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.owner.cond().broadcast(self.endpoint.io);
+        }
+        openssl.drainOpenSslErrors();
+    }
+
+    fn checkRemoteCloseLocked(self: *ConnectionState) void {
+        if (self.closed) return;
+        const conn_ssl = self.ssl orelse return;
+        var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+        if (c.SSL_get_conn_close_info(conn_ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+            self.closeLocked(error.ConnectionLost, false);
+        }
+    }
+
+    fn freeResources(self: *ConnectionState) void {
+        const ep = self.endpoint;
+        const alloc = ep.allocator();
+
+        const m = self.owner.mutex();
+        m.lockUncancelable(ep.io);
+        self.closeLocked(error.ConnectionClosed, true);
+        // Remove from owning engine's connection list (listener or shared client engine).
+        switch (self.owner) {
+            .listener => |l| {
+                for (l.connections.items, 0..) |item, idx| {
+                    if (item == self) {
+                        _ = l.connections.swapRemove(idx);
+                        break;
+                    }
+                }
+            },
+            .client => |cl| {
+                for (cl.connections.items, 0..) |item, idx| {
+                    if (item == self) {
+                        _ = cl.connections.swapRemove(idx);
+                        break;
+                    }
+                }
+            },
+        }
+        self.streams.deinit(alloc);
+        self.incoming_streams.deinit(alloc);
+        m.unlock(ep.io);
+
+        alloc.destroy(self);
+    }
+};
+
+const EndpointState = struct {
+    owned_runtime: ?*OwnedRuntime,
+    backing_allocator: std.mem.Allocator,
+    io: std.Io,
+    tracker: budget.BudgetTracker,
+    budget_alloc: budget.BudgetedAllocator,
+
+    id: Identity,
+    cert_bundle: openssl.CertBundle,
+    require_hybrid_kex: bool,
+    limits: Limits,
+
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    closing: std.atomic.Value(bool) = .init(false),
+    shutdown_done: bool = false,
+    revocation_seq: std.atomic.Value(u64) = .init(0),
+
+    /// Count of active API operations and user callbacks holding references to EndpointState.
+    active_ops: std.atomic.Value(u32) = .init(0),
+    ops_mutex: std.Io.Mutex = .init,
+    ops_cond: std.Io.Condition = .init,
+
+    peers: std.AutoHashMapUnmanaged([32]u8, PeerEntry) = .empty,
+    protocols: std.StringHashMapUnmanaged(*ProtocolEntry) = .empty,
+    /// All active connections registered for lookup/revocation/shutdown.
+    all_connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+
+    /// Leaf-locked ownership registries of every live `ConnectionState` / `StreamState`
+    /// allocated by this endpoint. Kept intact across `shutdown()` so caller handles may
+    /// still call `.close()`; swept and destroyed during final `deinit()`.
+    owned_mutex: std.Io.Mutex = .init,
+    owned_connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    owned_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
+
+    listener: ?*ListenerEngine = null,
+    client_init_mutex: std.Io.Mutex = .init,
+    client_v4: ?*ClientEngine = null,
+    client_v6: ?*ClientEngine = null,
+    group: std.Io.Group = .init,
+
+    fn allocator(self: *EndpointState) std.mem.Allocator {
+        return self.budget_alloc.allocator();
+    }
+
+    fn isClosing(self: *const EndpointState) bool {
+        return self.closing.load(.acquire);
+    }
+
+    fn beginOp(self: *EndpointState) bool {
+        if (self.isClosing()) return false;
+        _ = self.active_ops.fetchAdd(1, .acq_rel);
+        if (self.isClosing()) {
+            self.endOp();
+            return false;
+        }
+        return true;
+    }
+
+    fn endOp(self: *EndpointState) void {
+        const prev = self.active_ops.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) {
+            self.ops_mutex.lockUncancelable(self.io);
+            self.ops_cond.broadcast(self.io);
+            self.ops_mutex.unlock(self.io);
+        }
+    }
+
+    fn waitForActiveOps(self: *EndpointState) void {
+        self.ops_mutex.lockUncancelable(self.io);
+        defer self.ops_mutex.unlock(self.io);
+        while (self.active_ops.load(.acquire) > 0) {
+            self.ops_cond.waitUncancelable(self.io, &self.ops_mutex);
+        }
+    }
+
+    fn isPeerRevoked(self: *EndpointState, peer_id: PeerId) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            return entry.revoked;
+        }
+        return false;
+    }
+
+    fn peerRevocationEpoch(self: *EndpointState, peer_id: PeerId) struct { revoked: bool, epoch: u64 } {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            return .{ .revoked = entry.revoked, .epoch = entry.revocation_epoch };
+        }
+        return .{ .revoked = false, .epoch = 0 };
+    }
+
+    fn matchRegisteredAlpn(ctx: ?*anyopaque, offered: []const u8) bool {
+        const self: *EndpointState = @ptrCast(@alignCast(ctx orelse return false));
+        if (self.isClosing()) return false;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.protocols.get(offered) orelse return false;
+        return !entry.removed;
+    }
+
+    fn registerOwnedConnection(self: *EndpointState, conn: *ConnectionState) error{OutOfMemory}!void {
+        self.owned_mutex.lockUncancelable(self.io);
+        defer self.owned_mutex.unlock(self.io);
+        try self.owned_connections.append(self.allocator(), conn);
+    }
+
+    fn unregisterOwnedConnection(self: *EndpointState, conn: *ConnectionState) void {
+        self.owned_mutex.lockUncancelable(self.io);
+        defer self.owned_mutex.unlock(self.io);
+        for (self.owned_connections.items, 0..) |item, idx| {
+            if (item == conn) {
+                _ = self.owned_connections.swapRemove(idx);
+                break;
+            }
+        }
+    }
+
+    fn registerOwnedStream(self: *EndpointState, st: *StreamState) error{OutOfMemory}!void {
+        self.owned_mutex.lockUncancelable(self.io);
+        defer self.owned_mutex.unlock(self.io);
+        try self.owned_streams.append(self.allocator(), st);
+    }
+
+    fn unregisterOwnedStream(self: *EndpointState, st: *StreamState) void {
+        self.owned_mutex.lockUncancelable(self.io);
+        defer self.owned_mutex.unlock(self.io);
+        for (self.owned_streams.items, 0..) |item, idx| {
+            if (item == st) {
+                _ = self.owned_streams.swapRemove(idx);
+                break;
+            }
+        }
+    }
+
+    // Synchronize with lazy engine creation, including the group.concurrent
+    // call. Shutdown must not cancel the group while a pump is being added.
+    fn clientEngines(self: *EndpointState) [2]?*ClientEngine {
+        self.client_init_mutex.lockUncancelable(self.io);
+        defer self.client_init_mutex.unlock(self.io);
+        return .{ self.client_v4, self.client_v6 };
+    }
+
+    fn unregisterConnection(self: *EndpointState, conn: *ConnectionState) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.all_connections.items, 0..) |item, idx| {
+            if (item == conn) {
+                _ = self.all_connections.swapRemove(idx);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn shutdownAll(self: *EndpointState) void {
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown_done) {
+            self.mutex.unlock(self.io);
+            return;
+        }
+        self.closing.store(true, .release);
+        self.cond.broadcast(self.io);
+
+        // Snapshot all live connections with retained refs BEFORE releasing `self.mutex`
+        // (avoids ever nesting `ep.mutex` -> `owner.mutex()`).
+        var snapshot: std.ArrayListUnmanaged(*ConnectionState) = .empty;
+        for (self.all_connections.items) |conn| {
+            conn.retain();
+            snapshot.append(self.backing_allocator, conn) catch {
+                conn.release();
+            };
+        }
+        self.mutex.unlock(self.io);
+
+        // Broadcast listener and shared client engine conditions so blocked waiters wake immediately.
+        if (self.listener) |l| {
+            l.mutex.lockUncancelable(self.io);
+            l.cond.broadcast(self.io);
+            l.mutex.unlock(self.io);
+        }
+        for (self.clientEngines()) |maybe_cl| {
+            if (maybe_cl) |cl| {
+                cl.mutex.lockUncancelable(self.io);
+                cl.cond.broadcast(self.io);
+                cl.mutex.unlock(self.io);
+            }
+        }
+
+        // Close all live connections so blocked reads/writes/accepts wake with EndpointClosed.
+        for (snapshot.items) |conn| {
+            const m = conn.owner.mutex();
+            m.lockUncancelable(self.io);
+            conn.closeLocked(error.EndpointClosed, true);
+            conn.detachStreamsLocked();
+            m.unlock(self.io);
+            conn.release();
+        }
+        snapshot.deinit(self.backing_allocator);
+
+        // Cancel and join all background tasks (listener loop, shared client loops, admission/handler tasks).
+        self.group.cancel(self.io);
+
+        // Wait for all active API calls and user callbacks to exit cleanly.
+        self.waitForActiveOps();
+
+        // Clear protocol accept queues (dropping queue refs).
+        {
+            self.mutex.lockUncancelable(self.io);
+            var it = self.protocols.valueIterator();
+            while (it.next()) |entry_ptr| {
+                for (entry_ptr.*.accept_queue.items) |conn| {
+                    conn.release();
+                }
+                entry_ptr.*.accept_queue.clearRetainingCapacity();
+            }
+            self.mutex.unlock(self.io);
+        }
+
+        // Release endpoint's refs to all remaining registered connections.
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            const maybe_conn: ?*ConnectionState = if (self.all_connections.items.len > 0)
+                self.all_connections.pop()
+            else
+                null;
+            self.mutex.unlock(self.io);
+            if (maybe_conn) |conn| {
+                const m = conn.owner.mutex();
+                m.lockUncancelable(self.io);
+                conn.closeLocked(error.EndpointClosed, true);
+                conn.detachStreamsLocked();
+                m.unlock(self.io);
+                conn.release();
+            } else {
+                break;
+            }
+        }
+
+        // Stop listener socket & pending handshakes, while keeping `ListenerEngine`
+        // alive until `destroy()` so caller `Connection`/`Stream` handles closed after
+        // `shutdown()` and before `deinit()` can safely lock `l.mutex`.
+        if (self.listener) |l| {
+            l.mutex.lockUncancelable(self.io);
+            for (l.pending.items) |p| {
+                c.SSL_free(p.ssl);
+                self.tracker.releaseHandshake(null);
+            }
+            l.pending.clearRetainingCapacity();
+            if (l.listener_ssl) |lssl| {
+                c.SSL_free(lssl);
+                l.listener_ssl = null;
+            }
+            if (!l.socket_closed) {
+                l.socket.close(self.io);
+                l.socket_closed = true;
+            }
+            l.mutex.unlock(self.io);
+
+            if (l.worker_reserved) {
+                self.tracker.releaseWorker();
+                l.worker_reserved = false;
+            }
+        }
+
+        // Stop shared outbound client engines' sockets & domains, keeping structs alive until `destroy()`.
+        for (self.clientEngines()) |maybe_cl| {
+            if (maybe_cl) |cl| {
+                cl.mutex.lockUncancelable(self.io);
+                for (cl.pending_dials.items) |d| {
+                    if (d.ssl) |s| {
+                        c.SSL_free(s);
+                        d.ssl = null;
+                    }
+                    d.state = .failed;
+                    d.err = error.EndpointClosed;
+                }
+                cl.pending_dials.clearRetainingCapacity();
+                if (cl.domain_ssl) |dssl| {
+                    c.SSL_free(dssl);
+                    cl.domain_ssl = null;
+                }
+                if (!cl.socket_closed) {
+                    cl.socket.close(self.io);
+                    cl.socket_closed = true;
+                }
+                cl.cond.broadcast(self.io);
+                cl.mutex.unlock(self.io);
+
+                if (cl.worker_reserved) {
+                    self.tracker.releaseWorker();
+                    cl.worker_reserved = false;
+                }
+            }
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        self.shutdown_done = true;
+        self.mutex.unlock(self.io);
+    }
+
+    fn destroy(self: *EndpointState) void {
+        self.shutdownAll();
+
+        const alloc = self.allocator();
+
+        // Final invalidation sweep: reclaim any `StreamState` or `ConnectionState` whose
+        // caller handles were never explicitly closed before `Endpoint.deinit()`.
+        while (true) {
+            self.owned_mutex.lockUncancelable(self.io);
+            const maybe_st = if (self.owned_streams.items.len > 0) self.owned_streams.pop() else null;
+            self.owned_mutex.unlock(self.io);
+            if (maybe_st) |st| {
+                const cs = st.conn;
+                if (st.tracked_queued_bytes > 0) {
+                    self.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+                }
+                if (st.ssl) |s| {
+                    c.SSL_free(s);
+                    st.ssl = null;
+                }
+                if (st.budget_held) {
+                    self.tracker.releaseStream(&cs.active_streams);
+                    st.budget_held = false;
+                }
+                alloc.destroy(st);
+            } else break;
+        }
+        self.owned_streams.deinit(alloc);
+
+        while (true) {
+            self.owned_mutex.lockUncancelable(self.io);
+            const maybe_conn = if (self.owned_connections.items.len > 0) self.owned_connections.pop() else null;
+            self.owned_mutex.unlock(self.io);
+            if (maybe_conn) |conn| {
+                conn.streams.clearRetainingCapacity();
+                conn.incoming_streams.clearRetainingCapacity();
+                conn.freeResources();
+            } else break;
+        }
+        self.owned_connections.deinit(alloc);
+
+        // Now all `ConnectionState`s are gone; destroy `ListenerEngine` and shared `ClientEngine`s.
+        if (self.listener) |l| {
+            l.pending.deinit(alloc);
+            l.connections.deinit(alloc);
+            if (l.listener_ssl) |lssl| c.SSL_free(lssl);
+            if (!l.socket_closed) l.socket.close(self.io);
+            l.dgram_pair.deinit();
+            c.SSL_CTX_free(l.server_ctx);
+            alloc.destroy(l);
+            self.listener = null;
+        }
+
+        const client_slots = [_]*?*ClientEngine{ &self.client_v4, &self.client_v6 };
+        for (client_slots) |slot| {
+            if (slot.*) |cl| {
+                cl.pending_dials.deinit(alloc);
+                cl.connections.deinit(alloc);
+                if (cl.domain_ssl) |dssl| c.SSL_free(dssl);
+                if (!cl.socket_closed) cl.socket.close(self.io);
+                cl.dgram_pair.deinit();
+                c.SSL_CTX_free(cl.client_ctx);
+                alloc.destroy(cl);
+                slot.* = null;
+            }
+        }
+
+        var peer_it = self.peers.valueIterator();
+        while (peer_it.next()) |entry| {
+            entry.candidates.deinit(alloc);
+        }
+        self.peers.deinit(alloc);
+
+        var proto_it = self.protocols.valueIterator();
+        while (proto_it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            entry.accept_queue.deinit(alloc);
+            alloc.free(entry.alpn);
+            alloc.destroy(entry);
+        }
+        self.protocols.deinit(alloc);
+        self.all_connections.deinit(alloc);
+
+        self.tracker.deinit(self.backing_allocator);
+        self.cert_bundle.deinit();
+
+        const owned_rt = self.owned_runtime;
+        const backing = self.backing_allocator;
+        self.tracker.releaseMemory(@sizeOf(EndpointState));
+        std.debug.assert(self.tracker.tracked_memory.load(.acquire) == 0);
+        backing.destroy(self);
+
+        if (owned_rt) |rt| {
+            rt.destroy();
+        }
+    }
+};
+
+pub const Endpoint = struct {
+    state: ?*EndpointState,
+
+    /// ADR 0001 & RFC 0004: Ordinary constructor. The endpoint owns the allocator
+    /// and `std.Io.Threaded` runtime it creates at a stable heap address.
+    pub fn init(config: Config) InitError!Endpoint {
+        try config.limits.validate();
+        const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
+        errdefer owned_rt.destroy();
+        return try initInternal(owned_rt.runtime(), config, owned_rt);
+    }
+
+    /// ADR 0001 & RFC 0004: Advanced host-integration constructor borrowing host
+    /// `Allocator` and `std.Io`. Both constructors share one internal implementation.
+    pub fn initWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
+        try config.limits.validate();
+        return try initInternal(runtime, config, null);
+    }
+
+    fn initInternal(runtime: Runtime, config: Config, owned_rt: ?*OwnedRuntime) InitError!Endpoint {
+        if (@sizeOf(EndpointState) > config.limits.max_tracked_memory) {
+            return error.ResourceExhausted;
+        }
+
+        const state = try runtime.allocator.create(EndpointState);
+        errdefer runtime.allocator.destroy(state);
+
+        const id = config.identity orelse Identity.generate(runtime.io);
+        var cert_bundle = try openssl.createSelfSignedCert(id, config.cert_spec);
+        errdefer cert_bundle.deinit();
+
+        state.* = .{
+            .owned_runtime = owned_rt,
+            .backing_allocator = runtime.allocator,
+            .io = runtime.io,
+            .tracker = budget.BudgetTracker.init(config.limits, runtime.io),
+            .budget_alloc = .{
+                .backing = runtime.allocator,
+                .tracker = undefined,
+            },
+            .id = id,
+            .cert_bundle = cert_bundle,
+            .require_hybrid_kex = config.require_hybrid_kex,
+            .limits = config.limits,
+        };
+        state.budget_alloc.tracker = &state.tracker;
+        if (!state.tracker.tryReserveMemory(@sizeOf(EndpointState))) {
+            return error.ResourceExhausted;
+        }
+        errdefer state.tracker.releaseMemory(@sizeOf(EndpointState));
+        errdefer state.tracker.deinit(runtime.allocator);
+
+        if (config.listen_address) |listen_addr| {
+            try startListener(state, listen_addr);
+        }
+
+        return .{ .state = state };
+    }
+
+    fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) InitError!void {
+        const alloc = state.allocator();
+
+        try state.tracker.reserveWorker();
+        errdefer state.tracker.releaseWorker();
+
+        const eng = try alloc.create(ListenerEngine);
+        errdefer alloc.destroy(eng);
+
+        const sock = try listen_addr.bind(state.io, .{
+            .mode = .dgram,
+            .protocol = .udp,
+        });
+        errdefer sock.close(state.io);
+
+        eng.* = .{
+            .socket = sock,
+            .alpn_policy = .{
+                .ctx = state,
+                .match_fn = EndpointState.matchRegisteredAlpn,
+            },
+            .server_ctx = undefined,
+            .listener_ssl = undefined,
+            .dgram_pair = undefined,
+            .worker_reserved = true,
+        };
+
+        eng.server_ctx = try openssl.createServerCtx(
+            &state.cert_bundle,
+            &eng.alpn_policy,
+            .{ .require_hybrid_kex = state.require_hybrid_kex },
+        );
+        errdefer c.SSL_CTX_free(eng.server_ctx);
+
+        eng.dgram_pair = try openssl.DgramPair.init(128 * 1024);
+        errdefer eng.dgram_pair.deinit();
+
+        const lssl = c.SSL_new_listener(eng.server_ctx, 0) orelse return error.OpenSslError;
+        errdefer c.SSL_free(lssl);
+
+        eng.dgram_pair.attachToSsl(lssl);
+        if (c.SSL_set_blocking_mode(lssl, 0) != 1) return error.OpenSslError;
+        if (c.SSL_listen(lssl) != 1) return error.OpenSslError;
+        eng.listener_ssl = lssl;
+
+        state.listener = eng;
+        errdefer state.listener = null;
+
+        try state.group.concurrent(state.io, listenerLoop, .{state});
+    }
+
+    /// Stop admission and new work, wake all pending operations, and join endpoint tasks/callbacks.
+    /// Safe to call before `deinit()` when stopping an endpoint concurrently from another task.
+    pub fn shutdown(self: *Endpoint) void {
+        if (self.state) |st| {
+            st.shutdownAll();
+        }
+    }
+
+    /// Release all endpoint resources and owned runtime (if any). Idempotent.
+    /// All derived handles become invalid. Do not call close on them afterward.
+    /// Use shutdown first if the caller still needs to release child handles.
+    pub fn deinit(self: *Endpoint) void {
+        if (self.state) |st| {
+            self.state = null;
+            st.destroy();
+        }
+    }
+
+    pub fn peerId(self: *const Endpoint) PeerId {
+        return self.state.?.id.peerId();
+    }
+
+    pub fn listenAddress(self: *const Endpoint) ?std.Io.net.IpAddress {
+        const st = self.state orelse return null;
+        const l = st.listener orelse return null;
+        return l.socket.address;
+    }
+
+    pub fn budgetSnapshot(self: *const Endpoint) BudgetSnapshot {
+        return self.state.?.tracker.snapshot();
+    }
+
+    /// Provision/enroll a peer key and its address candidates (RFC 0003 §2 minimum direct profile).
+    pub fn enrollPeer(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, OutOfMemory }!void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (st.isClosing()) return error.EndpointClosed;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+
+        const alloc = st.allocator();
+        const gop = try st.peers.getOrPut(alloc, peer_id.bytes);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{};
+        } else {
+            gop.value_ptr.candidates.clearRetainingCapacity();
+            gop.value_ptr.revoked = false;
+        }
+        try gop.value_ptr.candidates.appendSlice(alloc, candidates);
+    }
+
+    /// Update address candidates for an already-enrolled peer without changing trust.
+    pub fn updatePeerCandidates(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, PeerNotEnrolled, OutOfMemory }!void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (st.isClosing()) return error.EndpointClosed;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        const entry = st.peers.getPtr(peer_id.bytes) orelse return error.PeerNotEnrolled;
+        entry.candidates.clearRetainingCapacity();
+        try entry.candidates.appendSlice(st.allocator(), candidates);
+    }
+
+    /// RFC 0001 §4 & RFC 0003 §2.5: Revoke a peer. Invalidates pending admissions,
+    /// prevents new streams, terminates all matching connections immediately, and wakes waiters.
+    pub fn revokePeer(self: *Endpoint, peer_id: PeerId) void {
+        const st = self.state orelse return;
+
+        var to_close: std.ArrayListUnmanaged(*ConnectionState) = .empty;
+        defer to_close.deinit(st.backing_allocator);
+
+        st.mutex.lockUncancelable(st.io);
+        _ = st.revocation_seq.fetchAdd(1, .acq_rel);
+        if (st.peers.getPtr(peer_id.bytes)) |entry| {
+            entry.revoked = true;
+            entry.revocation_epoch += 1;
+        } else {
+            st.peers.put(st.allocator(), peer_id.bytes, .{
+                .revoked = true,
+                .revocation_epoch = 1,
+            }) catch {};
+        }
+
+        // Remove any queued-but-unpublished connections for this peer from protocol accept queues.
+        var proto_it = st.protocols.valueIterator();
+        while (proto_it.next()) |pptr| {
+            const p = pptr.*;
+            var i: usize = 0;
+            while (i < p.accept_queue.items.len) {
+                if (p.accept_queue.items[i].peer_id.eql(peer_id)) {
+                    const dropped = p.accept_queue.orderedRemove(i);
+                    dropped.release();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // Snapshot matching live connections under `ep.mutex` with retained refs,
+        // then close OUTSIDE `ep.mutex` to preserve strict lock ordering.
+        for (st.all_connections.items) |conn| {
+            if (conn.peer_id.eql(peer_id)) {
+                conn.retain();
+                to_close.append(st.backing_allocator, conn) catch {
+                    conn.release();
+                };
+            }
+        }
+        st.cond.broadcast(st.io);
+        st.mutex.unlock(st.io);
+
+        for (to_close.items) |conn| {
+            const m = conn.owner.mutex();
+            m.lockUncancelable(st.io);
+            conn.closeLocked(error.PeerRevoked, true);
+            m.unlock(st.io);
+            conn.release();
+        }
+
+        // Wake any pending outbound dials on shared client engines so they observe revocation promptly.
+        for (st.clientEngines()) |maybe_cl| {
+            if (maybe_cl) |cl| {
+                cl.mutex.lockUncancelable(st.io);
+                cl.cond.broadcast(st.io);
+                cl.mutex.unlock(st.io);
+            }
+        }
+    }
+
+    /// RFC 0001 §2 & RFC 0004 §1: Register an application protocol (ALPN) with its own
+    /// independent admission policy and optional handler callback.
+    pub fn registerProtocol(self: *Endpoint, alpn: []const u8, protocol: ProtocolConfig) error{ InvalidAlpn, EndpointClosed, OutOfMemory }!void {
+        try identity.validateAlpn(alpn);
+        const st = self.state orelse return error.EndpointClosed;
+        if (st.isClosing()) return error.EndpointClosed;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+
+        const alloc = st.allocator();
+        if (st.protocols.get(alpn)) |existing| {
+            existing.config = protocol;
+            existing.removed = false;
+            return;
+        }
+
+        const owned_alpn = try alloc.dupe(u8, alpn);
+        errdefer alloc.free(owned_alpn);
+        const entry = try alloc.create(ProtocolEntry);
+        errdefer alloc.destroy(entry);
+        entry.* = .{
+            .alpn = owned_alpn,
+            .config = protocol,
+        };
+        try st.protocols.put(alloc, owned_alpn, entry);
+    }
+
+    pub fn unregisterProtocol(self: *Endpoint, alpn: []const u8) void {
+        const st = self.state orelse return;
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.protocols.get(alpn)) |entry| {
+            entry.removed = true;
+            st.cond.broadcast(st.io);
+        }
+    }
+
+    /// ADR 0001 default connect call using enrolled candidates and endpoint dial timeout.
+    pub fn connect(self: *Endpoint, peer_id: PeerId, alpn: []const u8) ConnectError!Connection {
+        return self.connectWithOptions(peer_id, alpn, .{});
+    }
+
+    pub fn connectWithOptions(self: *Endpoint, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) ConnectError!Connection {
+        try identity.validateAlpn(alpn);
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+
+        if (opts.cancel) |tok| {
+            if (tok.isCanceled()) return error.Canceled;
+        }
+        st.io.checkCancel() catch return error.Canceled;
+
+        const alloc = st.allocator();
+        const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
+
+        // Snapshot revocation epoch & eligible non-expired candidates.
+        var candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        defer candidates.deinit(alloc);
+
+        const start_epoch = blk: {
+            st.mutex.lockUncancelable(st.io);
+            defer st.mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
+            if (st.peers.get(peer_id.bytes)) |entry| {
+                if (entry.revoked) return error.PeerRevoked;
+                if (opts.candidates == null) {
+                    for (entry.candidates.items) |cand| {
+                        if (!cand.isExpired(now_ns)) {
+                            try candidates.append(alloc, cand);
+                        }
+                    }
+                }
+                break :blk entry.revocation_epoch;
+            }
+            break :blk @as(u64, 0);
+        };
+
+        if (opts.candidates) |override_cands| {
+            for (override_cands) |cand| {
+                if (!cand.isExpired(now_ns)) {
+                    try candidates.append(alloc, cand);
+                }
+            }
+        }
+
+        if (candidates.items.len == 0) return error.NoRoute;
+
+        const timeout_ms = opts.timeout_ms orelse st.limits.dial_timeout_ms;
+        const deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+        // Try candidates sequentially or within single total dial deadline (RFC 0002 §2.2).
+        // If multiple candidates exist, split/race cleanly while selecting at most one winner.
+        if (candidates.items.len == 1) {
+            return dialSingleCandidate(st, peer_id, alpn, candidates.items[0].address, deadline_ns, start_epoch, opts.cancel);
+        }
+
+        // Bounded candidate racing (RFC 0001 §4: at most one winner, cancel losers immediately).
+        return dialRaceCandidates(st, peer_id, alpn, candidates.items, deadline_ns, start_epoch, opts.cancel);
+    }
+
+    pub fn acceptConnection(self: *Endpoint, alpn: []const u8) AcceptError!Connection {
+        return self.acceptConnectionWithOptions(alpn, .{});
+    }
+
+    pub fn acceptConnectionWithOptions(self: *Endpoint, alpn: []const u8, opts: IoOptions) AcceptError!Connection {
+        try identity.validateAlpn(alpn);
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(st.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+
+        while (true) {
+            if (st.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| {
+                if (tok.isCanceled()) return error.Canceled;
+            }
+            st.io.checkCancel() catch return error.Canceled;
+
+            const entry = st.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
+            if (entry.removed) return error.ProtocolNotRegistered;
+
+            if (entry.accept_queue.items.len > 0) {
+                const conn = entry.accept_queue.orderedRemove(0);
+                // Recheck revocation fence at publication time (RFC 0001 §4).
+                if (st.peers.get(conn.peer_id.bytes)) |pe| {
+                    if (pe.revoked) {
+                        st.mutex.unlock(st.io);
+                        const m = conn.owner.mutex();
+                        m.lockUncancelable(st.io);
+                        conn.closeLocked(error.PeerRevoked, true);
+                        conn.detachStreamsLocked();
+                        m.unlock(st.io);
+                        if (st.unregisterConnection(conn)) conn.release(); // endpoint ref
+                        conn.release(); // queue ref
+                        st.mutex.lockUncancelable(st.io);
+                        continue;
+                    }
+                }
+                conn.published = true;
+                // Queue's ref transfers directly to the returned `Connection` handle!
+                return .{ .state = conn };
+            }
+
+            if (deadline_ns) |dl| {
+                const now = std.Io.Clock.awake.now(st.io).nanoseconds;
+                if (now >= dl) return error.DeadlineExceeded;
+                const rem_ns = @min(dl - now, 10 * std.time.ns_per_ms);
+                st.cond.waitTimeout(st.io, &st.mutex, .{
+                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            } else {
+                st.cond.waitTimeout(st.io, &st.mutex, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
+};
+
+fn dialRaceCandidates(
+    st: *EndpointState,
+    peer_id: PeerId,
+    alpn: []const u8,
+    candidates: []const AddressCandidate,
+    deadline_ns: i96,
+    start_epoch: u64,
+    caller_cancel: ?*const CancelToken,
+) ConnectError!Connection {
+    const RaceShared = struct {
+        mutex: std.Io.Mutex = .init,
+        done_cond: std.Io.Condition = .init,
+        winner: ?Connection = null,
+        last_err: ConnectError = error.NoRoute,
+        completed: usize = 0,
+        total: usize,
+        race_cancel: CancelToken = .{},
+    };
+
+    const alloc = st.allocator();
+    const max_parallel = @min(candidates.len, @as(usize, st.limits.max_handshakes_per_peer));
+    var shared = RaceShared{ .total = max_parallel };
+
+    const Worker = struct {
+        fn run(
+            ep: *EndpointState,
+            pid: PeerId,
+            proto: []const u8,
+            addr: std.Io.net.IpAddress,
+            dl: i96,
+            epoch: u64,
+            ext_cancel: ?*const CancelToken,
+            sh: *RaceShared,
+        ) void {
+            const CombinedCancel = struct {
+                fn isCanceled(a: ?*const CancelToken, b: *const CancelToken) bool {
+                    if (b.isCanceled()) return true;
+                    if (a) |tok| return tok.isCanceled();
+                    return false;
+                }
+            };
+            _ = CombinedCancel;
+            // Use race_cancel token; poll ext_cancel inside a tiny wrapper check if needed.
+            const res = dialSingleCandidateDualCancel(ep, pid, proto, addr, dl, epoch, ext_cancel, &sh.race_cancel);
+            sh.mutex.lockUncancelable(ep.io);
+            defer {
+                sh.completed += 1;
+                sh.done_cond.broadcast(ep.io);
+                sh.mutex.unlock(ep.io);
+            }
+            if (res) |conn| {
+                if (sh.winner == null) {
+                    sh.winner = conn;
+                    sh.race_cancel.cancel();
+                } else {
+                    // Already have a winner: close losing connection immediately (RFC 0001 §4).
+                    var loser = conn;
+                    sh.mutex.unlock(ep.io);
+                    loser.close();
+                    sh.mutex.lockUncancelable(ep.io);
+                }
+            } else |err| {
+                // Preserve high-signal errors like IdentityMismatch over generic timeouts.
+                if (err == error.IdentityMismatch or err == error.CertificateInvalid or err == error.PeerRevoked or err == error.ProtocolMismatch) {
+                    sh.last_err = err;
+                } else if (sh.last_err == error.NoRoute) {
+                    sh.last_err = err;
+                }
+            }
+        }
+    };
+
+    var race_group: std.Io.Group = .init;
+    var spawned: usize = 0;
+    for (candidates[0..max_parallel]) |cand| {
+        st.tracker.reserveWorker() catch break;
+        race_group.concurrent(st.io, struct {
+            fn entry(
+                ep: *EndpointState,
+                pid: PeerId,
+                proto: []const u8,
+                addr: std.Io.net.IpAddress,
+                dl: i96,
+                epoch: u64,
+                ext_cancel: ?*const CancelToken,
+                sh: *RaceShared,
+            ) void {
+                defer ep.tracker.releaseWorker();
+                Worker.run(ep, pid, proto, addr, dl, epoch, ext_cancel, sh);
+            }
+        }.entry, .{ st, peer_id, alpn, cand.address, deadline_ns, start_epoch, caller_cancel, &shared }) catch {
+            st.tracker.releaseWorker();
+            break;
+        };
+        spawned += 1;
+    }
+
+    if (spawned == 0) {
+        // Fallback: no extra workers available; try candidates sequentially within deadline.
+        var last_err: ConnectError = error.NoRoute;
+        for (candidates) |cand| {
+            if (dialSingleCandidate(st, peer_id, alpn, cand.address, deadline_ns, start_epoch, caller_cancel)) |conn| {
+                return conn;
+            } else |err| {
+                last_err = err;
+                if (err == error.Canceled or err == error.EndpointClosed or err == error.PeerRevoked or err == error.DeadlineExceeded) {
+                    return err;
+                }
+            }
+        }
+        return last_err;
+    }
+
+    shared.mutex.lockUncancelable(st.io);
+    shared.total = spawned;
+    while (shared.winner == null and shared.completed < spawned) {
+        if (caller_cancel) |tok| {
+            if (tok.isCanceled()) {
+                shared.race_cancel.cancel();
+                break;
+            }
+        }
+        if (st.isClosing()) {
+            shared.race_cancel.cancel();
+            break;
+        }
+        shared.done_cond.waitTimeout(st.io, &shared.mutex, .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
+        }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => {
+                shared.race_cancel.cancel();
+                break;
+            },
+        };
+    }
+    const maybe_winner = shared.winner;
+    shared.winner = null;
+    const final_err = shared.last_err;
+    shared.mutex.unlock(st.io);
+
+    // Ensure all losing probes finish and release resources BEFORE returning (RFC 0001 §4).
+    shared.race_cancel.cancel();
+    race_group.cancel(st.io);
+    _ = alloc;
+
+    if (maybe_winner) |winner| {
+        if (caller_cancel) |tok| {
+            if (tok.isCanceled()) {
+                var w = winner;
+                w.close();
+                return error.Canceled;
+            }
+        }
+        if (st.isClosing()) {
+            var w = winner;
+            w.close();
+            return error.EndpointClosed;
+        }
+        return winner;
+    }
+
+    if (st.isClosing()) return error.EndpointClosed;
+    if (caller_cancel) |tok| {
+        if (tok.isCanceled()) return error.Canceled;
+    }
+    return final_err;
+}
+
+fn dialSingleCandidate(
+    st: *EndpointState,
+    peer_id: PeerId,
+    alpn: []const u8,
+    remote_addr: std.Io.net.IpAddress,
+    deadline_ns: i96,
+    start_epoch: u64,
+    cancel_a: ?*const CancelToken,
+) ConnectError!Connection {
+    return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_epoch, cancel_a, null);
+}
+
+fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) ConnectError!*ClientEngine {
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+
+    if (st.isClosing()) return error.EndpointClosed;
+
+    const slot: *?*ClientEngine = switch (family) {
+        .ip4 => &st.client_v4,
+        .ip6 => &st.client_v6,
+    };
+    if (slot.*) |existing| return existing;
+
+    const alloc = st.allocator();
+    st.tracker.reserveWorker() catch return error.ResourceExhausted;
+    errdefer st.tracker.releaseWorker();
+
+    const eng = alloc.create(ClientEngine) catch return error.OutOfMemory;
+    errdefer alloc.destroy(eng);
+
+    const bind_addr: std.Io.net.IpAddress = switch (family) {
+        .ip4 => .{ .ip4 = .unspecified(0) },
+        .ip6 => .{ .ip6 = .unspecified(0) },
+    };
+    const sock = bind_addr.bind(st.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+        .ip6_only = if (family == .ip6) true else null,
+    }) catch return error.NoRoute;
+    errdefer sock.close(st.io);
+
+    const client_ctx = openssl.createSharedClientCtx(
+        &st.cert_bundle,
+        .{ .require_hybrid_kex = st.require_hybrid_kex },
+    ) catch return error.OpenSslError;
+    errdefer c.SSL_CTX_free(client_ctx);
+
+    var dgram_pair = openssl.DgramPair.init(256 * 1024) catch return error.OpenSslError;
+    errdefer dgram_pair.deinit();
+
+    const domain_ssl = c.SSL_new_listener(client_ctx, 0) orelse return error.OpenSslError;
+    errdefer c.SSL_free(domain_ssl);
+
+    dgram_pair.attachToSsl(domain_ssl);
+    if (c.SSL_set_blocking_mode(domain_ssl, 0) != 1) return error.OpenSslError;
+
+    eng.* = .{
+        .family = family,
+        .socket = sock,
+        .client_ctx = client_ctx,
+        .domain_ssl = domain_ssl,
+        .dgram_pair = dgram_pair,
+        .worker_reserved = true,
+    };
+
+    slot.* = eng;
+    errdefer slot.* = null;
+
+    st.group.concurrent(st.io, clientEngineLoop, .{ st, eng }) catch {
+        return error.ResourceExhausted;
+    };
+
+    return eng;
+}
+
+fn removePendingDialLocked(eng: *ClientEngine, target: *PendingDial) void {
+    for (eng.pending_dials.items, 0..) |item, idx| {
+        if (item == target) {
+            _ = eng.pending_dials.swapRemove(idx);
+            break;
+        }
+    }
+}
+
+fn dialSingleCandidateDualCancel(
+    st: *EndpointState,
+    peer_id: PeerId,
+    alpn: []const u8,
+    remote_addr: std.Io.net.IpAddress,
+    deadline_ns: i96,
+    start_epoch: u64,
+    cancel_a: ?*const CancelToken,
+    cancel_b: ?*const CancelToken,
+) ConnectError!Connection {
+    const alloc = st.allocator();
+
+    // Charge handshake budget BEFORE touching shared client engine or OpenSSL.
+    st.tracker.reserveHandshake(st.backing_allocator, peer_id) catch |err| switch (err) {
+        error.ResourceExhausted => return error.ResourceExhausted,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var hs_held = true;
+    defer if (hs_held) st.tracker.releaseHandshake(peer_id);
+
+    const family: std.Io.net.IpAddress.Family = switch (remote_addr) {
+        .ip4 => .ip4,
+        .ip6 => .ip6,
+    };
+    const eng = try ensureClientEngine(st, family);
+
+    const peer_bio_addr = openssl.ipAddressToBioAddr(remote_addr) catch return error.OpenSslError;
+    defer c.BIO_ADDR_free(peer_bio_addr);
+
+    var dial = PendingDial{
+        .ssl = null,
+        .peer_id = peer_id,
+    };
+
+    var observed_rev_seq = st.revocation_seq.load(.acquire);
+    var connected_ssl: ?*c.SSL = null;
+
+    {
+        eng.mutex.lockUncancelable(st.io);
+        var locked = true;
+        defer {
+            if (!locked) eng.mutex.lockUncancelable(st.io);
+            removePendingDialLocked(eng, &dial);
+            if (dial.ssl) |s| {
+                closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
+                dial.ssl = null;
+            }
+            eng.mutex.unlock(st.io);
+        }
+
+        if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
+
+        const domain_ssl = eng.domain_ssl.?;
+        const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
+        dial.ssl = ssl;
+
+        if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+        if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+        openssl.setClientAlpn(ssl, alpn) catch |err| switch (err) {
+            error.InvalidAlpn => return error.InvalidAlpn,
+            error.OpenSslError => return error.OpenSslError,
+        };
+        openssl.setClientExpectedPeer(ssl, peer_id) catch return error.OpenSslError;
+        if (c.SSL_set1_initial_peer_addr(ssl, peer_bio_addr) != 1) return error.OpenSslError;
+
+        eng.pending_dials.append(alloc, &dial) catch return error.OutOfMemory;
+
+        // Kick off initial ClientHello immediately without waiting for pump tick.
+        const init_rc = c.SSL_connect(ssl);
+        if (init_rc == 1) {
+            dial.state = .connected;
+        } else {
+            const ec = c.SSL_get_error(ssl, init_rc);
+            if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
+                dial.state = .failed;
+                dial.err = classifySharedClientHandshakeFailure(ssl);
+            }
+        }
+        _ = c.SSL_handle_events(domain_ssl);
+        (TransportOwner{ .client = eng }).flushOutgoingLocked(st.io);
+        eng.cond.broadcast(st.io);
+
+        while (dial.state == .handshaking) {
+            if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
+            if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
+            if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
+            st.io.checkCancel() catch return error.Canceled;
+
+            const cur_rev_seq = st.revocation_seq.load(.acquire);
+            if (cur_rev_seq != observed_rev_seq) {
+                observed_rev_seq = cur_rev_seq;
+                eng.mutex.unlock(st.io);
+                locked = false;
+                const rev = st.peerRevocationEpoch(peer_id);
+                eng.mutex.lockUncancelable(st.io);
+                locked = true;
+                if (rev.revoked or rev.epoch != start_epoch) return error.PeerRevoked;
+                if (dial.state != .handshaking) break;
+            }
+
+            const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+
+            const rem_ns = @min(deadline_ns - now_ns, 5 * std.time.ns_per_ms);
+            eng.cond.waitTimeout(st.io, &eng.mutex, .{
+                .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
+        }
+
+        if (dial.state == .failed) {
+            return dial.err orelse error.ConnectionLost;
+        }
+
+        const ready_ssl = dial.ssl orelse return error.ConnectionLost;
+
+        // Verify negotiated ALPN matches byte-exact (RFC 0001 §3.3).
+        const selected = openssl.getSelectedAlpn(ready_ssl) orelse return error.ProtocolMismatch;
+        if (!std.mem.eql(u8, selected, alpn)) return error.ProtocolMismatch;
+
+        // Defense-in-depth peer key check on the authenticated peer leaf certificate.
+        const peer_cert = c.SSL_get1_peer_certificate(ready_ssl) orelse return error.IdentityMismatch;
+        defer c.X509_free(peer_cert);
+        switch (openssl.validatePeerCert(peer_cert, .server, peer_id)) {
+            .ok => {},
+            .err => |f| return if (f == .identity_mismatch) error.IdentityMismatch else error.CertificateInvalid,
+        }
+
+        // Transfer SSL ownership out of `dial` before unlocking `eng.mutex`.
+        removePendingDialLocked(eng, &dial);
+        dial.ssl = null;
+        connected_ssl = ready_ssl;
+    }
+
+    var ssl_owned = true;
+    const ssl = connected_ssl.?;
+    defer if (ssl_owned) {
+        eng.mutex.lockUncancelable(st.io);
+        closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
+        eng.mutex.unlock(st.io);
+    };
+
+    // Recheck revocation & endpoint closing fence before publishing (RFC 0001 §4).
+    if (st.isClosing()) return error.EndpointClosed;
+    const rev_end = st.peerRevocationEpoch(peer_id);
+    if (rev_end.revoked or rev_end.epoch != start_epoch) return error.PeerRevoked;
+
+    // Reserve connection budget BEFORE publishing (zero extra worker needed!).
+    st.tracker.reserveConnection(st.backing_allocator, peer_id) catch |err| switch (err) {
+        error.ResourceExhausted => return error.ResourceExhausted,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    var conn_budget_held = true;
+    defer if (conn_budget_held) st.tracker.releaseConnection(peer_id);
+
+    const conn = alloc.create(ConnectionState) catch return error.OutOfMemory;
+    errdefer alloc.destroy(conn);
+    // 1 ref for `st.all_connections` + 1 ref for the returned `Connection` handle.
+    conn.* = .{
+        .refs = .init(2),
+        .endpoint = st,
+        .owner = .{ .client = eng },
+        .ssl = ssl,
+        .peer_id = peer_id,
+        .alpn_len = @intCast(alpn.len),
+        .published = true,
+    };
+    @memcpy(conn.alpn_buf[0..alpn.len], alpn);
+
+    try st.registerOwnedConnection(conn);
+    errdefer st.unregisterOwnedConnection(conn);
+
+    // Publish atomically to the pump and revocation registry. Until both
+    // lists have capacity the dial still owns the SSL and its budget.
+    eng.mutex.lockUncancelable(st.io);
+    defer eng.mutex.unlock(st.io);
+    try eng.connections.ensureUnusedCapacity(alloc, 1);
+    {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
+        if (st.peers.get(peer_id.bytes)) |entry| {
+            if (entry.revoked or entry.revocation_epoch != start_epoch) return error.PeerRevoked;
+        }
+        if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
+        if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
+        if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
+        try st.all_connections.append(alloc, conn);
+        eng.connections.appendAssumeCapacity(conn);
+    }
+
+    // Ownership transferred cleanly to ConnectionState!
+    hs_held = false;
+    st.tracker.releaseHandshake(peer_id);
+    ssl_owned = false;
+    conn_budget_held = false;
+
+    return .{ .state = conn };
+}
+
+fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
+    const verify_res = c.SSL_get_verify_result(ssl);
+    if (verify_res == c.X509_V_ERR_HOSTNAME_MISMATCH) return error.IdentityMismatch;
+    if (verify_res == c.X509_V_ERR_APPLICATION_VERIFICATION) return error.CertificateInvalid;
+
+    var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+    if (c.SSL_get_conn_close_info(ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+        // RFC 9001 §4.8: QUIC crypto error 0x0100 + TLS alert code.
+        // TLS alert 120 = no_application_protocol.
+        if (close_info.error_code == c.OSSL_QUIC_ERR_CRYPTO_ERR_BEGIN + 120) {
+            return error.ProtocolMismatch;
+        }
+        if ((close_info.flags & c.SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0) {
+            return error.AdmissionDenied;
+        }
+    }
+    while (true) {
+        const e = c.ERR_get_error();
+        if (e == 0) break;
+        const reason = c.ERR_GET_REASON(e);
+        if (reason == c.SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL) {
+            return error.ProtocolMismatch;
+        }
+    }
+    return error.ConnectionLost;
+}
+
+fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
+    var rx_buf: [2048]u8 = undefined;
+
+    while (!ep.isClosing()) {
+        const recv_res = eng.socket.receiveTimeout(ep.io, &rx_buf, .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
+        });
+
+        eng.mutex.lockUncancelable(ep.io);
+        if (ep.isClosing()) {
+            eng.mutex.unlock(ep.io);
+            break;
+        }
+        const domain_ssl = eng.domain_ssl orelse {
+            eng.mutex.unlock(ep.io);
+            break;
+        };
+
+        if (recv_res) |msg| {
+            _ = eng.dgram_pair.injectDatagram(msg.data, msg.from) catch {};
+            // Drain a bounded burst of queued datagrams (fairness cap: 32 packets/tick).
+            var burst: usize = 0;
+            while (burst < 32) : (burst += 1) {
+                const extra = eng.socket.receiveTimeout(ep.io, &rx_buf, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
+                }) catch break;
+                _ = eng.dgram_pair.injectDatagram(extra.data, extra.from) catch {};
+            }
+        } else |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => {
+                eng.mutex.unlock(ep.io);
+                break;
+            },
+            else => {
+                eng.mutex.unlock(ep.io);
+                break;
+            },
+        }
+
+        _ = c.SSL_handle_events(domain_ssl);
+
+        // Advance pending outbound handshakes in round-robin order.
+        const dial_len = eng.pending_dials.items.len;
+        if (dial_len > 0) {
+            const start = eng.rr_cursor % dial_len;
+            var offset: usize = 0;
+            while (offset < dial_len) : (offset += 1) {
+                const d = eng.pending_dials.items[(start + offset) % dial_len];
+                if (d.state != .handshaking) continue;
+                const s = d.ssl orelse continue;
+                const rc = c.SSL_connect(s);
+                if (rc == 1) {
+                    d.state = .connected;
+                } else {
+                    const ec = c.SSL_get_error(s, rc);
+                    if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
+                        d.state = .failed;
+                        d.err = classifySharedClientHandshakeFailure(s);
+                    }
+                }
+            }
+        }
+
+        // Advance active outbound connections in round-robin order for fairness.
+        const conn_len = eng.connections.items.len;
+        if (conn_len > 0) {
+            const start = eng.rr_cursor % conn_len;
+            var offset: usize = 0;
+            while (offset < conn_len) : (offset += 1) {
+                const conn = eng.connections.items[(start + offset) % conn_len];
+                if (conn.closed) continue;
+                if (conn.ssl) |s| {
+                    _ = c.SSL_handle_events(s);
+                    conn.checkRemoteCloseLocked();
+                    if (!conn.closed) {
+                        conn.pollIncomingStreamsLocked();
+                        for (conn.streams.items) |st| {
+                            conn.syncStreamWriteUsageLocked(st);
+                        }
+                    }
+                }
+            }
+        }
+
+        eng.rr_cursor +%= 1;
+        (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
+        eng.cond.broadcast(ep.io);
+        eng.mutex.unlock(ep.io);
+    }
+}
+
+fn listenerLoop(ep: *EndpointState) void {
+    const l = ep.listener orelse return;
+    var rx_buf: [2048]u8 = undefined;
+
+    while (!ep.isClosing()) {
+        const recv_res = l.socket.receiveTimeout(ep.io, &rx_buf, .{
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
+        });
+
+        l.mutex.lockUncancelable(ep.io);
+        if (ep.isClosing()) {
+            l.mutex.unlock(ep.io);
+            break;
+        }
+
+        if (recv_res) |msg| {
+            _ = l.dgram_pair.injectDatagram(msg.data, msg.from) catch {};
+            // Drain any burst of already-buffered datagrams.
+            while (l.socket.receiveTimeout(ep.io, &rx_buf, .{
+                .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
+            })) |extra| {
+                _ = l.dgram_pair.injectDatagram(extra.data, extra.from) catch {};
+            } else |_| {}
+        } else |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => {
+                l.mutex.unlock(ep.io);
+                break;
+            },
+            else => {
+                l.mutex.unlock(ep.io);
+                break;
+            },
+        }
+
+        const lssl = l.listener_ssl orelse {
+            l.mutex.unlock(ep.io);
+            break;
+        };
+        _ = c.SSL_handle_events(lssl);
+
+        // Accept any new inbound QUIC connections from the listener.
+        const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+        while (c.SSL_accept_connection(lssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
+            _ = c.SSL_set_blocking_mode(accepted, 0);
+            _ = c.SSL_set_default_stream_mode(accepted, c.SSL_DEFAULT_STREAM_MODE_NONE);
+
+            ep.tracker.reserveHandshake(ep.backing_allocator, null) catch {
+                closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
+                continue;
+            };
+            l.pending.append(ep.allocator(), .{
+                .ssl = accepted,
+                .started_at_ns = now_ns,
+            }) catch {
+                ep.tracker.releaseHandshake(null);
+                closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
+                continue;
+            };
+        }
+        openssl.drainOpenSslErrors();
+
+        // Advance pending inbound handshakes.
+        const ReadyInbound = struct {
+            ssl: *c.SSL,
+            peer_id: PeerId,
+            alpn_buf: [255]u8,
+            alpn_len: u8,
+        };
+        var newly_ready: [16]ReadyInbound = undefined;
+        var newly_ready_count: usize = 0;
+
+        var pi: usize = 0;
+        while (pi < l.pending.items.len) {
+            const p = l.pending.items[pi];
+            const elapsed_ms = @divTrunc(now_ns - p.started_at_ns, std.time.ns_per_ms);
+            if (elapsed_ms > ep.limits.dial_timeout_ms) {
+                _ = l.pending.swapRemove(pi);
+                ep.tracker.releaseHandshake(null);
+                closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                continue;
+            }
+
+            const rc = c.SSL_accept(p.ssl);
+            if (rc == 1) {
+                _ = l.pending.swapRemove(pi);
+                // Extract authenticated client PeerId & ALPN.
+                const peer_cert = c.SSL_get1_peer_certificate(p.ssl);
+                if (peer_cert == null) {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                }
+                defer c.X509_free(peer_cert.?);
+
+                const peer_id = switch (openssl.validatePeerCert(peer_cert.?, .client, null)) {
+                    .ok => |pid| pid,
+                    .err => {
+                        ep.tracker.releaseHandshake(null);
+                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                        continue;
+                    },
+                };
+
+                const sel_alpn = openssl.getSelectedAlpn(p.ssl) orelse {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                };
+
+                if (newly_ready_count < newly_ready.len) {
+                    var item = ReadyInbound{
+                        .ssl = p.ssl,
+                        .peer_id = peer_id,
+                        .alpn_buf = undefined,
+                        .alpn_len = @intCast(sel_alpn.len),
+                    };
+                    @memcpy(item.alpn_buf[0..sel_alpn.len], sel_alpn);
+                    newly_ready[newly_ready_count] = item;
+                    newly_ready_count += 1;
+                } else {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                }
+            } else {
+                const err_code = c.SSL_get_error(p.ssl, rc);
+                if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
+                    _ = l.pending.swapRemove(pi);
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                }
+                pi += 1;
+            }
+        }
+
+        // Advance active server connections.
+        for (l.connections.items) |conn| {
+            if (conn.closed) continue;
+            if (conn.ssl) |s| {
+                _ = c.SSL_handle_events(s);
+                conn.checkRemoteCloseLocked();
+                if (!conn.closed) {
+                    conn.pollIncomingStreamsLocked();
+                    for (conn.streams.items) |st| {
+                        conn.syncStreamWriteUsageLocked(st);
+                    }
+                }
+            }
+        }
+
+        const owner = TransportOwner{ .listener = l };
+        owner.flushOutgoingLocked(ep.io);
+        l.cond.broadcast(ep.io);
+        l.mutex.unlock(ep.io);
+
+        // Evaluate admission OUTSIDE listener lock so callbacks can block or inspect
+        // endpoint state without stalling other peers or deadlocking `deinit()`.
+        for (newly_ready[0..newly_ready_count]) |item| {
+            // Spawn admission evaluation asynchronously if worker available; else inline.
+            // Using a dedicated task allows `deinit()` to cancel/join cleanly and prevents
+            // a slow admission callback from blocking other connections on the listener!
+            const Args = struct {
+                ep: *EndpointState,
+                ssl: *c.SSL,
+                peer_id: PeerId,
+                alpn_buf: [255]u8,
+                alpn_len: u8,
+            };
+            const args = Args{
+                .ep = ep,
+                .ssl = item.ssl,
+                .peer_id = item.peer_id,
+                .alpn_buf = item.alpn_buf,
+                .alpn_len = item.alpn_len,
+            };
+            if (ep.tracker.reserveWorker()) |_| {
+                ep.group.concurrent(ep.io, struct {
+                    fn run(a: Args) void {
+                        defer a.ep.tracker.releaseWorker();
+                        completeInboundAdmission(a.ep, a.ssl, a.peer_id, a.alpn_buf[0..a.alpn_len]);
+                    }
+                }.run, .{args}) catch {
+                    ep.tracker.releaseWorker();
+                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len]);
+                };
+            } else |_| {
+                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len]);
+            }
+        }
+    }
+}
+
+fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8) void {
+    const l = ep.listener orelse {
+        ep.tracker.releaseHandshake(null);
+        c.SSL_free(ssl);
+        return;
+    };
+
+    var hs_held = true;
+    defer if (hs_held) ep.tracker.releaseHandshake(null);
+
+    if (!ep.beginOp()) {
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+        return;
+    }
+    defer ep.endOp();
+
+    // Check revocation & fetch protocol admission policy.
+    var proto_cfg: ProtocolConfig = undefined;
+    var pre_epoch: u64 = 0;
+    {
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) {
+            l.mutex.lockUncancelable(ep.io);
+            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+            l.mutex.unlock(ep.io);
+            return;
+        }
+        if (ep.peers.get(peer_id.bytes)) |pe| {
+            if (pe.revoked) {
+                l.mutex.lockUncancelable(ep.io);
+                closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+                l.mutex.unlock(ep.io);
+                return;
+            }
+            pre_epoch = pe.revocation_epoch;
+        }
+        const pentry = ep.protocols.get(alpn) orelse {
+            l.mutex.lockUncancelable(ep.io);
+            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+            l.mutex.unlock(ep.io);
+            return;
+        };
+        if (pentry.removed) {
+            l.mutex.lockUncancelable(ep.io);
+            closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+            l.mutex.unlock(ep.io);
+            return;
+        }
+        proto_cfg = pentry.config;
+    }
+
+    // Invoke application admission callback outside all SDK locks.
+    const start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    const decision = proto_cfg.admission_fn(proto_cfg.admission_ctx, peer_id, alpn);
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(ep.io).nanoseconds - start_ns, std.time.ns_per_ms);
+
+    // Fail closed on denial, timeout, shutdown, or revocation race (RFC 0001 §2, §4).
+    const post_rev = ep.peerRevocationEpoch(peer_id);
+    if (decision != .admit or
+        elapsed_ms > ep.limits.admission_timeout_ms or
+        ep.isClosing() or
+        post_rev.revoked or
+        post_rev.epoch != pre_epoch)
+    {
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+        return;
+    }
+
+    // Reserve connection budget BEFORE publishing.
+    ep.tracker.reserveConnection(ep.backing_allocator, peer_id) catch {
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+        return;
+    };
+
+    const alloc = ep.allocator();
+    const conn = alloc.create(ConnectionState) catch {
+        ep.tracker.releaseConnection(peer_id);
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+        return;
+    };
+    // 1 ref for `ep.all_connections` + 1 ref for either `handler` or `accept_queue`.
+    conn.* = .{
+        .refs = .init(2),
+        .endpoint = ep,
+        .owner = .{ .listener = l },
+        .ssl = ssl,
+        .peer_id = peer_id,
+        .alpn_len = @intCast(alpn.len),
+    };
+    @memcpy(conn.alpn_buf[0..alpn.len], alpn);
+
+    ep.registerOwnedConnection(conn) catch {
+        conn.freeResources();
+        return;
+    };
+
+    // Register in listener and endpoint, rechecking closing & revocation fence atomically.
+    l.mutex.lockUncancelable(ep.io);
+    l.connections.append(alloc, conn) catch {
+        l.mutex.unlock(ep.io);
+        conn.release();
+        conn.release();
+        return;
+    };
+    l.mutex.unlock(ep.io);
+
+    ep.mutex.lockUncancelable(ep.io);
+    const fence_rev = if (ep.peers.get(peer_id.bytes)) |pe| (pe.revoked or pe.revocation_epoch != pre_epoch) else false;
+    const pentry = ep.protocols.get(alpn);
+    if (ep.isClosing() or fence_rev or pentry == null or pentry.?.removed) {
+        ep.mutex.unlock(ep.io);
+        conn.release();
+        conn.release();
+        return;
+    }
+
+    ep.all_connections.append(alloc, conn) catch {
+        ep.mutex.unlock(ep.io);
+        conn.release();
+        conn.release();
+        return;
+    };
+
+    // Release handshake slot now that connection is established.
+    hs_held = false;
+    ep.tracker.releaseHandshake(null);
+
+    if (proto_cfg.handler_fn) |handler| {
+        conn.published = true;
+        ep.mutex.unlock(ep.io);
+        // Handler receives ownership of the second ref and must call `conn.close()`.
+        handler(proto_cfg.handler_ctx, .{ .state = conn });
+        return;
+    }
+
+    pentry.?.accept_queue.append(alloc, conn) catch {
+        ep.mutex.unlock(ep.io);
+        if (ep.unregisterConnection(conn)) conn.release();
+        conn.release(); // queue ref
+        return;
+    };
+    ep.cond.broadcast(ep.io);
+    ep.mutex.unlock(ep.io);
+}
+
+fn closeAndFreeQuicSsl(ssl: *c.SSL, owner: TransportOwner, io: std.Io) void {
+    // RFC 0001 §4: Do not send detailed policy reasons to unauthenticated peers.
+    const args = c.SSL_SHUTDOWN_EX_ARGS{
+        .quic_error_code = 0,
+        .quic_reason = null,
+    };
+    _ = c.SSL_shutdown_ex(
+        ssl,
+        c.SSL_SHUTDOWN_FLAG_RAPID | c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH,
+        &args,
+        @sizeOf(c.SSL_SHUTDOWN_EX_ARGS),
+    );
+    _ = c.SSL_handle_events(ssl);
+    owner.flushOutgoingLocked(io);
+    c.SSL_free(ssl);
+}
+
+pub const Connection = struct {
+    state: ?*ConnectionState,
+
+    pub fn peerId(self: *const Connection) PeerId {
+        return self.state.?.peer_id;
+    }
+
+    pub fn alpn(self: *const Connection) []const u8 {
+        return self.state.?.alpnSlice();
+    }
+
+    pub fn isClosed(self: *const Connection) bool {
+        const st = self.state orelse return true;
+        const m = st.owner.mutex();
+        m.lockUncancelable(st.endpoint.io);
+        defer m.unlock(st.endpoint.io);
+        return st.closed;
+    }
+
+    /// ADR 0001: Open a bidirectional QUIC stream on this connection.
+    pub fn openStream(self: *Connection) StreamOpenError!Stream {
+        return self.openStreamInternal(false);
+    }
+
+    /// RFC 0001 §5: Open a unidirectional QUIC stream on this connection.
+    pub fn openUniStream(self: *Connection) StreamOpenError!Stream {
+        return self.openStreamInternal(true);
+    }
+
+    fn openStreamInternal(self: *Connection, unidirectional: bool) StreamOpenError!Stream {
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (ep.isPeerRevoked(cs.peer_id)) return error.PeerRevoked;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
+        const conn_ssl = cs.ssl orelse return error.ConnectionClosed;
+
+        // Reserve stream budget BEFORE opening QUIC stream.
+        ep.tracker.reserveStream(&cs.active_streams) catch return error.ResourceExhausted;
+        errdefer ep.tracker.releaseStream(&cs.active_streams);
+
+        var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
+        if (unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
+
+        const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse return error.ResourceExhausted;
+        errdefer c.SSL_free(stream_ssl);
+
+        const alloc = ep.allocator();
+        const st = alloc.create(StreamState) catch return error.OutOfMemory;
+        errdefer alloc.destroy(st);
+
+        // 1 ref for `cs.streams`, 1 ref for the returned `Stream` handle.
+        st.* = .{
+            .refs = .init(2),
+            .conn = cs,
+            .ssl = stream_ssl,
+            .stream_id = c.SSL_get_stream_id(stream_ssl),
+            .unidirectional = unidirectional,
+            .can_read = !unidirectional,
+            .can_write = true,
+        };
+        cs.retain(); // held by StreamState until StreamState is destroyed
+        cs.streams.append(alloc, st) catch {
+            cs.release();
+            return error.OutOfMemory;
+        };
+        ep.registerOwnedStream(st) catch {
+            _ = cs.streams.pop();
+            cs.release();
+            return error.OutOfMemory;
+        };
+        _ = c.SSL_handle_events(conn_ssl);
+        cs.owner.flushOutgoingLocked(ep.io);
+
+        return .{ .state = st };
+    }
+
+    pub fn acceptStream(self: *Connection) StreamAcceptError!Stream {
+        return self.acceptStreamWithOptions(.{});
+    }
+
+    pub fn acceptStreamWithOptions(self: *Connection, opts: IoOptions) StreamAcceptError!Stream {
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        while (true) {
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
+
+            if (cs.incoming_streams.items.len > 0) {
+                const st = cs.incoming_streams.orderedRemove(0);
+                return .{ .state = st };
+            }
+
+            if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
+            cs.pollIncomingStreamsLocked();
+            if (cs.incoming_streams.items.len > 0) {
+                const st = cs.incoming_streams.orderedRemove(0);
+                return .{ .state = st };
+            }
+
+            if (deadline_ns) |dl| {
+                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                if (now >= dl) return error.DeadlineExceeded;
+                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            } else {
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
+
+    pub fn close(self: *Connection) void {
+        const cs = self.state orelse return;
+        self.state = null;
+        const ep = cs.endpoint;
+
+        // Close QUIC connection and detach child streams immediately.
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        cs.closeLocked(error.ConnectionClosed, true);
+        cs.detachStreamsLocked();
+        m.unlock(ep.io);
+
+        // Remove from endpoint registry and drop endpoint's ref if still registered.
+        ep.mutex.lockUncancelable(ep.io);
+        var removed_from_ep = false;
+        for (ep.all_connections.items, 0..) |item, idx| {
+            if (item == cs) {
+                _ = ep.all_connections.swapRemove(idx);
+                removed_from_ep = true;
+                break;
+            }
+        }
+        ep.mutex.unlock(ep.io);
+
+        if (removed_from_ep) {
+            cs.release();
+        }
+        // Release caller handle's ref.
+        cs.release();
+    }
+};
+
+pub const Stream = struct {
+    state: ?*StreamState,
+
+    pub fn id(self: *const Stream) u64 {
+        return self.state.?.stream_id;
+    }
+
+    pub fn isUnidirectional(self: *const Stream) bool {
+        return self.state.?.unidirectional;
+    }
+
+    /// Write at least one byte (unless `data.len == 0`) from caller-owned `data`.
+    /// Borrows `data` strictly for the duration of this call (RFC 0004 §3).
+    pub fn write(self: *Stream, data: []const u8) StreamWriteError!usize {
+        return self.writeWithOptions(data, .{});
+    }
+
+    pub fn writeWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!usize {
+        if (data.len == 0) return 0;
+        const st = self.state orelse return error.StreamClosed;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (!st.can_write) return error.WrongDirection;
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        while (true) {
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
+            if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+            if (st.closed_local or st.write_concluded) return error.StreamClosed;
+
+            const stream_ssl = st.ssl orelse return error.StreamClosed;
+            cs.syncStreamWriteUsageLocked(st);
+
+            const write_state = c.SSL_get_stream_write_state(stream_ssl);
+            if (write_state == c.SSL_STREAM_STATE_RESET_REMOTE or write_state == c.SSL_STREAM_STATE_RESET_LOCAL) {
+                return error.StreamReset;
+            }
+            if (write_state == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                return error.ConnectionLost;
+            }
+
+            // Compute available queue budget under both per-stream and endpoint limits.
+            const snap = ep.tracker.snapshot();
+            const stream_room = ep.limits.max_queued_bytes_per_stream -| st.tracked_queued_bytes;
+            const total_room = ep.limits.max_queued_bytes -| snap.queued_bytes;
+            const chunk_cap = @min(data.len, @min(stream_room, total_room));
+
+            if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytes(&st.tracked_queued_bytes, chunk_cap)) {
+                var written: usize = 0;
+                const rc = c.SSL_write_ex(stream_ssl, data.ptr, chunk_cap, &written);
+                if (written < chunk_cap) {
+                    ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, chunk_cap - written);
+                }
+                if (rc == 1 and written > 0) {
+                    _ = c.SSL_handle_events(cs.ssl.?);
+                    cs.owner.flushOutgoingLocked(ep.io);
+                    cs.owner.cond().broadcast(ep.io);
+                    return written;
+                }
+                const err_code = c.SSL_get_error(stream_ssl, rc);
+                _ = c.SSL_handle_events(cs.ssl.?);
+                cs.owner.flushOutgoingLocked(ep.io);
+                if (err_code != c.SSL_ERROR_WANT_WRITE and err_code != c.SSL_ERROR_WANT_READ) {
+                    const ws = c.SSL_get_stream_write_state(stream_ssl);
+                    if (ws == c.SSL_STREAM_STATE_RESET_REMOTE or ws == c.SSL_STREAM_STATE_RESET_LOCAL) {
+                        return error.StreamReset;
+                    }
+                    return error.ConnectionLost;
+                }
+            }
+
+            // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
+            if (deadline_ns) |dl| {
+                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                if (now >= dl) return error.DeadlineExceeded;
+                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            } else {
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
+
+    pub fn writeAll(self: *Stream, data: []const u8) StreamWriteError!void {
+        return self.writeAllWithOptions(data, .{});
+    }
+
+    pub fn writeAllWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!void {
+        var offset: usize = 0;
+        while (offset < data.len) {
+            const n = try self.writeWithOptions(data[offset..], opts);
+            if (n == 0) return error.ConnectionLost;
+            offset += n;
+        }
+    }
+
+    /// Read directly into caller-provided `buf` (ADR 0001).
+    /// Returns `0` on clean peer FIN; returns `error.StreamReset` on abnormal peer reset.
+    pub fn read(self: *Stream, buf: []u8) StreamReadError!usize {
+        return self.readWithOptions(buf, .{});
+    }
+
+    pub fn readWithOptions(self: *Stream, buf: []u8, opts: IoOptions) StreamReadError!usize {
+        if (buf.len == 0) return 0;
+        const st = self.state orelse return error.StreamClosed;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (!st.can_read) return error.WrongDirection;
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        while (true) {
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
+            if (cs.closed) return mapReadTerminalError(cs.terminal_err);
+            if (st.closed_local) return error.StreamClosed;
+
+            const stream_ssl = st.ssl orelse return error.StreamClosed;
+            var read_bytes: usize = 0;
+            const rc = c.SSL_read_ex(stream_ssl, buf.ptr, buf.len, &read_bytes);
+            if (rc == 1 and read_bytes > 0) {
+                // Reading advances QUIC flow-control window: flush MAX_STREAM_DATA immediately.
+                _ = c.SSL_handle_events(cs.ssl.?);
+                cs.syncStreamWriteUsageLocked(st);
+                cs.owner.flushOutgoingLocked(ep.io);
+                return read_bytes;
+            }
+
+            const rstate = c.SSL_get_stream_read_state(stream_ssl);
+            if (rstate == c.SSL_STREAM_STATE_FINISHED) {
+                st.remote_fin = true;
+                return 0;
+            }
+            if (rstate == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                st.remote_reset = true;
+                return error.StreamReset;
+            }
+            if (rstate == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                return error.ConnectionLost;
+            }
+
+            const err_code = c.SSL_get_error(stream_ssl, rc);
+            if (err_code == c.SSL_ERROR_ZERO_RETURN) {
+                st.remote_fin = true;
+                return 0;
+            }
+            if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
+                if (c.SSL_get_stream_read_state(stream_ssl) == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                    return error.StreamReset;
+                }
+                return error.ConnectionLost;
+            }
+
+            if (deadline_ns) |dl| {
+                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                if (now >= dl) return error.DeadlineExceeded;
+                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            } else {
+                cs.owner.cond().waitTimeout(ep.io, m, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
+
+    /// Half-close the write direction by sending QUIC FIN while preserving the read direction.
+    pub fn finishWrite(self: *Stream) StreamWriteError!void {
+        const st = self.state orelse return error.StreamClosed;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (!st.can_write) return error.WrongDirection;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+        if (st.closed_local or st.write_concluded) return;
+        const stream_ssl = st.ssl orelse return error.StreamClosed;
+
+        if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
+            return error.ConnectionLost;
+        }
+        st.write_concluded = true;
+        _ = c.SSL_handle_events(cs.ssl.?);
+        cs.owner.flushOutgoingLocked(ep.io);
+    }
+
+    /// Abnormally reset the write direction of this stream with a QUIC application error code.
+    pub fn reset(self: *Stream, app_error_code: u64) void {
+        const st = self.state orelse return;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return;
+        defer ep.endOp();
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        if (st.tracked_queued_bytes > 0) {
+            ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+        }
+        if (st.ssl) |stream_ssl| {
+            const rargs = c.SSL_STREAM_RESET_ARGS{ .quic_error_code = app_error_code };
+            _ = c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS));
+            if (cs.ssl) |conn_ssl| {
+                _ = c.SSL_handle_events(conn_ssl);
+                cs.owner.flushOutgoingLocked(ep.io);
+            }
+        }
+        st.write_concluded = true;
+        cs.owner.cond().broadcast(ep.io);
+    }
+
+    pub fn close(self: *Stream) void {
+        const st = self.state orelse return;
+        self.state = null;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+
+        if (st.tracked_queued_bytes > 0) {
+            ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+        }
+        if (st.ssl) |stream_ssl| {
+            if (!cs.closed and st.can_write and !st.write_concluded) {
+                _ = c.SSL_stream_conclude(stream_ssl, 0);
+                if (cs.ssl) |conn_ssl| {
+                    _ = c.SSL_handle_events(conn_ssl);
+                    cs.owner.flushOutgoingLocked(ep.io);
+                }
+            }
+            c.SSL_free(stream_ssl);
+            st.ssl = null;
+        }
+        if (st.budget_held) {
+            ep.tracker.releaseStream(&cs.active_streams);
+            st.budget_held = false;
+        }
+        st.closed_local = true;
+
+        var removed_from_conn = false;
+        for (cs.streams.items, 0..) |item, idx| {
+            if (item == st) {
+                _ = cs.streams.swapRemove(idx);
+                removed_from_conn = true;
+                break;
+            }
+        }
+        cs.owner.cond().broadcast(ep.io);
+        m.unlock(ep.io);
+
+        if (removed_from_conn) {
+            st.release();
+        }
+        // Release caller handle's ref (may destroy `st` and release its ref on `cs`).
+        st.release();
+    }
+};
+
+fn mapConnectionTerminalError(err: ?anyerror) StreamOpenError {
+    if (err) |e| {
+        if (e == error.EndpointClosed) return error.EndpointClosed;
+        if (e == error.PeerRevoked) return error.PeerRevoked;
+        if (e == error.ConnectionLost) return error.ConnectionLost;
+    }
+    return error.ConnectionClosed;
+}
+
+fn mapAcceptTerminalError(err: ?anyerror) StreamAcceptError {
+    if (err) |e| {
+        if (e == error.EndpointClosed) return error.EndpointClosed;
+        if (e == error.PeerRevoked) return error.PeerRevoked;
+        if (e == error.ConnectionLost) return error.ConnectionLost;
+    }
+    return error.ConnectionClosed;
+}
+
+fn mapReadTerminalError(err: ?anyerror) StreamReadError {
+    if (err) |e| {
+        if (e == error.EndpointClosed) return error.EndpointClosed;
+        if (e == error.PeerRevoked) return error.PeerRevoked;
+        if (e == error.ConnectionLost) return error.ConnectionLost;
+    }
+    return error.ConnectionClosed;
+}
+
+fn mapWriteTerminalError(err: ?anyerror) StreamWriteError {
+    if (err) |e| {
+        if (e == error.EndpointClosed) return error.EndpointClosed;
+        if (e == error.PeerRevoked) return error.PeerRevoked;
+        if (e == error.ConnectionLost) return error.ConnectionLost;
+    }
+    return error.ConnectionClosed;
+}
