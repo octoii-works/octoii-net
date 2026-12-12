@@ -1,5 +1,7 @@
 const std = @import("std");
-const Port = @import("path.zig").Port;
+const path = @import("path.zig");
+const Port = path.Port;
+const relay = @import("relay_client.zig");
 const identity = @import("identity.zig");
 const budget = @import("budget.zig");
 const openssl = @import("openssl.zig");
@@ -17,6 +19,15 @@ pub const BudgetSnapshot = budget.BudgetSnapshot;
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+};
+
+/// Dedicated, paired route. The address is the remote UDP tuple that QUIC
+/// sees on both paths. The host must validate it before choosing direct.
+pub const RelayBinding = struct {
+    remote: PeerId,
+    logical: std.Io.net.IpAddress,
+    role: enum { dialer, listener },
+    initial: path.Kind = .relay,
 };
 
 pub const Config = struct {
@@ -243,6 +254,12 @@ const ClientEngine = struct {
 const TransportOwner = union(enum) {
     listener: *ListenerEngine,
     client: *ClientEngine,
+
+    fn port(self: TransportOwner) *Port {
+        return switch (self) {
+            inline else => |eng| &eng.port,
+        };
+    }
 
     fn mutex(self: TransportOwner) *std.Io.Mutex {
         return switch (self) {
@@ -550,6 +567,7 @@ const EndpointState = struct {
 
     listener: ?*ListenerEngine = null,
     client_init_mutex: std.Io.Mutex = .init,
+    relay_owner: ?TransportOwner = null,
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,
     group: std.Io.Group = .init,
@@ -721,6 +739,15 @@ const EndpointState = struct {
 
         // Wait for all active API calls and user callbacks to exit cleanly.
         self.waitForActiveOps();
+        if (self.relay_owner) |owner| {
+            owner.mutex().lockUncancelable(self.io);
+            const route = owner.port().route.?;
+            route.clear();
+            owner.port().route = null;
+            self.allocator().destroy(route);
+            owner.mutex().unlock(self.io);
+            self.relay_owner = null;
+        }
 
         // Clear protocol accept queues (dropping queue refs).
         {
@@ -1049,6 +1076,79 @@ pub const Endpoint = struct {
         defer st.endOp();
         const engine = try ensureClientEngine(st, family);
         return engine.port.socket.address;
+    }
+
+    /// Attach once, before dialing or accepting traffic on the dedicated
+    /// port. Registration authenticates this endpoint, not the remote peer.
+    /// Config strings are needed only until registration returns.
+    pub fn attachRelay(self: *Endpoint, config: relay.Config, binding: RelayBinding) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+        if (st.isPeerRevoked(binding.remote)) return error.PeerRevoked;
+        if (binding.remote.eql(st.id.peerId()) or binding.logical.getPort() == 0) return error.InvalidRoute;
+        const family = std.meta.activeTag(binding.logical);
+        const owner = switch (binding.role) {
+            .listener => TransportOwner{ .listener = st.listener orelse return error.NotListening },
+            .dialer => TransportOwner{ .client = try ensureClientEngine(st, family) },
+        };
+        if (std.meta.activeTag(owner.port().socket.address) != family) return error.InvalidRoute;
+
+        var registration = RelayRegistration{ .config = config };
+        {
+            // Do not hold the endpoint locks over DNS, TCP or TLS work.
+            // Reserving the port first also prevents a concurrent direct dial
+            // from starting on behalf of a relay-only caller.
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
+            if (st.relay_owner != null) return error.RelayAlreadyAttached;
+            if (binding.role == .dialer and st.client_v4 != null and st.client_v6 != null) return error.PortBusy;
+            owner.mutex().lockUncancelable(st.io);
+            defer owner.mutex().unlock(st.io);
+            switch (owner) {
+                .client => |eng| if (eng.connections.items.len != 0 or eng.pending_dials.items.len != 0) return error.PortBusy,
+                .listener => |eng| if (eng.connections.items.len != 0 or eng.pending.items.len != 0) return error.PortBusy,
+            }
+            try st.tracker.reserveWorker();
+            errdefer st.tracker.releaseWorker();
+            // One temporary TCP connect task, joined before open returns.
+            try st.tracker.reserveWorker();
+            errdefer st.tracker.releaseWorker();
+            try st.tracker.reserveTimer();
+            errdefer st.tracker.releaseTimer();
+            const route = try st.allocator().create(path.Route);
+            errdefer st.allocator().destroy(route);
+            route.* = .{ .logical = binding.logical, .peer = binding.remote, .active = .relay, .failed = true, .tracker = &st.tracker };
+            owner.port().route = route;
+            errdefer owner.port().route = null;
+            try st.group.concurrent(st.io, relayPump, .{ st, owner, &registration, route, binding.initial });
+            st.relay_owner = owner;
+        }
+        // Shutdown cancels and joins the registration worker. The borrowed
+        // config and completion slot stay alive until the worker acknowledges.
+        registration.ready.waitUncancelable(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+        if (registration.failure) |err| return err;
+    }
+
+    /// Explicit host selection. In-flight packets may be lost at the switch.
+    /// No stream bytes are replayed and a dead relay never selects UDP.
+    pub fn selectPath(self: *Endpoint, kind: path.Kind) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+        st.client_init_mutex.lockUncancelable(st.io);
+        const maybe_owner = st.relay_owner;
+        st.client_init_mutex.unlock(st.io);
+        const owner = maybe_owner orelse return error.NoRoute;
+        owner.mutex().lockUncancelable(st.io);
+        defer owner.mutex().unlock(st.io);
+        const route = owner.port().route orelse return error.NoRoute;
+        if (route.opening) return error.RegistrationPending;
+        if (kind == .relay and route.failed) return error.ConnectionLost;
+        if (route.active != kind) route.clear();
+        route.active = kind;
     }
 
     pub fn listenAddress(self: *const Endpoint) ?std.Io.net.IpAddress {
@@ -1525,6 +1625,9 @@ fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) C
         .ip4 => &st.client_v4,
         .ip6 => &st.client_v6,
     };
+    if (st.relay_owner) |owner| {
+        if (owner == .client and owner.client.family != family) return error.NoRoute;
+    }
     if (slot.*) |existing| return existing;
 
     const alloc = st.allocator();
@@ -1640,6 +1743,9 @@ fn dialSingleCandidateDualCancel(
 
         if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
 
+        if (eng.port.route) |route| {
+            if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
+        }
         const domain_ssl = eng.domain_ssl.?;
         const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
         dial.ssl = ssl;
@@ -1766,6 +1872,9 @@ fn dialSingleCandidateDualCancel(
     // lists have capacity the dial still owns the SSL and its budget.
     eng.mutex.lockUncancelable(st.io);
     defer eng.mutex.unlock(st.io);
+    if (eng.port.route) |route| {
+        if (!route.accepts(peer_id)) return error.ConnectionLost;
+    }
     try eng.connections.ensureUnusedCapacity(alloc, 1);
     {
         st.mutex.lockUncancelable(st.io);
@@ -1815,6 +1924,85 @@ fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
         }
     }
     return error.ConnectionLost;
+}
+
+const RelayRegistration = struct {
+    config: relay.Config,
+    ready: std.Io.Event = .unset,
+    failure: ?anyerror = null,
+};
+
+fn relayPump(ep: *EndpointState, owner: TransportOwner, registration: *RelayRegistration, route: *path.Route, initial: path.Kind) void {
+    const io = ep.io;
+    const mutex = owner.mutex();
+    const opened = relay.Client.open(ep.allocator(), io, registration.config, &ep.cert_bundle);
+    ep.tracker.releaseTimer();
+    ep.tracker.releaseWorker();
+    const client = opened catch |err| {
+        ep.client_init_mutex.lockUncancelable(io);
+        mutex.lockUncancelable(io);
+        owner.port().route = null;
+        ep.relay_owner = null;
+        mutex.unlock(io);
+        ep.client_init_mutex.unlock(io);
+        ep.allocator().destroy(route);
+        ep.tracker.releaseWorker();
+        registration.failure = err;
+        registration.ready.set(io);
+        return;
+    };
+    defer ep.tracker.releaseWorker();
+    defer client.close();
+    mutex.lockUncancelable(io);
+    route.opening = false;
+    route.failed = false;
+    route.active = initial;
+    mutex.unlock(io);
+    registration.ready.set(io);
+    defer {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        route.failed = true;
+        route.clear();
+        if (!ep.isClosing() and route.active == .relay) {
+            switch (owner) {
+                inline else => |eng| for (eng.connections.items) |conn| conn.closeLocked(error.ConnectionLost, false),
+            }
+            if (owner == .client) {
+                for (owner.client.pending_dials.items) |d| {
+                    d.state = .failed;
+                    d.err = error.ConnectionLost;
+                }
+            }
+        }
+        owner.cond().broadcast(io);
+    }
+    while (!ep.isClosing()) {
+        // Service reads even under sustained outbound load. All WebSocket
+        // calls are outside the engine lock and owned by this single task.
+        for (0..8) |_| {
+            mutex.lockUncancelable(io);
+            const maybe_packet = route.pop();
+            mutex.unlock(io);
+            const pkt = maybe_packet orelse break;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= pkt.expires) continue;
+            client.send(route.peer, pkt.bytes[0..pkt.len]) catch return;
+        }
+        const event = (client.poll(2) catch return) orelse continue;
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        if (route.active != .relay or ep.isClosing()) continue;
+        switch (event) {
+            .packet => |pkt| {
+                if (!pkt.peer.eql(route.peer) or pkt.data.len > 2048) continue;
+                const pair = switch (owner) {
+                    inline else => |eng| &eng.dgram_pair,
+                };
+                _ = pair.injectDatagram(pkt.data, route.logical) catch continue;
+            },
+            .unavailable => |peer| if (peer.eql(route.peer)) return,
+        }
+    }
 }
 
 fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
@@ -2013,6 +2201,13 @@ fn listenerLoop(ep: *EndpointState) void {
                     },
                 };
 
+                if (l.port.route) |route| {
+                    if (!route.accepts(peer_id)) {
+                        ep.tracker.releaseHandshake(null);
+                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                        continue;
+                    }
+                }
                 const sel_alpn = openssl.getSelectedAlpn(p.ssl) orelse {
                     ep.tracker.releaseHandshake(null);
                     closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
@@ -2209,6 +2404,14 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
 
     // Register in listener and endpoint, rechecking closing & revocation fence atomically.
     l.mutex.lockUncancelable(ep.io);
+    if (l.port.route) |route| {
+        if (!route.accepts(peer_id)) {
+            l.mutex.unlock(ep.io);
+            conn.release();
+            conn.release();
+            return;
+        }
+    }
     l.connections.append(alloc, conn) catch {
         l.mutex.unlock(ep.io);
         conn.release();

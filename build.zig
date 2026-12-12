@@ -88,7 +88,7 @@ pub fn build(b: *std.Build) void {
     });
     configureOpenSslLink(b, endpoints, openssl_prefix);
     const probe = b.addExecutable(.{ .name = "relay-endpoints", .root_module = endpoints });
-    const relay = b.addSystemCommand(&.{ "go", "run", "." });
+    const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
     relay.setCwd(b.path("experiments/relay"));
     relay.addArtifactArg(probe);
     b.step("exp-relay-switch", "Exercise a QUIC stream across UDP and loopback WSS routes").dependOn(&relay.step);

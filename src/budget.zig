@@ -270,6 +270,23 @@ pub const BudgetTracker = struct {
         self.active_streams -= 1;
     }
 
+    // Encrypted transport datagrams share the endpoint queue cap but do
+    // not belong to an application stream.
+    pub fn tryReservePacket(self: *BudgetTracker, bytes: usize) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (bytes > self.limits.max_queued_bytes - self.queued_bytes) return false;
+        self.queued_bytes += bytes;
+        self.peak_queued_bytes = @max(self.peak_queued_bytes, self.queued_bytes);
+        return true;
+    }
+
+    pub fn releasePacket(self: *BudgetTracker, bytes: usize) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.queued_bytes -= bytes;
+    }
+
     pub fn tryReserveQueueBytes(self: *BudgetTracker, stream_queued: *usize, bytes: usize) bool {
         if (bytes == 0) return true;
         self.mutex.lockUncancelable(self.io);

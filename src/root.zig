@@ -1,3 +1,7 @@
+pub const relay_client = @import("relay_client.zig");
+pub const RelayConfig = relay_client.Config;
+pub const RelayBinding = endpoint.RelayBinding;
+pub const PathKind = @import("path.zig").Kind;
 pub const identity = @import("identity.zig");
 pub const budget = @import("budget.zig");
 pub const openssl = @import("openssl.zig");

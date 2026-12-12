@@ -1353,3 +1353,53 @@ test "outbound pumps are shared within each IP family and released on shutdown" 
     client.shutdown();
     try std.testing.expectEqual(0, client.budgetSnapshot().active_workers);
 }
+
+test "relay registration cannot bypass worker limits or silently enable a route" {
+    var ep = try initEndpoint(.borrowed, .{ .limits = .{ .max_workers = 2 } });
+    defer ep.deinit();
+    const addr = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+    try std.testing.expectError(error.ResourceExhausted, ep.attachRelay(.{ .server_name = "localhost", .address = addr }, .{
+        .remote = .{ .bytes = @splat(42) },
+        .logical = addr,
+        .role = .dialer,
+    }));
+    try std.testing.expectError(error.NoRoute, ep.selectPath(.relay));
+    try std.testing.expectEqual(1, ep.budgetSnapshot().active_workers);
+    ep.shutdown();
+    try std.testing.expectEqual(0, ep.budgetSnapshot().active_workers);
+}
+
+test "shutdown cancels a relay registration blocked on the server TLS response" {
+    const io = std.testing.io;
+    var tcp = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer tcp.deinit(io);
+    for ([_]RuntimeMode{ .borrowed, .owned }) |mode| {
+        var ep = try initEndpoint(mode, .{});
+        defer ep.deinit();
+        var result: ?anyerror = null;
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try group.concurrent(io, struct {
+            fn run(endpoint: *net.Endpoint, addr: std.Io.net.IpAddress, failure: *?anyerror) void {
+                endpoint.attachRelay(.{ .address = addr, .server_name = "localhost", .timeout_ms = 5000 }, .{
+                    .remote = .{ .bytes = @splat(44) },
+                    .role = .dialer,
+                    .logical = .{ .ip4 = .loopback(5000) },
+                }) catch |err| {
+                    failure.* = err;
+                };
+            }
+        }.run, .{ &ep, tcp.socket.address, &result });
+        const stalled = try tcp.accept(io);
+        defer stalled.close(io);
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
+        ep.shutdown();
+        try group.await(io);
+        try std.testing.expectEqual(error.EndpointClosed, result.?);
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < 2 * std.time.ns_per_s);
+        const snap = ep.budgetSnapshot();
+        try std.testing.expectEqual(0, snap.active_workers);
+        try std.testing.expectEqual(0, snap.active_timers);
+        try std.testing.expectEqual(0, snap.queued_bytes);
+    }
+}

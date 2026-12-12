@@ -56,12 +56,46 @@ The Zig SDK is a prototype. Run `zig build test` with Zig 0.17.1 and OpenSSL
 3.6.3 to exercise authenticated QUIC connections over loopback. If OpenSSL
 is outside the default paths, pass `-Dopenssl-prefix=/path/to/openssl`.
 
-The [standalone Go relay](relay/README.md) serves the experimental
-`octoii-relay.draft1` protocol. Run `zig build exp-relay-switch` with Go
-1.26+ to test a live QUIC stream across UDP and WSS on loopback. The
-[transport experiments](experiments/README.md) supply the WSS client bridge
-and select routes explicitly. Native SDK relay dialing and automatic route
-selection remain pending. The wire profiles are drafts.
+The SDK includes a native Zig WSS client for the [standalone Go
+relay](relay/README.md). Both use the experimental `octoii-relay.draft1`
+profile. Run `zig build exp-relay-switch` with Go 1.26+ to test both
+transports and relay failure against a separate relay process.
+
+## Paired relay prototype
+
+Use a dedicated endpoint for each side of a pair. The host supplies a
+resolved relay address and its TLS service name. Both endpoint keys must
+be allowed by the relay. The listener still requires its own ALPN admission
+policy. See the [two-endpoint example](experiments/relay/endpoints.zig).
+
+```zig
+try endpoint.attachRelay(.{
+    .address = relay_address,
+    .server_name = "relay.example.org",
+    .ca_file = ca_path, // null uses OpenSSL's default trust paths
+}, .{
+    .role = .dialer,
+    .remote = peer_key,
+    .logical = peer_address,
+});
+try endpoint.enrollPeer(peer_key, &.{.{ .address = peer_address }});
+var conn = try endpoint.connect(peer_key, "example/v1");
+defer conn.close();
+```
+
+Call `attachRelay` before connecting. The other side uses `.listener` with
+a configured listen address and the dialer's key and logical address.
+The logical tuple is local routing metadata. A relay-only pair can use
+unreachable tuples. To also use direct UDP, provide actual peer tuples
+from the start. `prepareOutbound` exposes the bound port for local tests.
+A wildcard bind address does not tell you the public address.
+
+The initial path defaults to `.relay`. Only call `selectPath(.direct)` or
+`selectPath(.relay)` after the host has verified the route and coordinated
+the change with the peer. This prototype supports one binding per endpoint.
+It does not validate alternative routes, perform ICE or reconnect a failed
+registration. Use a new endpoint to register again after relay loss.
+[Experiment details](experiments/README.md) cover limits and failure cases.
 
 ## License
 

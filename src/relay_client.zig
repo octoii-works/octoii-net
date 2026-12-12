@@ -1,0 +1,942 @@
+const std = @import("std");
+const identity = @import("identity.zig");
+const openssl = @import("openssl.zig");
+const ws = @import("ws.zig");
+const c = openssl.c;
+
+const PeerId = identity.PeerId;
+const CertBundle = openssl.CertBundle;
+
+pub const Config = struct {
+    address: std.Io.net.IpAddress,
+    server_name: [:0]const u8,
+    ca_file: ?[:0]const u8 = null,
+    path: []const u8 = "/relay",
+    timeout_ms: u32 = 5000,
+};
+
+pub const Event = union(enum) {
+    packet: struct {
+        peer: @import("identity.zig").PeerId,
+        data: []const u8,
+    },
+    unavailable: @import("identity.zig").PeerId,
+};
+
+pub const OpenError = ws.WsError || error{
+    OutOfMemory,
+    OpenSslError,
+    TlsHandshakeFailed,
+    DeadlineExceeded,
+    Canceled,
+    ConnectionLost,
+} || std.Io.net.IpAddress.ConnectError;
+
+pub const SendError = ws.WsError || error{
+    DeadlineExceeded,
+    Canceled,
+    ConnectionLost,
+    OpenSslError,
+};
+
+pub const PollError = ws.WsError || error{
+    Canceled,
+    ConnectionLost,
+    OpenSslError,
+};
+
+/// Single-worker, cancelable RFC 0002 (`octoii-relay.draft1`) WSS mTLS client.
+/// Uses `std.Io` TCP + OpenSSL TLS 1.3 memory BIOs so all waits honor finite
+/// deadlines and cooperative `std.Io` task cancellation without holding endpoint locks.
+pub const Client = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    io_timeout_ms: u32,
+
+    tcp: std.Io.net.Stream,
+    ssl_ctx: *c.SSL_CTX,
+    ssl: *c.SSL,
+    /// Owned by `ssl` after `SSL_set_bio`.
+    rbio: *c.BIO,
+    /// Owned by `ssl` after `SSL_set_bio`.
+    wbio: *c.BIO,
+
+    parser: ws.Parser,
+    tx_buf: [ws.max_tx_ws_frame_bytes]u8 = undefined,
+    net_scratch: [16 * 1024]u8 = undefined,
+
+    /// Synchronously connect TCP, perform TLS 1.3 mTLS with server cert chain &
+    /// `server_name` verification, upgrade WebSocket (`octoii-relay.draft1`, no compression),
+    /// and wait for RFC 0002 `0x01` registration within `config.timeout_ms`.
+    /// Slices in `config` are borrowed only for the duration of `open`.
+    pub fn open(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        config: Config,
+        bundle: *const @import("openssl.zig").CertBundle,
+    ) !*Client {
+        if (config.timeout_ms == 0) return error.InvalidConfig;
+        try ws.validateHost(config.server_name);
+        try ws.validatePath(config.path);
+        io.checkCancel() catch return error.Canceled;
+
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
+
+        const tcp = try connectTcpWithDeadline(io, config.address, deadline_ns);
+        errdefer tcp.close(io);
+
+        const ssl_ctx = try createTlsClientCtx(bundle, config.ca_file);
+        errdefer c.SSL_CTX_free(ssl_ctx);
+
+        const ssl = c.SSL_new(ssl_ctx) orelse return error.OpenSslError;
+        errdefer c.SSL_free(ssl);
+
+        // Configure SNI and hostname/IP verification (RFC 0002 §4).
+        if (c.SSL_set_tlsext_host_name(ssl, config.server_name.ptr) != 1) {
+            return error.OpenSslError;
+        }
+        const param = c.SSL_get0_param(ssl) orelse return error.OpenSslError;
+        if (c.X509_VERIFY_PARAM_set1_ip_asc(param, config.server_name.ptr) != 1) {
+            openssl.drainOpenSslErrors();
+            if (c.SSL_set1_host(ssl, config.server_name.ptr) != 1) {
+                return error.OpenSslError;
+            }
+        }
+
+        const rbio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+        const wbio = c.BIO_new(c.BIO_s_mem()) orelse {
+            _ = c.BIO_free(rbio);
+            return error.OpenSslError;
+        };
+        // Non-blocking EOF behavior (-1 returns WANT_READ when empty).
+        _ = c.BIO_set_mem_eof_return(rbio, -1);
+        _ = c.BIO_set_mem_eof_return(wbio, -1);
+        c.SSL_set_bio(ssl, rbio, wbio);
+
+        const self = try allocator.create(Client);
+        errdefer allocator.destroy(self);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .io_timeout_ms = config.timeout_ms,
+            .tcp = tcp,
+            .ssl_ctx = ssl_ctx,
+            .ssl = ssl,
+            .rbio = rbio,
+            .wbio = wbio,
+            .parser = ws.Parser.init(),
+        };
+
+        // 1. Drive TLS 1.3 mTLS handshake to completion.
+        try self.driveTlsHandshake(deadline_ns);
+
+        // 2. Perform RFC 6455 HTTP/1.1 WebSocket upgrade (no compression, `octoii-relay.draft1`).
+        try self.performWsUpgrade(config.path, config.server_name, config.address.getPort(), deadline_ns);
+
+        // 3. Wait for RFC 0002 `0x01` registration confirmation within remaining deadline.
+        try self.waitForRegistration(deadline_ns);
+
+        return self;
+    }
+
+    /// Immediately release all local resources and close TCP without waiting for peer.
+    pub fn close(self: *Client) void {
+        const allocator = self.allocator;
+        self.tcp.close(self.io);
+        c.SSL_free(self.ssl);
+        c.SSL_CTX_free(self.ssl_ctx);
+        allocator.destroy(self);
+    }
+
+    /// Encode and send one RFC 0002 `0x02 || dst(32) || data` payload within a bounded timeout.
+    pub fn send(self: *Client, dst: PeerId, data: []const u8) !void {
+        self.io.checkCancel() catch return error.Canceled;
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        const frame = try ws.encodeSendFrame(&self.tx_buf, dst, data, mask);
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
+            @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
+        try self.tlsWriteAll(frame, deadline_ns);
+    }
+
+    /// Poll for the next RFC 0002 relay event (`packet` or `unavailable`) for up to `timeout_ms`.
+    /// Returns `null` if no complete message arrives before `timeout_ms`, preserving all
+    /// incomplete TLS/WebSocket bytes. Any returned `packet.data` slice stays valid only
+    /// until the next call on `self`.
+    pub fn poll(self: *Client, timeout_ms: u32) !?Event {
+        self.io.checkCancel() catch return error.Canceled;
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+        while (true) {
+            switch (try self.parser.nextItem()) {
+                .binary_message => |msg| {
+                    const rf = try ws.decodeRelayMessage(msg);
+                    return switch (rf) {
+                        .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .data = pkt.data } },
+                        .unavailable => |peer| .{ .unavailable = peer },
+                        // Duplicate 0x01 after registration violates RFC 0002 §4.
+                        .registered => error.ProtocolError,
+                    };
+                },
+                .ping => |ping_payload| {
+                    var payload_copy: [125]u8 = undefined;
+                    @memcpy(payload_copy[0..ping_payload.len], ping_payload);
+                    try self.sendPong(payload_copy[0..ping_payload.len]);
+                    continue;
+                },
+                .pong => continue,
+                .close => return error.RelayClosed,
+                .need_more => {},
+            }
+
+            const dst = self.parser.writableSlice();
+            if (dst.len == 0) return error.ProtocolError;
+
+            var read_bytes: usize = 0;
+            const rc = c.SSL_read_ex(self.ssl, dst.ptr, dst.len, &read_bytes);
+            if (rc == 1 and read_bytes > 0) {
+                self.parser.advanceWrite(read_bytes);
+                // Flush any TLS protocol responses (e.g., key update / alert) if generated.
+                try self.flushWbio(deadline_ns);
+                continue;
+            }
+
+            const err_code = c.SSL_get_error(self.ssl, rc);
+            if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.RelayClosed;
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                try self.flushWbio(deadline_ns);
+                continue;
+            }
+            if (err_code != c.SSL_ERROR_WANT_READ) {
+                openssl.drainOpenSslErrors();
+                return error.ConnectionLost;
+            }
+
+            // Flush any pending ciphertext before waiting for incoming TLS records.
+            try self.flushWbio(deadline_ns);
+
+            if (timeout_ms == 0) return null;
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) return null;
+
+            const got_net = self.pumpNetToRbio(deadline_ns) catch |err| switch (err) {
+                error.DeadlineExceeded => return null,
+                else => return err,
+            };
+            if (!got_net) return error.RelayClosed;
+        }
+    }
+
+    fn sendPong(self: *Client, payload: []const u8) !void {
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        var pong_buf: [14 + 125]u8 = undefined;
+        const frame = try ws.encodeClientFrame(&pong_buf, ws.opcode_pong, payload, mask);
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
+            @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
+        try self.tlsWriteAll(frame, deadline_ns);
+    }
+
+    fn driveTlsHandshake(self: *Client, deadline_ns: i96) !void {
+        while (true) {
+            self.io.checkCancel() catch return error.Canceled;
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
+                return error.DeadlineExceeded;
+            }
+
+            const rc = c.SSL_connect(self.ssl);
+            const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(self.ssl, rc);
+            try self.flushWbio(deadline_ns);
+            if (rc == 1) {
+                if (c.SSL_get_verify_result(self.ssl) != c.X509_V_OK) {
+                    return error.TlsHandshakeFailed;
+                }
+                return;
+            }
+
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                continue;
+            }
+            if (err_code == c.SSL_ERROR_WANT_READ) {
+                const got = try self.pumpNetToRbio(deadline_ns);
+                if (!got) return error.TlsHandshakeFailed;
+                continue;
+            }
+            openssl.drainOpenSslErrors();
+            return error.TlsHandshakeFailed;
+        }
+    }
+
+    fn performWsUpgrade(self: *Client, path: []const u8, host: []const u8, port: u16, deadline_ns: i96) !void {
+        var nonce: [16]u8 = undefined;
+        self.io.random(&nonce);
+        const ws_key = ws.encodeWsKey(nonce);
+        const expected_accept = ws.computeAcceptKey(&ws_key);
+
+        var req_buf: [4096]u8 = undefined;
+        const req_bytes = try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key);
+        try self.tlsWriteAll(req_bytes, deadline_ns);
+
+        var resp_buf: [8192]u8 = undefined;
+        var resp_len: usize = 0;
+        const header_end: usize = blk: while (true) {
+            if (std.mem.indexOf(u8, resp_buf[0..resp_len], "\r\n\r\n")) |idx| {
+                break :blk idx;
+            }
+            if (resp_len >= resp_buf.len) return error.UpgradeRejected;
+            const n = try self.tlsReadSome(resp_buf[resp_len..], deadline_ns);
+            if (n == 0) return error.RelayClosed;
+            resp_len += n;
+        };
+
+        try ws.validateUpgradeResponse(resp_buf[0..header_end], &expected_accept);
+
+        // Preserve any WebSocket bytes (such as 0x01) coalesced into the same TLS record.
+        const trailing = resp_buf[header_end + 4 .. resp_len];
+        if (trailing.len > 0) {
+            self.parser.feed(trailing) catch return error.ProtocolError;
+        }
+    }
+
+    fn waitForRegistration(self: *Client, deadline_ns: i96) !void {
+        while (true) {
+            self.io.checkCancel() catch return error.Canceled;
+            const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+
+            switch (try self.parser.nextItem()) {
+                .binary_message => |msg| {
+                    const rf = try ws.decodeRelayMessage(msg);
+                    switch (rf) {
+                        .registered => return,
+                        else => return error.ProtocolError,
+                    }
+                },
+                .ping => |ping_payload| {
+                    var payload_copy: [125]u8 = undefined;
+                    @memcpy(payload_copy[0..ping_payload.len], ping_payload);
+                    try self.sendPong(payload_copy[0..ping_payload.len]);
+                    continue;
+                },
+                .pong => continue,
+                .close => return error.RelayClosed,
+                .need_more => {},
+            }
+
+            const dst = self.parser.writableSlice();
+            if (dst.len == 0) return error.ProtocolError;
+            const n = try self.tlsReadSome(dst, deadline_ns);
+            if (n == 0) return error.RelayClosed;
+            self.parser.advanceWrite(n);
+        }
+    }
+
+    fn tlsWriteAll(self: *Client, data: []const u8, deadline_ns: i96) !void {
+        var offset: usize = 0;
+        while (offset < data.len) {
+            self.io.checkCancel() catch return error.Canceled;
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
+                return error.DeadlineExceeded;
+            }
+            var written: usize = 0;
+            const rc = c.SSL_write_ex(self.ssl, data.ptr + offset, data.len - offset, &written);
+            const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(self.ssl, rc);
+            try self.flushWbio(deadline_ns);
+            if (rc == 1 and written > 0) {
+                offset += written;
+                continue;
+            }
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                continue;
+            }
+            if (err_code == c.SSL_ERROR_WANT_READ) {
+                const got = try self.pumpNetToRbio(deadline_ns);
+                if (!got) return error.ConnectionLost;
+                continue;
+            }
+            openssl.drainOpenSslErrors();
+            return error.ConnectionLost;
+        }
+    }
+
+    fn tlsReadSome(self: *Client, dst: []u8, deadline_ns: i96) !usize {
+        while (true) {
+            self.io.checkCancel() catch return error.Canceled;
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
+                return error.DeadlineExceeded;
+            }
+
+            var read_bytes: usize = 0;
+            const rc = c.SSL_read_ex(self.ssl, dst.ptr, dst.len, &read_bytes);
+            if (rc == 1 and read_bytes > 0) {
+                try self.flushWbio(deadline_ns);
+                return read_bytes;
+            }
+
+            const err_code = c.SSL_get_error(self.ssl, rc);
+            if (err_code == c.SSL_ERROR_ZERO_RETURN) return 0;
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                try self.flushWbio(deadline_ns);
+                continue;
+            }
+            if (err_code == c.SSL_ERROR_WANT_READ) {
+                try self.flushWbio(deadline_ns);
+                const got = try self.pumpNetToRbio(deadline_ns);
+                if (!got) return 0;
+                continue;
+            }
+            openssl.drainOpenSslErrors();
+            return error.ConnectionLost;
+        }
+    }
+
+    fn flushWbio(self: *Client, deadline_ns: i96) !void {
+        while (c.BIO_ctrl_pending(self.wbio) > 0) {
+            const n = c.BIO_read(self.wbio, &self.net_scratch, @intCast(self.net_scratch.len));
+            if (n <= 0) break;
+            try self.tcpWriteAll(self.net_scratch[0..@intCast(n)], deadline_ns);
+        }
+    }
+
+    fn pumpNetToRbio(self: *Client, deadline_ns: i96) !bool {
+        var iov = [1][]u8{&self.net_scratch};
+        const timeout: std.Io.Timeout = .{
+            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
+        };
+        const op_res = self.io.operateTimeout(.{ .net_read = .{
+            .socket_handle = self.tcp.socket.handle,
+            .data = &iov,
+        } }, timeout) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+            else => return error.ConnectionLost,
+        };
+        const read_res = op_res.net_read catch return error.ConnectionLost;
+        if (read_res.data_len == 0) return false;
+
+        var offset: usize = 0;
+        while (offset < read_res.data_len) {
+            const w = c.BIO_write(self.rbio, &self.net_scratch[offset], @intCast(read_res.data_len - offset));
+            if (w <= 0) return error.OpenSslError;
+            offset += @intCast(w);
+        }
+        return true;
+    }
+
+    fn tcpWriteAll(self: *Client, bytes: []const u8, deadline_ns: i96) !void {
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            var iov = [1][]const u8{bytes[offset..]};
+            const timeout: std.Io.Timeout = .{
+                .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
+            };
+            const op_res = self.io.operateTimeout(.{ .net_write = .{
+                .socket_handle = self.tcp.socket.handle,
+                .data = &iov,
+            } }, timeout) catch |err| switch (err) {
+                error.Timeout => return error.DeadlineExceeded,
+                error.Canceled => return error.Canceled,
+                else => return error.ConnectionLost,
+            };
+            const written = op_res.net_write catch return error.ConnectionLost;
+            if (written == 0) return error.ConnectionLost;
+            offset += written;
+        }
+    }
+};
+
+/// Connect TCP within `deadline_ns` using a single `io.concurrent` connect task
+/// paired with `std.Io.Event.waitTimeout`. Never falls back to an unbounded
+/// connect if concurrency is unavailable (returns `error.ConcurrencyUnavailable`),
+/// and always closes any socket that succeeded concurrently with timeout/cancel.
+fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns: i96) !std.Io.net.Stream {
+    var done: std.Io.Event = .unset;
+    var fut = try io.concurrent(struct {
+        fn run(
+            addr: std.Io.net.IpAddress,
+            my_io: std.Io,
+            ev: *std.Io.Event,
+        ) std.Io.net.IpAddress.ConnectError!std.Io.net.Stream {
+            defer ev.set(my_io);
+            return addr.connect(my_io, .{
+                .mode = .stream,
+                .protocol = .tcp,
+                .timeout = .none,
+            });
+        }
+    }.run, .{ address, io, &done });
+
+    const timeout: std.Io.Timeout = .{
+        .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = deadline_ns } },
+    };
+    done.waitTimeout(io, timeout) catch |err| {
+        if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
+        return switch (err) {
+            error.Timeout => error.DeadlineExceeded,
+            error.Canceled => error.Canceled,
+        };
+    };
+
+    return fut.await(io) catch |err| switch (err) {
+        error.Timeout => error.DeadlineExceeded,
+        error.Canceled => error.Canceled,
+        else => err,
+    };
+}
+
+fn createTlsClientCtx(bundle: *const CertBundle, ca_file: ?[:0]const u8) error{OpenSslError}!*c.SSL_CTX {
+    const ctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.OpenSslError;
+    errdefer c.SSL_CTX_free(ctx);
+
+    if (c.SSL_CTX_set_min_proto_version(ctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(ctx, bundle.cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(ctx, bundle.pkey) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_check_private_key(ctx) != 1) return error.OpenSslError;
+
+    // Disable TLS tickets/resumption and early data per RFC 0001/0002 strict profile.
+    const ssl_op_no_ticket: u64 = @as(u64, 1) << 14;
+    _ = c.SSL_CTX_set_options(ctx, ssl_op_no_ticket);
+    _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_OFF);
+
+    if (ca_file) |ca_path| {
+        if (c.SSL_CTX_load_verify_locations(ctx, ca_path.ptr, null) != 1) {
+            return error.OpenSslError;
+        }
+    } else {
+        if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            return error.OpenSslError;
+        }
+    }
+    c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
+    return ctx;
+}
+
+// ===========================================================================
+// In-module unit & negative tests (real loopback TLS 1.3 + WS framing, no Go)
+// ===========================================================================
+
+const MockServerCert = struct {
+    pkey: *c.EVP_PKEY,
+    cert: *c.X509,
+
+    fn create(san_dns: [*:0]const u8) !MockServerCert {
+        const seed: [32]u8 = @splat(0x77);
+        const pkey = c.EVP_PKEY_new_raw_private_key(c.EVP_PKEY_ED25519, null, &seed, seed.len) orelse return error.OpenSslError;
+        errdefer c.EVP_PKEY_free(pkey);
+
+        const cert = c.X509_new() orelse return error.OpenSslError;
+        errdefer c.X509_free(cert);
+
+        if (c.X509_set_version(cert, 2) != 1) return error.OpenSslError;
+        if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 42) != 1) return error.OpenSslError;
+        if (c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -300) == null) return error.OpenSslError;
+        if (c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600) == null) return error.OpenSslError;
+        if (c.X509_set_pubkey(cert, pkey) != 1) return error.OpenSslError;
+
+        const subj = c.X509_get_subject_name(cert) orelse return error.OpenSslError;
+        if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0) != 1) return error.OpenSslError;
+        if (c.X509_set_issuer_name(cert, subj) != 1) return error.OpenSslError;
+
+        var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+        c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+        try addTestExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+        try addTestExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+        try addTestExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+        try addTestExt(cert, &v3ctx, c.NID_subject_alt_name, san_dns);
+
+        if (c.X509_sign(cert, pkey, null) == 0) return error.OpenSslError;
+        return .{ .pkey = pkey, .cert = cert };
+    }
+
+    fn writePemTo(self: *const MockServerCert, path_z: [:0]const u8) !void {
+        const bio = c.BIO_new_file(path_z.ptr, "wb") orelse return error.OpenSslError;
+        defer _ = c.BIO_free(bio);
+        if (c.PEM_write_bio_X509(bio, self.cert) != 1) return error.OpenSslError;
+    }
+
+    fn deinit(self: *MockServerCert) void {
+        c.X509_free(self.cert);
+        c.EVP_PKEY_free(self.pkey);
+    }
+};
+
+fn addTestExt(cert: *c.X509, v3ctx: *c.X509V3_CTX, nid: c_int, val: [*:0]const u8) !void {
+    const ext = c.X509V3_EXT_conf_nid(null, v3ctx, nid, val) orelse return error.OpenSslError;
+    defer c.X509_EXTENSION_free(ext);
+    if (c.X509_add_ext(cert, ext, -1) != 1) return error.OpenSslError;
+}
+
+fn mockAllowAnyClientCert(_: ?*c.X509_STORE_CTX, _: ?*anyopaque) callconv(.c) c_int {
+    return 1;
+}
+
+fn mockTlsWrite(ssl: *c.SSL, data: []const u8) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        var w: usize = 0;
+        if (c.SSL_write_ex(ssl, data.ptr + off, data.len - off, &w) != 1 or w == 0) return error.WriteFailed;
+        off += w;
+    }
+}
+
+fn mockTlsReadExact(ssl: *c.SSL, out: []u8) !void {
+    var off: usize = 0;
+    while (off < out.len) {
+        var r: usize = 0;
+        if (c.SSL_read_ex(ssl, out.ptr + off, out.len - off, &r) != 1 or r == 0) return error.ReadFailed;
+        off += r;
+    }
+}
+
+fn buildMockServerWsFrame(out: []u8, fin: bool, opcode: u4, payload: []const u8) []const u8 {
+    var pos: usize = 0;
+    out[0] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, opcode);
+    if (payload.len < 126) {
+        out[1] = @intCast(payload.len);
+        pos = 2;
+    } else if (payload.len <= 65535) {
+        out[1] = 126;
+        std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+        pos = 4;
+    } else {
+        out[1] = 127;
+        std.mem.writeInt(u64, out[2..10], @intCast(payload.len), .big);
+        pos = 10;
+    }
+    @memcpy(out[pos .. pos + payload.len], payload);
+    return out[0 .. pos + payload.len];
+}
+
+fn readMaskedClientWsFrame(ssl: *c.SSL, payload_out: []u8) !struct { opcode: u4, len: usize } {
+    var h2: [2]u8 = undefined;
+    try mockTlsReadExact(ssl, &h2);
+    const opcode: u4 = @truncate(h2[0] & 0x0F);
+    const len7: u7 = @truncate(h2[1] & 0x7F);
+    var plen: usize = len7;
+    if (len7 == 126) {
+        var ext: [2]u8 = undefined;
+        try mockTlsReadExact(ssl, &ext);
+        plen = std.mem.readInt(u16, &ext, .big);
+    } else if (len7 == 127) {
+        var ext: [8]u8 = undefined;
+        try mockTlsReadExact(ssl, &ext);
+        plen = @intCast(std.mem.readInt(u64, &ext, .big));
+    }
+    var mask: [4]u8 = undefined;
+    try mockTlsReadExact(ssl, &mask);
+    if (plen > payload_out.len) return error.TooBig;
+    try mockTlsReadExact(ssl, payload_out[0..plen]);
+    for (0..plen) |i| payload_out[i] ^= mask[i & 3];
+    return .{ .opcode = opcode, .len = plen };
+}
+
+fn acceptAndUpgradeMock(
+    tcp_srv: *std.Io.net.Server,
+    io: std.Io,
+    sctx: *c.SSL_CTX,
+    override_resp: ?[]const u8,
+) !struct { stream: std.Io.net.Stream, ssl: *c.SSL, client_key: PeerId } {
+    const conn = try tcp_srv.accept(io);
+    errdefer conn.close(io);
+
+    const ssl = c.SSL_new(sctx) orelse return error.OpenSslError;
+    errdefer c.SSL_free(ssl);
+    if (c.SSL_set_fd(ssl, conn.socket.handle) != 1) return error.OpenSslError;
+    if (c.SSL_accept(ssl) != 1) return error.HandshakeFailed;
+
+    const pcert = c.SSL_get1_peer_certificate(ssl) orelse return error.MissingClientCert;
+    defer c.X509_free(pcert);
+    const client_key = switch (openssl.validatePeerCert(pcert, .client, null)) {
+        .ok => |k| k,
+        .err => return error.BadClientCert,
+    };
+
+    var req: [4096]u8 = undefined;
+    var req_len: usize = 0;
+    while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+        var r: usize = 0;
+        if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return error.Eof;
+        req_len += r;
+    }
+
+    if (override_resp) |resp| {
+        try mockTlsWrite(ssl, resp);
+        return .{ .stream = conn, .ssl = ssl, .client_key = client_key };
+    }
+
+    // Extract Sec-WebSocket-Key and reply with compliant 101.
+    var ws_key: []const u8 = "";
+    var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+    while (lines.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+            ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+            break;
+        }
+    }
+    const accept = ws.computeAcceptKey(ws_key);
+    var resp_buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&resp_buf);
+    try w.print(
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n" ++
+            "Sec-WebSocket-Protocol: " ++ ws.subprotocol ++ "\r\n\r\n",
+        .{accept},
+    );
+    try mockTlsWrite(ssl, w.buffered());
+    return .{ .stream = conn, .ssl = ssl, .client_key = client_key };
+}
+
+test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unavailable, and negative cases" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var srv_cert = try MockServerCert.create("DNS:localhost,IP:127.0.0.1");
+    defer srv_cert.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ca_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const suffix = "/relay-test-ca.pem";
+    const tmp_path_len = try tmp.dir.realPath(io, ca_path_buf[0 .. ca_path_buf.len - suffix.len - 1]);
+    @memcpy(ca_path_buf[tmp_path_len .. tmp_path_len + suffix.len], suffix);
+    ca_path_buf[tmp_path_len + suffix.len] = 0;
+    const ca_path_z: [:0]const u8 = ca_path_buf[0 .. tmp_path_len + suffix.len :0];
+    try srv_cert.writePemTo(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    _ = c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION);
+    _ = c.SSL_CTX_use_certificate(sctx, srv_cert.cert);
+    _ = c.SSL_CTX_use_PrivateKey(sctx, srv_cert.pkey);
+    c.SSL_CTX_set_verify(sctx, c.SSL_VERIFY_PEER | c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT, null);
+    c.SSL_CTX_set_cert_verify_callback(sctx, mockAllowAnyClientCert, null);
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+
+    const cli_id = try identity.Identity.fromSeed(@splat(0x55));
+    var cli_bundle = try openssl.createSelfSignedCert(cli_id, .{});
+    defer cli_bundle.deinit();
+    const peer_b = PeerId{ .bytes = @splat(0xBB) };
+
+    // --- 1. Happy path + partial frame preservation + Ping/Pong + 0x04 unavailable ---
+    {
+        var g: std.Io.Group = .init;
+        var srv_seen_key: PeerId = .{ .bytes = @splat(0) };
+        var srv_got_payload: [32]u8 = undefined;
+        var srv_got_len: usize = 0;
+        var srv_got_pong = false;
+
+        try g.concurrent(io, struct {
+            fn run(
+                ts: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                peer: PeerId,
+                key_out: *PeerId,
+                pl_out: *[32]u8,
+                len_out: *usize,
+                pong_out: *bool,
+            ) void {
+                const res = acceptAndUpgradeMock(ts, my_io, ctx, null) catch return;
+                defer res.stream.close(my_io);
+                defer c.SSL_free(res.ssl);
+                key_out.* = res.client_key;
+
+                var fbuf: [256]u8 = undefined;
+                // Send 0x01 registration
+                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &.{ws.frame_registered})) catch return;
+
+                // Read client's 0x02 send frame
+                var rx: [256]u8 = undefined;
+                const fr = readMaskedClientWsFrame(res.ssl, &rx) catch return;
+                if (fr.opcode == ws.opcode_binary and fr.len > 33 and rx[0] == ws.frame_send) {
+                    const plen = fr.len - 33;
+                    @memcpy(pl_out[0..plen], rx[33..fr.len]);
+                    len_out.* = plen;
+                }
+
+                // Wait briefly so client's first poll(2) returns null
+                my_io.sleep(.fromMilliseconds(15), .awake) catch {};
+
+                // Send Ping, expect Pong
+                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_ping, "k")) catch return;
+                const pong = readMaskedClientWsFrame(res.ssl, &rx) catch return;
+                if (pong.opcode == ws.opcode_pong and pong.len == 1 and rx[0] == 'k') pong_out.* = true;
+
+                // Send a split 0x03 deliver frame in two separate TCP/TLS chunks to verify partial preservation!
+                var deliv: [33 + 6]u8 = undefined;
+                deliv[0] = ws.frame_deliver;
+                @memcpy(deliv[1..33], &peer.bytes);
+                @memcpy(deliv[33..], "opaque");
+                const full_ws = buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &deliv);
+                mockTlsWrite(res.ssl, full_ws[0..10]) catch return;
+                my_io.sleep(.fromMilliseconds(15), .awake) catch {};
+                mockTlsWrite(res.ssl, full_ws[10..]) catch return;
+
+                // Send 0x04 unavailable
+                var unav: [33]u8 = undefined;
+                unav[0] = ws.frame_unavailable;
+                @memcpy(unav[1..33], &peer.bytes);
+                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &unav)) catch return;
+
+                // Keep socket open briefly until client closes
+                my_io.sleep(.fromMilliseconds(50), .awake) catch {};
+            }
+        }.run, .{ &tcp_srv, io, sctx, peer_b, &srv_seen_key, &srv_got_payload, &srv_got_len, &srv_got_pong });
+
+        const cli = try Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .path = "/relay",
+            .timeout_ms = 3000,
+        }, &cli_bundle);
+        defer cli.close();
+
+        // Send 0x02 frame; reject invalid sizes
+        try std.testing.expectError(error.InvalidPayloadSize, cli.send(peer_b, &.{}));
+        try cli.send(peer_b, "ping-data");
+
+        // poll(2) with no incoming data must return null cleanly.
+        try std.testing.expectEqual(@as(?Event, null), try cli.poll(2));
+
+        // Poll until complete 0x03 packet arrives (auto-handling Ping + partial bytes across polls).
+        var got_pkt = false;
+        var tries: usize = 0;
+        while (!got_pkt and tries < 100) : (tries += 1) {
+            if (try cli.poll(10)) |ev| {
+                switch (ev) {
+                    .packet => |pkt| {
+                        try std.testing.expect(pkt.peer.eql(peer_b));
+                        try std.testing.expectEqualStrings("opaque", pkt.data);
+                        got_pkt = true;
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        try std.testing.expect(got_pkt);
+
+        // Next event must be 0x04 unavailable.
+        var got_unav = false;
+        tries = 0;
+        while (!got_unav and tries < 100) : (tries += 1) {
+            if (try cli.poll(10)) |ev| {
+                switch (ev) {
+                    .unavailable => |p| {
+                        try std.testing.expect(p.eql(peer_b));
+                        got_unav = true;
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        try std.testing.expect(got_unav);
+
+        try g.await(io);
+        try std.testing.expect(srv_seen_key.eql(cli_id.peerId()));
+        try std.testing.expectEqualStrings("ping-data", srv_got_payload[0..srv_got_len]);
+        try std.testing.expect(srv_got_pong);
+    }
+
+    // --- 2. Negative: server hostname mismatch fails TLS verification ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX) void {
+                const res = acceptAndUpgradeMock(ts, my_io, ctx, null) catch return;
+                res.stream.close(my_io);
+                c.SSL_free(res.ssl);
+            }
+        }.run, .{ &tcp_srv, io, sctx });
+
+        try std.testing.expectError(error.TlsHandshakeFailed, Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "wrong.example.invalid",
+            .ca_file = ca_path_z,
+            .timeout_ms = 2000,
+        }, &cli_bundle));
+        try g.await(io);
+    }
+
+    // --- 3. Negative: HTTP 403 Forbidden fails open() with error.Unauthorized ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX) void {
+                const res = acceptAndUpgradeMock(ts, my_io, ctx, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n") catch return;
+                res.stream.close(my_io);
+                c.SSL_free(res.ssl);
+            }
+        }.run, .{ &tcp_srv, io, sctx });
+
+        try std.testing.expectError(error.Unauthorized, Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "127.0.0.1",
+            .ca_file = ca_path_z,
+            .timeout_ms = 2000,
+        }, &cli_bundle));
+        try g.await(io);
+    }
+
+    // --- 4. Negative: premature 0x03 before 0x01 rejected during open() ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX) void {
+                const res = acceptAndUpgradeMock(ts, my_io, ctx, null) catch return;
+                defer res.stream.close(my_io);
+                defer c.SSL_free(res.ssl);
+                var fbuf: [128]u8 = undefined;
+                var bad: [34]u8 = @splat(0x11);
+                bad[0] = ws.frame_deliver;
+                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &bad)) catch return;
+            }
+        }.run, .{ &tcp_srv, io, sctx });
+
+        try std.testing.expectError(error.ProtocolError, Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .timeout_ms = 2000,
+        }, &cli_bundle));
+        try g.await(io);
+    }
+
+    // --- 5. Negative: silent TCP peer enforces finite timeout_ms deadline ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io) void {
+                const conn = ts.accept(my_io) catch return;
+                defer conn.close(my_io);
+                my_io.sleep(.fromMilliseconds(200), .awake) catch {};
+            }
+        }.run, .{ &tcp_srv, io });
+
+        try std.testing.expectError(error.DeadlineExceeded, Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .timeout_ms = 50,
+        }, &cli_bundle));
+        try g.await(io);
+    }
+
+    // --- 6. Negative: ConcurrencyUnavailable must NOT fall back to unbounded connect ---
+    {
+        var single = std.Io.Threaded.init_single_threaded;
+        try std.testing.expectError(error.ConcurrencyUnavailable, Client.open(alloc, single.io(), .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .timeout_ms = 50,
+        }, &cli_bundle));
+    }
+}

@@ -7,7 +7,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
@@ -16,6 +18,8 @@ import (
 	"testing"
 	"time"
 )
+
+var endpoints = flag.String("endpoints", "", "compiled Zig endpoint probe")
 
 // Exercise the actual CLI with temporary credentials and an independent TLS client.
 func TestStandalone(t *testing.T) {
@@ -35,7 +39,7 @@ func TestStandalone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, priv)
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +69,15 @@ func TestStandalone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	allowed := write("peers", []byte(fmt.Sprintf("%x\n%x\n", l.id[0], l.id[1])))
+	var peers []byte
+	for seed := byte(0x41); seed <= 0x46; seed++ {
+		_, id, err := identity(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers = fmt.Appendf(peers, "%x\n", id)
+	}
+	allowed := write("peers", peers)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -95,12 +107,48 @@ func TestStandalone(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := l.connect(ctx, "wss://"+addr+"/relay", root, certs); err != nil {
-		t.Fatal(err)
-	}
-	for i := range certs {
-		if err := l.forward(ctx, i, []byte{0, 1, 2, 3}); err != nil {
+	if *endpoints != "" {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
 			t.Fatal(err)
+		}
+		cmdZig := exec.CommandContext(ctx, *endpoints, port, crt)
+		ready, err := cmdZig.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmdZig.Stderr = os.Stderr
+		if err := cmdZig.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if cmdZig.ProcessState == nil {
+				cancel()
+				cmdZig.Wait()
+			}
+		}()
+		var signal [1]byte
+		if _, err := io.ReadFull(ready, signal[:]); err != nil || signal[0] != '!' {
+			t.Fatalf("waiting for live relay stream: %v", err)
+		}
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdZig.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	} else {
+		if err := l.connect(ctx, "wss://"+addr+"/relay", root, certs); err != nil {
+			t.Fatal(err)
+		}
+		for i := range certs {
+			if err := l.forward(ctx, i, []byte{0, 1, 2, 3}); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {

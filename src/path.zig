@@ -1,34 +1,61 @@
-// Internal packet boundary. A logical QUIC address is scoped to a UDP port.
-// Only the loopback experiment installs a prearranged alternate carrier.
-// A packet never creates a mapping or changes the selected route.
+// One externally selected carrier for a dedicated peer. Routing and queue
+// access are serialized by the engine mutex. No network I/O on the WSS
+// connection runs under that lock.
 const std = @import("std");
 const openssl = @import("openssl.zig");
 const Address = std.Io.net.IpAddress;
+const PeerId = @import("identity.zig").PeerId;
+const Tracker = @import("budget.zig").BudgetTracker;
+
+pub const Kind = enum { direct, relay };
+pub const Packet = struct {
+    bytes: [2048]u8 = undefined,
+    len: usize,
+    expires: i96,
+};
 
 pub const Route = struct {
     logical: Address,
-    bridge: Address,
-    active: enum { direct, relay } = .direct,
+    peer: PeerId,
+    active: Kind,
+    tracker: *Tracker,
+    opening: bool = true,
+    failed: bool = false,
+    packets: [32]Packet = undefined,
+    head: usize = 0,
+    count: usize = 0,
 
-    fn destination(self: Route, logical: Address) ?Address {
-        if (logical.eql(&self.bridge)) return null;
-        if (logical.eql(&self.logical) and self.active == .relay) return self.bridge;
-        return logical;
+    pub fn accepts(self: *const Route, peer: PeerId) bool {
+        return self.peer.eql(peer) and (self.active != .relay or !self.failed);
     }
 
-    fn source(self: Route, physical: Address) ?Address {
-        if (physical.eql(&self.bridge)) return if (self.active == .relay) self.logical else null;
-        if (physical.eql(&self.logical) and self.active == .relay) return null;
-        return physical;
+    fn enqueue(self: *Route, io: std.Io, bytes: []const u8) void {
+        if (self.failed or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
+        const p = &self.packets[(self.head + self.count) % self.packets.len];
+        @memcpy(p.bytes[0..bytes.len], bytes);
+        p.len = bytes.len;
+        p.expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
+        self.count += 1;
+    }
+
+    pub fn pop(self: *Route) ?Packet {
+        if (self.count == 0) return null;
+        const p = self.packets[self.head];
+        self.head = (self.head + 1) % self.packets.len;
+        self.count -= 1;
+        self.tracker.releasePacket(p.len);
+        return p;
+    }
+
+    pub fn clear(self: *Route) void {
+        while (self.pop()) |_| {}
     }
 };
 
-/// Routing and BIO operations run under the owning engine's mutex.
-/// The socket itself remains stable during receive and route changes.
 pub const Port = struct {
     socket: std.Io.net.Socket,
     closed: bool = false,
-    route: ?Route = null,
+    route: ?*Route = null,
 
     pub fn close(self: *Port, io: std.Io) void {
         if (!self.closed) self.socket.close(io);
@@ -39,35 +66,42 @@ pub const Port = struct {
         if (self.closed) return;
         var buf: [2048]u8 = undefined;
         while (pair.drainDatagram(&buf)) |packet| {
-            const logical = packet.dest orelse continue;
-            const dst = if (self.route) |route| route.destination(logical) orelse continue else logical;
-            // UDP failure is packet loss. Never retry via a disallowed route.
+            const dst = packet.dest orelse continue;
+            if (self.route) |route| {
+                if (!route.logical.eql(&dst)) continue;
+                if (route.active == .relay) {
+                    route.enqueue(io, buf[0..packet.len]);
+                    continue;
+                }
+            }
             self.socket.send(io, &dst, buf[0..packet.len]) catch {};
         }
     }
 
     pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage) void {
         if (self.closed) return;
-        const src = if (self.route) |route| route.source(msg.from) orelse return else msg.from;
-        _ = pair.injectDatagram(msg.data, src) catch {};
+        if (self.route) |route| {
+            if (route.active != .direct or !route.logical.eql(&msg.from)) return;
+        }
+        _ = pair.injectDatagram(msg.data, msg.from) catch {};
     }
 };
 
-test "route selection rejects stale traffic without redirecting unrelated peers" {
-    const peer = Address{ .ip4 = .loopback(1000) };
-    const other = Address{ .ip4 = .loopback(2000) };
-    const bridge = Address{ .ip4 = .loopback(3000) };
-    var route = Route{ .logical = peer, .bridge = bridge };
-    try std.testing.expect(route.destination(peer).?.eql(&peer));
-    try std.testing.expect(route.source(bridge) == null);
-    route.active = .relay;
-    try std.testing.expect(route.destination(peer).?.eql(&bridge));
-    try std.testing.expect(route.source(bridge).?.eql(&peer));
-    try std.testing.expect(route.source(peer) == null);
-    try std.testing.expect(route.destination(bridge) == null);
-    try std.testing.expect(route.destination(other).?.eql(&other));
-    try std.testing.expect(route.source(other).?.eql(&other));
-    route.active = .direct;
-    try std.testing.expect(route.source(bridge) == null);
-    try std.testing.expect(route.source(peer).?.eql(&peer));
+test "relay queue drops whole datagrams and refunds shared budget on path change" {
+    var tracker = Tracker.init(.{ .max_queued_bytes = 5 }, std.testing.io);
+    var r = Route{ .logical = .{ .ip4 = .loopback(1234) }, .peer = .{ .bytes = @splat(1) }, .tracker = &tracker, .active = .relay };
+    r.enqueue(std.testing.io, "1234");
+    r.enqueue(std.testing.io, "5678");
+    try std.testing.expectEqual(4, tracker.snapshot().queued_bytes);
+    const p = r.pop().?;
+    try std.testing.expectEqualStrings("1234", p.bytes[0..p.len]);
+    try std.testing.expect(r.pop() == null);
+    r.enqueue(std.testing.io, "12345");
+    r.clear();
+    try std.testing.expectEqual(0, tracker.snapshot().queued_bytes);
+    r.failed = true;
+    try std.testing.expect(!r.accepts(r.peer));
+    r.active = .direct;
+    try std.testing.expect(r.accepts(r.peer));
+    try std.testing.expect(!r.accepts(.{ .bytes = @splat(2) }));
 }

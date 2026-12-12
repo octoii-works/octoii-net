@@ -62,29 +62,38 @@ mobile memory use, compressed app size and Android remain unmeasured.
 ## Direct and relay continuity
 
 Run `zig build exp-relay-switch` with Go 1.26+ and the Zig prerequisites
-above. The Go module downloads its pinned WebSocket dependency on first use.
-Run `(cd experiments/relay && go test -race ./...)` to check rejection of
-unregistered clients and malformed frames. This also builds the standalone
-relay with cgo disabled and tests a real subprocess with temporary TLS
-credentials, two pinned peers and one pending-upgrade slot.
+above. The Go harness builds the [standalone server](../relay/README.md)
+with cgo disabled and starts it on loopback with temporary credentials.
+A separate process runs two Zig SDK endpoints. Each uses its endpoint
+identity for the outer mTLS registration and verifies its peer again in
+the inner QUIC handshake. No client bridge is involved. The fixture uses
+public test seeds. Never reuse them for live endpoints.
 
-The SDK keeps the logical QUIC addresses stable. Two Zig endpoints exchange
-UDP packets directly during direct phases. The test selects one prearranged
-alternate mapping per socket under the engine lock. During relay phases the
-SDK redirects those packets to a local Go bridge and rejects direct packets
-from the mapped address. The bridge forwards each datagram through two WSS
-connections to the [Go relay handler](../relay/README.md) and checks the
-sender key and payload before injection. A plaintext marker check detects
-accidental exposure of the test string only.
+The probe checks an invalid service name and an unlisted client key. TLS
+errors in the relay log are expected for negative cases. It tests three
+runs, each starting with a fresh pair and one bidirectional stream.
 
-Each run dials once and opens one bidirectional stream. The harness tests
-UDP → WSS → UDP and WSS → UDP → WSS, each with and without dropping the
-first packet larger than 512 bytes per direction on switching to WSS.
-Each phase checks 64 KiB per direction at the expected offsets. Both ends
-require FIN with no trailing bytes. A 25-second deadline bounds each run.
+- Relay only, with no SDK listener at either logical address.
+- Direct → relay → direct using a borrowed runtime.
+- Relay → direct → relay using SDK-owned runtimes.
 
-Only the experiment installs mappings. It uses fixed public test identities,
-a dedicated loopback socket pair and an out-of-band control pipe. Do not use
-these keys or the bridge outside this experiment. These results do not
-establish automatic path validation, native QUIC migration, NAT traversal,
-throughput or recovery after the relay disappears.
+Each phase checks 64 KiB in each direction at the expected offsets. Both
+ends require FIN with no trailing bytes. In the last run the harness stops
+the relay while another stream awaits data. The read must report
+`ConnectionLost` and the endpoint must reject the failed relay path.
+
+A dedicated UDP port continues to drive QUIC timers. Relay mode sends the
+encrypted packets over WSS and drops incoming UDP on that port. One relay
+worker serializes TLS, WebSocket control frames and data. Registration
+temporarily reserves another worker for a cancelable TCP connect. With
+the UDP pump this requires at least three available worker slots per
+endpoint during startup. The SDK accounts for the relay client's fixed
+buffers and a 32-packet outbound queue in the endpoint allocator. Queued
+bytes also count against the endpoint queue cap. Under pressure or after
+one second, whole packets may be dropped. OpenSSL and kernel memory remain
+outside the Zig allocator budget.
+
+Run `(cd experiments/relay && go test -race ./...)` separately for the
+independent Go client checks. Host-directed loopback switching does not
+demonstrate automatic path validation, native QUIC migration, NAT traversal,
+mobile runtime behavior, or recovery after the relay disappears.
