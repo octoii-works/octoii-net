@@ -8,6 +8,8 @@ An application asks to reach a particular peer using one application protocol. I
 
 The SDK owns connection establishment, authentication, flow control, path changes and termination. The application owns enrollment, service discovery policy, authorization of operations, message boundaries and recovery after disconnection. No virtual interface, system route, DNS override, shell access or generic port exposure is required. The relay is an optional deployment described in [RFC 0002](0002-paths-and-relay.md).
 
+[RFC 0004](0004-endpoint-embedding.md) defines endpoint ownership, buffer lifetimes and shutdown for embedded applications.
+
 **Example.** A laptop has already enrolled a workstation. It knows two addresses for that workstation. The laptop can race the two addresses, but it must prove the same workstation identity on either path before sending a request. The workstation can admit file transfer and reject an interactive shell for the same laptop.
 
 ## 2. Identities and trust inputs
@@ -57,7 +59,7 @@ Expose distinct local outcomes for cancellation, deadline, no route, identity mi
 - **Streams.** Support unidirectional and bidirectional QUIC streams. Each direction carries ordered bytes with independent completion. FIN follows the last byte. A reset reports abnormal termination. Stopping a reader must unblock its producer through cancellation or flow control. No ordering is implied between streams.
 - **Scheduling.** Applications may suggest latency-sensitive, interactive or bulk service. Endpoints enforce fair progress and reserve capacity for control. A priority hint confers no privilege. All traffic shares congestion limits.
 - **Optional datagrams.** Only offer [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) when negotiated and supported by the active route. Preserve message boundaries. Loss, duplication and reordering must be tolerated by consumers. Report current send size and reject oversize messages without implicit fragmentation. Never substitute a reliable stream. Application headers, sequencing and codecs remain opaque.
-- **Bounds.** Every endpoint configures finite handshake, admission, stream, queue-byte and per-peer limits. Charge before allocation. Under pressure apply stream backpressure, drop expired datagrams and reject new work before evicting unrelated peers. A stalled reader may not cause unbounded buffering.
+- **Bounds.** Every endpoint supplies finite defaults for handshake, admission, stream, queue-byte and per-peer limits. Applications may override these limits within supported bounds. Charge before allocation. Under pressure apply stream backpressure, drop expired datagrams and reject new work before evicting unrelated peers. A stalled reader may not cause unbounded buffering.
 
 ## 6. Release gates
 
