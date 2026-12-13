@@ -1,6 +1,9 @@
 #ifndef OCTOII_NET_C_OPENSSL_H
 #define OCTOII_NET_C_OPENSSL_H
 
+#ifdef OCTOII_WITH_ICE
+#include <juice/juice.h>
+#endif
 #include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/quic.h>

@@ -56,6 +56,16 @@ The Zig SDK is a prototype. Run `zig build test` with Zig 0.17.1 and OpenSSL
 3.6.3 to exercise authenticated QUIC connections over loopback. If OpenSSL
 is outside the default paths, pass `-Dopenssl-prefix=/path/to/openssl`.
 
+For a direct-only embedding check, run `bash experiments/consumer/run.sh`.
+This builds a temporary external Zig package and exercises the SDK with no
+relay service, ICE library or account. Static OpenSSL linkage is opt-in.
+Use `-Dstatic-openssl=true` with a prefix containing `include/`,
+`lib/libssl.a` and `lib/libcrypto.a`. This does not build OpenSSL itself.
+To build pinned OpenSSL sources in a temporary directory and run both
+the SDK tests and external consumer, use `bash experiments/consumer/static.sh`.
+See the [static build checks](experiments/README.md#static-openssl) for
+requirements and platform coverage. See the [resource probe](experiments/idle/README.md) for macOS measurements.
+
 The SDK includes a native Zig WSS client for the [standalone Go
 relay](relay/README.md). Both use the experimental `octoii-relay.draft1`
 profile. Run `zig build exp-relay-switch` with Go 1.26+ to test both
@@ -89,14 +99,132 @@ use one IP family, and outgoing source addresses must match the family of
 the local listener. The [three-endpoint example](experiments/relay/mesh.zig) uses
 `prepareOutbound` to learn the source port on loopback.
 
-After both hosts have verified and coordinated a route change, use
+By default the host verifies and coordinates each change. Use
 `try endpoint.selectPeerPath(c_key, .relay)` to move only C's traffic.
-A global `selectPath` is ambiguous with several peers. The SDK does not
-perform ICE, automatic route validation or relay re-registration.
+A global `selectPath` is ambiguous with several peers.
 
 Run `zig build exp-relay-mesh` for simultaneous dials, independent path
 selection, revocation and relay shutdown. See the
 [transport experiments](experiments/README.md) for test conditions.
+
+## Optional direct path checks
+
+Set `.automatic = .{}` on the corresponding `RelayPeer` or `RelayBinding`
+at **both** ends before registration. Leave `.initial` at its relay default.
+Only enable this on real peer UDP addresses that the host permits probing.
+The first QUIC connection still needs a working relay.
+
+```zig
+const peer = net.RelayPeer{
+    .remote = b_key,
+    .listen_address = b_listener,
+    .dial_address = b_source,
+    .automatic = .{},
+};
+try endpoint.attachRelayPeers(relay_config, &.{peer});
+```
+
+After authentication, the SDK tests the configured UDP tuple. Repeated
+valid replies move outgoing traffic to UDP. Repeated timeouts return it
+to the existing relay. Both paths carry the same encrypted QUIC packets.
+Read `conn.pathStatus()` for the selected direction's path, switch count,
+reason and last measured direct round trip. A closed connection returns
+`null`. Explicit selection disables automatic checks for that peer until
+a new registration. Coordinate manual overrides at both ends.
+
+This is an opt-in reachability policy. It does not discover addresses,
+compare congestion or network costs, or perform ICE. Use `zig build exp-auto-path` for the [fault injection
+experiment](experiments/README.md#automatic-direct-checks).
+
+## Experimental single-peer ICE
+
+The public prototype is limited to two trusted endpoints on the **same
+machine**. It accepts one IPv4 loopback host candidate from libjuice 1.7.6.
+There is no public STUN server, TURN or NAT traversal in this profile.
+The default build has no libjuice dependency. To exercise the opt-in build
+on macOS, run the [external Zig consumer](experiments/consumer/ice.zig)
+against a temporary relay from the checkout root.
+
+```sh
+bash experiments/consumer/run.sh --ice --static-openssl --optimize ReleaseSafe
+```
+
+The script verifies and builds a pinned upstream archive. For your own build,
+pass `-Dlibjuice-prefix=/path/to/prefix` with `include/juice/juice.h` and
+`lib/libjuice.a` for the target. Without that option an ICE binding fails
+with `error.IceUnavailable` before registration.
+
+Use `attachRelay` with `.ice = .{}` at both ends, once with `.role = .dialer`
+and once with `.role = .listener`. Leave the initial path on relay and omit
+`.automatic`. The IPv4 logical address identifies the route. ICE does not
+send UDP to this placeholder. After admission the application protocol
+must identify a dedicated bidirectional stream on that connection. Both
+peers call the following with their own end of the stream.
+
+```zig
+{
+    defer control.close();
+    try conn.negotiateIce(&control, .{ .timeout_ms = 5000 });
+}
+```
+
+Keep both handles alive until the call returns. The SDK borrows the stream
+exclusively and closes its write direction during signaling. Success means
+ICE selected a candidate. Only authenticated path checks can move traffic
+to direct. Check `conn.pathStatus()` for the current decision. Cancellation
+or failed negotiation leaves a healthy relay connection usable. Retry on a
+fresh control stream. An overlapping attempt returns `AttemptInProgress`.
+An established agent rejects duplicate negotiation. The SDK reserves the
+agent and receive queue before signaling. A tracked budget denial returns
+`ResourceExhausted`. A network change interrupts a blocked control exchange
+with `NetworkChanged`, without canceling unrelated application streams.
+
+This binding supports one live connection. Manual selection and direct
+address replacement are disabled. A network change invalidates pending
+results. With relay available, both endpoints should call `networkChanged()`
+and negotiate again on a fresh stream. The SDK owns the agent and its
+bounded queue. See [ADR 0002](docs/adr/0002-optional-ice.md) for lifecycle
+and [ICE experiments](experiments/ice/README.md) for multi-peer work
+that still uses private adapters.
+
+## Network changes and relay recovery
+
+The host calls `endpoint.networkChanged()` after wake or an interface
+change. This cancels stale UDP checks, rechecks automatic routes, and
+checks the existing WSS link with a WebSocket ping. If a retry is waiting,
+the notification wakes it. The SDK does not install an OS network monitor.
+
+If the host learns a new permitted peer UDP address, call
+`try endpoint.updateDirectAddress(peer_key, .dialer, new_listener)` for
+outgoing connections or use `.listener` with the peer's new source address
+for incoming connections. This requires an automatic route and the same
+IP family. A change moves traffic to the available relay while fresh
+checks validate the new tuple. The original logical address and stream
+offsets stay intact. The SDK rejects a conflicting address or a move
+that would abandon a working path without an available relay.
+
+Enable recovery in the relay config passed to either attach method.
+
+```zig
+const relay_config = net.RelayConfig{
+    .address = relay_address,
+    .server_name = "relay.example.org",
+    .reconnect = .{ .initial_ms = 250, .max_ms = 8000, .max_attempts = 8 },
+};
+```
+
+The initial registration reports errors directly. After an established
+link fails, the SDK retries transient failures with bounded exponential
+backoff and jitter. It reuses the same resolved relay address and trust
+settings. A TLS authentication failure or admission denial ends retries.
+With recovery disabled or exhausted, create a new endpoint to register
+again. The host can inspect `endpoint.relayStatus()` for the phase,
+registration generation, current retry count and last error.
+
+A healthy direct connection stays usable. A connection lost on the
+relay ends with `ConnectionLost`. Once both peers register again, dial
+with `endpoint.connect` for a new authenticated connection. The SDK
+never resubmits old application bytes. See the [restart test](experiments/relay/recovery.zig).
 
 ## Single-peer compatibility API
 
@@ -127,10 +255,10 @@ unreachable tuples. To also use direct UDP, provide actual peer tuples
 from the start. `prepareOutbound` exposes the bound port for local tests.
 A wildcard bind address does not tell you the public address.
 
-The initial path defaults to `.relay`. Only call `selectPath(.direct)` or
+Manual mode defaults to `.relay`. Only call `selectPath(.direct)` or
 `selectPath(.relay)` after the host has verified the route and coordinated
 the change with the peer. This API binds one peer and one direction.
-Use a new endpoint to register again after relay loss.
+Relay re-registration is opt-in for both APIs.
 [Experiment details](experiments/README.md) cover limits and failure cases.
 
 ## License

@@ -60,3 +60,71 @@ Cap pending upgrades, live peers, concurrent probes, queued bytes, message rates
 - Compare real deployments with and without outer mutual TLS support. Decide whether a separate admission profile is justified. Measure probing budgets, battery impact, switching thresholds and traffic leakage before selecting defaults.
 
 The draft subprotocol is experimental. A change to its framing or authentication requires a new identifier. Do not claim relay or traversal support based on a direct-only demo.
+
+## 6. Optional ICE signaling proposal
+
+**Draft only.** This section describes a relay-first extension between
+endpoints. The record layout in §6.1 is experimental. Existing
+applications and the relay subprotocol in §4 remain unchanged.
+
+1. Establish an authenticated, admitted connection under the requested
+   application ALPN. Both peers must permit traversal and explicitly agree
+   through their application protocol on a dedicated bidirectional stream.
+   Without agreement keep the current path. Never reserve an application
+   stream by position or inspect arbitrary stream contents for a signature.
+2. Bind one attempt to that connection and stream. The application dialer
+   requests traversal. The listener returns an offer or declines. The
+   dialer returns an answer or declines. These roles concern signaling only.
+   The first profile uses complete candidate sets, one offer and one answer.
+   A new attempt uses a fresh stream and credentials. Ignore stale results.
+3. Use the bounded records in §6.1 on the designated stream.
+   Bound input before allocation. Reject unexpected ordering, unsupported
+   versions, malformed records and trailing data. Keep credentials and
+   candidates out of logs and relay metadata. Filter remote addresses
+   against local network policy before starting checks.
+4. ICE selection alone cannot authorize a path. Require fresh authenticated
+   checks bound to the admitted connection and local attempt, including a
+   1200-byte payload check. Keep application traffic on the current path
+   until validation. Opposite directions may validate at different times.
+   A candidate address never grants identity, admission or resource access.
+5. Failure of traversal alone leaves a working relay connection usable.
+   Cancellation, revocation or a network change invalidates pending checks.
+   Apply §1 if the connection itself is lost. A later connection requires
+   fresh admission and cannot reuse control messages from an earlier one.
+
+The [SDK proposal](../adr/0002-optional-ice.md) separates local resource
+policy from the peer contract. The [loopback experiment](../../experiments/ice/README.md)
+uses a temporary probe tag. The direct probe wire format remains open.
+
+### 6.1 Experimental control records
+
+Each record contains a one-byte version (1), a one-byte type, an unsigned
+two-byte big-endian payload length and exactly that many payload bytes.
+The length excludes the four-byte header. Read across arbitrary QUIC stream
+boundaries. Reject unknown types and versions without automatic downgrade.
+
+| Type | Sender | Payload | Next action |
+|---|---|---|---|
+| 1 request | Dialer | Empty | Wait for offer or decline |
+| 2 offer | Listener | Description | Listener sends FIN and waits for answer or decline |
+| 3 answer | Dialer | Description | Dialer sends FIN |
+| 4 decline | Either, in place of offer or answer | Empty | Sender sends FIN |
+
+The receiver of an offer, answer or decline checks for FIN before using the
+record. If the listener declines, the dialer responds only with FIN. Treat
+early FIN, a second terminal record, trailing bytes or a missing FIN at the
+deadline as failure. The same deadline covers all record reads and writes.
+The application closes the stream on all outcomes. A retry needs a fresh
+stream. This exchange does not acknowledge path promotion.
+
+The loopback profile carries 1–4095 bytes of ICE description text, with
+no NUL or fixed-size padding. Include one nonempty `a=ice-ufrag:`, one
+nonempty `a=ice-pwd:` and 1–16 nonempty `a=candidate:` lines. The adapter
+must validate syntax and address policy before use. Envelope checks alone
+do not establish candidate validity. Full SDP interoperability, extensions
+and policy for non-loopback addresses remain open.
+
+Example headers in hex are `01 01 00 00` for a request, `01 02 01 00`
+for an offer with 256 bytes, and `01 04 00 00` for a decline. This version
+applies only inside the agreed stream. It changes neither application ALPN
+nor the relay's WebSocket framing.

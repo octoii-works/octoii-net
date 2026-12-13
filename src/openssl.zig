@@ -410,6 +410,10 @@ fn configureCommonCtx(ctx: *c.SSL_CTX, bundle: *const CertBundle, opts: CtxOptio
     _ = c.SSL_CTX_set_session_cache_mode(ctx, c.SSL_SESS_CACHE_OFF);
     if (c.SSL_CTX_set_num_tickets(ctx, 0) != 1) return error.OpenSslError;
 
+    // Report partial QUIC stream writes immediately instead of silently buffering
+    // partial data behind WANT_WRITE and locking the stream to the caller's buffer.
+    _ = c.SSL_CTX_set_mode(ctx, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
     if (opts.require_hybrid_kex) {
         if (c.SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") != 1) return error.OpenSslError;
     }
@@ -675,7 +679,15 @@ test "RFC 0001 X.509 Ed25519 certificate validation accepts compliant leaf and r
     }
 }
 
-test "OpenSSL 3.6 QUIC v1 mutual Ed25519 handshake and stream over DgramPair" {
+test "OpenSSL 3.6 QUIC v1 mutual Ed25519 handshake over DgramPair" {
+    try handshakePair(false);
+}
+
+test "mandatory hybrid KEX rejects a classical-only QUIC server" {
+    try std.testing.expectError(error.ServerHandshakeFailed, handshakePair(true));
+}
+
+fn handshakePair(incompatible_groups: bool) !void {
     const server_id = try Identity.fromSeed(@splat(0xA1));
     const client_id = try Identity.fromSeed(@splat(0xB2));
 
@@ -695,7 +707,8 @@ test "OpenSSL 3.6 QUIC v1 mutual Ed25519 handshake and stream over DgramPair" {
 
     const server_ctx = try createServerCtx(&server_bundle, &alpn_policy, .{});
     defer c.SSL_CTX_free(server_ctx);
-    const client_ctx = try createClientCtx(&client_bundle, &client_verify, .{});
+    if (incompatible_groups and c.SSL_CTX_set1_groups_list(server_ctx, "X25519") != 1) return error.OpenSslError;
+    const client_ctx = try createClientCtx(&client_bundle, &client_verify, .{ .require_hybrid_kex = incompatible_groups });
     defer c.SSL_CTX_free(client_ctx);
 
     var server_pair = try DgramPair.init(64 * 1024);

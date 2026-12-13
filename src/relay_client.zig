@@ -13,6 +13,8 @@ pub const Config = struct {
     ca_file: ?[:0]const u8 = null,
     path: []const u8 = "/relay",
     timeout_ms: u32 = 5000,
+    /// Endpoint registration only. A bare Client always owns a single WSS link.
+    reconnect: ?@import("recovery.zig").Policy = null,
 };
 
 pub const Event = union(enum) {
@@ -62,6 +64,7 @@ pub const Client = struct {
     /// Owned by `ssl` after `SSL_set_bio`.
     wbio: *c.BIO,
 
+    ping_token: ?[12]u8 = null,
     parser: ws.Parser,
     tx_buf: [ws.max_tx_ws_frame_bytes]u8 = undefined,
     net_scratch: [16 * 1024]u8 = undefined,
@@ -203,10 +206,15 @@ pub const Client = struct {
                 .ping => |ping_payload| {
                     var payload_copy: [125]u8 = undefined;
                     @memcpy(payload_copy[0..ping_payload.len], ping_payload);
-                    try self.sendPong(payload_copy[0..ping_payload.len]);
+                    try self.sendControl(ws.opcode_pong, payload_copy[0..ping_payload.len]);
                     continue;
                 },
-                .pong => continue,
+                .pong => |payload| {
+                    if (self.ping_token) |token| {
+                        if (std.mem.eql(u8, payload, &token)) self.ping_token = null;
+                    }
+                    continue;
+                },
                 .close => return error.RelayClosed,
                 .need_more => {},
             }
@@ -248,11 +256,18 @@ pub const Client = struct {
         }
     }
 
-    fn sendPong(self: *Client, payload: []const u8) !void {
+    pub fn ping(self: *Client) !void {
+        var token: [12]u8 = undefined;
+        self.io.random(&token);
+        try self.sendControl(ws.opcode_ping, &token);
+        self.ping_token = token;
+    }
+
+    fn sendControl(self: *Client, opcode: u4, payload: []const u8) !void {
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
         var pong_buf: [14 + 125]u8 = undefined;
-        const frame = try ws.encodeClientFrame(&pong_buf, ws.opcode_pong, payload, mask);
+        const frame = try ws.encodeClientFrame(&pong_buf, opcode, payload, mask);
         const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
             @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
         try self.tlsWriteAll(frame, deadline_ns);
@@ -336,7 +351,7 @@ pub const Client = struct {
                 .ping => |ping_payload| {
                     var payload_copy: [125]u8 = undefined;
                     @memcpy(payload_copy[0..ping_payload.len], ping_payload);
-                    try self.sendPong(payload_copy[0..ping_payload.len]);
+                    try self.sendControl(ws.opcode_pong, payload_copy[0..ping_payload.len]);
                     continue;
                 },
                 .pong => continue,

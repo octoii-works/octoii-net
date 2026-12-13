@@ -1,0 +1,131 @@
+# ADR 0002 · Optional ICE for an admitted connection
+
+**Status** — Explicit stream handoff accepted as the design direction.
+The [public prototype](../../experiments/consumer/ice.zig) implements
+`RelayBinding.ice` and `Connection.negotiateIce` for single-peer IPv4
+loopback tests with a dedicated POLL socket. The default build has no
+libjuice dependency. Multi-peer MUX and conflict handling remain
+[experiments](../../experiments/ice/README.md).
+
+## What a caller needs
+
+A caller with a working relay connection may want to try a direct path
+without interrupting application streams. Keep the enrolled key, application
+ALPN, admission policy, connection handle and stream offsets unchanged.
+[RFC 0002](../rfcs/0002-paths-and-relay.md#6-optional-ice-signaling-proposal)
+describes the proposed peer contract. The Go relay needs no ICE awareness.
+
+| Host intent | Surface |
+|---|---|
+| Direct only | Existing enrollment and connect APIs |
+| Stay on relay | Existing relay binding with no automatic checks |
+| Probe a known UDP address | Existing `.automatic` on a permitted real tuple |
+| Try ICE after admission | Single-peer opt-in and a dedicated stream on that connection |
+| Observe or recover | Existing `pathStatus()`, `networkChanged()` and connection loss handling |
+
+## Experimental Zig API
+
+Build ICE support explicitly. Both the dialer and listener must opt in on
+the corresponding peer binding. The example assumes a trusted peer, a
+configured relay, and an application protocol that has agreed on a
+dedicated bidirectional stream. The host owns the stream handle throughout.
+
+```zig
+// Dedicated binding. Omitted means disabled.
+const binding = net.RelayBinding{
+    .remote = peer,
+    .logical = logical_address,
+    .role = .dialer,
+    .ice = .{},
+};
+try endpoint.attachRelay(relay_config, binding);
+
+// Both peers call this after routing the agreed stream to the SDK.
+// The caller closes the control stream on every outcome.
+{
+    defer control.close();
+    try conn.negotiateIce(&control, .{ .timeout_ms = 5000, .cancel = cancel });
+}
+// An accepted candidate still needs authenticated direct path checks.
+const status = conn.pathStatus();
+```
+
+- Reuse `IoOptions`. The call borrows the stream exclusively until return.
+  Reject a different connection's stream or a unidirectional stream before
+  I/O. Do not retain application buffers, cancel tokens or stream handles.
+  Normal completion means the local agent has processed the exchange
+  and selected a candidate. It says nothing about remote readiness. Path status remains authoritative.
+- For this first profile require a relay-first binding. Reject simultaneous
+  `.automatic`, direct initial selection or an unavailable ICE build at
+  registration. Only IPv4 loopback host candidates are accepted. A future
+  profile may copy explicitly approved STUN addresses into endpoint storage.
+  No implicit public servers, broadcast discovery or TURN. The logical address is only a QUIC routing
+  key. Never send a UDP probe or application packet to it on this binding,
+  including before setup and after an unsuccessful attempt.
+- Bound the whole attempt with one finite deadline. Unsupported profile,
+  resource exhaustion, timeout or cancellation ends only that attempt.
+  A caller may continue using the existing connection if it is still live.
+  Report revocation and connection loss independently. Never redial or
+  replay writes inside the operation. A service that does not permit
+  direct traffic must not share an ICE-enabled peer route. Reject an
+  implicit downgrade to ordinary UDP through manual address updates.
+- Keep the first implementation to one admitted connection on one peer
+  route. Refuse a second conflicting connection or attempt before it can
+  share the route. Today's route selection is peer/role scoped. Allowing
+  different ALPN policies to share a path requires separate isolation tests.
+  This restriction applies only to the proposed ICE binding. Other peers
+  and existing direct or relay bindings keep their current behavior.
+
+## Ownership and backend direction
+
+Keep the adapter private. Prefer a pinned, unmodified libjuice release in
+an optional build. Retain the current OpenSSL backend. MUX, POLL, sockets,
+candidate descriptions and callback queues do not appear in the public API.
+
+1. Reserve capacity for an attempt and its bounded queues before gathering.
+   Track endpoint totals and per-peer limits. Account for SDK storage via the
+   endpoint allocator. Report libjuice allocations, threads and kernel buffers
+   separately. Limit the number of agents and fallback sockets.
+2. Identify an attempt by its endpoint, peer, connection and local generation.
+   A callback can only enqueue a bounded copy into its own generation.
+   Drop excess packets. An engine drains a bounded batch and verifies path
+   probes before choosing direct. Never block an engine on negotiation or
+   destruction. Do not call the host under an engine lock.
+3. Prefer sharing a socket for distinct remote addresses. If a candidate
+   overlaps an existing selected remote, use an independent socket for the
+   newcomer when budget permits. Otherwise keep relay. Reserve the choice
+   before concurrent attempts can claim it. Recheck the selected address.
+   Preserve the established route if the address is ambiguous.
+4. On wake or address change invalidate old attempts and revalidate under
+   current policy. Close the carrier when the bound connection ends.
+  On cancellation, revocation or shutdown prevent publication,
+   detach the carrier under its engine lock, then stop the agent and drain
+   callbacks outside the lock before releasing queues. Follow
+   [RFC 0004](../rfcs/0004-endpoint-embedding.md) in both runtime modes.
+
+## Why explicit stream handoff
+
+Reserving the first application stream would collide with existing ALPN
+protocols. A separate control ALPN would need another authenticated
+connection and a way to bind it to the application connection. Explicit
+handoff adds one integration point to applications that want traversal.
+It leaves direct-only peers and applications without stream negotiation
+unchanged. An application that cannot identify a dedicated stream cannot
+use this profile.
+
+## Independent acceptance gates
+
+1. **Control stream.** Test a bounded versioned exchange between two
+   independent implementations. Include unsupported versions, short reads,
+   bad lengths, cancellation, simultaneous starts and an older peer. Verify
+   that ordinary application bytes are never consumed by the SDK.
+2. **Single route.** Replace private test wiring with the proposed API.
+   An external Zig package must preserve an open stream through promotion,
+   loss and recovery. Reject another connection's stream and mixed policies.
+   Confirm zero UDP to synthetic tuples even after allocation failure.
+3. **Lifetime and isolation.** Exercise concurrent teardown, stale callbacks,
+   two peers racing for one tuple, resource exhaustion and revocation during
+   setup. Verify budget refunds and no post-deinit access in both runtimes.
+4. **Deployment.** Validate multi-candidate and IPv6 behavior, real NAT,
+   interface changes, different path MTUs and mobile resource costs. Keep
+   direct-only builds and the relay independently usable throughout.

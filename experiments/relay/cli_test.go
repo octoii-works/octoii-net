@@ -25,6 +25,29 @@ var endpoints = flag.String("endpoints", "", "compiled Zig endpoint probe")
 
 var checkLinks = flag.Bool("check-links", false, "require one relay transport for each of three endpoints")
 
+var restartRelay = flag.Bool("restart-relay", false, "stop and restart the standalone relay CLI on the same address when signaled")
+
+func startStandaloneRelay(ctx context.Context, exe, addr, crt, keyfile, allowed string) (*exec.Cmd, error) {
+	cmd := exec.CommandContext(ctx, exe, "-listen", addr, "-tls-cert", crt, "-tls-key", keyfile, "-allow-file", allowed, "-max-pending-upgrades", "1", "-max-live-peers", "3")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if conn, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond); err == nil {
+			conn.Close()
+			return cmd, nil
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("relay did not start on %s", addr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // Count TCP connections without terminating TLS or inspecting endpoint data.
 // The CLI readiness check goes directly to the server and is not counted.
 func countLinks(t *testing.T, target string) (string, *atomic.Int32) {
@@ -124,28 +147,27 @@ func TestStandalone(t *testing.T) {
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	cmd := exec.CommandContext(ctx, exe, "-listen", addr, "-tls-cert", crt, "-tls-key", keyfile, "-allow-file", allowed, "-max-pending-upgrades", "1", "-max-live-peers", "3")
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
+	cmd, err := startStandaloneRelay(ctx, exe, addr, crt, keyfile, allowed)
+	if err != nil {
 		t.Fatal(err)
 	}
+	activeRelay := cmd
 	defer func() {
-		if cmd.ProcessState == nil {
+		if activeRelay != nil && activeRelay.ProcessState == nil {
 			cancel()
-			cmd.Wait()
+			_ = activeRelay.Wait()
 		}
 	}()
 	defer l.close()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if conn, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond); err == nil {
-			conn.Close()
-			break
+	stopRelay := func() {
+		t.Helper()
+		if err := activeRelay.Process.Signal(os.Interrupt); err != nil {
+			t.Fatal(err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("relay did not start")
+		if err := activeRelay.Wait(); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		activeRelay = nil
 	}
 	if *endpoints != "" {
 		var links *atomic.Int32
@@ -161,6 +183,11 @@ func TestStandalone(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		control, err := cmdZig.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer control.Close()
 		cmdZig.Stderr = os.Stderr
 		if err := cmdZig.Start(); err != nil {
 			t.Fatal(err)
@@ -168,18 +195,33 @@ func TestStandalone(t *testing.T) {
 		defer func() {
 			if cmdZig.ProcessState == nil {
 				cancel()
-				cmdZig.Wait()
+				_ = cmdZig.Wait()
 			}
 		}()
-		var signal [1]byte
-		if _, err := io.ReadFull(ready, signal[:]); err != nil || signal[0] != '!' {
-			t.Fatalf("waiting for live relay stream: %v", err)
+		expect := func(want byte) {
+			t.Helper()
+			var signal [1]byte
+			if _, err := io.ReadFull(ready, signal[:]); err != nil || signal[0] != want {
+				t.Fatalf("expected Zig signal %q, received %q (%v)", want, signal[0], err)
+			}
 		}
-		if err := cmd.Process.Signal(os.Interrupt); err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Wait(); err != nil {
-			t.Fatal(err)
+		expect('!')
+		stopRelay()
+		if *restartRelay {
+			stoppedAt := time.Now()
+			expect('R')
+			if gap := 150*time.Millisecond - time.Since(stoppedAt); gap > 0 {
+				time.Sleep(gap)
+			}
+			activeRelay, err = startStandaloneRelay(ctx, exe, addr, crt, keyfile, allowed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := control.Write([]byte{'R'}); err != nil {
+				t.Fatal(err)
+			}
+			expect('!')
+			stopRelay()
 		}
 		if err := cmdZig.Wait(); err != nil {
 			t.Fatal(err)
@@ -201,10 +243,5 @@ func TestStandalone(t *testing.T) {
 			}
 		}
 	}
-	if err := cmd.Process.Signal(os.Interrupt); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
+	stopRelay()
 }

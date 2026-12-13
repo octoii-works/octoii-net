@@ -1,5 +1,10 @@
 const std = @import("std");
 const path = @import("path.zig");
+const ice = @import("ice.zig");
+const control = @import("ice_control.zig");
+const recovery = @import("recovery.zig");
+const adaptive = @import("adaptive.zig");
+const probe = @import("probe.zig");
 const Port = path.Port;
 const relay = @import("relay_client.zig");
 const identity = @import("identity.zig");
@@ -21,6 +26,11 @@ pub const Runtime = struct {
     io: std.Io,
 };
 
+/// Experimental single-peer, IPv4 loopback-only profile.
+pub const IceConfig = struct {
+    checks: adaptive.Config = .{},
+};
+
 /// Dedicated, paired route. The address is the remote UDP tuple that QUIC
 /// sees on both paths. The host must validate it before choosing direct.
 pub const RelayBinding = struct {
@@ -28,6 +38,10 @@ pub const RelayBinding = struct {
     logical: std.Io.net.IpAddress,
     role: enum { dialer, listener },
     initial: path.Kind = .relay,
+    /// Opt-in, relay-first direct checks. Both endpoints must enable this.
+    automatic: ?adaptive.Config = null,
+    /// Requires the optional backend. The logical tuple never receives UDP probes.
+    ice: ?IceConfig = null,
 };
 
 /// Multi-peer bidirectional relay route entry. Both addresses belong to the remote
@@ -38,6 +52,8 @@ pub const RelayPeer = struct {
     listen_address: std.Io.net.IpAddress,
     dial_address: std.Io.net.IpAddress,
     initial: path.Kind = .relay,
+    /// Opt-in, relay-first direct checks. Both endpoints must enable this.
+    automatic: ?adaptive.Config = null,
 };
 
 pub const Config = struct {
@@ -301,12 +317,21 @@ const StreamState = struct {
     unidirectional: bool,
     can_read: bool,
     can_write: bool,
+    write_in_progress: bool = false,
     write_concluded: bool = false,
     closed_local: bool = false,
     remote_reset: bool = false,
     remote_fin: bool = false,
+    // Only populated while negotiateIce borrows this stream. Engine locked.
+    ice_epoch: ?u64 = null,
     tracked_queued_bytes: usize = 0,
     budget_held: bool = true,
+
+    fn staleIceLocked(self: *StreamState) bool {
+        const epoch = self.ice_epoch orelse return false;
+        const route = self.conn.owner.port().findRouteByPeer(self.conn.peer_id) orelse return true;
+        return epoch != route.ice_epoch;
+    }
 
     fn retain(self: *StreamState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -342,6 +367,24 @@ const ConnectionState = struct {
     /// demultiplexing over a shared dual-role WSS relay.
     local_cid: path.Cid = .{},
 
+    // The accept queue and the packet pump use different locks.
+    lost: std.atomic.Value(bool) = .init(false),
+    probe_keys: ?ProbeKeys = null,
+    ice_busy: std.atomic.Value(bool) = .init(false),
+    ice_agent: ?*ice.Agent = null,
+
+    fn detachIceLocked(self: *ConnectionState, route: *path.Route) void {
+        if (!ice.enabled) return;
+        const agent = self.ice_agent orelse return;
+        self.ice_agent = null;
+        route.carrier = null;
+        route.stopProbing();
+        route.choose(.relay, .address_changed);
+        const retired = &self.endpoint.ice_retired;
+        agent.next = retired.load(.acquire);
+        while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
+    }
+
     fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
@@ -365,6 +408,11 @@ const ConnectionState = struct {
             return;
         }
         self.closed = true;
+        if (terminal_err) |err| if (err == error.ConnectionLost) self.lost.store(true, .release);
+        if (self.probe_keys) |*keys| {
+            std.crypto.secureZero(u8, std.mem.asBytes(keys));
+            self.probe_keys = null;
+        }
         if (terminal_err) |e| self.terminal_err = e;
 
         // Invalidate all child streams and release their stream & queue budgets.
@@ -413,6 +461,23 @@ const ConnectionState = struct {
             self.budget_held = false;
         }
 
+        if (self.owner.port().findRouteByPeer(self.peer_id)) |route| {
+            self.detachIceLocked(route);
+            if (route.auto) |*state| {
+                const connections = switch (self.owner) {
+                    inline else => |eng| eng.connections.items,
+                };
+                for (connections) |other| {
+                    if (!other.closed and other.peer_id.eql(self.peer_id)) break;
+                } else {
+                    state.cancel(route.tracker);
+                    state.* = .{ .config = state.config };
+                    route.clear();
+                    route.active = .relay;
+                    route.reason = .initial;
+                }
+            }
+        }
         self.owner.cond().broadcast(self.endpoint.io);
     }
 
@@ -448,6 +513,7 @@ const ConnectionState = struct {
         const alloc = self.endpoint.allocator();
 
         while (c.SSL_accept_stream(conn_ssl, c.SSL_ACCEPT_STREAM_NO_BLOCK)) |stream_ssl| {
+            _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
             self.endpoint.tracker.reserveStream(&self.active_streams) catch {
                 // Stream limit exhausted: reset incoming stream without leaking.
                 const rargs = c.SSL_STREAM_RESET_ARGS{ .quic_error_code = 1 };
@@ -586,6 +652,18 @@ const EndpointState = struct {
     client_v6: ?*ClientEngine = null,
     group: std.Io.Group = .init,
 
+    // Detach under the route's engine lock. Join callbacks only outside it.
+    ice_retired: std.atomic.Value(?*ice.Agent) = .init(null),
+
+    fn drainIce(self: *EndpointState) void {
+        if (!ice.enabled or self.ice_retired.load(.acquire) == null) return;
+        var next = self.ice_retired.swap(null, .acq_rel);
+        while (next) |agent| {
+            next = agent.next;
+            agent.destroy(self.allocator());
+        }
+    }
+
     fn allocator(self: *EndpointState) std.mem.Allocator {
         return self.budget_alloc.allocator();
     }
@@ -705,7 +783,10 @@ const EndpointState = struct {
 
     fn shutdownAll(self: *EndpointState) void {
         self.mutex.lockUncancelable(self.io);
-        if (self.shutdown_done) {
+        if (self.isClosing()) {
+            // Another caller owns teardown. Do not cancel the group or free
+            // relay and ICE storage twice.
+            while (!self.shutdown_done) self.cond.waitUncancelable(self.io, &self.mutex);
             self.mutex.unlock(self.io);
             return;
         }
@@ -753,6 +834,7 @@ const EndpointState = struct {
 
         // Wait for all active API calls and user callbacks to exit cleanly.
         self.waitForActiveOps();
+        self.drainIce();
         if (self.relay_session) |session| {
             self.relay_session = null;
             session.detachAndFree(self);
@@ -844,6 +926,7 @@ const EndpointState = struct {
 
         self.mutex.lockUncancelable(self.io);
         self.shutdown_done = true;
+        self.cond.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
 
@@ -1094,6 +1177,15 @@ pub const Endpoint = struct {
         const st = self.state orelse return error.EndpointClosed;
         if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
+        if (binding.ice) |cfg| {
+            if (!ice.enabled) return error.IceUnavailable;
+            if (binding.automatic != null or binding.initial != .relay or binding.logical != .ip4) return error.InvalidRoute;
+            try cfg.checks.validate();
+        }
+        if (binding.automatic) |config_auto| {
+            try config_auto.validate();
+            if (binding.initial != .relay) return error.InvalidRoute;
+        }
         if (st.isPeerRevoked(binding.remote)) return error.PeerRevoked;
         if (binding.remote.eql(st.id.peerId()) or binding.logical.getPort() == 0) return error.InvalidRoute;
         const family = std.meta.activeTag(binding.logical);
@@ -1103,6 +1195,7 @@ pub const Endpoint = struct {
         };
         if (std.meta.activeTag(owner.port().socket.address) != family) return error.InvalidRoute;
 
+        if (config.reconnect) |policy| try policy.validate();
         var registration = RelayRegistration{ .config = config };
         {
             st.client_init_mutex.lockUncancelable(st.io);
@@ -1126,6 +1219,8 @@ pub const Endpoint = struct {
             errdefer alloc.free(route_storage);
             route_storage[0] = .{
                 .logical = binding.logical,
+                .ice_checks = if (binding.ice) |cfg| cfg.checks else null,
+                .auto = if (binding.automatic) |cfg| .{ .config = cfg } else null,
                 .peer = binding.remote,
                 .active = .relay,
                 .failed = true,
@@ -1193,6 +1288,10 @@ pub const Endpoint = struct {
         const client_family = std.meta.activeTag(peers[0].listen_address);
 
         for (peers, 0..) |p, i| {
+            if (p.automatic) |config_auto| {
+                try config_auto.validate();
+                if (p.initial != .relay) return error.InvalidRoute;
+            }
             if (p.remote.eql(st.id.peerId())) return error.InvalidRoute;
             if (st.isPeerRevoked(p.remote)) return error.PeerRevoked;
             if (p.listen_address.getPort() == 0 or p.dial_address.getPort() == 0) return error.InvalidRoute;
@@ -1207,6 +1306,7 @@ pub const Endpoint = struct {
 
         const client_eng = try ensureClientEngine(st, client_family);
 
+        if (config.reconnect) |policy| try policy.validate();
         var registration = RelayRegistration{ .config = config };
         {
             st.client_init_mutex.lockUncancelable(st.io);
@@ -1232,6 +1332,7 @@ pub const Endpoint = struct {
                 const cr = &route_storage[idx * 2 + 1];
                 lr.* = .{
                     .logical = p.dial_address,
+                    .auto = if (p.automatic) |cfg| .{ .config = cfg } else null,
                     .peer = p.remote,
                     .active = .relay,
                     .failed = true,
@@ -1239,6 +1340,7 @@ pub const Endpoint = struct {
                 };
                 cr.* = .{
                     .logical = p.listen_address,
+                    .auto = if (p.automatic) |cfg| .{ .config = cfg } else null,
                     .peer = p.remote,
                     .active = .relay,
                     .failed = true,
@@ -1324,6 +1426,8 @@ pub const Endpoint = struct {
         const session = st.relay_session orelse return error.NoRoute;
         const slot = session.findPeerSlot(peer) orelse return error.NoRoute;
 
+        if (slot.listener_route) |r| if (r.ice_checks != null) return error.InvalidRoute;
+        if (slot.client_route) |r| if (r.ice_checks != null) return error.InvalidRoute;
         // Validate registration/health state before mutating either direction.
         if (slot.listener_route) |lr| {
             const l = session.listener.?;
@@ -1351,15 +1455,13 @@ pub const Endpoint = struct {
         if (slot.listener_route) |lr| {
             const l = session.listener.?;
             l.mutex.lockUncancelable(st.io);
-            if (lr.active != kind) lr.clear();
-            lr.active = kind;
+            lr.choose(kind, .manual);
             l.mutex.unlock(st.io);
         }
         if (slot.client_route) |cr| {
             const cl = session.client.?;
             cl.mutex.lockUncancelable(st.io);
-            if (cr.active != kind) cr.clear();
-            cr.active = kind;
+            cr.choose(kind, .manual);
             cl.mutex.unlock(st.io);
         }
     }
@@ -1378,6 +1480,81 @@ pub const Endpoint = struct {
             break :blk session.peers[0].peer;
         };
         return self.selectPeerPath(only_peer, kind);
+    }
+
+    pub fn relayStatus(self: *Endpoint) ?recovery.Status {
+        const st = self.state orelse return null;
+        if (!st.beginOp()) return null;
+        defer st.endOp();
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        const session = st.relay_session orelse return null;
+        return session.status;
+    }
+
+    /// Host notification after wake or a network change. Do not discard live
+    /// connections just because an interface changed.
+    pub fn networkChanged(self: *Endpoint) void {
+        const st = self.state orelse return;
+        if (!st.beginOp()) return;
+        defer st.endOp();
+        defer st.drainIce();
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        const session = st.relay_session orelse return;
+        _ = session.network_epoch.fetchAdd(1, .release);
+        session.wake.broadcast(st.io);
+        inline for (.{ session.listener, session.client }) |maybe_engine| {
+            if (maybe_engine) |engine| {
+                engine.mutex.lockUncancelable(st.io);
+                defer engine.mutex.unlock(st.io);
+                for (engine.port.routes) |route| {
+                    if (route.ice_checks != null) {
+                        route.ice_epoch +%= 1;
+                        engine.cond.broadcast(st.io);
+                        if (!route.failed) {
+                            for (engine.connections.items) |conn| conn.detachIceLocked(route);
+                        }
+                    }
+                    if (route.auto) |*state| state.networkChanged(route.tracker);
+                }
+            }
+        }
+    }
+
+    /// Replace the remote physical UDP tuple for one local engine. The
+    /// host provides a permitted candidate. QUIC keeps its logical address.
+    pub fn updateDirectAddress(self: *Endpoint, peer: PeerId, role: @FieldType(RelayBinding, "role"), address: std.Io.net.IpAddress) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        const session = st.relay_session orelse return error.NoRoute;
+        const owner: TransportOwner = switch (role) {
+            .listener => .{ .listener = session.listener orelse return error.NoRoute },
+            .dialer => .{ .client = session.client orelse return error.NoRoute },
+        };
+        owner.mutex().lockUncancelable(st.io);
+        defer owner.mutex().unlock(st.io);
+        const port = owner.port();
+        const route = port.findRouteByPeer(peer) orelse return error.NoRoute;
+        if (route.revoked) return error.PeerRevoked;
+        if (route.opening) return error.RegistrationPending;
+        if (route.ice_checks != null) return error.InvalidRoute;
+        const checks = if (route.auto) |*a| a else return error.ManualPath;
+        if (address.getPort() == 0 or std.meta.activeTag(address) != std.meta.activeTag(route.logical)) return error.InvalidRoute;
+        if (port.findDirect(address)) |bound| {
+            if (bound != route) return error.InvalidRoute;
+            checks.networkChanged(route.tracker);
+            return;
+        }
+        if (port.findRouteByAddress(address)) |bound| if (bound != route) return error.InvalidRoute;
+        // Never strand an existing direct connection without an available carrier.
+        if (route.failed) return error.ConnectionLost;
+        checks.networkChanged(route.tracker);
+        route.direct_address = address;
+        route.choose(.relay, .address_changed);
     }
 
     pub fn listenAddress(self: *const Endpoint) ?std.Io.net.IpAddress {
@@ -1489,6 +1666,7 @@ pub const Endpoint = struct {
                     if (slot.listener_route) |lr| {
                         const l = session.listener.?;
                         l.mutex.lockUncancelable(st.io);
+                        lr.stopProbing();
                         lr.revoked = true;
                         lr.clear();
                         l.cond.broadcast(st.io);
@@ -1497,6 +1675,7 @@ pub const Endpoint = struct {
                     if (slot.client_route) |cr| {
                         const cl = session.client.?;
                         cl.mutex.lockUncancelable(st.io);
+                        cr.stopProbing();
                         cr.revoked = true;
                         cr.clear();
                         cl.cond.broadcast(st.io);
@@ -1505,6 +1684,7 @@ pub const Endpoint = struct {
                 }
             }
         }
+        st.drainIce();
         // Wake any pending outbound dials on shared client engines so they observe revocation promptly.
         for (st.clientEngines()) |maybe_cl| {
             if (maybe_cl) |cl| {
@@ -1648,20 +1828,20 @@ pub const Endpoint = struct {
 
             if (entry.accept_queue.items.len > 0) {
                 const conn = entry.accept_queue.orderedRemove(0);
-                // Recheck revocation fence at publication time (RFC 0001 §4).
-                if (st.peers.get(conn.peer_id.bytes)) |pe| {
-                    if (pe.revoked) {
-                        st.mutex.unlock(st.io);
-                        const m = conn.owner.mutex();
-                        m.lockUncancelable(st.io);
-                        conn.closeLocked(error.PeerRevoked, true);
-                        conn.detachStreamsLocked();
-                        m.unlock(st.io);
-                        if (st.unregisterConnection(conn)) conn.release(); // endpoint ref
-                        conn.release(); // queue ref
-                        st.mutex.lockUncancelable(st.io);
-                        continue;
-                    }
+                // A restored WSS registration must not publish an old
+                // connection left in the application accept queue.
+                const revoked = if (st.peers.get(conn.peer_id.bytes)) |pe| pe.revoked else false;
+                if (revoked or conn.lost.load(.acquire)) {
+                    st.mutex.unlock(st.io);
+                    const m = conn.owner.mutex();
+                    m.lockUncancelable(st.io);
+                    conn.closeLocked(if (revoked) error.PeerRevoked else error.ConnectionLost, true);
+                    conn.detachStreamsLocked();
+                    m.unlock(st.io);
+                    if (st.unregisterConnection(conn)) conn.release();
+                    conn.release();
+                    st.mutex.lockUncancelable(st.io);
+                    continue;
                 }
                 conn.published = true;
                 // Queue's ref transfers directly to the returned `Connection` handle!
@@ -2025,11 +2205,15 @@ fn dialSingleCandidateDualCancel(
 
         if (eng.port.routes.len > 0) {
             if (eng.port.findRouteByPeer(peer_id)) |route| {
+                if (route.ice_checks != null) {
+                    for (eng.connections.items) |other| if (!other.closed) return error.ResourceExhausted;
+                    if (eng.pending_dials.items.len != 0) return error.ResourceExhausted;
+                }
                 // Known relay peer MUST dial its bound logical address and must be routable.
                 if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
             } else if (eng.port.strict_routes) {
                 return error.NoRoute;
-            } else if (eng.port.findRouteByAddress(remote_addr) != null) {
+            } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
                 return error.NoRoute;
             }
         }
@@ -2164,6 +2348,7 @@ fn dialSingleCandidateDualCancel(
     // Publish atomically to the pump and revocation registry while detaching `&dial`.
     eng.mutex.lockUncancelable(st.io);
     defer eng.mutex.unlock(st.io);
+    if (dial.state == .failed) return dial.err orelse error.ConnectionLost;
     if (eng.port.findRouteByPeer(peer_id)) |route| {
         if (!route.accepts(peer_id)) return error.ConnectionLost;
     }
@@ -2228,6 +2413,10 @@ const RelayPeerSlot = struct {
 };
 
 const RelaySession = struct {
+    // Protected by client_init_mutex, except for the epoch read by the link pump.
+    status: recovery.Status = .{},
+    wake: std.Io.Condition = .init,
+    network_epoch: std.atomic.Value(u64) = .init(0),
     listener: ?*ListenerEngine = null,
     client: ?*ClientEngine = null,
     strict_routes: bool = false,
@@ -2247,18 +2436,27 @@ const RelaySession = struct {
         const alloc = ep.allocator();
         if (self.listener) |l| {
             l.mutex.lockUncancelable(ep.io);
-            for (self.listener_routes) |r| r.clear();
+            for (self.listener_routes) |r| {
+                if (r.ice_checks != null) for (l.connections.items) |conn| conn.detachIceLocked(r);
+                r.stopProbing();
+                r.clear();
+            }
             l.port.routes = &.{};
             l.port.strict_routes = false;
             l.mutex.unlock(ep.io);
         }
         if (self.client) |cl| {
             cl.mutex.lockUncancelable(ep.io);
-            for (self.client_routes) |r| r.clear();
+            for (self.client_routes) |r| {
+                if (r.ice_checks != null) for (cl.connections.items) |conn| conn.detachIceLocked(r);
+                r.stopProbing();
+                r.clear();
+            }
             cl.port.routes = &.{};
             cl.port.strict_routes = false;
             cl.mutex.unlock(ep.io);
         }
+        ep.drainIce();
         if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
         if (self.client_routes.len > 0) alloc.free(self.client_routes);
         if (self.route_storage.len > 0) alloc.free(self.route_storage);
@@ -2301,7 +2499,7 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
                 if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
             }
             for (cl.pending_dials.items) |d| {
-                if (d.peer_id.eql(peer) and d.state == .handshaking) {
+                if (d.peer_id.eql(peer)) {
                     d.state = .failed;
                     d.err = error.NoRoute;
                 }
@@ -2314,6 +2512,7 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
         const l = session.listener.?;
         l.mutex.lockUncancelable(io);
         if (lr.active == .relay) {
+            lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
             lr.clear();
             for (l.connections.items) |conn| {
                 if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
@@ -2324,97 +2523,232 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
     }
 }
 
+// Only the relay worker owns copies. Never expose a destructor on the
+// caller's borrowed RelayConfig.
+const SavedRelay = struct {
+    config: relay.Config,
+
+    fn init(alloc: std.mem.Allocator, cfg: relay.Config) !SavedRelay {
+        var copy = cfg;
+        copy.server_name = try alloc.dupeSentinel(u8, cfg.server_name, 0);
+        errdefer alloc.free(copy.server_name);
+        copy.path = try alloc.dupe(u8, cfg.path);
+        errdefer alloc.free(copy.path);
+        if (cfg.ca_file) |file| copy.ca_file = try alloc.dupeSentinel(u8, file, 0);
+        return .{ .config = copy };
+    }
+
+    fn deinit(self: SavedRelay, alloc: std.mem.Allocator) void {
+        alloc.free(self.config.server_name);
+        alloc.free(self.config.path);
+        if (self.config.ca_file) |file| alloc.free(file);
+    }
+};
+
+test "relay configuration copy unwinds every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const saved = try SavedRelay.init(alloc, .{
+                .address = .{ .ip4 = .loopback(443) },
+                .server_name = "relay.example.org",
+                .ca_file = "example.pem",
+            });
+            defer saved.deinit(alloc);
+        }
+    }.run, .{});
+}
+
+// The first registration borrows its caller's strings only until ready.
+// Retries own a budgeted copy and execute serially on the original worker.
+fn openFirstRelay(ep: *EndpointState, config: relay.Config, saved: *?SavedRelay) !*relay.Client {
+    defer ep.tracker.releaseTimer();
+    defer ep.tracker.releaseWorker();
+    if (config.reconnect != null) saved.* = try SavedRelay.init(ep.allocator(), config);
+    return relay.Client.openCancelable(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing);
+}
+
 fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
     const io = ep.io;
-    const opened = relay.Client.openCancelable(ep.allocator(), io, registration.config, &ep.cert_bundle, &ep.closing);
-    ep.tracker.releaseTimer();
-    ep.tracker.releaseWorker();
-    const client = opened catch |err| {
+    var saved: ?SavedRelay = null;
+    var client = openFirstRelay(ep, registration.config, &saved) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (ep.relay_session == session) ep.relay_session = null;
         session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
+        if (saved) |copy| copy.deinit(ep.allocator());
         ep.tracker.releaseWorker();
         registration.failure = err;
         registration.ready.set(io);
         return;
     };
     defer ep.tracker.releaseWorker();
-    defer client.close();
+    defer if (saved) |copy| copy.deinit(ep.allocator());
 
-    // Activate all peer routes on each attached engine (one mutex at a time).
+    var initial = true;
+    while (true) {
+        ep.client_init_mutex.lockUncancelable(io);
+        activateRelay(ep, session, initial);
+        const epoch = session.network_epoch.load(.acquire);
+        session.status = .{ .phase = .online, .generation = session.status.generation +| 1 };
+        ep.client_init_mutex.unlock(io);
+        if (initial) {
+            initial = false;
+            registration.ready.set(io);
+        }
+        const failure: anyerror = blk: {
+            runRelayLink(ep, session, client, epoch) catch |err| break :blk err;
+            break :blk error.Canceled;
+        };
+        client.close();
+        const retry = saved != null and !ep.isClosing() and recovery.retryable(failure);
+        markRelayLost(ep, session, failure, retry);
+        if (!retry) return;
+        const cfg = saved.?.config;
+        client = reconnectRelay(ep, session, cfg) catch |err| {
+            ep.client_init_mutex.lockUncancelable(io);
+            session.status.phase = .offline;
+            session.status.last_error = err;
+            ep.client_init_mutex.unlock(io);
+            return;
+        };
+    }
+}
+
+fn reconnectRelay(ep: *EndpointState, session: *RelaySession, cfg: relay.Config) !*relay.Client {
+    const policy = cfg.reconnect.?;
+    const io = ep.io;
+    var last_error: anyerror = error.ConnectionLost;
+    for (0..policy.max_attempts) |attempt| {
+        if (ep.isClosing()) return error.Canceled;
+        try ep.tracker.reserveTimer();
+        defer ep.tracker.releaseTimer();
+        var random: [1]u8 = undefined;
+        io.random(&random);
+        const delay = policy.delay(@intCast(attempt), random[0]);
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, delay) * std.time.ns_per_ms;
+        {
+            ep.client_init_mutex.lockUncancelable(io);
+            defer ep.client_init_mutex.unlock(io);
+            session.status.phase = .backoff;
+            const epoch = session.network_epoch.load(.acquire);
+            while (!ep.isClosing() and epoch == session.network_epoch.load(.acquire)) {
+                const now = std.Io.Clock.awake.now(io).nanoseconds;
+                if (now >= deadline) break;
+                const wake = @min(deadline, now + 100 * std.time.ns_per_ms);
+                session.wake.waitTimeout(io, &ep.client_init_mutex, .{
+                    .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake } },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return error.Canceled,
+                };
+            }
+            if (ep.isClosing()) return error.Canceled;
+            session.status.phase = .connecting;
+            session.status.attempts = @intCast(attempt + 1);
+        }
+        try ep.tracker.reserveWorker();
+        defer ep.tracker.releaseWorker();
+        return relay.Client.openCancelable(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing) catch |err| {
+            if (!recovery.retryable(err)) return err;
+            last_error = err;
+            ep.client_init_mutex.lockUncancelable(io);
+            session.status.last_error = err;
+            ep.client_init_mutex.unlock(io);
+            continue;
+        };
+    }
+    return last_error;
+}
+
+fn activateRelay(ep: *EndpointState, session: *RelaySession, initial: bool) void {
+    const io = ep.io;
+    inline for (.{ session.listener, session.client }) |maybe_engine| {
+        if (maybe_engine) |engine| {
+            engine.mutex.lockUncancelable(io);
+            defer engine.mutex.unlock(io);
+            for (engine.port.routes, session.peers) |route, slot| {
+                route.opening = false;
+                route.failed = false;
+                // Keep host decisions, revocations, and healthy UDP paths.
+                if (initial) route.active = slot.initial;
+            }
+            engine.cond.broadcast(io);
+        }
+    }
+}
+
+fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, retry: bool) void {
+    const io = ep.io;
+    // Serialize route failure with host selection. Direct routes survive.
+    ep.client_init_mutex.lockUncancelable(io);
+    defer ep.client_init_mutex.unlock(io);
+    session.status.phase = if (retry) .backoff else .offline;
+    session.status.last_error = failure;
     if (session.listener) |l| {
         l.mutex.lockUncancelable(io);
         for (session.peers) |slot| {
             if (slot.listener_route) |lr| {
-                lr.opening = false;
-                lr.failed = false;
-                lr.active = slot.initial;
+                lr.failed = true;
+                lr.clear();
+                if (!ep.isClosing() and lr.active == .relay) {
+                    lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                    for (l.connections.items) |conn| {
+                        if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
             }
         }
+        l.cond.broadcast(io);
         l.mutex.unlock(io);
     }
     if (session.client) |cl| {
         cl.mutex.lockUncancelable(io);
         for (session.peers) |slot| {
             if (slot.client_route) |cr| {
-                cr.opening = false;
-                cr.failed = false;
-                cr.active = slot.initial;
+                cr.failed = true;
+                cr.clear();
+                if (!ep.isClosing() and cr.active == .relay) {
+                    for (cl.connections.items) |conn| {
+                        if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                    for (cl.pending_dials.items) |d| {
+                        if (d.peer_id.eql(slot.peer)) {
+                            d.state = .failed;
+                            d.err = error.ConnectionLost;
+                        }
+                    }
+                }
             }
         }
+        cl.cond.broadcast(io);
         cl.mutex.unlock(io);
     }
-    registration.ready.set(io);
+}
 
-    // Serialize route failure with host selection. Direct routes survive.
-    defer {
-        ep.client_init_mutex.lockUncancelable(io);
-        defer ep.client_init_mutex.unlock(io);
-        if (session.listener) |l| {
-            l.mutex.lockUncancelable(io);
-            for (session.peers) |slot| {
-                if (slot.listener_route) |lr| {
-                    lr.failed = true;
-                    lr.clear();
-                    if (!ep.isClosing() and lr.active == .relay) {
-                        for (l.connections.items) |conn| {
-                            if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
-                        }
-                    }
-                }
-            }
-            l.cond.broadcast(io);
-            l.mutex.unlock(io);
-        }
-        if (session.client) |cl| {
-            cl.mutex.lockUncancelable(io);
-            for (session.peers) |slot| {
-                if (slot.client_route) |cr| {
-                    cr.failed = true;
-                    cr.clear();
-                    if (!ep.isClosing() and cr.active == .relay) {
-                        for (cl.connections.items) |conn| {
-                            if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
-                        }
-                        for (cl.pending_dials.items) |d| {
-                            if (d.peer_id.eql(slot.peer) and d.state == .handshaking) {
-                                d.state = .failed;
-                                d.err = error.ConnectionLost;
-                            }
-                        }
-                    }
-                }
-            }
-            cl.cond.broadcast(io);
-            cl.mutex.unlock(io);
-        }
-    }
-
+fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Client, initial_epoch: u64) !void {
+    const io = ep.io;
+    var epoch = initial_epoch;
+    var ping_deadline: i96 = 0;
+    defer if (ping_deadline != 0) ep.tracker.releaseTimer();
     var rr_cursor: usize = 0;
     const peer_count = session.peers.len;
 
     while (!ep.isClosing()) {
+        const latest = session.network_epoch.load(.acquire);
+        if (ping_deadline != 0) {
+            if (client.ping_token == null) {
+                ping_deadline = 0;
+                ep.tracker.releaseTimer();
+            } else if (std.Io.Clock.awake.now(io).nanoseconds >= ping_deadline) return error.DeadlineExceeded;
+        }
+        if (latest != epoch and ping_deadline == 0) {
+            // Coalesce interface changes. A reachable link need not be torn down.
+            if (ep.tracker.reserveTimer()) |_| {
+                epoch = latest;
+                ping_deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
+                try client.ping();
+            } else |_| {}
+        }
         // Fair round-robin outbound drain across all peers & both directions (up to 8 packets/tick).
         // All WebSocket I/O runs outside engine locks.
         const max_slots = peer_count * 2;
@@ -2449,11 +2783,11 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
             };
             empty_streak = 0;
             if (std.Io.Clock.awake.now(io).nanoseconds >= pkt.expires) continue;
-            client.send(slot.peer, pkt.bytes[0..pkt.len]) catch return;
+            try client.send(slot.peer, pkt.bytes[0..pkt.len]);
             sent_this_tick += 1;
         }
 
-        const event = (client.poll(2) catch return) orelse continue;
+        const event = (try client.poll(2)) orelse continue;
         if (ep.isClosing()) break;
 
         switch (event) {
@@ -2466,7 +2800,7 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
                     if (slot.listener_route) |lr| {
                         const l = session.listener.?;
                         l.mutex.lockUncancelable(io);
-                        if (lr.active == .relay and !lr.revoked and !ep.isClosing()) {
+                        if (lr.receiveRelay() and !ep.isClosing()) {
                             _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
                         }
                         l.mutex.unlock(io);
@@ -2477,7 +2811,7 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
                     const cr = slot.client_route.?;
                     const cl = session.client.?;
                     cl.mutex.lockUncancelable(io);
-                    if (cr.active == .relay and !cr.revoked and !ep.isClosing()) {
+                    if (cr.receiveRelay() and !ep.isClosing()) {
                         _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
                     }
                     cl.mutex.unlock(io);
@@ -2496,7 +2830,7 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
                     cl.mutex.lockUncancelable(io);
                     if (matchesActiveClientCidLocked(cl, slot.peer, hdr)) {
                         handled_by_client = true;
-                        if (cr.active == .relay and !cr.revoked and !ep.isClosing()) {
+                        if (cr.receiveRelay() and !ep.isClosing()) {
                             _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
                         }
                     }
@@ -2506,7 +2840,7 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
                     const lr = slot.listener_route.?;
                     const l = session.listener.?;
                     l.mutex.lockUncancelable(io);
-                    if (lr.active == .relay and !lr.revoked and !ep.isClosing()) {
+                    if (lr.receiveRelay() and !ep.isClosing()) {
                         _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
                     }
                     l.mutex.unlock(io);
@@ -2520,12 +2854,147 @@ fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayReg
     }
 }
 
+// Derive independent directional STUN credentials from a completed inner TLS
+// handshake. A new QUIC connection cannot inherit a previous one's checks.
+const ProbeKeys = struct {
+    send: probe.Key,
+    receive: probe.Key,
+};
+
+fn keysFor(conn: *ConnectionState) ?*const ProbeKeys {
+    if (conn.closed) return null;
+    if (conn.probe_keys == null) {
+        const ssl = conn.ssl orelse return null;
+        const label = "EXPORTER-octoii-net-direct-check-v1";
+        var material: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &material);
+        if (c.SSL_export_keying_material(ssl, &material, material.len, label, label.len, null, 0, 1) != 1) {
+            openssl.drainOpenSslErrors();
+            return null;
+        }
+        const client = conn.owner == .client;
+        conn.probe_keys = .{
+            .send = if (client) material[0..32].* else material[32..64].*,
+            .receive = if (client) material[32..64].* else material[0..32].*,
+        };
+    }
+    return &conn.probe_keys.?;
+}
+
+// Only an admitted connection may authenticate a check. Neither the UDP
+// source nor a relay's sender assertion authorizes a route change.
+fn receiveUdp(ep: *EndpointState, engine: anytype, msg: std.Io.net.IncomingMessage) void {
+    const port = &engine.port;
+    // A carrier's logical tuple must not admit packets from the UDP socket.
+    const source = port.findDirect(msg.from);
+    if (source) |route| {
+        if (route.ice_checks != null or route.carrier != null) return;
+    }
+    receiveDirect(ep, engine, msg, source);
+}
+
+fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.IncomingMessage, source: ?*path.Route) void {
+    const port = &engine.port;
+    if (!probe.isProbe(msg.data)) return port.inject(&engine.dgram_pair, msg, source);
+    const route = source orelse return;
+    if (route.revoked or route.opening) return;
+    const state = if (route.auto) |*a| a else return;
+    const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    for (engine.connections.items) |conn| {
+        if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
+        const keys = keysFor(conn) orelse continue;
+        const message = probe.verify(msg.data, keys.receive) orelse continue;
+        switch (message.kind) {
+            .request => {
+                if (now < state.respond_at) return;
+                state.respond_at = now + 50 * std.time.ns_per_ms;
+                // A valid request permits receiving inner QUIC on this tuple
+                // while our own challenges still travel with asymmetric loss.
+                // Only our own fresh replies can change the transmit route.
+                state.peer_check_until = now + @as(i96, state.config.interval_ms) * 3 * std.time.ns_per_ms;
+                var buf: [probe.size]u8 = undefined;
+                probe.success(&buf, message.tx, keys.send, msg.from);
+                route.sendDirect(&port.socket, ep.io, &buf);
+            },
+            .success => {
+                if (state.reply(now, message.tx, route.tracker) and route.active == .relay)
+                    route.choose(.direct, .direct_validated);
+            },
+        }
+        return;
+    }
+}
+
+fn tickPaths(ep: *EndpointState, engine: anytype) void {
+    const port = &engine.port;
+    if (port.routes.len == 0 or ep.isClosing()) return;
+    const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    for (port.routes) |route| {
+        if (route.revoked or route.opening) continue;
+        if (route.carrier) |carrier| {
+            var buffer: [2048]u8 = undefined;
+            for (0..32) |_| {
+                const len = carrier.receive(carrier.context, &buffer) orelse break;
+                if (len == 0 or len > buffer.len) continue;
+                var msg: std.Io.net.IncomingMessage = .init;
+                msg.from = route.direct();
+                msg.data = buffer[0..len];
+                receiveDirect(ep, engine, msg, route);
+            }
+        }
+        const state = if (route.auto) |*a| a else continue;
+        if (state.challenge == null and now < state.next) continue;
+        const action = state.tick(now, route.active == .direct, route.tracker);
+        switch (action) {
+            .wait => continue,
+            .fallback => {
+                route.choose(.relay, .direct_timeout);
+                if (route.failed) {
+                    for (engine.connections.items) |conn| {
+                        if (!conn.closed and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
+            },
+            .send => {
+                for (engine.connections.items) |conn| {
+                    if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
+                    const keys = keysFor(conn) orelse continue;
+                    var tx: probe.Tx = undefined;
+                    ep.io.random(&tx);
+                    if (!state.start(now, tx, route.tracker)) break;
+                    var packet: [probe.size]u8 = undefined;
+                    probe.request(&packet, tx, keys.send);
+                    route.sendDirect(&port.socket, ep.io, &packet);
+                    break;
+                } else {
+                    // Idle bindings generate no network traffic.
+                    state.next = now + 100 * std.time.ns_per_ms;
+                }
+            },
+        }
+    }
+}
+
+// UDP readiness wakes the engine immediately. Cap an idle sleep because
+// another task may install an earlier timer while the socket is waiting.
+// Relay packets arrive through a separate BIO and cannot wake this socket.
+fn receiveWaitMs(domain: *c.SSL, busy: bool) u32 {
+    if (busy) return 2;
+    var tv: c.struct_timeval = undefined;
+    var infinite: c_int = 0;
+    if (c.SSL_get_event_timeout(domain, &tv, &infinite) != 1) return 2;
+    if (infinite != 0 or tv.tv_sec > 0) return 20;
+    if (tv.tv_usec <= 0) return 1;
+    return @intCast(@min(20, @divTrunc(tv.tv_usec + 999, 1000)));
+}
+
 fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
     var rx_buf: [2048]u8 = undefined;
 
+    var wait_ms: u32 = 2;
     while (!ep.isClosing()) {
         const recv_res = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
         });
 
         eng.mutex.lockUncancelable(ep.io);
@@ -2539,14 +3008,14 @@ fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
         };
 
         if (recv_res) |msg| {
-            eng.port.inject(&eng.dgram_pair, msg);
+            receiveUdp(ep, eng, msg);
             // Drain a bounded burst of queued datagrams (fairness cap: 32 packets/tick).
             var burst: usize = 0;
             while (burst < 32) : (burst += 1) {
                 const extra = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
                     .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
                 }) catch break;
-                eng.port.inject(&eng.dgram_pair, extra);
+                receiveUdp(ep, eng, extra);
             }
         } else |err| switch (err) {
             error.Timeout => {},
@@ -2592,8 +3061,7 @@ fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
             while (offset < conn_len) : (offset += 1) {
                 const conn = eng.connections.items[(start + offset) % conn_len];
                 if (conn.closed) continue;
-                if (conn.ssl) |s| {
-                    _ = c.SSL_handle_events(s);
+                if (conn.ssl != null) {
                     conn.checkRemoteCloseLocked();
                     if (!conn.closed) {
                         conn.pollIncomingStreamsLocked();
@@ -2606,9 +3074,12 @@ fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
         }
 
         eng.rr_cursor +%= 1;
+        tickPaths(ep, eng);
         (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
+        wait_ms = receiveWaitMs(domain_ssl, eng.pending_dials.items.len != 0 or eng.port.routes.len != 0);
         eng.cond.broadcast(ep.io);
         eng.mutex.unlock(ep.io);
+        ep.drainIce();
     }
 }
 
@@ -2616,9 +3087,10 @@ fn listenerLoop(ep: *EndpointState) void {
     const l = ep.listener orelse return;
     var rx_buf: [2048]u8 = undefined;
 
+    var wait_ms: u32 = 2;
     while (!ep.isClosing()) {
         const recv_res = l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2) },
+            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
         });
 
         l.mutex.lockUncancelable(ep.io);
@@ -2628,13 +3100,14 @@ fn listenerLoop(ep: *EndpointState) void {
         }
 
         if (recv_res) |msg| {
-            l.port.inject(&l.dgram_pair, msg);
-            // Drain any burst of already-buffered datagrams.
-            while (l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-                .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
-            })) |extra| {
-                l.port.inject(&l.dgram_pair, extra);
-            } else |_| {}
+            receiveUdp(ep, l, msg);
+            // Service timers and queued relay packets even under sustained UDP.
+            for (0..32) |_| {
+                const extra = l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
+                    .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
+                }) catch break;
+                receiveUdp(ep, l, extra);
+            }
         } else |err| switch (err) {
             error.Timeout => {},
             error.Canceled => {
@@ -2676,6 +3149,7 @@ fn listenerLoop(ep: *EndpointState) void {
 
         // Advance pending inbound handshakes.
         const ReadyInbound = struct {
+            started_at_ns: i96,
             ssl: *c.SSL,
             peer_id: PeerId,
             alpn_buf: [255]u8,
@@ -2718,7 +3192,7 @@ fn listenerLoop(ep: *EndpointState) void {
 
                 if (l.port.routes.len > 0) {
                     const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
-                        route.accepts(peer_id)
+                        route.admitsHandshake(peer_id, p.started_at_ns)
                     else
                         !l.port.strict_routes;
                     if (!allowed_on_port) {
@@ -2735,6 +3209,7 @@ fn listenerLoop(ep: *EndpointState) void {
 
                 if (newly_ready_count < newly_ready.len) {
                     var item = ReadyInbound{
+                        .started_at_ns = p.started_at_ns,
                         .ssl = p.ssl,
                         .peer_id = peer_id,
                         .alpn_buf = undefined,
@@ -2762,8 +3237,7 @@ fn listenerLoop(ep: *EndpointState) void {
         // Advance active server connections.
         for (l.connections.items) |conn| {
             if (conn.closed) continue;
-            if (conn.ssl) |s| {
-                _ = c.SSL_handle_events(s);
+            if (conn.ssl != null) {
                 conn.checkRemoteCloseLocked();
                 if (!conn.closed) {
                     conn.pollIncomingStreamsLocked();
@@ -2774,49 +3248,40 @@ fn listenerLoop(ep: *EndpointState) void {
             }
         }
 
+        tickPaths(ep, l);
         const owner = TransportOwner{ .listener = l };
         owner.flushOutgoingLocked(ep.io);
+        wait_ms = receiveWaitMs(lssl, l.pending.items.len != 0 or l.port.routes.len != 0);
         l.cond.broadcast(ep.io);
         l.mutex.unlock(ep.io);
 
+        ep.drainIce();
         // Evaluate admission OUTSIDE listener lock so callbacks can block or inspect
         // endpoint state without stalling other peers or deadlocking `deinit()`.
         for (newly_ready[0..newly_ready_count]) |item| {
             // Spawn admission evaluation asynchronously if worker available; else inline.
             // Using a dedicated task allows `deinit()` to cancel/join cleanly and prevents
             // a slow admission callback from blocking other connections on the listener!
-            const Args = struct {
-                ep: *EndpointState,
-                ssl: *c.SSL,
-                peer_id: PeerId,
-                alpn_buf: [255]u8,
-                alpn_len: u8,
-            };
-            const args = Args{
-                .ep = ep,
-                .ssl = item.ssl,
-                .peer_id = item.peer_id,
-                .alpn_buf = item.alpn_buf,
-                .alpn_len = item.alpn_len,
-            };
+            const Args = struct { ep: *EndpointState, ready: ReadyInbound };
+            const args = Args{ .ep = ep, .ready = item };
             if (ep.tracker.reserveWorker()) |_| {
                 ep.group.concurrent(ep.io, struct {
                     fn run(a: Args) void {
                         defer a.ep.tracker.releaseWorker();
-                        completeInboundAdmission(a.ep, a.ssl, a.peer_id, a.alpn_buf[0..a.alpn_len]);
+                        completeInboundAdmission(a.ep, a.ready.ssl, a.ready.peer_id, a.ready.alpn_buf[0..a.ready.alpn_len], a.ready.started_at_ns);
                     }
                 }.run, .{args}) catch {
                     ep.tracker.releaseWorker();
-                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len]);
+                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns);
                 };
             } else |_| {
-                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len]);
+                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns);
             }
         }
     }
 }
 
-fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8) void {
+fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96) void {
     const l = ep.listener orelse {
         ep.tracker.releaseHandshake(null);
         c.SSL_free(ssl);
@@ -2910,7 +3375,7 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     l.mutex.lockUncancelable(ep.io);
     if (l.port.routes.len > 0) {
         const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
-            route.accepts(peer_id)
+            route.admitsHandshake(peer_id, started_at_ns)
         else
             !l.port.strict_routes;
         if (!allowed_on_port) {
@@ -2918,6 +3383,17 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
             conn.release();
             conn.release();
             return;
+        }
+    }
+    if (l.port.findRouteByPeer(peer_id)) |route| {
+        if (route.ice_checks != null) {
+            for (l.connections.items) |other| {
+                if (other.closed) continue;
+                l.mutex.unlock(ep.io);
+                conn.release();
+                conn.release();
+                return;
+            }
         }
     }
     l.connections.append(alloc, conn) catch {
@@ -2931,7 +3407,7 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     ep.mutex.lockUncancelable(ep.io);
     const fence_rev = if (ep.peers.get(peer_id.bytes)) |pe| (pe.revoked or pe.revocation_epoch != pre_epoch) else false;
     const pentry = ep.protocols.get(alpn);
-    if (ep.isClosing() or fence_rev or pentry == null or pentry.?.removed) {
+    if (ep.isClosing() or conn.lost.load(.acquire) or fence_rev or pentry == null or pentry.?.removed) {
         ep.mutex.unlock(ep.io);
         conn.release();
         conn.release();
@@ -2995,6 +3471,94 @@ pub const Connection = struct {
         return self.state.?.alpnSlice();
     }
 
+    /// Exchange experimental loopback ICE on an explicitly designated stream.
+    /// The caller owns both handles and closes the stream after this returns.
+    /// Successful negotiation still requires path validation before promotion.
+    pub fn negotiateIce(self: *Connection, stream: *Stream, opts: IoOptions) !void {
+        if (!ice.enabled) return error.IceUnavailable;
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+        var ch = try control.Channel.init(self, stream, opts);
+        defer ch.deinit();
+        const mutex = cs.owner.mutex();
+        const epoch = blk: {
+            mutex.lockUncancelable(ep.io);
+            defer mutex.unlock(ep.io);
+            const route = try iceRouteLocked(cs);
+            if (cs.ice_agent != null) return error.AlreadyNegotiated;
+            stream.state.?.ice_epoch = route.ice_epoch;
+            break :blk route.ice_epoch;
+        };
+        defer {
+            mutex.lockUncancelable(ep.io);
+            stream.state.?.ice_epoch = null;
+            mutex.unlock(ep.io);
+        }
+        negotiateAttempt(cs, &ch, epoch) catch |err| {
+            if (err == error.Canceled) {
+                mutex.lockUncancelable(ep.io);
+                defer mutex.unlock(ep.io);
+                if (stream.state.?.staleIceLocked()) return error.NetworkChanged;
+            }
+            return err;
+        };
+    }
+
+    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64) !void {
+        const ep = cs.endpoint;
+        const mutex = cs.owner.mutex();
+        _ = try ch.remaining();
+        try ep.tracker.reserveTimer();
+        defer ep.tracker.releaseTimer();
+        // Reject local exhaustion before inviting the peer to gather.
+        const agent = try ice.Agent.create(&ep.budget_alloc);
+        errdefer agent.destroy(ep.allocator());
+        try ch.request();
+        try agent.exchange(ch, cs.owner == .client);
+        while (!try agent.complete()) {
+            _ = try ch.remaining();
+            if (ep.isClosing()) return error.EndpointClosed;
+            {
+                mutex.lockUncancelable(ep.io);
+                defer mutex.unlock(ep.io);
+                if ((try iceRouteLocked(cs)).ice_epoch != epoch) return error.NetworkChanged;
+            }
+            try ep.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        mutex.lockUncancelable(ep.io);
+        defer mutex.unlock(ep.io);
+        const route = try iceRouteLocked(cs);
+        if (epoch != route.ice_epoch) return error.NetworkChanged;
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.isPeerRevoked(cs.peer_id)) return error.PeerRevoked;
+        _ = try ch.remaining();
+        cs.ice_agent = agent;
+        route.carrier = agent.binding();
+        route.auto = .{ .config = route.ice_checks.? };
+    }
+
+    fn iceRouteLocked(cs: *ConnectionState) !*path.Route {
+        if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
+        const route = cs.owner.port().findRouteByPeer(cs.peer_id) orelse return error.InvalidRoute;
+        if (route.ice_checks == null) return error.InvalidRoute;
+        if (route.revoked) return error.PeerRevoked;
+        return route;
+    }
+
+    /// Last path decision for this connection's direction. Direct-only
+    /// endpoints have no background probes or implicit relay fallback.
+    pub fn pathStatus(self: *const Connection) ?path.Status {
+        const cs = self.state orelse return null;
+        const mutex = cs.owner.mutex();
+        mutex.lockUncancelable(cs.endpoint.io);
+        defer mutex.unlock(cs.endpoint.io);
+        if (cs.closed) return null;
+        if (cs.owner.port().findRouteByPeer(cs.peer_id)) |route| return route.status();
+        return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
+    }
+
     pub fn isClosed(self: *const Connection) bool {
         const st = self.state orelse return true;
         const m = st.owner.mutex();
@@ -3038,6 +3602,7 @@ pub const Connection = struct {
 
         const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse return error.ResourceExhausted;
         errdefer c.SSL_free(stream_ssl);
+        _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
         const alloc = ep.allocator();
         const st = alloc.create(StreamState) catch return error.OutOfMemory;
@@ -3138,6 +3703,7 @@ pub const Connection = struct {
         cs.detachStreamsLocked();
         m.unlock(ep.io);
 
+        ep.drainIce();
         // Remove from endpoint registry and drop endpoint's ref if still registered.
         ep.mutex.lockUncancelable(ep.io);
         var removed_from_ep = false;
@@ -3175,6 +3741,57 @@ pub const Stream = struct {
         return self.writeWithOptions(data, .{});
     }
 
+    // After WANT, wait for room for the entire original attempt.
+    fn writeChunkSize(available: usize, retry_len: ?usize) usize {
+        const len = retry_len orelse return available;
+        return if (available >= len) len else 0;
+    }
+
+    test "write retry waits for the original length across budget changes" {
+        const initial = writeChunkSize(11630, null);
+        try std.testing.expectEqual(@as(usize, 11630), initial);
+        try std.testing.expectEqual(@as(usize, 0), writeChunkSize(8192, initial));
+        try std.testing.expectEqual(initial, writeChunkSize(11630, initial));
+        try std.testing.expectEqual(initial, writeChunkSize(16384, initial));
+    }
+
+    fn classifyStreamWriteState(ws: c_int) ?StreamWriteError {
+        return switch (ws) {
+            c.SSL_STREAM_STATE_RESET_REMOTE, c.SSL_STREAM_STATE_RESET_LOCAL => error.StreamReset,
+            c.SSL_STREAM_STATE_FINISHED => error.StreamClosed,
+            c.SSL_STREAM_STATE_WRONG_DIR => error.WrongDirection,
+            c.SSL_STREAM_STATE_CONN_CLOSED => error.ConnectionLost,
+            else => null,
+        };
+    }
+
+    fn waitWriteCondLocked(
+        ep: *EndpointState,
+        cs: *ConnectionState,
+        m: *std.Io.Mutex,
+        deadline_ns: ?i96,
+        wait_ms: i64,
+    ) StreamWriteError!void {
+        if (deadline_ns) |dl| {
+            const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+            if (now >= dl) return error.DeadlineExceeded;
+            const rem_ns = @min(dl - now, wait_ms * std.time.ns_per_ms);
+            cs.owner.cond().waitTimeout(ep.io, m, .{
+                .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
+        } else {
+            cs.owner.cond().waitTimeout(ep.io, m, .{
+                .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+
     pub fn writeWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!usize {
         if (data.len == 0) return 0;
         const st = self.state orelse return error.StreamClosed;
@@ -3185,6 +3802,13 @@ pub const Stream = struct {
 
         if (!st.can_write) return error.WrongDirection;
 
+        // Keep StreamState alive until after mutex unlock even if another task closes the handle.
+        st.retain();
+        defer st.release();
+
+        // Engine notifications wake ordinary I/O. Atomic cancel tokens
+        // need a shorter check interval only while a caller uses one.
+        const wait_ms: i64 = if (opts.cancel != null) 2 else 20;
         const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
             std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
         else
@@ -3194,73 +3818,80 @@ pub const Stream = struct {
         m.lockUncancelable(ep.io);
         defer m.unlock(ep.io);
 
+        // Serialize concurrent writes on the same stream so OpenSSL SSL_write_ex
+        // retries and stream queue reservations never race on one stream SSL object.
+        while (st.write_in_progress) {
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
+            if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+            if (st.staleIceLocked()) return error.Canceled;
+            if (st.closed_local or st.write_concluded) return error.StreamClosed;
+            try waitWriteCondLocked(ep, cs, m, deadline_ns, wait_ms);
+        }
+        st.write_in_progress = true;
+        defer {
+            st.write_in_progress = false;
+            cs.owner.cond().broadcast(ep.io);
+        }
+
+        var retry_len: ?usize = null;
+
         while (true) {
             if (ep.isClosing()) return error.EndpointClosed;
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+            if (st.staleIceLocked()) return error.Canceled;
             if (st.closed_local or st.write_concluded) return error.StreamClosed;
 
             const stream_ssl = st.ssl orelse return error.StreamClosed;
             cs.syncStreamWriteUsageLocked(st);
 
-            const write_state = c.SSL_get_stream_write_state(stream_ssl);
-            if (write_state == c.SSL_STREAM_STATE_RESET_REMOTE or write_state == c.SSL_STREAM_STATE_RESET_LOCAL) {
-                return error.StreamReset;
-            }
-            if (write_state == c.SSL_STREAM_STATE_CONN_CLOSED) {
-                return error.ConnectionLost;
+            if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                return term_err;
             }
 
             // Compute available queue budget under both per-stream and endpoint limits.
             const snap = ep.tracker.snapshot();
             const stream_room = ep.limits.max_queued_bytes_per_stream -| st.tracked_queued_bytes;
             const total_room = ep.limits.max_queued_bytes -| snap.queued_bytes;
-            const chunk_cap = @min(data.len, @min(stream_room, total_room));
+            const avail_cap = @min(data.len, @min(stream_room, total_room));
+            const chunk_cap = writeChunkSize(avail_cap, retry_len);
 
             if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytes(&st.tracked_queued_bytes, chunk_cap)) {
                 var written: usize = 0;
                 const rc = c.SSL_write_ex(stream_ssl, data.ptr, chunk_cap, &written);
+                const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(stream_ssl, rc);
                 if (written < chunk_cap) {
                     ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, chunk_cap - written);
                 }
                 if (rc == 1 and written > 0) {
                     _ = c.SSL_handle_events(cs.ssl.?);
+                    cs.syncStreamWriteUsageLocked(st);
                     cs.owner.flushOutgoingLocked(ep.io);
                     cs.owner.cond().broadcast(ep.io);
                     return written;
                 }
-                const err_code = c.SSL_get_error(stream_ssl, rc);
-                _ = c.SSL_handle_events(cs.ssl.?);
-                cs.owner.flushOutgoingLocked(ep.io);
                 if (err_code != c.SSL_ERROR_WANT_WRITE and err_code != c.SSL_ERROR_WANT_READ) {
-                    const ws = c.SSL_get_stream_write_state(stream_ssl);
-                    if (ws == c.SSL_STREAM_STATE_RESET_REMOTE or ws == c.SSL_STREAM_STATE_RESET_LOCAL) {
-                        return error.StreamReset;
+                    openssl.drainOpenSslErrors();
+                    _ = c.SSL_handle_events(cs.ssl.?);
+                    cs.syncStreamWriteUsageLocked(st);
+                    cs.owner.flushOutgoingLocked(ep.io);
+                    if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                        return term_err;
                     }
+                    if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.StreamClosed;
                     return error.ConnectionLost;
                 }
+                retry_len = chunk_cap;
+                _ = c.SSL_handle_events(cs.ssl.?);
+                cs.syncStreamWriteUsageLocked(st);
+                cs.owner.flushOutgoingLocked(ep.io);
             }
 
             // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
-            if (deadline_ns) |dl| {
-                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
-                if (now >= dl) return error.DeadlineExceeded;
-                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            } else {
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            }
+            try waitWriteCondLocked(ep, cs, m, deadline_ns, wait_ms);
         }
     }
 
@@ -3293,6 +3924,9 @@ pub const Stream = struct {
 
         if (!st.can_read) return error.WrongDirection;
 
+        // Engine notifications wake ordinary I/O. Atomic cancel tokens
+        // need a shorter check interval only while a caller uses one.
+        const wait_ms: i64 = if (opts.cancel != null) 2 else 20;
         const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
             std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
         else
@@ -3307,6 +3941,7 @@ pub const Stream = struct {
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapReadTerminalError(cs.terminal_err);
+            if (st.staleIceLocked()) return error.Canceled;
             if (st.closed_local) return error.StreamClosed;
 
             const stream_ssl = st.ssl orelse return error.StreamClosed;
@@ -3339,6 +3974,7 @@ pub const Stream = struct {
                 return 0;
             }
             if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
+                openssl.drainOpenSslErrors();
                 if (c.SSL_get_stream_read_state(stream_ssl) == c.SSL_STREAM_STATE_RESET_REMOTE) {
                     return error.StreamReset;
                 }
@@ -3348,7 +3984,7 @@ pub const Stream = struct {
             if (deadline_ns) |dl| {
                 const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
                 if (now >= dl) return error.DeadlineExceeded;
-                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
+                const rem_ns = @min(dl - now, wait_ms * std.time.ns_per_ms);
                 cs.owner.cond().waitTimeout(ep.io, m, .{
                     .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
                 }) catch |err| switch (err) {
@@ -3357,7 +3993,7 @@ pub const Stream = struct {
                 };
             } else {
                 cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
+                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
                 }) catch |err| switch (err) {
                     error.Timeout => {},
                     error.Canceled => return error.Canceled,
@@ -3385,11 +4021,16 @@ pub const Stream = struct {
         const stream_ssl = st.ssl orelse return error.StreamClosed;
 
         if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
+            openssl.drainOpenSslErrors();
+            if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                return term_err;
+            }
             return error.ConnectionLost;
         }
         st.write_concluded = true;
         _ = c.SSL_handle_events(cs.ssl.?);
         cs.owner.flushOutgoingLocked(ep.io);
+        cs.owner.cond().broadcast(ep.io);
     }
 
     /// Abnormally reset the write direction of this stream with a QUIC application error code.
@@ -3501,4 +4142,18 @@ fn mapWriteTerminalError(err: ?anyerror) StreamWriteError {
         if (e == error.ConnectionLost) return error.ConnectionLost;
     }
     return error.ConnectionClosed;
+}
+
+test "ICE binding rejects unavailable or conflicting policies before registration" {
+    var ep = try Endpoint.init(.{ .identity = try Identity.fromSeed(@splat(3)) });
+    defer ep.deinit();
+    const ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+    try std.testing.expectError(if (ice.enabled) error.InvalidRoute else error.IceUnavailable, ep.attachRelay(.{ .address = ip, .server_name = "localhost" }, .{
+        .remote = (try Identity.fromSeed(@splat(4))).peerId(),
+        .logical = ip,
+        .role = .dialer,
+        .automatic = if (ice.enabled) .{} else null,
+        .ice = .{},
+    }));
+    try std.testing.expect(ep.relayStatus() == null);
 }

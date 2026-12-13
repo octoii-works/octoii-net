@@ -1,7 +1,12 @@
 pub const relay_client = @import("relay_client.zig");
+pub const RelayStatus = @import("recovery.zig").Status;
+pub const ReconnectPolicy = @import("recovery.zig").Policy;
 pub const RelayConfig = relay_client.Config;
 pub const RelayBinding = endpoint.RelayBinding;
 pub const RelayPeer = endpoint.RelayPeer;
+pub const IceConfig = endpoint.IceConfig;
+pub const AutoPathConfig = @import("adaptive.zig").Config;
+pub const PathStatus = @import("path.zig").Status;
 pub const PathKind = @import("path.zig").Kind;
 pub const identity = @import("identity.zig");
 pub const budget = @import("budget.zig");
@@ -40,5 +45,6 @@ pub const StreamWriteError = endpoint.StreamWriteError;
 
 test {
     _ = @import("path.zig");
+    _ = @import("ice_control.zig");
     @import("std").testing.refAllDecls(@This());
 }

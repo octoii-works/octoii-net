@@ -3,11 +3,20 @@
 // connection runs under an engine lock.
 const std = @import("std");
 const openssl = @import("openssl.zig");
+const adaptive = @import("adaptive.zig");
 const Address = std.Io.net.IpAddress;
 const PeerId = @import("identity.zig").PeerId;
 const Tracker = @import("budget.zig").BudgetTracker;
 
 pub const Kind = enum { direct, relay };
+
+pub const Status = struct {
+    active: Kind,
+    automatic: bool,
+    reason: adaptive.Reason,
+    last_direct_rtt_ns: ?u64,
+    switches: u64,
+};
 
 pub const Packet = struct {
     bytes: [2048]u8 = undefined,
@@ -76,17 +85,76 @@ pub fn parseQuicHeader(datagram: []const u8) ?QuicHeader {
     return .{ .short = .{ .dcid_prefix = datagram[1..] } };
 }
 
+/// Internal, borrowed for the route lifetime. Called under the engine lock:
+/// implementations must not reenter the SDK, wait for traffic or retain slices.
+pub const Carrier = struct {
+    context: *anyopaque,
+    send: *const fn (*anyopaque, []const u8) void,
+    receive: *const fn (*anyopaque, []u8) ?usize,
+};
+
 pub const Route = struct {
+    carrier: ?Carrier = null,
+    ice_checks: ?adaptive.Config = null,
+    ice_epoch: u64 = 0,
+
     logical: Address,
+    // Only the UDP carrier changes. The QUIC BIO retains the original tuple.
+    direct_address: ?Address = null,
     peer: PeerId,
     active: Kind,
     tracker: *Tracker,
     opening: bool = true,
     failed: bool = false,
+    last_loss_ns: ?i96 = null,
     revoked: bool = false,
+    auto: ?adaptive.State = null,
+    reason: adaptive.Reason = .initial,
+    switches: u64 = 0,
     packets: [32]Packet = undefined,
     head: usize = 0,
     count: usize = 0,
+
+    pub fn sendDirect(self: *const Route, socket: *const std.Io.net.Socket, io: std.Io, data: []const u8) void {
+        if (self.carrier) |c| return c.send(c.context, data);
+        if (self.ice_checks != null) return; // Never send UDP to a synthetic ICE tuple.
+        const dest = self.direct();
+        socket.send(io, &dest, data) catch {};
+    }
+
+    pub fn direct(self: *const Route) Address {
+        return self.direct_address orelse self.logical;
+    }
+
+    pub fn status(self: *const Route) Status {
+        return .{ .active = self.active, .automatic = self.auto != null, .reason = self.reason, .last_direct_rtt_ns = if (self.auto) |a| a.rtt_ns else null, .switches = self.switches };
+    }
+
+    pub fn choose(self: *Route, kind: Kind, reason: adaptive.Reason) void {
+        if (reason == .manual) self.stopProbing();
+        if (kind != self.active) {
+            self.clear();
+            self.switches +|= 1;
+        }
+        self.active = kind;
+        self.reason = reason;
+    }
+
+    pub fn stopProbing(self: *Route) void {
+        if (self.auto) |*a| a.cancel(self.tracker);
+        self.auto = null;
+    }
+
+    // An automatic peer may switch its transmit path before our next tick.
+    // Continue to accept authenticated inner packets from the registered relay.
+    pub fn receiveRelay(self: *const Route) bool {
+        return !self.revoked and !self.failed and (self.active == .relay or self.auto != null);
+    }
+
+    pub fn admitsHandshake(self: *const Route, peer: PeerId, started_at_ns: i96) bool {
+        if (self.last_loss_ns) |lost| if (started_at_ns <= lost) return false;
+        return self.accepts(peer);
+    }
 
     pub fn accepts(self: *const Route, peer: PeerId) bool {
         if (self.revoked) return false;
@@ -132,6 +200,13 @@ pub const Port = struct {
     pub fn findRouteByAddress(self: *const Port, addr: Address) ?*Route {
         for (self.routes) |route| {
             if (route.logical.eql(&addr)) return route;
+        }
+        return null;
+    }
+
+    pub fn findDirect(self: *const Port, addr: Address) ?*Route {
+        for (self.routes) |route| {
+            if (route.direct().eql(&addr)) return route;
         }
         return null;
     }
@@ -187,7 +262,9 @@ pub const Port = struct {
                         route.enqueue(io, data);
                         continue;
                     }
-                } else if (self.strict_routes) {
+                    route.sendDirect(&self.socket, io, data);
+                    continue;
+                } else if (self.strict_routes or self.findDirect(dst) != null) {
                     continue;
                 }
             }
@@ -195,12 +272,18 @@ pub const Port = struct {
         }
     }
 
-    pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage) void {
+    pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage, source: ?*Route) void {
         if (self.closed) return;
         if (self.routes.len > 0) {
-            if (self.findRouteByAddress(msg.from)) |route| {
-                if (route.active != .direct or route.revoked) return;
-            } else if (self.strict_routes) {
+            if (source) |route| {
+                if (route.revoked or route.opening) return;
+                if (route.active != .direct) {
+                    const state = route.auto orelse return;
+                    if (std.Io.Clock.awake.now(route.tracker.io).nanoseconds >= state.peer_check_until) return;
+                }
+                _ = pair.injectDatagram(msg.data, route.logical) catch {};
+                return;
+            } else if (self.strict_routes or self.findRouteByAddress(msg.from) != null) {
                 return;
             }
         }
@@ -254,4 +337,18 @@ test "truncated QUIC connection IDs never match an active dial" {
     try std.testing.expect(!cid.matchesIncomingHeader(parseQuicHeader(&.{ 0x40, 0xab }).?));
     try std.testing.expect(parseQuicHeader(&.{ 0xc0, 0, 0, 0, 1, 21, 0 }) == null);
     try std.testing.expect(parseQuicHeader(&.{ 0xc0, 0, 0, 0, 1, 0, 21 }) == null);
+}
+
+test "manual selection cancels automatic checks and disables alternate relay receive" {
+    var tracker = Tracker.init(.{}, std.testing.io);
+    var r = Route{ .logical = .{ .ip4 = .loopback(5000) }, .peer = .{ .bytes = @splat(1) }, .tracker = &tracker, .active = .relay, .opening = false, .auto = .{ .config = .{} } };
+    try std.testing.expect(r.auto.?.start(0, @splat(1), &tracker));
+    try std.testing.expectEqual(1, tracker.snapshot().active_timers);
+    r.choose(.direct, .direct_validated);
+    try std.testing.expect(r.receiveRelay());
+    r.choose(.direct, .manual);
+    try std.testing.expect(!r.receiveRelay());
+    try std.testing.expect(!r.status().automatic);
+    try std.testing.expectEqual(1, r.status().switches);
+    try std.testing.expectEqual(0, tracker.snapshot().active_timers);
 }

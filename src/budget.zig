@@ -329,6 +329,14 @@ pub const BudgetedAllocator = struct {
     backing: std.mem.Allocator,
     tracker: *BudgetTracker,
 
+    /// Keep policy denial distinct from a backing allocator failure. Free
+    /// the result through allocator().destroy as for ordinary allocations.
+    pub fn createTracked(self: *BudgetedAllocator, comptime T: type) !*T {
+        if (!self.tracker.tryReserveMemory(@sizeOf(T))) return error.ResourceExhausted;
+        errdefer self.tracker.releaseMemory(@sizeOf(T));
+        return self.backing.create(T);
+    }
+
     pub fn allocator(self: *BudgetedAllocator) std.mem.Allocator {
         return .{
             .ptr = self,
@@ -409,9 +417,13 @@ test "BudgetedAllocator enforces max_tracked_memory and refunds on free" {
     try std.testing.expectError(error.OutOfMemory, alloc.alloc(u8, 3000));
     try std.testing.expectEqual(@as(usize, 2048), tracker.snapshot().tracked_memory_bytes);
 
+    try std.testing.expectError(error.ResourceExhausted, ba.createTracked([3000]u8));
+    const b = try ba.createTracked([2048]u8);
+    try std.testing.expectEqual(@as(usize, 4096), tracker.snapshot().tracked_memory_bytes);
+    alloc.destroy(b);
     alloc.free(a);
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().tracked_memory_bytes);
-    try std.testing.expectEqual(@as(usize, 2048), tracker.snapshot().peak_tracked_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 4096), tracker.snapshot().peak_tracked_memory_bytes);
 }
 
 test "BudgetTracker enforces endpoint totals and per-peer limits" {

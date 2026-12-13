@@ -3,6 +3,47 @@
 Run from the repository root. These observations used Zig 0.17.1, macOS
 arm64 and unmodified OpenSSL 3.6.3. The probes do not change the SDK.
 
+## External consumer
+
+Run `bash experiments/consumer/run.sh` from the project root. Add
+`--static-openssl --optimize ReleaseSafe` to verify archive linkage or
+`--openssl-prefix PATH` for an explicit OpenSSL installation. The script
+builds a temporary Zig package outside the repository, uses a relative
+path dependency and imports only the public SDK module.
+
+The two endpoints require hybrid key exchange and verify identity and
+ALPN. The consumer owns its framing. It checks split and coalesced reads,
+32 × 32 KiB payloads with per-frame credit, slow reads under a 16 KiB
+stream limit, FIN and truncated frames. The SDK tests cover cancellation,
+revocation, a classical-only server and isolation between streams.
+
+The [macOS resource benchmark](idle/README.md) separately measures the
+dialer in its own process and optionally starts upstream ICE agents.
+
+## Static OpenSSL
+
+Run `bash experiments/consumer/static.sh` from the checkout root with Zig,
+Bash, curl, shasum, tar, Perl, make, a native C toolchain and an object
+inspector (otool on macOS or readelf on Linux). Set JOBS to limit parallel
+compilation. The script checks the SHA-256 of the OpenSSL 3.6.3 release
+before extraction and builds with `no-shared no-tests no-module -Os`.
+It runs the SDK tests against these archives, then builds a ReleaseSmall
+consumer outside the checkout, lists its direct dynamic dependencies and
+runs that exact executable. A dynamic libssl or libcrypto fails the check.
+No system installation is performed. The version pin is a test baseline.
+Update the version and digest together and rebuild consumers for patches.
+
+The byte count covers the entire consumer including the test program and
+Zig runtime. Toolchain and OpenSSL flags affect the result. This checks
+the build procedure and linkage, without requiring byte-identical output.
+
+- macOS arm64 measured 4,851,104 bytes from pinned sources and
+  4,857,664 bytes with Homebrew OpenSSL 3.6.3. Both passed with
+  only libSystem linked dynamically.
+- Linux has a readelf check but no recorded native run.
+- Windows archive naming, system libraries and runtime checks remain open.
+- The [iOS link probe](#ios-device-link-size) uses a separate executable.
+
 ## Path continuity
 
 Run `zig build exp-path-migration`. The exit code checks the baseline and
@@ -132,3 +173,76 @@ only selects an engine. The inner handshake authenticates the peer.
 
 The host supplies all addresses and synchronizes the path changes. This
 does not test discovery, NAT rebinding, automatic failover or public networks.
+
+## Automatic direct checks
+
+Run `zig build exp-auto-path`. The paired Zig endpoints start on the
+standalone WSS relay and have a second, controlled UDP path through a
+loopback forwarder. The forwarder does not hold endpoint keys. It first
+corrupts responses in both directions, then in just one direction. It
+verifies asymmetric transfer, permits UDP in both directions, drops it during
+a write, and restores it. The same stream must preserve offsets without
+application retries. The host replaces the forwarder with another UDP
+port and the endpoints verify it before sending data over the new path.
+The harness then stops the relay during direct transfer and finally drops UDP too. Only the last failure should end the
+connection.
+
+The prototype uses a private subset of [STUN Binding](https://www.rfc-editor.org/rfc/rfc8489.html)
+between SDK endpoints, independently of relay framing. Each admitted
+inner QUIC connection supplies 64 bytes of [TLS exporter material](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5)
+using label `EXPORTER-octoii-net-direct-check-v1` and empty context.
+The first half authenticates client-to-server checks and the second
+server-to-client checks. Both directions use full MESSAGE-INTEGRITY-SHA256.
+Requests and replies are padded to 1,200 bytes. Only a reply matching an
+outstanding random 96-bit transaction on the configured tuple before its
+deadline counts. A received request alone cannot promote a path.
+Checks disclose UDP addresses, sizes and timing to the network.
+
+The default interval is two seconds plus jitter with a 750 ms deadline.
+Three consecutive successes promote UDP. Two misses demote it, with a
+five-second hold before promotion is allowed again. Unreachable candidates
+back off. The test uses shorter intervals. The two endpoints may reach
+their decisions at different times. Automatic mode accepts inner packets
+from the authenticated relay while sending over validated UDP. A recent
+valid request also permits reception of inner QUIC packets over the known
+UDP tuple for three local probe intervals, even if the reply path is
+impaired. This does not change the local transmit path. Manual mode
+retains the original single-carrier receive policy.
+
+This validates reachability on one configured tuple per peer and direction.
+It does not perform native QUIC migration, full path MTU discovery, or
+keep the session alive after all carriers fail.
+
+## Relay restart
+
+Run `zig build exp-relay-recovery`. Three Zig endpoints register against
+a standalone Go relay. The harness overwrites and frees the borrowed
+configuration strings immediately after registration. A and B keep
+relay-only streams open in both directions. A and C use direct UDP.
+
+The first interruption stops the real relay process. A and B must see
+`ConnectionLost`. After restart on the same port with the same service
+certificate, the three original endpoints must reach generation two.
+An unaccepted connection queued before the outage must not be published.
+New dials must run admission again and transfer only fresh bytes. The
+original A–C stream is checked throughout.
+
+The second interruption leaves the service down. B shuts down during
+backoff and releases workers and timers. A exhausts the test's six retry
+attempts, reports `offline`, and continues transferring data directly to C.
+The test uses local sockets and does not simulate device suspension,
+DNS changes or a system-wide interface replacement.
+
+## QUIC over libjuice
+
+Run `sh experiments/ice/run.sh` for the [single-agent pair
+experiment](ice/README.md). Each endpoint uses one ICE agent for two
+oppositely initiated QUIC connections. This optional test exercises
+actual encrypted traffic over ICE independently of the idle resource probe.
+Each round also runs the Go relay CLI and checks encrypted ICE signaling
+and stream continuity across a manual Relay → ICE → Relay switch.
+A second run injects packet loss and verifies automatic fallback and recovery.
+A three-endpoint run checks that a shared dialer keeps one ICE stream
+alive while the other peer falls back to relay, is revoked and shuts down.
+Two additional cases exercise [same-address fallback](ice/README.md#two-identities-sharing-a-remote-udp-address)
+to an independent POLL socket or the existing relay stream.

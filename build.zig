@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const static_openssl = b.option(bool, "static-openssl", "Link libssl.a and libcrypto.a from the OpenSSL prefix") orelse false;
     const openssl_prefix = b.option(
         []const u8,
         "openssl-prefix",
@@ -19,6 +20,11 @@ pub fn build(b: *std.Build) void {
     if (openssl_prefix) |prefix| {
         translate_openssl.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
     }
+    const juice_prefix = b.option([]const u8, "libjuice-prefix", "Enable experimental loopback ICE with include/juice/juice.h and lib/libjuice.a");
+    if (juice_prefix) |prefix| {
+        translate_openssl.defineCMacro("OCTOII_WITH_ICE", "1");
+        translate_openssl.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
+    }
     const c_openssl_mod = translate_openssl.createModule();
 
     const mod = b.addModule("octoii_net", .{
@@ -30,7 +36,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_openssl", .module = c_openssl_mod },
         },
     });
-    configureOpenSslLink(b, mod, openssl_prefix);
+    if (juice_prefix) |prefix| {
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", "libjuice.a" }) });
+    }
+    if (static_openssl) {
+        const prefix = openssl_prefix orelse @panic("static OpenSSL needs -Dopenssl-prefix=/path/to/openssl");
+        for ([_][]const u8{ "libssl.a", "libcrypto.a" }) |archive| {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", archive }) });
+        }
+    } else configureOpenSslLink(b, mod, openssl_prefix);
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -46,7 +60,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    configureOpenSslLink(b, integration_test_mod, openssl_prefix);
+    if (!static_openssl) configureOpenSslLink(b, integration_test_mod, openssl_prefix);
 
     const integration_tests = b.addTest(.{
         .root_module = integration_test_mod,
@@ -66,7 +80,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    configureOpenSslLink(b, path_mig_mod, openssl_prefix);
+    if (!static_openssl) configureOpenSslLink(b, path_mig_mod, openssl_prefix);
 
     const path_mig_exe = b.addExecutable(.{
         .name = "exp-path-migration",
@@ -81,6 +95,8 @@ pub fn build(b: *std.Build) void {
 
     for ([_]struct { name: []const u8, source: []const u8, description: []const u8 }{
         .{ .name = "exp-relay-switch", .source = "experiments/relay/endpoints.zig", .description = "Exercise a QUIC stream across UDP and loopback WSS routes" },
+        .{ .name = "exp-relay-recovery", .source = "experiments/relay/recovery.zig", .description = "Restart the relay and verify fresh admission and direct continuity" },
+        .{ .name = "exp-auto-path", .source = "experiments/relay/automatic.zig", .description = "Verify authenticated UDP promotion, fallback, and recovery over a live QUIC stream" },
         .{ .name = "exp-relay-mesh", .source = "experiments/relay/mesh.zig", .description = "Exercise three simultaneous relay peers, mixed routes, and revocation" },
     }) |experiment| {
         const endpoints = b.createModule(.{
@@ -90,11 +106,12 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "octoii_net", .module = mod }},
         });
-        configureOpenSslLink(b, endpoints, openssl_prefix);
+        if (!static_openssl) configureOpenSslLink(b, endpoints, openssl_prefix);
         const probe = b.addExecutable(.{ .name = experiment.name, .root_module = endpoints });
         const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
         relay.setCwd(b.path("experiments/relay"));
         relay.addArtifactArg(probe);
+        if (std.mem.eql(u8, experiment.name, "exp-relay-recovery")) relay.addArg("-restart-relay");
         if (std.mem.eql(u8, experiment.name, "exp-relay-mesh")) relay.addArg("-check-links");
         b.step(experiment.name, experiment.description).dependOn(&relay.step);
     }

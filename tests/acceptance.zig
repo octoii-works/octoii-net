@@ -1461,3 +1461,448 @@ test "multi-peer registration rolls back both port bindings when worker budget i
         try std.testing.expectEqual(before.active_timers, after.active_timers);
     }
 }
+
+test "automatic path policy validates before allocating a port or attempting relay registration" {
+    var ep = try initEndpoint(.borrowed, .{});
+    defer ep.deinit();
+    const relay = net.RelayConfig{ .address = .{ .ip4 = .loopback(1) }, .server_name = "localhost" };
+    var binding = net.RelayBinding{
+        .remote = (try net.Identity.fromSeed(@splat(0x51))).peerId(),
+        .logical = .{ .ip4 = .loopback(1234) },
+        .role = .dialer,
+        .automatic = .{},
+        .initial = .direct,
+    };
+    const before = ep.budgetSnapshot();
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, binding));
+    binding.initial = .relay;
+    for ([_]net.AutoPathConfig{
+        .{ .interval_ms = 0 },
+        .{ .timeout_ms = 0 },
+        .{ .timeout_ms = 2001 },
+        .{ .promote_after = 1 },
+        .{ .fail_after = 0 },
+        .{ .min_dwell_ms = 0 },
+    }) |policy| {
+        binding.automatic = policy;
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, binding));
+    }
+    const after = ep.budgetSnapshot();
+    try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
+    try std.testing.expectEqual(0, after.active_workers);
+    try std.testing.expectEqual(0, after.active_timers);
+}
+
+fn patternByte(pos: usize) u8 {
+    return @truncate((pos *% 31 +% (pos >> 7) *% 17 +% 13) & 0xFF);
+}
+
+fn fillStreamPattern(buf: []u8, start_pos: usize) void {
+    for (buf, 0..) |*b, i| {
+        b.* = patternByte(start_pos + i);
+    }
+}
+
+fn drainAndVerifyPattern(stream: *net.Stream, total_bytes: usize, start_pos: usize, timeout_ms: u32) !void {
+    var buf: [16384]u8 = undefined;
+    var received: usize = 0;
+    while (received < total_bytes) {
+        const want = @min(buf.len, total_bytes - received);
+        const n = try stream.readWithOptions(buf[0..want], .{ .timeout_ms = timeout_ms });
+        if (n == 0) return error.UnexpectedEof;
+        for (buf[0..n], 0..) |b, i| {
+            try std.testing.expectEqual(patternByte(start_pos + received + i), b);
+        }
+        received += n;
+    }
+}
+
+test "stream write retry under oscillating queue budget preserves bytes and sibling stream" {
+    const server_id = try net.Identity.fromSeed(@splat(0x91));
+    const client_id = try net.Identity.fromSeed(@splat(0x92));
+    const tight_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 48 * 1024,
+        .max_streams_per_connection = 32,
+        .max_total_streams = 64,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = tight_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("retry/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = tight_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "retry/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("retry/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var sib_tx = try conn.openStream();
+    defer sib_tx.close();
+    try sib_tx.writeAll("i");
+    var sib_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer sib_rx.close();
+    var byte: [1]u8 = undefined;
+    try readExact(&sib_rx, &byte, 2000);
+    try std.testing.expectEqual(@as(u8, 'i'), byte[0]);
+
+    var bulk_tx = try conn.openStream();
+    defer bulk_tx.close();
+    try bulk_tx.writeAll("b");
+    var bulk_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer bulk_rx.close();
+    try readExact(&bulk_rx, &byte, 2000);
+    try std.testing.expectEqual(@as(u8, 'b'), byte[0]);
+
+    var stream_pos: usize = 0;
+    var chunk: [16384]u8 = undefined;
+    for (0..3) |round| {
+        var round_written: usize = 0;
+        for (0..128) |_| {
+            fillStreamPattern(&chunk, stream_pos + round_written);
+            const n = bulk_tx.writeWithOptions(&chunk, .{ .timeout_ms = 120 }) catch |err| switch (err) {
+                error.DeadlineExceeded => break,
+                else => return err,
+            };
+            try std.testing.expect(n > 0);
+            round_written += n;
+        }
+        try std.testing.expect(round_written > 0);
+
+        // Drain exact committed bytes and verify zero duplicates or missing bytes.
+        try drainAndVerifyPattern(&bulk_rx, round_written, stream_pos, 5000);
+        stream_pos += round_written;
+
+        // Sibling stream on the same connection remains healthy.
+        const marker = [1]u8{@as(u8, 'A') + @as(u8, @intCast(round))};
+        try sib_tx.writeAllWithOptions(&marker, .{ .timeout_ms = 2000 });
+        try readExact(&sib_rx, &byte, 2000);
+        try std.testing.expectEqual(marker[0], byte[0]);
+
+        // Follow-up write with a different buffer and length succeeds cleanly.
+        var followup: [333]u8 = undefined;
+        fillStreamPattern(&followup, stream_pos);
+        try bulk_tx.writeAllWithOptions(&followup, .{ .timeout_ms = 2000 });
+        try drainAndVerifyPattern(&bulk_rx, followup.len, stream_pos, 2000);
+        stream_pos += followup.len;
+    }
+
+    try bulk_tx.finishWrite();
+    try std.testing.expectEqual(@as(usize, 0), try bulk_rx.readWithOptions(&byte, .{ .timeout_ms = 2000 }));
+
+    bulk_tx.close();
+    bulk_rx.close();
+    sib_tx.close();
+    sib_rx.close();
+    conn.close();
+    srv_conn.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "stream write partial progress, timeout and cancel free caller buffers cleanly" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0x93));
+    const client_id = try net.Identity.fromSeed(@splat(0x94));
+
+    // Allow per-stream budget larger than OpenSSL's internal 512 KiB stream send
+    // buffer so this test provably hits OpenSSL WANT_WRITE and partial writes.
+    const wide_limits = net.Limits{
+        .max_queued_bytes_per_stream = 1024 * 1024,
+        .max_queued_bytes = 2 * 1024 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = wide_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("partial/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = wide_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "partial/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("partial/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var sib_tx = try conn.openStream();
+    defer sib_tx.close();
+    try sib_tx.writeAll("s");
+    var sib_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer sib_rx.close();
+    var one: [1]u8 = undefined;
+    try readExact(&sib_rx, &one, 2000);
+
+    var tx = try conn.openStream();
+    defer tx.close();
+    try tx.writeAll("p");
+    var rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer rx.close();
+    try readExact(&rx, &one, 2000);
+
+    // Fill the stream with 11630-byte chunks (does not divide 524288) until OpenSSL
+    // flow-control / send buffer backpressure causes DeadlineExceeded.
+    var committed: usize = 0;
+    var saw_partial = false;
+    var saw_timeout = false;
+    var chunk: [11630]u8 = undefined;
+    for (0..400) |_| {
+        fillStreamPattern(&chunk, committed);
+        const n = tx.writeWithOptions(&chunk, .{ .timeout_ms = 80 }) catch |err| switch (err) {
+            error.DeadlineExceeded => {
+                saw_timeout = true;
+                break;
+            },
+            else => return err,
+        };
+        try std.testing.expect(n > 0);
+        if (n < chunk.len) saw_partial = true;
+        committed += n;
+    }
+    try std.testing.expect(saw_timeout);
+    try std.testing.expect(committed > 0);
+    // Partial write should have occurred right at OpenSSL's stream send buffer ceiling.
+    try std.testing.expect(saw_partial);
+
+    const queued_before_failed_writes = client.budgetSnapshot().queued_bytes;
+
+    // 1. Timed-out write on heap buffer: poison & free immediately after DeadlineExceeded.
+    {
+        const buf_a = try alloc.alloc(u8, 16384);
+        @memset(buf_a, 0xEE);
+        const res = tx.writeWithOptions(buf_a, .{ .timeout_ms = 40 });
+        @memset(buf_a, 0xCC);
+        alloc.free(buf_a);
+        try std.testing.expectError(error.DeadlineExceeded, res);
+    }
+    try std.testing.expect(client.budgetSnapshot().queued_bytes <= queued_before_failed_writes);
+
+    // 2. Canceled write on heap buffer: poison & free immediately after Canceled.
+    {
+        var tok: net.CancelToken = .{};
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try group.concurrent(io, struct {
+            fn trigger(my_io: std.Io, cancel_tok: *net.CancelToken) void {
+                my_io.sleep(.fromMilliseconds(20), .awake) catch {};
+                cancel_tok.cancel();
+            }
+        }.trigger, .{ io, &tok });
+
+        const buf_b = try alloc.alloc(u8, 12345);
+        @memset(buf_b, 0xDD);
+        const res = tx.writeWithOptions(buf_b, .{ .cancel = &tok, .timeout_ms = 5000 });
+        @memset(buf_b, 0xBB);
+        alloc.free(buf_b);
+        try group.await(io);
+        try std.testing.expectError(error.Canceled, res);
+    }
+    try std.testing.expect(client.budgetSnapshot().queued_bytes <= queued_before_failed_writes);
+
+    // Sibling stream stays responsive while `tx` is blocked at backpressure.
+    try sib_tx.writeAllWithOptions("ok", .{ .timeout_ms = 2000 });
+    var sib_buf: [2]u8 = undefined;
+    try readExact(&sib_rx, &sib_buf, 2000);
+    try std.testing.expectEqualStrings("ok", &sib_buf);
+
+    // Drain ALL previously committed bytes: zero bytes from buf_a/buf_b may appear.
+    try drainAndVerifyPattern(&rx, committed, 0, 5000);
+
+    // Subsequent write with a brand-new buffer and different length succeeds cleanly.
+    var followup: [777]u8 = undefined;
+    fillStreamPattern(&followup, committed);
+    try tx.writeAllWithOptions(&followup, .{ .timeout_ms = 3000 });
+    try tx.finishWrite();
+
+    try drainAndVerifyPattern(&rx, followup.len, committed, 3000);
+    try std.testing.expectEqual(@as(usize, 0), try rx.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+    tx.close();
+    rx.close();
+    sib_tx.close();
+    sib_rx.close();
+    conn.close();
+    srv_conn.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "concurrent writes on the same stream serialize cleanly without bad write retry" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0x95));
+    const client_id = try net.Identity.fromSeed(@splat(0x96));
+    const tight_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 32 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = tight_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("conc/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = tight_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "conc/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("conc/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var tx = try conn.openStream();
+    defer tx.close();
+    try tx.writeAll("c");
+    var rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer rx.close();
+    var one: [1]u8 = undefined;
+    try readExact(&rx, &one, 2000);
+
+    var sib_tx = try conn.openStream();
+    defer sib_tx.close();
+    try sib_tx.writeAll("s");
+    var sib_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer sib_rx.close();
+    try readExact(&sib_rx, &one, 2000);
+
+    const per_writer_bytes: usize = 64 * 1024;
+    const markers = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    var writer_errs: [markers.len]?anyerror = @splat(null);
+    var reader_err: ?anyerror = null;
+    var sib_err: ?anyerror = null;
+    var counts: [markers.len]usize = @splat(0);
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+
+    // Reader drains 4 * 64 KiB concurrently and counts exact byte histogram.
+    try group.concurrent(io, struct {
+        fn run(stream: *net.Stream, out_counts: *[4]usize, failure: *?anyerror) void {
+            var buf: [8192]u8 = undefined;
+            var got: usize = 0;
+            const total = 4 * per_writer_bytes;
+            while (got < total) {
+                const n = stream.readWithOptions(&buf, .{ .timeout_ms = 5000 }) catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                if (n == 0) {
+                    failure.* = error.UnexpectedEof;
+                    return;
+                }
+                for (buf[0..n]) |b| {
+                    switch (b) {
+                        0x11 => out_counts[0] += 1,
+                        0x22 => out_counts[1] += 1,
+                        0x33 => out_counts[2] += 1,
+                        0x44 => out_counts[3] += 1,
+                        else => {
+                            failure.* = error.CorruptedByte;
+                            return;
+                        },
+                    }
+                }
+                got += n;
+            }
+        }
+    }.run, .{ &rx, &counts, &reader_err });
+
+    // Sibling stream runs concurrently with the 4 contended writers.
+    try group.concurrent(io, struct {
+        fn run(stx: *net.Stream, srx: *net.Stream, failure: *?anyerror) void {
+            var msg: [64]u8 = undefined;
+            var rbuf: [64]u8 = undefined;
+            for (0..16) |i| {
+                @memset(&msg, @as(u8, @intCast(0x60 + i)));
+                stx.writeAllWithOptions(&msg, .{ .timeout_ms = 5000 }) catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                readExact(srx, &rbuf, 5000) catch |err| {
+                    failure.* = err;
+                    return;
+                };
+                if (!std.mem.eql(u8, &msg, &rbuf)) {
+                    failure.* = error.SiblingMismatch;
+                    return;
+                }
+            }
+        }
+    }.run, .{ &sib_tx, &sib_rx, &sib_err });
+
+    // 4 concurrent writers hammering the exact same Stream handle.
+    for (markers, 0..) |marker, idx| {
+        try group.concurrent(io, struct {
+            fn run(stream: *net.Stream, fill: u8, failure: *?anyerror) void {
+                var buf: [4096]u8 = @splat(fill);
+                var sent: usize = 0;
+                while (sent < per_writer_bytes) {
+                    const rem = @min(buf.len, per_writer_bytes - sent);
+                    const n = stream.writeWithOptions(buf[0..rem], .{ .timeout_ms = 5000 }) catch |err| {
+                        failure.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        failure.* = error.ConnectionLost;
+                        return;
+                    }
+                    sent += n;
+                }
+            }
+        }.run, .{ &tx, marker, &writer_errs[idx] });
+    }
+
+    try group.await(io);
+    for (writer_errs) |maybe_err| if (maybe_err) |err| return err;
+    if (reader_err) |err| return err;
+    if (sib_err) |err| return err;
+
+    for (counts) |cnt| {
+        try std.testing.expectEqual(per_writer_bytes, cnt);
+    }
+
+    try tx.finishWrite();
+    try std.testing.expectEqual(@as(usize, 0), try rx.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+    tx.close();
+    rx.close();
+    sib_tx.close();
+    sib_rx.close();
+    conn.close();
+    srv_conn.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}

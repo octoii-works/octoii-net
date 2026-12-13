@@ -248,7 +248,7 @@ pub const ParsedItem = union(enum) {
     need_more,
     binary_message: []const u8,
     ping: []const u8,
-    pong,
+    pong: []const u8,
     close,
 };
 
@@ -400,7 +400,7 @@ pub const Parser = struct {
                     if (is_control) {
                         return switch (self.cur_opcode) {
                             opcode_ping => .{ .ping = self.ctrl_buf[0..self.ctrl_len] },
-                            opcode_pong => .pong,
+                            opcode_pong => .{ .pong = self.ctrl_buf[0..self.ctrl_len] },
                             opcode_close => .close,
                             else => unreachable,
                         };
