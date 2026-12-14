@@ -17,6 +17,56 @@ pub const IceLoopbackFamily = enum {
     ip6,
 };
 
+pub const max_ice_prefixes: usize = 8;
+
+/// Explicit CIDR IP prefix allowlist entry for controlled ICE candidate filtering.
+/// `address` must have port 0; `prefix_len` must be 8..=32 (IPv4) or 16..=128 (IPv6).
+pub const IcePrefix = struct {
+    address: Address,
+    prefix_len: u8,
+};
+
+/// Explicit approved STUN server configuration copied into route storage.
+/// Numeric IP + non-zero port only (no DNS resolution, no implicit public defaults).
+pub const IceStunConfig = struct {
+    server: Address,
+    /// Bounded wait (ms) for STUN `srflx` gathering before continuing with `host`
+    /// candidates (always clamped to the overall `negotiateIce` `IoOptions` deadline).
+    gather_timeout_ms: u32 = 1000,
+};
+
+/// Route-owned, immutable ICE bind/STUN/candidate allowlist policy copied at `attachRelay`.
+pub const IcePolicy = struct {
+    bind_address: Address = .{ .ip4 = .loopback(0) },
+    stun: ?IceStunConfig = null,
+    allow_srflx: bool = false,
+    prefixes: [max_ice_prefixes]IcePrefix = undefined,
+    prefix_count: usize = 0,
+
+    pub fn loopback(family: IceLoopbackFamily) IcePolicy {
+        const addr: Address = switch (family) {
+            .ip4 => .{ .ip4 = .loopback(0) },
+            .ip6 => .{ .ip6 = .loopback(0) },
+        };
+        const plen: u8 = switch (family) {
+            .ip4 => 32,
+            .ip6 => 128,
+        };
+        var p = IcePolicy{
+            .bind_address = addr,
+            .stun = null,
+            .allow_srflx = false,
+            .prefix_count = 1,
+        };
+        p.prefixes[0] = .{ .address = addr, .prefix_len = plen };
+        return p;
+    }
+
+    pub fn allowedPrefixes(self: *const IcePolicy) []const IcePrefix {
+        return self.prefixes[0..self.prefix_count];
+    }
+};
+
 pub const Status = struct {
     active: Kind,
     automatic: bool,
@@ -106,7 +156,7 @@ pub const Route = struct {
     /// retired to `EndpointState.ice_retired` and destroyed outside the lock).
     ice_agent: ?*anyopaque = null,
     ice_checks: ?adaptive.Config = null,
-    ice_family: IceLoopbackFamily = .ip4,
+    ice_policy: IcePolicy = IcePolicy.loopback(.ip4),
     ice_epoch: u64 = 0,
     ice_negotiating: bool = false,
     probe_cursor: usize = 0,

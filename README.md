@@ -138,28 +138,40 @@ experiment](experiments/README.md#automatic-direct-checks).
 
 ## Experimental single-peer ICE
 
-The public prototype is limited to two trusted endpoints on the **same
-machine** with **strictly loopback-bound sockets** (`127.0.0.1` for the default
-`.ip4`, or `::1` when `IceConfig.loopback_family = .ip6`) using pinned
-`libjuice` 1.7.6. It accepts bounded multi-candidate loopback descriptions
-(1–16 UDP `typ host` candidates on `127.0.0.1` or `::1`, ≤ 255 bytes per
-candidate line, ≤ 4,095 bytes total, deduplicated and family-filtered) and
-verifies both before carrier installation and continuously at runtime that
-`libjuice`'s actually selected remote address, port, and `typ host` candidate
-match the negotiated loopback set (normalizing IPv4-mapped addresses and
-rejecting peer-reflexive `prflx` or drifted pairs while keeping the
-authenticated relay active). Wildcard dual-stack (`::`) sockets are **not**
-exposed in the public SDK or default builds; they remain restricted to the
-explicit controlled experiment (`sh experiments/ice/dual_stack.sh`). There is
-no public STUN server, TURN or NAT traversal in this profile. Single-connection
-remains the default; explicit additional connections to the **same `PeerId`,
-same ALPN, and compatible policy (`ProtocolConfig.allow_direct_ice = true`)**
-may share an ICE-enabled peer route (bounded by `Limits.max_connections_per_peer`,
-with independent authentication and admission per connection), while
-incompatible ALPNs or `allow_direct_ice = false` services are rejected. The
-default build has no `libjuice` dependency. To exercise the opt-in build on
-macOS, run the [external Zig consumer](experiments/consumer/ice.zig) against a
-temporary relay from the checkout root.
+The public prototype defaults strictly to **loopback-bound sockets** (`127.0.0.1`
+for `.ip4`, or `::1` for `.ip6`, `typ host` only, no STUN) using pinned `libjuice`
+1.7.6. Stage 4D Batch 1 adds opt-in, fail-closed `IceConfig` fields
+(`bind_address`, `stun`, `allow_srflx`, `allowed_prefixes`) copied into route
+storage for explicit single-interface LAN binding and approved numeric STUN
+servers (no wildcard `0.0.0.0`/`::`, no DNS, no implicit public STUN, no broadcast
+scanning, and no TURN; verified locally with `bash experiments/ice/stun_lan.sh`,
+the separate-process loopback rehearsal `bash experiments/ice/lan_rehearsal.sh`,
+and real ICE over the loopback impairment proxy `bash experiments/ice/impairment.sh`
+(all defaulting to loopback-only; non-loopback same-host testing requires explicit
+`--lan-ip`/`--lan-prefix` pairs without claiming physical NIC transit, while
+dual-host physical LAN — missing a second physical host — and real WAN/NAT remain
+unverified). It accepts
+bounded multi-candidate descriptions (1–16 UDP `typ host` / `typ srflx`
+candidates, ≤ 255 bytes per candidate line, ≤ 4,095 bytes total, deduplicated
+and policy-filtered) and verifies both before carrier installation and
+continuously at runtime that `libjuice`'s actually selected local/remote
+addresses and candidate SDP IP/port/type agree and match the negotiated policy
+(normalizing IPv4-mapped addresses and rejecting mismatches, un-negotiated
+`prflx`, disallowed `srflx`, `relay`, or drifted pairs while keeping the
+authenticated relay active; upstream `libjuice` handles raw STUN packets on its
+bound socket prior to completion, while SDK data-plane admission requires both
+selected-pair verification and 1200 B authenticated path probes). Wildcard
+dual-stack (`::`) sockets are **not** exposed in the public SDK or default
+builds; they remain restricted to the explicit controlled experiment
+(`sh experiments/ice/dual_stack.sh`). Single-connection remains the default;
+explicit additional connections to the **same `PeerId`, same ALPN, and compatible
+policy (`ProtocolConfig.allow_direct_ice = true`)** may share an ICE-enabled peer
+route (bounded by `Limits.max_connections_per_peer`, with independent
+authentication and admission per connection), while incompatible ALPNs or
+`allow_direct_ice = false` services are rejected. The default build has no
+`libjuice` dependency. To exercise the opt-in build on macOS, run the
+[external Zig consumer](experiments/consumer/ice.zig) against a temporary relay
+from the checkout root.
 
 ```sh
 bash experiments/consumer/run.sh --ice --static-openssl --optimize ReleaseSafe

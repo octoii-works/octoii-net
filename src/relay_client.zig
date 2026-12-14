@@ -211,7 +211,10 @@ pub const Client = struct {
                 },
                 .pong => |payload| {
                     if (self.ping_token) |token| {
-                        if (std.mem.eql(u8, payload, &token)) self.ping_token = null;
+                        if (std.mem.eql(u8, payload, &token)) {
+                            self.ping_token = null;
+                            return null;
+                        }
                     }
                     continue;
                 },

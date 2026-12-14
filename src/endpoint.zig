@@ -27,13 +27,30 @@ pub const Runtime = struct {
     io: std.Io,
 };
 
-/// Experimental single-peer, strictly loopback-bound ICE profile.
-/// Defaults to IPv4 loopback (`.ip4`, `127.0.0.1`); `.ip6` binds `::1`.
-/// Wildcard dual-stack binds are never exposed in the public SDK.
+/// Experimental single-peer ICE profile.
+/// Defaults strictly to IPv4 loopback (`127.0.0.1`, `typ host` only, no STUN).
+/// Explicit single-address non-loopback binds (`bind_address`), approved numeric
+/// STUN servers (`stun`), `typ srflx` (`allow_srflx`), and explicit CIDR allowlists
+/// (`allowed_prefixes`) are strictly opt-in and fail-closed at `attachRelay`.
+/// Wildcard binds (`0.0.0.0`, `::`) are never exposed in the public SDK.
 pub const IceLoopbackFamily = path.IceLoopbackFamily;
+pub const IcePrefix = path.IcePrefix;
+pub const IceStunConfig = path.IceStunConfig;
 pub const IceConfig = struct {
     checks: adaptive.Config = .{},
     loopback_family: IceLoopbackFamily = .ip4,
+    /// Optional explicit single local unicast IP (port must be 0).
+    /// When `null`, strictly binds `127.0.0.1` or `::1` per `loopback_family`.
+    bind_address: ?std.Io.net.IpAddress = null,
+    /// Optional explicit approved numeric STUN server (copied into route storage).
+    /// Requires `allow_srflx = true` and matching address family; no DNS or public defaults.
+    stun: ?IceStunConfig = null,
+    /// Permit `typ srflx` candidates in addition to `typ host`. Defaults to `false`.
+    allow_srflx: bool = false,
+    /// Explicit remote/local candidate CIDR allowlist (max 8, copied into route storage).
+    /// Empty defaults to loopback-only (`127.0.0.1/32` or `::1/128`); required when
+    /// `bind_address` is non-loopback.
+    allowed_prefixes: []const IcePrefix = &.{},
 };
 
 /// Dedicated, paired route. The address is the remote UDP tuple that QUIC
@@ -1403,10 +1420,18 @@ pub const Endpoint = struct {
         const st = self.state orelse return error.EndpointClosed;
         if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
+        var resolved_ice_policy = path.IcePolicy.loopback(.ip4);
         if (binding.ice) |cfg| {
             if (!ice.enabled) return error.IceUnavailable;
             if (binding.automatic != null or binding.initial != .relay) return error.InvalidRoute;
             try cfg.checks.validate();
+            resolved_ice_policy = try ice.buildPolicy(
+                cfg.loopback_family,
+                cfg.bind_address,
+                cfg.stun,
+                cfg.allow_srflx,
+                cfg.allowed_prefixes,
+            );
         }
         if (binding.automatic) |config_auto| {
             try config_auto.validate();
@@ -1446,7 +1471,7 @@ pub const Endpoint = struct {
             route_storage[0] = .{
                 .logical = binding.logical,
                 .ice_checks = if (binding.ice) |cfg| cfg.checks else null,
-                .ice_family = if (binding.ice) |cfg| cfg.loopback_family else .ip4,
+                .ice_policy = resolved_ice_policy,
                 .auto = if (binding.automatic) |cfg| .{ .config = cfg } else null,
                 .peer = binding.remote,
                 .active = .relay,
@@ -4055,7 +4080,7 @@ pub const Connection = struct {
             if (!ep.isProtocolDirectIceAllowed(cs.alpnSlice())) return error.InvalidRoute;
             route.ice_negotiating = true;
             stream.state.?.ice_epoch = route.ice_epoch;
-            break :blk .{ .epoch = route.ice_epoch, .family = route.ice_family };
+            break :blk .{ .epoch = route.ice_epoch, .policy = route.ice_policy };
         };
         defer {
             mutex.lockUncancelable(ep.io);
@@ -4065,7 +4090,7 @@ pub const Connection = struct {
             }
             mutex.unlock(ep.io);
         }
-        negotiateAttempt(cs, &ch, route_info.epoch, route_info.family) catch |err| {
+        negotiateAttempt(cs, &ch, route_info.epoch, route_info.policy) catch |err| {
             if (err == error.Canceled) {
                 mutex.lockUncancelable(ep.io);
                 defer mutex.unlock(ep.io);
@@ -4075,17 +4100,34 @@ pub const Connection = struct {
         };
     }
 
-    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64, family: IceLoopbackFamily) !void {
+    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64, policy: path.IcePolicy) !void {
         const ep = cs.endpoint;
         const mutex = cs.owner.mutex();
         _ = try ch.remaining();
         try ep.tracker.reserveTimer();
         defer ep.tracker.releaseTimer();
         // Reject local exhaustion before inviting the peer to gather.
-        const agent = try ice.Agent.create(&ep.budget_alloc, family);
+        const agent = try ice.Agent.createWithPolicy(&ep.budget_alloc, policy);
         errdefer agent.destroy(ep.allocator());
         try ch.request();
-        try agent.exchange(ch, cs.owner == .client);
+
+        const GatherAbort = struct {
+            cs: *ConnectionState,
+            epoch: u64,
+
+            fn check(raw: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const e = self.cs.endpoint;
+                if (e.isClosing()) return error.EndpointClosed;
+                const m = self.cs.owner.mutex();
+                m.lockUncancelable(e.io);
+                defer m.unlock(e.io);
+                if ((try iceRouteLocked(self.cs)).ice_epoch != self.epoch) return error.NetworkChanged;
+            }
+        };
+        var gather_abort = GatherAbort{ .cs = cs, .epoch = epoch };
+        const gather_hook = ice.GatherPollHook{ .ctx = &gather_abort, .check = GatherAbort.check };
+        try agent.exchange(ep.io, ch, cs.owner == .client, gather_hook);
         while (!try agent.complete()) {
             _ = try ch.remaining();
             if (ep.isClosing()) return error.EndpointClosed;
@@ -5170,7 +5212,7 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
         .failed = false,
         .tracker = &st.tracker,
         .ice_checks = .{},
-        .ice_family = .ip4,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
         .auto = .{ .config = .{} },
     };
     var routes = [_]*path.Route{&route};

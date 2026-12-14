@@ -38,6 +38,31 @@ fn checkPath(io: std.Io, conn: *net.Connection, kind: net.PathKind, switches: u6
     return error.PathTimeout;
 }
 
+fn logBudgetDiff(label: []const u8, before: net.BudgetSnapshot, after: net.BudgetSnapshot) void {
+    std.debug.print(
+        "BudgetLeak[{s}]: mem {d}->{d} (peak {d}->{d}, allocs {d}->{d}), timers {d}->{d}, conns {d}->{d}, streams {d}->{d}, queued {d}->{d}, workers {d}->{d}\n",
+        .{
+            label,
+            before.tracked_memory_bytes,
+            after.tracked_memory_bytes,
+            before.peak_tracked_memory_bytes,
+            after.peak_tracked_memory_bytes,
+            before.allocation_count,
+            after.allocation_count,
+            before.active_timers,
+            after.active_timers,
+            before.active_connections,
+            after.active_connections,
+            before.active_streams,
+            after.active_streams,
+            before.queued_bytes,
+            after.queued_bytes,
+            before.active_workers,
+            after.active_workers,
+        },
+    );
+}
+
 fn read(s: *net.Stream, bytes: []const u8) !void {
     var buf: [256]u8 = undefined;
     var pos: usize = 0;
@@ -126,7 +151,10 @@ fn exercise(init: std.process.Init, scenario: Scenario, logical: std.Io.net.IpAd
             const before = client.budgetSnapshot();
             if (out.negotiateIce(&control, timeout)) return error.UnexpectedSuccess else |err| if (err != error.ResourceExhausted) return err;
             const after = client.budgetSnapshot();
-            if (before.tracked_memory_bytes != after.tracked_memory_bytes or after.active_timers != 0) return error.BudgetLeak;
+            if (before.tracked_memory_bytes != after.tracked_memory_bytes or after.active_timers != 0) {
+                logBudgetDiff("budget-refusal", before, after);
+                return error.BudgetLeak;
+            }
             // No ICE request may be emitted before the memory reservation.
             try control.finishWrite();
             var empty = try incoming.acceptStreamWithOptions(timeout);
@@ -180,8 +208,33 @@ fn exercise(init: std.process.Init, scenario: Scenario, logical: std.Io.net.IpAd
         };
         if (attempt.await(io)) return error.UnexpectedSuccess else |err| if (err != expected_error) return err;
         if (std.Io.Clock.awake.now(io).nanoseconds - start.nanoseconds > std.time.ns_per_s) return error.SlowCleanup;
-        const after = client.budgetSnapshot();
-        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) return error.BudgetLeak;
+        var after = client.budgetSnapshot();
+        if (after.tracked_memory_bytes > before.tracked_memory_bytes) {
+            logBudgetDiff(if (index == 0) "blocked-0-mem" else "blocked-1-mem", before, after);
+            return error.BudgetLeak;
+        }
+        if (scenario == .normal and index == 1) {
+            // `networkChanged()` synchronously cancels the ICE attempt (releasing its agent
+            // and ICE timer before `attempt.await` returns) and ALSO schedules an asynchronous
+            // relay-link liveness PING timer on the background `relayPump`. Verify at most that
+            // single relay PING timer is active immediately, then wait boundedly for its PONG
+            // to release `active_timers` back to exact 0.
+            if (after.active_timers > 1) {
+                logBudgetDiff("blocked-1-ice-timer", before, after);
+                return error.BudgetLeak;
+            }
+            if (after.active_timers != 0) {
+                for (0..500) |_| {
+                    after = client.budgetSnapshot();
+                    if (after.active_timers == 0) break;
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
+        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) {
+            logBudgetDiff(if (index == 0) "blocked-0" else "blocked-1", before, after);
+            return error.BudgetLeak;
+        }
         std.debug.print("ICE blocked attempt: {s}, agent and timer released\n", .{@errorName(expected_error)});
         if (scenario != .normal) {
             if (!out.isClosed() or after.active_connections != 0) return error.LiveAfterClose;
@@ -375,7 +428,10 @@ fn runFamilyPair(
         }
         if (srv_err == null) return error.ExpectedServerFailure;
         const after = client.budgetSnapshot();
-        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) return error.BudgetLeak;
+        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) {
+            logBudgetDiff("ipv6-incompatible", before, after);
+            return error.BudgetLeak;
+        }
         try checkPath(io, &out, .relay, 0);
         try tx.writeAllWithOptions("relay-still-alive", timeout);
         try read(&rx, "relay-still-alive");
@@ -657,7 +713,10 @@ fn runMultiCandidateFamily(
                 return got_err;
             }
             const after = client.budgetSnapshot();
-            if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) return error.BudgetLeak;
+            if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) {
+                logBudgetDiff("multi-negative", before, after);
+                return error.BudgetLeak;
+            }
             try checkPath(io, &out, .relay, 0);
             var tag_buf: [32]u8 = undefined;
             const tag = try std.fmt.bufPrint(&tag_buf, "alive-after-bad-{d}", .{idx});
@@ -675,7 +734,10 @@ fn runMultiCandidateFamily(
         // Reset server's installed carrier (server saw client's real port), keeping relay intact.
         server.networkChanged();
         const after = client.budgetSnapshot();
-        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) return error.BudgetLeak;
+        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) {
+            logBudgetDiff("prflx-mismatch", before, after);
+            return error.BudgetLeak;
+        }
         try checkPath(io, &out, .relay, 0);
         try tx.writeAllWithOptions("relay-after-prflx", timeout);
         try read(&rx, "relay-after-prflx");
@@ -1064,7 +1126,10 @@ fn exerciseMultiConn(init: std.process.Init, family: net.IceLoopbackFamily, logi
         token.cancel();
         if (attempt.await(io)) return error.UnexpectedSuccess else |err| if (err != error.Canceled) return err;
         const after = client.budgetSnapshot();
-        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) return error.BudgetLeak;
+        if (after.active_timers != 0 or after.tracked_memory_bytes > before.tracked_memory_bytes) {
+            logBudgetDiff("multi-conn-blocked", before, after);
+            return error.BudgetLeak;
+        }
     }
 
     try negotiate(io, &primary, primary_srv);

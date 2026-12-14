@@ -293,7 +293,223 @@ Enforced bounds and runtime checks in `src/ice.zig`, `src/ice_control.zig`, and
   detach (`surviving_with_keys == 0`), dynamic policy downgrade/unregister
   detach, and invalidated-agent runtime drift are additionally exercised as
   deterministic unit tests in `src/endpoint.zig`.
-- **Deferred beyond 4B**: network-impairment controlled simulation, external
-  STUN servers (no external probes are sent), real NAT traversal, OS/mobile
-  interface transitions, path MTU discovery, non-loopback candidate admission
-  policy, multi-peer ICE MUX in the public SDK, and mobile power/memory budgets.
+- **Phase 4D Batch 1 (controlled STUN, explicit non-loopback candidate policy, and
+  reproducible LAN interop)**:
+  Public SDK defaults (`IceConfig{}`) remain **strictly loopback-bound**
+  (`127.0.0.1` or `::1`, `typ host` only, no STUN), and default builds retain
+  zero `libjuice` dependency. Opt-in `IceConfig` fields (`bind_address`, `stun`,
+  `allow_srflx`, `allowed_prefixes`) are validated fail-closed at `attachRelay`
+  and copied into route-owned `path.IcePolicy` storage (zero heap alloc, zero
+  wildcard `0.0.0.0`/`::`, zero DNS, zero `getifaddrs()` interface disclosure
+  when bound to an explicit unicast IP in `libjuice 1.7.6`).
+
+  Run `bash experiments/ice/stun_lan.sh` (or `--optimize ReleaseSafe`) from the
+  repository root to compile `experiments/ice/stun_lan.zig` against pinned
+  `libjuice 1.7.6` and run the four default loopback/simulation scenarios against
+  the standalone Go WSS relay and a self-built RFC 8489 UDP STUN test server
+  (the script never auto-reads host interfaces or infers CIDR prefixes; pass both
+  `--lan-ip <IP> --lan-prefix <CIDR>` explicitly as a pair to also run the
+  same-host non-loopback `local_lan` case):
+
+  | Environment | Status | What was verified (`Debug` and `ReleaseSafe`, macOS arm64, `libjuice 1.7.6`) |
+  | --- | --- | --- |
+  | Loopback controlled STUN (`127.0.0.1`) | Exercised | `loopback_stun`: real STUN Binding (`rx=3,tx=3`), redundant `srflx==host` deduped per RFC 8445 §5.1.3, zero non-loopback disclosure, authenticated 1200 B probes promote `.relay -> .direct`, logical UDP trap receives 0 packets. `stun_faults`: spoofed disallowed mapped IP (`198.51.100.77:9999`) stripped locally before SDP emission, STUN Error 500, malformed UDP garbage, wrong TXID, and unresponsive blackhole STUN all degrade cleanly to `host` within `gather_timeout_ms`. `stun_lifecycle`: `CancelToken`, short `IoOptions.timeout_ms`, `networkChanged()`, and `revokePeer()` during unresponsive STUN gathering all abort promptly, refund timers/memory (`leaks=0`), preserve Relay stream (on non-revoke), and never restore trust via address discovery. |
+  | Local simulated port-mapping (`127.0.0.1`, **NOT real NAT**) | Exercised (simulation only) | `sim_srflx`: local UDP port-mapper gives each peer a distinct STUN-discovered `srflx` port (`E_a != P_host_A`, `E_b != P_host_B`). With `typ host` stripped on signaling, both peers negotiate and validate `typ srflx` (`forwarded=16`, authenticated 1200 B probes -> `.direct`); `allow_srflx=false` rejects `srflx`-only offers (`NoUsableCandidates`) while preserving Relay; blocking 1200 B authenticated probes keeps both peers on `.relay` with stream intact (`probes_dropped=6`). |
+  | Same-host non-loopback LAN (opt-in `--lan-ip <IP> --lan-prefix <CIDR>`, e.g. `192.0.2.10`, `192.0.2.0/24`) | Exercised (single host, **NOT dual-host LAN**; **does NOT prove traffic traversed a physical NIC/switch**) | `local_lan`: explicitly binds the caller-supplied host non-loopback IPv4 + explicit CIDR allowlist + local STUN on that same host IP. Intercepted SDP contains only the bound IP (zero `127.0.0.1`/`::1`/`fe80:`/other-interface leakage); out-of-prefix remote offer (`10.255.255.1`, `127.0.0.1`) rejected (`NoUsableCandidates`) with Relay intact; authenticated 1200 B probes promote `.relay -> .direct`, survive `networkChanged()` -> `.relay` -> fresh ICE -> `.direct`, and terminate cleanly on `revokePeer`. Because both endpoints bind the same local host IP, kernel local routing handles traffic without proving physical NIC or switch traversal. |
+  | Dual-host physical LAN | **Unverified** (single-host session) | Copyable CLI commands below; requires two physical machines on a shared LAN. |
+  | Real WAN / external NAT / mobile | **Unverified** | Deferred beyond 4D Batch 1. |
+
+  **Observed `libjuice 1.7.6` constraints and enforcement boundary**:
+  1. One `bind_address` and one `stun_server_host` per agent; binding an explicit
+     unicast numeric IP avoids `getifaddrs()` interface enumeration (`udp.c:458`)
+     and avoids DNS resolver threads (`agent.c:201`).
+  2. **Upstream `libjuice` STUN vs SDK data-plane admission boundary**: upstream
+     `libjuice` handles raw STUN packets directly on its bound UDP socket before
+     `verifySelected()` completes (e.g., connectivity checks and responses); the
+     SDK cannot promise every upstream `libjuice` STUN packet is pre-filtered by
+     SDK code. Instead, the SDK enforces strict pre-`libjuice` SDP sanitization,
+     cross-checked selected-pair verification (`remote_addr_port` == selected
+     candidate SDP IP:port, normalized and policy-checked) before carrier
+     installation and continuously at runtime (`isPolicyValid()`), plus mandatory
+     1200 B TLS-exporter-authenticated path probes before `.relay -> .direct`
+     promotion.
+  3. RFC 8445 §5.1.2.2 recommends type preference `110` for `prflx` over `100`
+     for `srflx`; in `libjuice 1.7.6`, an answerer's STUN check from its exact
+     negotiated `srflx` IP:port can arrive over UDP before the WSS signaling
+     answer, leaving a `typ prflx` label on that exact `(ip, port)`. As **this
+     project's compatibility policy** (not an RFC mandate), `verifySelectedPairPolicy`
+     tolerates `.prflx` **only** when `policy.allow_srflx == true` AND the
+     normalized `(ip, port)` in both `remote_addr_port` and `remote_cand_sdp`
+     exactly matches an explicitly negotiated `.srflx` entry in `allowed_remotes`;
+     un-negotiated `prflx`, candidate/address mismatches, `prflx` on `host`-only
+     policies, and `typ relay` remain unconditionally rejected.
+  4. If an approved STUN server is unresponsive and gathering degrades to `host`
+     at `gather_timeout_ms`, `libjuice`'s internal STUN entry continues its
+     bounded RFC 8445 retries (up to 5 retries / 23.5 s) solely to that approved
+     STUN IP until `juice_destroy` (cancel/timeout/close destroys immediately).
+  5. The public SDK does **not** call process-global `juice_set_log_level(...)`;
+     only the standalone `experiments/ice/stun_lan.zig` harness sets
+     `JUICE_LOG_LEVEL_NONE` so Go `TestStandalone` stdout verification is not
+     disturbed during intentional STUN fault injection.
+
+  **Phase 4D Batch 2 (multi-process loopback rehearsal & executable dual-host LAN runbook)**:
+  Run `bash experiments/ice/lan_rehearsal.sh` (or `--optimize ReleaseSafe`) from
+  the repository root for a one-click same-host multi-process loopback rehearsal
+  running **four separate OS processes** (`octoii-relay`, `stun_lan --mode stun-server`,
+  `stun_lan --mode listener`, `stun_lan --mode dialer`) with ephemeral `0600`
+  Ed25519 keys created exclusively via `O_CREAT | O_EXCL` per process (`--mode gen-identity`,
+  refusing existing files and symlinks, exchanging only 64-hex public `PeerId`s
+  and `ca.pem`, never fixed seeds or private keys). Default mode is strictly
+  loopback-only; non-loopback requires an explicit `--lan-ip <IP> --lan-prefix <CIDR>`
+  pair (same-host non-loopback still does **not** prove physical NIC/switch
+  traversal or dual-host LAN).
+
+  | Rehearsal topology (`ReleaseSafe`, macOS arm64, `libjuice 1.7.6`, separate OS processes) | Status | Verified evidence (`samples=20`, `min_bulk=512 KiB`, continuous bounded supply, `timeout=20s`) |
+  | --- | --- | --- |
+  | `gen-identity` security negative checks | Exercised | `mode=600`, `size=32`, refuses overwriting existing key (`PathAlreadyExists`, bytes unchanged), refuses dangling and live symlinks without touching targets, rejects deprecated `--seed`/`--peer-seed` (`DeprecatedInsecureFlag`). |
+  | `relay=ip4 (127.0.0.1)` + `ice=ip4 (127.0.0.1/32)` + `stun=ip4` | Exercised (same-host loopback, **NOT dual-host LAN**) | `STUN rx=4,tx=4`; `52` continuous sequenced echoes across `relay -> direct -> networkChanged -> relay -> fresh ICE -> direct + independent bulk`; `direct_rtt_us(n=20, p50/p95/p99/max=1312/2564/3838/3838, to=0)`; `overlap_echo_rtt_us(n=20, p50/p95/p99/max=2534/3805/5991/5991, to=0)`, `non_overlap_echo(n=0)`; `bulk_verified=524288B`, `bulk_rx_during_echo=186107B`; `switches=3`; strict bidirectional `DONE/DACK` + `BYE!` EOF (`eof_verified=1`, zero swallowed errors) -> live `revokePeer` + post-revoke `PeerRevoked`; same live relay `--mode check-relay-auth` positive (`admitted`) and negative (`Unauthorized`) controls; `leaks=0`, `logical_udp=0`, clean process exit. |
+  | `relay=ip4 (127.0.0.1)` + `ice=ip6 (::1/128)` + `stun=ip6` | Exercised (same-host loopback, **NOT dual-host LAN**) | Explicitly separates IPv4 Relay transport from IPv6 ICE direct path: `STUN rx=4,tx=4` on `[::1]`; `52` echoes; `direct_rtt_us(n=20, p50/p95/p99/max=2339/3874/6292/6292, to=0)`; `overlap_echo_rtt_us(n=20, p50/p95/p99/max=1314/2569/2605/2605, to=0)`, `non_overlap_echo(n=0)`; `bulk_verified=524288B`, `bulk_rx_during_echo=173314B`; `switches=3`; `eof_verified=1`, `revoke_ok=1`, `leaks=0`, `logical_udp=0`, clean process exit. |
+  | `relay=ip6 ([::1])` + `ice=ip6 (::1/128)` + `stun=ip6` | Exercised (same-host loopback, **NOT dual-host LAN**) | Full IPv6 Relay TLS (IPv6 SAN `IP:::1`) + IPv6 ICE + IPv6 STUN (`rx=4,tx=4`): `52` echoes; `direct_rtt_us(n=20, p50/p95/p99/max=2557/3864/5121/5121, to=0)`; `overlap_echo_rtt_us(n=20, p50/p95/p99/max=2502/3803/3810/3810, to=0)`, `non_overlap_echo(n=0)`; `bulk_verified=524288B`, `bulk_rx_during_echo=175625B`; `switches=3`; `eof_verified=1`, `revoke_ok=1`, `leaks=0`, `logical_udp=0`, clean process exit. |
+  | Dual-host physical LAN (Host A <-> Host B) | **Unverified — missing second physical host** | Copyable executable commands below (private `0700` `mktemp -d` workspace, exclusive `0600` ephemeral keys, public `PeerId` & CA exchange only). |
+
+  **Copyable executable dual-host physical LAN commands** (example RFC 5737
+  addresses on `192.0.2.0/24`: replace Host A = `192.0.2.10`, Host B = `192.0.2.20`,
+  and `192.0.2.0/24` with your two physical hosts' LAN addresses/CIDR; for IPv6
+  LAN e.g. `fd00::10` / `fd00::20` / `fd00::/64`, bracket `--relay` and `--stun`
+  as `[fd00::10]:8443` / `[fd00::10]:3478` and use `IP:fd00::10` in the SAN):
+
+  ```sh
+  # === Step 1: Create private 0700 working directories & build standalone binaries ===
+  # Avoid predictable shared /tmp paths for keys, certs, or ready files.
+  # On Host A:
+  LAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/octoii-lan-a.XXXXXX")" && chmod 700 "$LAN_DIR"
+  (cd relay && CGO_ENABLED=0 go build -o "$LAN_DIR/octoii-relay" ./cmd/octoii-relay)
+  bash experiments/ice/stun_lan.sh --build-only "$LAN_DIR/octoii-4d-lan" --optimize ReleaseSafe
+
+  # On Host B:
+  LAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/octoii-lan-b.XXXXXX")" && chmod 700 "$LAN_DIR"
+  bash experiments/ice/stun_lan.sh --build-only "$LAN_DIR/octoii-4d-lan" --optimize ReleaseSafe
+
+  # === Step 2: Generate ephemeral TLS CA + Relay SAN cert on Host A ===
+  # Works with both OpenSSL 3 and macOS LibreSSL. Copy ONLY "$LAN_DIR/ca.pem"
+  # to Host B's "$LAN_DIR/ca.pem"; NEVER copy ca.key or relay.key!
+  cat > "$LAN_DIR/ca.cnf" <<'EOF'
+  [req]
+  distinguished_name = dn
+  x509_extensions = v3_ca
+  prompt = no
+  [dn]
+  CN = octoii-lan-ca
+  [v3_ca]
+  basicConstraints = critical,CA:TRUE
+  keyUsage = critical,keyCertSign,cRLSign
+  subjectKeyIdentifier = hash
+  EOF
+  cat > "$LAN_DIR/relay.cnf" <<'EOF'
+  [req]
+  distinguished_name = dn
+  prompt = no
+  [dn]
+  CN = octoii-lan-relay
+  [v3_req]
+  basicConstraints = critical,CA:FALSE
+  keyUsage = critical,digitalSignature
+  extendedKeyUsage = serverAuth
+  subjectAltName = IP:192.0.2.10
+  EOF
+  (
+    umask 077
+    openssl ecparam -name prime256v1 -genkey -noout -out "$LAN_DIR/ca.key"
+    openssl req -x509 -new -key "$LAN_DIR/ca.key" -sha256 -days 1 \
+      -out "$LAN_DIR/ca.pem" -config "$LAN_DIR/ca.cnf"
+    openssl ecparam -name prime256v1 -genkey -noout -out "$LAN_DIR/relay.key"
+    openssl req -new -key "$LAN_DIR/relay.key" \
+      -out "$LAN_DIR/relay.csr" -config "$LAN_DIR/relay.cnf"
+    openssl x509 -req -in "$LAN_DIR/relay.csr" \
+      -CA "$LAN_DIR/ca.pem" -CAkey "$LAN_DIR/ca.key" -CAcreateserial \
+      -out "$LAN_DIR/relay.crt" -days 1 -sha256 \
+      -extfile "$LAN_DIR/relay.cnf" -extensions v3_req
+  )
+
+  # === Step 3: Generate local ephemeral identities (O_EXCL 0600; NEVER share key files!) ===
+  # On Host A (refuses existing files/symlinks; prints ONLY 64-hex public PeerId):
+  LISTENER_ID=$("$LAN_DIR/octoii-4d-lan" --mode gen-identity --key-file "$LAN_DIR/listener.key")
+  echo "Host A public PeerId: $LISTENER_ID"
+
+  # On Host B (refuses existing files/symlinks; prints ONLY 64-hex public PeerId):
+  DIALER_ID=$("$LAN_DIR/octoii-4d-lan" --mode gen-identity --key-file "$LAN_DIR/dialer.key")
+  echo "Host B public PeerId: $DIALER_ID"
+
+  # Exchange ONLY the public 64-hex PeerIds ($LISTENER_ID, $DIALER_ID) and ca.pem!
+  # Verify these over a trusted channel. In each host's original shell, run the
+  # matching line and paste the other host's public ID when prompted.
+  read -r DIALER_ID   # Host A only
+  read -r LISTENER_ID # Host B only
+  # On Host A, print these assignments and paste them into terminals 2 and 3.
+  printf 'LAN_DIR=%q\nDIALER_ID=%q\n' "$LAN_DIR" "$DIALER_ID"
+  # Keep Host B's original shell for the dialer. Start it within 30 seconds
+  # of listener readiness. If omitting STUN, omit --stun on both hosts.
+
+  # === Step 4: Start Relay, optional controlled STUN, Listener, and Dialer ===
+  # Host A (terminal 1): write allow-file containing ONLY public PeerIds & start relay:
+  printf '%s\n%s\n' "$LISTENER_ID" "$DIALER_ID" > "$LAN_DIR/allow.txt"
+  "$LAN_DIR/octoii-relay" \
+    -listen 192.0.2.10:8443 \
+    -tls-cert "$LAN_DIR/relay.crt" \
+    -tls-key "$LAN_DIR/relay.key" \
+    -allow-file "$LAN_DIR/allow.txt"
+
+  # Host A (terminal 2, optional controlled STUN server):
+  "$LAN_DIR/octoii-4d-lan" --mode stun-server --bind 192.0.2.10:3478
+
+  # Host A (terminal 3, listener):
+  "$LAN_DIR/octoii-4d-lan" --mode listener \
+    --key-file "$LAN_DIR/listener.key" --peer-id "$DIALER_ID" \
+    --bind 192.0.2.10 --allow-prefix 192.0.2.0/24 \
+    --relay 192.0.2.10:8443 --relay-name 192.0.2.10 --ca "$LAN_DIR/ca.pem" \
+    --stun 192.0.2.10:3478 --timeout-ms 30000
+
+  # Host B (dialer; expects ca.pem copied into $LAN_DIR/ca.pem and $LISTENER_ID):
+  "$LAN_DIR/octoii-4d-lan" --mode dialer \
+    --key-file "$LAN_DIR/dialer.key" --peer-id "$LISTENER_ID" \
+    --bind 192.0.2.20 --allow-prefix 192.0.2.0/24 \
+    --relay 192.0.2.10:8443 --relay-name 192.0.2.10 --ca "$LAN_DIR/ca.pem" \
+    --stun 192.0.2.10:3478 --timeout-ms 30000
+  ```
+
+- **Real ICE over Impaired Loopback Links (`experiments/ice/impairment.sh`)**:
+  Reuses 4C's deterministic user-space `ImpairmentCore` (`experiments/impairment.zig`)
+  inside a controlled loopback UDP port-mapper (`experiments/ice/impairment.zig`)
+  with real pinned `libjuice 1.7.6`, SDK QUIC, and the standalone Go WSS Relay
+  (`127.0.0.1` loopback-only; zero OS network changes, zero LAN/WAN/NAT/mobile).
+  Signaling strips `typ host` so only mapped `typ srflx` proxy ports (`ext_a <-> ext_b`)
+  can be negotiated. Every stable measurement window (`StableWindow`) checks **all**
+  participating connections at both ends (primary + bulk on client & server in `combined`)
+  for unchanged `pathStatus().active` AND exact unchanged `switches` (catching any
+  hidden `.direct -> .relay -> .direct` flap), counts only **actually succeeded**
+  socket `send()` deliveries separated by wire type (`quic` vs 1200 B `OCP1` `probe`
+  vs `stun`, asserting `send_errors == 0`), requires `c2s_quic > 0` & `s2c_quic > 0`
+  on `.direct` windows and `c2s_quic == 0` & `s2c_quic == 0` & `probe == 0` on
+  blackhole `.relay` windows, times dual-endpoint transitions from one shared
+  monotonic trigger origin with a shared deadline (`waitAllPathsFrom`), and enforces
+  a single shared write+read deadline per echo round.
+
+  Run `bash experiments/ice/impairment.sh [--optimize Debug|ReleaseSafe] [--case all|baseline|delay|loss|rate_mtu|combined|blackhole]`
+  from the repository root (fixed base PRNG seed `0x4d1ce020260001`, bounded
+  512-slot per-direction queues, finite deadlines, `AutoPathConfig` probe tuning
+  `interval=250ms, timeout=220ms, min_dwell=500ms, promote_after=2, fail_after=2`):
+
+  | Scenario (`ReleaseSafe`, macOS arm64, `libjuice 1.7.6`) | Verified evidence (`to=0`, `leaks=0`, `logical_udp=0`, `send_err=0`) |
+  | --- | --- |
+  | Deterministic measurement-guard negatives | `flap_rejected=1` (`.direct->.relay->.direct` `switches 1->3`), `one_sided_drift_rejected=1`, `probe_only_rejected=1` (probes/STUN without bidirectional QUIC), `send_err_rejected=1`, `relay_quic_leak_rejected=1`. |
+  | `baseline` (`0ms`, `0%`, `MTU 1500`) | `direct_stable=1`, `quic_delivered(c2s=59,s2c=60)`, `probes(c2s=0,s2c=0)`, `max_udp=1200B`, `ctrl(n=20,p50/p95/p99/max=3675/5167/5302/5302us,to=0)`, `int(n=20,p50/p95/p99/max=3823/5350/6957/6957us,to=0)`. |
+  | `delay` (`40ms` OWD / `80ms` RTT) | `direct_stable=1`, `probe_rtt_us=82529/83512`, `quic_delivered(c2s=81,s2c=81,delayed=212)`, `ctrl(n=20,p50/p95/p99/max=82793/83433/84338/84338us,to=0)`, `int(n=20,p50/p95/p99/max=83057/84439/84460/84460us,to=0)` (proving traffic traversed the delayed ICE proxy, not 1 ms Relay). |
+  | `loss` (`3%` seeded, `10ms` OWD) | `direct_stable=1`, `quic_delivered(c2s=260,s2c=93,loss_drop=15)`, verified `262144B` transfer (0 corruption), `ctrl(n=20,p50/p95/p99/max=23156/24640/131107/131107us,to=0)`. |
+  | `rate_mtu` (neg vs post-promo MTU + `2 Mbps / 8 KiB`) | Negotiation-time `MTU=1200` (`1172B` max UDP) drops 1200 B authenticated probes (`mtu_drop=6`) and stays stably on `.relay` with stream intact; raising to exact RFC 9000 boundary `MTU=1228` (`1200B` UDP) promotes both ends to `.direct` (`prom_mtu1228_both_ms=2410`); post-promotion shrink to `MTU=1200` demotes both ends `.direct->.relay` (`post_mtu1200_fallback_both_ms=726`) with original stream continuous on stable `.relay`; restoring `MTU=1280` recovers both ends to `.direct` (`recover_mtu1280_both_ms=619`); `2 Mbps / 8 KiB` bottleneck verifies `512 KiB` (`quic_del(c2s=456,s2c=233)`, `paced=726`, `qdrop=9`, `direct_stable=1`). |
+  | `combined` (`25ms` OWD + `2%` loss + `4 Mbps / 12 KiB` + `MTU 1280`, primary + independent bulk) | **Active drained bulk** (all 4 handles verified `direct_stable=1`): `bulk=557056B`, `rx_during_echo=293042B`, `quic_del(c2s=318,s2c=197,loss=12)`, `ctrl(ov=15/15,non_ov=0,p50/p95/p99/max=57600/144395/144395/144395us,to=0)`, `int(ov=15/15,non_ov=0,p50/p95/p99/max=54669/243597/243597/243597us,to=0)`. **Stalled unread multi-stream bulk** (all 4 handles `direct_stable=1`): `quic_del(c2s=39,s2c=39)`, `stalled_bulk=524287+404009B`, `probe(commit=21,pre_rx=0,spliced_ok=1)`, `primary_ctrl(n=10,p50/p95/p99/max=53053/53718/53718/53718us,to=0)`, `primary_int(n=10,p50/p95/p99/max=53285/54330/54330/54330us,to=0)`. |
+  | `blackhole` + `cancel` + `revoke` | Negotiation-time blackhole fails cleanly and stays `.relay` (`leaks=0`); post-promotion blackhole demotes both ends `.direct->.relay` in `post_bh_fallback_both_ms=561` -> `relay_echo(stable=1,n=6,p50=2669us,proxy_quic=0)` on original stream -> clearing blackhole automatically re-promotes both ends `.relay->.direct` in `recover_direct_both_ms=605` -> `direct2_echo(stable=1,n=6,p50=22498us,c2s_q=8,s2c_q=9)` with exact sequence continuity -> `revokePeer` closes cleanly with no silent replay; `CancelToken` during blackholed negotiation aborts in `158ms` with Relay intact and `leaks=0`. |
+
+- **Deferred beyond 4D Batch 2 & Impaired-ICE loopback**: physical dual-host LAN
+  execution (blocked on second physical host availability), real WAN / external
+  IPv4 & IPv6 NAT traversal, OS/mobile interface transitions, multi-peer ICE MUX
+  in the public SDK, and mobile power/memory budgets.
