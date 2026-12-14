@@ -327,6 +327,25 @@ stream or a read operation on a send-only stream returns `error.WrongDirection`.
   more concurrently unread bulk streams filled `MAX_DATA` until at least one
   stalled reader drained (while another connection on the same endpoint kept
   its own QUIC flow-control window).
+- **Explicit on-demand bulk connection (same `PeerId`, same ALPN)**:
+  Single-connection remains the default. When an application needs pre-drain
+  `.control` / `.interactive` delivery across multiple concurrently stalled
+  `.bulk` readers without waiting for bulk streams to drain, it can open a
+  second authenticated QUIC connection on demand to the same `PeerId` and same
+  ALPN via the existing `Endpoint.connect` / `Endpoint.acceptConnection` APIs
+  (subject to `Limits.max_connections_per_peer`, default `8`) and keep
+  `.control` / `.interactive` streams on the primary connection while placing
+  `.bulk` streams on the separate connection. Each connection runs independent
+  peer authentication and `admission_fn`, is isolated against the other
+  connection closing or timing out (with no automatic cross-connection replay),
+  and shares the existing engine pumps (zero extra worker threads). Shared
+  failure domains remain un-isolated: endpoint `max_queued_bytes` under
+  `.control` + transport packet contention, peer/global connection limits,
+  `revokePeer` (terminates all connections to that `PeerId`), `Endpoint.shutdown`,
+  and shared UDP/Relay/CPU path congestion or carrier outages. Experimental
+  loopback ICE routes (`route.ice_checks != null`) currently remain limited to
+  one connection per peer route. See [experiments/README.md](experiments/README.md#connection-topology-isolation)
+  (`zig build exp-topology`, `zig build exp-relay-topology`).
 
 ## License
 

@@ -3271,3 +3271,392 @@ test "stream setClass wakes pre-submission bulk writer on upgrade and preserves 
         try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
     }
 }
+
+test "separate bulk connection to same peer and ALPN delivers primary control and interactive pre-drain" {
+    const io = std.testing.io;
+    const Case = struct {
+        limits: net.Limits,
+        slow_count: usize,
+        seed: u8,
+    };
+    const cases = [_]Case{
+        .{
+            .limits = .{},
+            .slow_count = 2,
+            .seed = 0xc1,
+        },
+        .{
+            .limits = .{
+                .max_queued_bytes_per_stream = 16 * 1024,
+                .max_queued_bytes = 48 * 1024,
+                .max_streams_per_connection = 32,
+                .max_total_streams = 64,
+            },
+            .slow_count = 4,
+            .seed = 0xc3,
+        },
+        .{
+            .limits = .{
+                .max_queued_bytes_per_stream = 16 * 1024,
+                .max_queued_bytes = 48 * 1024,
+                .max_streams_per_connection = 32,
+                .max_total_streams = 64,
+            },
+            .slow_count = 5,
+            .seed = 0xc5,
+        },
+    };
+
+    for (cases) |case| {
+        const server_id = try net.Identity.fromSeed(@splat(case.seed));
+        const client_id = try net.Identity.fromSeed(@splat(case.seed +% 1));
+        const alpn = "p2-topo/v1";
+
+        var server = try initEndpoint(.borrowed, .{
+            .identity = server_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = case.limits,
+        });
+        defer server.deinit();
+        try server.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var client = try initEndpoint(.borrowed, .{
+            .identity = client_id,
+            .limits = case.limits,
+        });
+        defer client.deinit();
+        try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+        // Primary connection carries control/interactive; explicit on-demand second connection
+        // to the SAME PeerId and SAME ALPN carries bulk streams.
+        var primary = try client.connect(server_id.peerId(), alpn);
+        defer primary.close();
+        var primary_srv = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer primary_srv.close();
+
+        var bulk_conn = try client.connect(server_id.peerId(), alpn);
+        defer bulk_conn.close();
+        var bulk_srv = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer bulk_srv.close();
+
+        var one: [1]u8 = undefined;
+        var ctrl_tx = try primary.openStreamWithOptions(.{ .class = .control });
+        defer ctrl_tx.close();
+        try ctrl_tx.writeAll("C");
+        var ctrl_rx = try primary_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer ctrl_rx.close();
+        try readExact(&ctrl_rx, &one, 2000);
+
+        var int_tx = try primary.openStream();
+        defer int_tx.close();
+        try std.testing.expectEqual(net.StreamClass.interactive, int_tx.class());
+        try int_tx.writeAll("I");
+        var int_rx = try primary_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer int_rx.close();
+        try readExact(&int_rx, &one, 2000);
+
+        var writers: [5]net.Stream = undefined;
+        var readers: [5]net.Stream = undefined;
+        var committed: [5]usize = @splat(0);
+        var active: usize = 0;
+        defer for (0..active) |i| {
+            writers[i].close();
+            readers[i].close();
+        };
+
+        for (0..case.slow_count) |i| {
+            const base = (i + 1) * 1_000_000;
+            writers[i] = try bulk_conn.openStreamWithOptions(.{ .class = .bulk });
+            try writers[i].writeAll(&.{patternByte(base)});
+            committed[i] = 1;
+            readers[i] = try bulk_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            active += 1;
+        }
+
+        // Fill all bulk streams without reading on bulk_srv until backpressure hits DeadlineExceeded.
+        var chunk: [4096]u8 = undefined;
+        for (0..case.slow_count) |i| {
+            const base = (i + 1) * 1_000_000;
+            for (0..512) |_| {
+                fillStreamPattern(&chunk, base + committed[i]);
+                const n = writers[i].writeWithOptions(&chunk, .{ .timeout_ms = 20 }) catch |err| switch (err) {
+                    error.DeadlineExceeded => break,
+                    else => return err,
+                };
+                committed[i] += n;
+            }
+        }
+        try io.sleep(.fromMilliseconds(30), .awake);
+
+        // Endpoint queue remains bounded within bulk admission ceiling.
+        const stalled_snap = client.budgetSnapshot();
+        try std.testing.expect(stalled_snap.queued_bytes <= case.limits.queueCeilingForClass(.bulk));
+        try std.testing.expect(stalled_snap.queued_bytes < case.limits.max_queued_bytes);
+
+        // Primary connection control & interactive MUST actually deliver on the peer BEFORE draining bulk.
+        var rbuf: [16]u8 = undefined;
+        try ctrl_tx.writeAllWithOptions("ctrl-pre", .{ .timeout_ms = 500 });
+        try readExact(&ctrl_rx, rbuf[0..8], 500);
+        try std.testing.expectEqualStrings("ctrl-pre", rbuf[0..8]);
+
+        try int_tx.writeAllWithOptions("intr-pre", .{ .timeout_ms = 500 });
+        try readExact(&int_rx, rbuf[0..8], 500);
+        try std.testing.expectEqualStrings("intr-pre", rbuf[0..8]);
+
+        // Drain all stalled bulk streams byte-exact and verify recovery + FIN.
+        var tail: [4096]u8 = undefined;
+        for (0..case.slow_count) |i| {
+            const base = (i + 1) * 1_000_000;
+            try drainAndVerifyPattern(&readers[i], committed[i], base, 5000);
+            fillStreamPattern(&tail, base + committed[i]);
+            try writers[i].writeAllWithOptions(&tail, .{ .timeout_ms = 2000 });
+            try writers[i].finishWrite();
+            try drainAndVerifyPattern(&readers[i], tail.len, base + committed[i], 2000);
+            try std.testing.expectEqual(@as(usize, 0), try readers[i].readWithOptions(&one, .{ .timeout_ms = 2000 }));
+        }
+
+        for (0..active) |i| {
+            writers[i].close();
+            readers[i].close();
+        }
+        active = 0;
+        ctrl_tx.close();
+        ctrl_rx.close();
+        int_tx.close();
+        int_rx.close();
+        bulk_conn.close();
+        bulk_srv.close();
+        primary.close();
+        primary_srv.close();
+
+        const final_snap = client.budgetSnapshot();
+        try std.testing.expectEqual(@as(u32, 0), final_snap.active_connections);
+        try std.testing.expectEqual(@as(u32, 0), final_snap.active_streams);
+        try std.testing.expectEqual(@as(usize, 0), final_snap.queued_bytes);
+    }
+}
+
+test "same-peer same-ALPN multi-connection enforces independent admission, close isolation, no replay, and revocation" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xc7));
+    const client_id = try net.Identity.fromSeed(@splat(0xc8));
+    const alpn = "p2-multi/v1";
+
+    const AdmissionState = struct {
+        expected: net.PeerId,
+        calls: std.atomic.Value(u32) = .init(0),
+        deny_call_index: u32 = 2,
+
+        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (!peer.eql(self.expected)) return .deny;
+            const call_num = self.calls.fetchAdd(1, .acq_rel) + 1;
+            if (call_num == self.deny_call_index) return .deny;
+            return .admit;
+        }
+    };
+    var adm = AdmissionState{ .expected = client_id.peerId() };
+
+    const limits = net.Limits{
+        .max_connections_per_peer = 2,
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 48 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol(alpn, .{
+        .admission_fn = AdmissionState.admit,
+        .admission_ctx = &adm,
+    });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // 1. Primary connection admitted (call #1).
+    var primary = try client.connect(server_id.peerId(), alpn);
+    defer primary.close();
+    var primary_srv = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer primary_srv.close();
+    try std.testing.expectEqual(@as(u32, 1), adm.calls.load(.acquire));
+
+    var ctrl_tx = try primary.openStreamWithOptions(.{ .class = .control });
+    defer ctrl_tx.close();
+    try ctrl_tx.writeAll("p0");
+    var ctrl_rx = try primary_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ctrl_rx.close();
+    var buf: [32]u8 = undefined;
+    try readExact(&ctrl_rx, buf[0..2], 2000);
+    try std.testing.expectEqualStrings("p0", buf[0..2]);
+
+    // 2. Second dial (call #2) independently evaluated and denied by admission_fn; never published
+    // to server accept queue, fails closed on client, and leaves primary completely unaffected.
+    {
+        if (client.connectWithOptions(server_id.peerId(), alpn, .{ .timeout_ms = 3000 })) |conn_val| {
+            var denied_conn = conn_val;
+            defer denied_conn.close();
+            if (denied_conn.openStream()) |s_val| {
+                var s = s_val;
+                defer s.close();
+                var rbuf: [16]u8 = undefined;
+                try std.testing.expectError(error.ConnectionLost, s.readWithOptions(&rbuf, .{ .timeout_ms = 2000 }));
+            } else |err| {
+                try std.testing.expect(err == error.ConnectionLost or err == error.ConnectionClosed);
+            }
+        } else |err| {
+            try std.testing.expect(err == error.AdmissionDenied or err == error.ConnectionLost);
+        }
+        try std.testing.expectError(error.DeadlineExceeded, server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 50 }));
+        try std.testing.expectEqual(@as(u32, 2), adm.calls.load(.acquire));
+    }
+
+    try ctrl_tx.writeAllWithOptions("still-ok", .{ .timeout_ms = 1000 });
+    try readExact(&ctrl_rx, buf[0..8], 1000);
+    try std.testing.expectEqualStrings("still-ok", buf[0..8]);
+
+    // 3. Third dial (call #3) independently admitted -> now 2 live connections to same PeerId & ALPN.
+    var bulk = try client.connect(server_id.peerId(), alpn);
+    defer bulk.close();
+    var bulk_srv = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer bulk_srv.close();
+    try std.testing.expectEqual(@as(u32, 3), adm.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), client.budgetSnapshot().active_connections);
+
+    // 4. Per-peer connection cap (`max_connections_per_peer = 2`) rejects a 3rd simultaneous connection.
+    try std.testing.expectError(error.ResourceExhausted, client.connectWithOptions(server_id.peerId(), alpn, .{ .timeout_ms = 2000 }));
+
+    // 5. Partial write timeout on bulk connection must NOT replay onto bulk or primary connection.
+    var b_tx = try bulk.openStreamWithOptions(.{ .class = .bulk });
+    defer b_tx.close();
+    try b_tx.writeAll(&.{patternByte(0)});
+    var b_rx = try bulk_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b_rx.close();
+
+    var pre_written: usize = 1;
+    var fill: [16384]u8 = undefined;
+    for (0..128) |_| {
+        fillStreamPattern(&fill, pre_written);
+        const n = b_tx.writeWithOptions(&fill, .{ .timeout_ms = 40 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+        pre_written += n;
+    }
+    try drainAndVerifyPattern(&b_rx, 8192, 0, 2000);
+
+    var big_payload: [64 * 1024]u8 = undefined;
+    fillStreamPattern(&big_payload, pre_written);
+    try std.testing.expectError(error.DeadlineExceeded, b_tx.writeAllWithOptions(&big_payload, .{ .timeout_ms = 100 }));
+
+    // Primary connection remains completely clean and unaffected during bulk partial-write timeout.
+    try ctrl_tx.writeAllWithOptions("no-cross", .{ .timeout_ms = 1000 });
+    try readExact(&ctrl_rx, buf[0..8], 1000);
+    try std.testing.expectEqualStrings("no-cross", buf[0..8]);
+
+    // Write sentinel after partial timeout and verify exact prefix + sentinel on bulk stream (no replay).
+    const sentinel = "NO-REPLAY-TAG";
+    var write_err: ?anyerror = null;
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, struct {
+        fn run(s: *net.Stream, tag: []const u8, out: *?anyerror) void {
+            s.writeAllWithOptions(tag, .{ .timeout_ms = 4000 }) catch |err| {
+                out.* = err;
+                return;
+            };
+            s.finishWrite() catch |err| {
+                out.* = err;
+            };
+        }
+    }.run, .{ &b_tx, sentinel, &write_err });
+
+    try drainAndVerifyPattern(&b_rx, pre_written - 8192, 8192, 5000);
+    var tail: std.ArrayListUnmanaged(u8) = .empty;
+    defer tail.deinit(std.testing.allocator);
+    var rchunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try b_rx.readWithOptions(&rchunk, .{ .timeout_ms = 4000 });
+        if (n == 0) break;
+        try tail.appendSlice(std.testing.allocator, rchunk[0..n]);
+    }
+    try group.await(io);
+    if (write_err) |err| return err;
+    try std.testing.expect(tail.items.len >= sentinel.len);
+    const prefix_len = tail.items.len - sentinel.len;
+    try std.testing.expect(prefix_len < big_payload.len);
+    try std.testing.expectEqualSlices(u8, big_payload[0..prefix_len], tail.items[0..prefix_len]);
+    try std.testing.expectEqualStrings(sentinel, tail.items[prefix_len..]);
+
+    // 6. Single-connection remote failure/close isolation: closing bulk_srv does NOT break primary.
+    var b_probe = try bulk.openStreamWithOptions(.{ .class = .bulk });
+    defer b_probe.close();
+    try b_probe.writeAll("x");
+    var b_probe_srv = try bulk_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b_probe_srv.close();
+    b_probe_srv.close();
+    b_tx.close();
+    b_rx.close();
+    bulk_srv.close();
+
+    // Client bulk handle observes ConnectionLost promptly while primary keeps delivering cleanly.
+    var saw_loss = false;
+    const loss_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (std.Io.Clock.awake.now(io).nanoseconds < loss_dl) {
+        _ = b_probe.readWithOptions(buf[0..1], .{ .timeout_ms = 100 }) catch |err| switch (err) {
+            error.ConnectionLost => {
+                saw_loss = true;
+                break;
+            },
+            error.DeadlineExceeded => continue,
+            else => return err,
+        };
+    }
+    try std.testing.expect(saw_loss);
+    b_probe.close();
+    bulk.close();
+
+    try ctrl_tx.writeAllWithOptions("primary-alive", .{ .timeout_ms = 1000 });
+    try readExact(&ctrl_rx, buf[0..13], 1000);
+    try std.testing.expectEqualStrings("primary-alive", buf[0..13]);
+
+    // 7. Re-open bulk connection on-demand, then verify revokePeer terminates BOTH connections.
+    var bulk2 = try client.connect(server_id.peerId(), alpn);
+    defer bulk2.close();
+    var bulk2_srv = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer bulk2_srv.close();
+    var b2_tx = try bulk2.openStreamWithOptions(.{ .class = .bulk });
+    defer b2_tx.close();
+    try b2_tx.writeAll("z");
+    var b2_rx = try bulk2_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b2_rx.close();
+    try readExact(&b2_rx, buf[0..1], 2000);
+
+    client.revokePeer(server_id.peerId());
+    const p_err = ctrl_tx.writeWithOptions("revoked", .{ .timeout_ms = 500 });
+    try std.testing.expect(p_err == error.PeerRevoked or p_err == error.ConnectionLost);
+    const b_err = b2_tx.writeWithOptions("revoked", .{ .timeout_ms = 500 });
+    try std.testing.expect(b_err == error.PeerRevoked or b_err == error.ConnectionLost);
+    try std.testing.expectError(error.PeerRevoked, client.connectWithOptions(server_id.peerId(), alpn, .{ .timeout_ms = 500 }));
+
+    b2_tx.close();
+    b2_rx.close();
+    bulk2.close();
+    bulk2_srv.close();
+    ctrl_tx.close();
+    ctrl_rx.close();
+    primary.close();
+    primary_srv.close();
+
+    const final_snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), final_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), final_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), final_snap.queued_bytes);
+}

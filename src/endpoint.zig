@@ -2245,7 +2245,9 @@ fn dialSingleCandidateDualCancel(
         };
         dial_registered = true;
 
-        // Kick off initial ClientHello immediately and capture its local SCID atomically under `eng.mutex`.
+        // Drain any already-queued packets from sibling connections/dials first, then kick off
+        // this dial's ClientHello and capture its fresh Initial SCID atomically under `eng.mutex`.
+        eng.port.flush(st.io, &eng.dgram_pair);
         const init_rc = c.SSL_connect(ssl);
         if (init_rc == 1) {
             dial.state = .connected;
@@ -2257,7 +2259,23 @@ fn dialSingleCandidateDualCancel(
             }
         }
         _ = c.SSL_handle_events(domain_ssl);
-        eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid);
+        const OwnedCidCtx = struct {
+            eng: *const ClientEngine,
+            self_dial: *const PendingDial,
+            fn isOwned(raw_ctx: ?*const anyopaque, cid: *const path.Cid) bool {
+                const ctx: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
+                for (ctx.eng.pending_dials.items) |d| {
+                    if (d == ctx.self_dial) continue;
+                    if (d.local_cid.eqlSlice(cid.slice())) return true;
+                }
+                for (ctx.eng.connections.items) |conn| {
+                    if (!conn.closed and conn.local_cid.eqlSlice(cid.slice())) return true;
+                }
+                return false;
+            }
+        };
+        const cid_ctx = OwnedCidCtx{ .eng = eng, .self_dial = &dial };
+        eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
         eng.cond.broadcast(st.io);
 
         while (dial.state == .handshaking) {

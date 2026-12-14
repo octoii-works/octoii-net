@@ -93,11 +93,33 @@ pub fn build(b: *std.Build) void {
     );
     exp_path_mig_step.dependOn(&run_path_mig.step);
 
+    const topology_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/topology.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+        },
+    });
+    if (!static_openssl) configureOpenSslLink(b, topology_mod, openssl_prefix);
+    const topology_exe = b.addExecutable(.{
+        .name = "exp-topology",
+        .root_module = topology_mod,
+    });
+    const run_topology = b.addRunArtifact(topology_exe);
+    const exp_topology_step = b.step(
+        "exp-topology",
+        "Compare single-connection vs separate bulk connection to the same peer and ALPN",
+    );
+    exp_topology_step.dependOn(&run_topology.step);
+
     for ([_]struct { name: []const u8, source: []const u8, description: []const u8 }{
         .{ .name = "exp-relay-switch", .source = "experiments/relay/endpoints.zig", .description = "Exercise a QUIC stream across UDP and loopback WSS routes" },
         .{ .name = "exp-relay-recovery", .source = "experiments/relay/recovery.zig", .description = "Restart the relay and verify fresh admission and direct continuity" },
         .{ .name = "exp-auto-path", .source = "experiments/relay/automatic.zig", .description = "Verify authenticated UDP promotion, fallback, and recovery over a live QUIC stream" },
         .{ .name = "exp-relay-mesh", .source = "experiments/relay/mesh.zig", .description = "Exercise three simultaneous relay peers, mixed routes, and revocation" },
+        .{ .name = "exp-relay-topology", .source = "experiments/relay/topology.zig", .description = "Verify same-peer same-ALPN primary and bulk connections across relay, path switch, and revocation" },
     }) |experiment| {
         const endpoints = b.createModule(.{
             .root_source_file = b.path(experiment.source),

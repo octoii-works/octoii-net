@@ -246,3 +246,88 @@ A three-endpoint run checks that a shared dialer keeps one ICE stream
 alive while the other peer falls back to relay, is revoked and shuts down.
 Two additional cases exercise [same-address fallback](ice/README.md#two-identities-sharing-a-remote-udp-address)
 to an independent POLL socket or the existing relay stream.
+
+## Connection topology isolation
+
+Run `zig build exp-topology` for the pure-Zig loopback comparison and
+`zig build exp-relay-topology` (with Go 1.26+) for the standalone WSS relay
+and path-switch check.
+
+Both experiments compare the default **single QUIC connection** against an
+**explicit on-demand separate bulk connection** opened with the existing
+`Endpoint.connect` / `Endpoint.acceptConnection` APIs to the **same `PeerId`
+and same ALPN**, keeping `.control` and `.interactive` streams on the primary
+connection and `.bulk` streams on the second connection (no fixed dual
+connections, no implicit connection pool, no automatic class-based rerouting,
+and no wire or application protocol changes).
+
+### Reproducible commands
+
+```sh
+zig build exp-topology
+zig build exp-relay-topology
+zig build test --summary all
+```
+
+### Loopback comparison (`zig build exp-topology`)
+
+1. **Stalled bulk readers** (OpenSSL 3.6.3 loopback, macOS arm64, 200 ms
+   pre-drain peer read probe):
+   - Default limits (`256 KiB / 4 MiB`, 2 stalled `.bulk` streams): single
+     connection blocked pre-drain (`pre_recv(c/i)=0/0`, `202 / 200 ms` probe
+     timeout) and delivered only after drain (`post_ok=1`); separate bulk
+     connection delivered both `.control` and `.interactive` pre-drain
+     (`pre_recv(c/i)=1/1`, `0.39 / 0.14 ms`) while keeping `queued <= bulk_cap`,
+     recovering bulk streams byte-exact with FIN, and releasing all counts to 0.
+   - Tight limits (`16 KiB / 48 KiB`, 4 and 5 stalled `.bulk` streams): single
+     connection blocked pre-drain (`pre_recv(c/i)=0/0`) and recovered after
+     drain; separate bulk connection delivered pre-drain (`pre_recv(c/i)=1/1`,
+     `0.28–0.33 / 0.22 ms`), capped queued bytes at `36,864 / 49,152`, recovered
+     all bulk streams byte-exact, and released all counts to 0.
+2. **Active drained bulk contention & resource cost** (default limits, 2 active
+   drained `.bulk` streams transferring 8 MiB total alongside 40 `.control`
+   64 B and 40 `.interactive` 256 B echo RPCs):
+   - Extra on-demand handshake cost: `~2.4–4.0 ms` on loopback.
+   - Worker threads: **0 additional workers** (`1` client pump, `1` server pump).
+   - SDK tracked heap delta: `+632 B` (`3,272 -> 3,904 B` on client; OpenSSL's
+     per-connection QUIC state and kernel buffers remain outside the Zig
+     allocator budget; process `maxrss ~15.9 MB` across all scenarios).
+   - Active RTT & throughput: `ctrl` p50 `493 -> 401 µs` (p95 `1,623 -> 1,351 µs`,
+     max `3,130 -> 1,605 µs`), `int` p50 `525 -> 381 µs` (p95 `2,601 -> 2,994 µs`,
+     max `2,742 -> 3,674 µs`), aggregate bulk throughput `151.4` vs `163.9 MiB/s`.
+     Tail jitter under active load shows that separate connections isolate
+     QUIC connection-level `MAX_DATA` flow control from stalled readers, while
+     active traffic still shares the host CPU, single engine mutex/UDP socket,
+     loopback path, and endpoint `max_queued_bytes`.
+
+### Relay & path switching (`zig build exp-relay-topology`)
+
+Exercises two concurrent connections to the **same `PeerId` and same ALPN**
+over one standalone Go WSS relay:
+
+1. Concurrent outbound dials to the same `PeerId` and ALPN over WSS relay
+   (capturing distinct Initial SCIDs per dial so relay demux routes both cleanly).
+2. Two stalled `.bulk` streams on the bulk connection over the shared relay
+   while the primary connection's `.control` and `.interactive` streams deliver
+   pre-drain end-to-end.
+3. Manual `relay -> direct -> relay -> direct` path switches with both
+   connections live and verifying byte-exact continuity.
+4. Closing the bulk connection leaves the primary connection unaffected; both
+   connections survive relay shutdown while on `.direct`; `revokePeer`
+   terminates both connections and blocks subsequent dials with zero resource leaks.
+
+### Shared failure domains and current limits
+
+A separate bulk connection cannot isolate:
+
+- Shared endpoint queue budget (`Limits.max_queued_bytes`) under sustained
+  `.control` + transport packet contention.
+- Shared per-peer/global connection, stream, and worker caps
+  (`max_connections_per_peer`, `max_connections`, `max_workers`).
+- Shared peer trust and revocation (`revokePeer` terminates all connections to
+  that `PeerId`) and endpoint lifecycle (`shutdown` / `deinit`).
+- Shared physical/carrier bottlenecks: single client/listener engine lock and
+  UDP socket, host CPU, NIC/network congestion, single WSS relay connection and
+  its 32-packet per-peer outbound queue, or carrier outage while active on relay.
+- Experimental loopback ICE routes (`route.ice_checks != null`) currently remain
+  limited to a single active connection per peer route (`error.ResourceExhausted`).

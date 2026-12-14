@@ -219,19 +219,22 @@ pub const Port = struct {
     }
 
     pub fn flush(self: *const Port, io: std.Io, pair: *openssl.DgramPair) void {
-        self.flushCaptureCid(io, pair, null, null);
+        self.flushCaptureCid(io, pair, null, null, null, null);
     }
 
     /// Drain outgoing QUIC datagrams from `pair` to either the matching relay
     /// route queue or UDP socket. When `capture_addr` and `capture_scid` are
-    /// provided, captures the first outgoing Long Header SCID sent to
-    /// `capture_addr` so the caller can bind it to its `PendingDial`/`ConnectionState`.
+    /// provided, captures the first outgoing Long Header Initial SCID sent to
+    /// `capture_addr` that is not already owned (`is_owned`), so concurrent
+    /// dials to the same peer never steal another dial's SCID.
     pub fn flushCaptureCid(
         self: *const Port,
         io: std.Io,
         pair: *openssl.DgramPair,
         capture_addr: ?Address,
         capture_scid: ?*Cid,
+        is_owned: ?*const fn (?*const anyopaque, *const Cid) bool,
+        owned_ctx: ?*const anyopaque,
     ) void {
         if (self.closed) return;
         var buf: [2048]u8 = undefined;
@@ -245,8 +248,11 @@ pub const Port = struct {
                     if (addr_matches) {
                         if (parseQuicHeader(data)) |hdr| {
                             switch (hdr) {
-                                .long => |lh| if (lh.scid.len > 0) {
-                                    out_cid.* = lh.scid;
+                                .long => |lh| if (lh.pkt_type == 0 and lh.scid.len > 0) {
+                                    const owned = if (is_owned) |check| check(owned_ctx, &lh.scid) else false;
+                                    if (!owned) {
+                                        out_cid.* = lh.scid;
+                                    }
                                 },
                                 .short => {},
                             }
@@ -351,4 +357,82 @@ test "manual selection cancels automatic checks and disables alternate relay rec
     try std.testing.expect(!r.status().automatic);
     try std.testing.expectEqual(1, r.status().switches);
     try std.testing.expectEqual(0, tracker.snapshot().active_timers);
+}
+
+test "flushCaptureCid skips non-Initial Long Headers and already-owned SCIDs" {
+    const io = std.testing.io;
+    var pair = try openssl.DgramPair.init(64 * 1024);
+    defer pair.deinit();
+
+    const sock = try (Address{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    var tracker = Tracker.init(.{ .max_queued_bytes = 64 * 1024 }, io);
+    defer tracker.deinit(std.testing.allocator);
+    const dst = Address{ .ip4 = .loopback(4242) };
+    var route = Route{
+        .logical = dst,
+        .peer = .{ .bytes = @splat(9) },
+        .tracker = &tracker,
+        .active = .relay,
+        .opening = false,
+    };
+    var routes = [_]*Route{&route};
+    var port = Port{ .socket = sock, .routes = &routes };
+    defer {
+        route.clear();
+        port.close(io);
+    }
+
+    // 1. Handshake Long Header (pkt_type = 2, byte0 = 0xE0) must be ignored.
+    const hs_pkt = [_]u8{
+        0xE0, 0x00, 0x00, 0x00, 0x01,
+        0x04, 0x10, 0x11, 0x12, 0x13,
+        0x08, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    };
+    // 2. Initial Long Header (pkt_type = 0, byte0 = 0xC0) carrying an already-owned SCID must be skipped.
+    const owned_init = [_]u8{
+        0xC0, 0x00, 0x00, 0x00, 0x01,
+        0x04, 0x10, 0x11, 0x12, 0x13,
+        0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    };
+    // 3. Initial Long Header carrying the new dial's fresh SCID must be captured.
+    const fresh_init = [_]u8{
+        0xC0, 0x00, 0x00, 0x00, 0x01,
+        0x04, 0x10, 0x11, 0x12, 0x13,
+        0x08, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+    };
+
+    // Write the 3 datagrams from the SSL side (`.peer = dst`) so `port.flushCaptureCid` drains them.
+    const c = @import("c_openssl");
+    const dst_bio = try openssl.ipAddressToBioAddr(dst);
+    defer c.BIO_ADDR_free(dst_bio);
+    for ([_][]const u8{ &hs_pkt, &owned_init, &fresh_init }) |pkt| {
+        var msg = c.BIO_MSG{
+            .data = @constCast(pkt.ptr),
+            .data_len = pkt.len,
+            .peer = dst_bio,
+            .local = null,
+            .flags = 0,
+        };
+        var processed: usize = 0;
+        try std.testing.expectEqual(@as(c_int, 1), c.BIO_sendmmsg(pair.ssl_bio.?, &msg, @sizeOf(c.BIO_MSG), 1, 0, &processed));
+        try std.testing.expectEqual(@as(usize, 1), processed);
+    }
+
+    const OwnedCheck = struct {
+        owned: Cid,
+        fn check(ctx: ?*const anyopaque, cid: *const Cid) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.owned.eqlSlice(cid.slice());
+        }
+    };
+    const checker = OwnedCheck{ .owned = .{
+        .len = 8,
+        .bytes = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    } };
+
+    var captured = Cid{};
+    port.flushCaptureCid(io, &pair, dst, &captured, OwnedCheck.check, &checker);
+    try std.testing.expectEqualSlices(u8, &.{ 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22 }, captured.slice());
+    // All three packets must still be forwarded to the relay queue in order.
+    try std.testing.expectEqual(@as(usize, 3), route.count);
 }
