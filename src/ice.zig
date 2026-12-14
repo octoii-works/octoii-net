@@ -66,6 +66,10 @@ const Juice = struct {
         return c.juice_create(&cfg);
     }
 
+    pub fn invalidate(self: *Juice) void {
+        self.invalidated.store(true, .release);
+    }
+
     pub fn destroy(self: *Juice, alloc: std.mem.Allocator) void {
         self.invalidated.store(true, .release);
         if (self.handle) |h| {

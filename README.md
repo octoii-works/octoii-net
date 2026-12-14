@@ -151,11 +151,15 @@ rejecting peer-reflexive `prflx` or drifted pairs while keeping the
 authenticated relay active). Wildcard dual-stack (`::`) sockets are **not**
 exposed in the public SDK or default builds; they remain restricted to the
 explicit controlled experiment (`sh experiments/ice/dual_stack.sh`). There is
-no public STUN server, TURN or NAT traversal in this profile, and ICE routes
-keep a single-connection-per-peer guard. The default build has no `libjuice`
-dependency. To exercise the opt-in build on macOS, run the [external Zig
-consumer](experiments/consumer/ice.zig) against a temporary relay from the
-checkout root.
+no public STUN server, TURN or NAT traversal in this profile. Single-connection
+remains the default; explicit additional connections to the **same `PeerId`,
+same ALPN, and compatible policy (`ProtocolConfig.allow_direct_ice = true`)**
+may share an ICE-enabled peer route (bounded by `Limits.max_connections_per_peer`,
+with independent authentication and admission per connection), while
+incompatible ALPNs or `allow_direct_ice = false` services are rejected. The
+default build has no `libjuice` dependency. To exercise the opt-in build on
+macOS, run the [external Zig consumer](experiments/consumer/ice.zig) against a
+temporary relay from the checkout root.
 
 ```sh
 bash experiments/consumer/run.sh --ice --static-openssl --optimize ReleaseSafe
@@ -193,13 +197,25 @@ agent and receive queue before signaling. A tracked budget denial returns
 `ResourceExhausted`. A network change interrupts a blocked control exchange
 with `NetworkChanged`, without canceling unrelated application streams.
 
-This binding supports one live connection. Manual selection and direct
-address replacement are disabled. A network change invalidates pending
-results. With relay available, both endpoints should call `networkChanged()`
-and negotiate again on a fresh stream. The SDK owns the agent and its
-bounded queue. See [ADR 0002](docs/adr/0002-optional-ice.md) for lifecycle
-and [ICE experiments](experiments/ice/README.md) for multi-peer work
-that still uses private adapters.
+ICE agent and carrier ownership is route-scoped: overlapping `negotiateIce`
+calls on any connection sharing the route return `AttemptInProgress`, an
+already-established route returns `AlreadyNegotiated`, closing either
+connection keeps surviving connections working using their own independent TLS
+exporter probe keys (or detaches back to authenticated relay for renegotiation
+if no surviving connection can authenticate probes), and closing the last
+connection detaches and destroys the agent and refunds tracked budgets. Updating
+a registered protocol to `allow_direct_ice = false` (or calling
+`unregisterProtocol`) atomically rejects new/in-flight ICE-route admissions and
+`negotiateIce` installs under `ep.mutex`, and detaches any active ICE carrier
+serving live connections of that ALPN back to authenticated relay without
+closing already-established connections. Manual selection and direct address
+replacement are disabled. A network change
+invalidates pending results. With relay available, both endpoints should call
+`networkChanged()` and negotiate again on a fresh stream on any surviving
+connection. The SDK owns the agent and its bounded queue. See
+[ADR 0002](docs/adr/0002-optional-ice.md) for lifecycle and
+[ICE experiments](experiments/ice/README.md) for multi-peer work that still uses
+private adapters.
 
 ## Network changes and relay recovery
 
@@ -362,8 +378,12 @@ stream or a read operation on a send-only stream returns `error.WrongDirection`.
   teardown; explicit `enrollPeer` on a Relay-attached endpoint restores that
   peer's existing bound relay routes without rebinding), `Endpoint.shutdown`,
   and shared UDP/Relay/CPU path congestion or carrier outages. Experimental
-  loopback ICE routes (`route.ice_checks != null`) currently remain limited to
-  one connection per peer route. See [experiments/README.md](experiments/README.md#connection-topology-isolation)
+  loopback ICE routes (`route.ice_checks != null`) now also support explicit
+  on-demand multi-connection sharing for the **same `PeerId`, same ALPN, and
+  `ProtocolConfig.allow_direct_ice = true`** with route-owned ICE lifecycle and
+  last-owner cleanup (`bash experiments/consumer/run.sh --ice`, scenarios
+  `multi_conn_v4` and `multi_conn_v6`). See
+  [experiments/README.md](experiments/README.md#connection-topology-isolation)
   (`zig build exp-topology`, `zig build exp-relay-topology`).
 
 ## License

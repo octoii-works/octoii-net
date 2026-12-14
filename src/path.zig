@@ -102,9 +102,14 @@ pub const Carrier = struct {
 
 pub const Route = struct {
     carrier: ?Carrier = null,
+    /// Opaque `*ice.Agent` owned by this route (managed by `endpoint.zig` under engine lock;
+    /// retired to `EndpointState.ice_retired` and destroyed outside the lock).
+    ice_agent: ?*anyopaque = null,
     ice_checks: ?adaptive.Config = null,
     ice_family: IceLoopbackFamily = .ip4,
     ice_epoch: u64 = 0,
+    ice_negotiating: bool = false,
+    probe_cursor: usize = 0,
 
     logical: Address,
     // Only the UDP carrier changes. The QUIC BIO retains the original tuple.

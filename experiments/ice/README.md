@@ -266,18 +266,34 @@ Enforced bounds and runtime checks in `src/ice.zig`, `src/ice_control.zig`, and
   `tickPaths` / `send` / `receive` (detaching back to `.relay` and retiring the
   agent outside engine locks via `drainIce()` on any post-completion drift).
 
-### Unverified deployment items and P2 interaction
+### Unverified deployment items and Phase 4B shared ICE route
 
-- **Deferred beyond 4A**: external STUN servers (no external probes are sent),
-  real NAT traversal, OS/mobile interface transitions, path MTU discovery,
-  non-loopback candidate admission policy, and mobile power/memory budgets.
-- **P2 dual-connection vs ICE single-route guard**: the single-connection guard
-  on ICE routes (`src/endpoint.zig`) is intentionally retained in 4A. Today
-  `cs.ice_agent` is owned by a single `ConnectionState` and installed onto the
-  peer/role-scoped `path.Route.carrier`; removing the guard prematurely would
-  let closing one connection tear down the other's ICE carrier or mix ALPN
-  direct-traffic policies. Supporting P2's same-`PeerId`/same-ALPN separate
-  bulk connection over ICE in a later step requires moving ICE agent/carrier
-  ownership from `ConnectionState` to `path.Route` with explicit route-level
-  policy compatibility checks (while reusing existing QUIC CID demux and
-  multi-connection `receiveDirect` probe verification).
+- **Phase 4B (shared ICE route on strictly loopback-bound IPv4/IPv6)**:
+  `path.Route` now owns the ICE agent/carrier (`route.ice_agent`,
+  `route.ice_negotiating`, `route.probe_cursor`), allowing explicit additional
+  connections (such as P2 primary + separate bulk) to share an ICE-enabled peer
+  route **only** for the same `PeerId`, exact same ALPN, and
+  `ProtocolConfig.allow_direct_ice = true` (each independently authenticated and
+  admitted; incompatible ALPNs return `error.ProtocolMismatch` and relay-only
+  protocols are rejected). Run `bash experiments/consumer/run.sh --ice` to
+  execute `multi_conn_v4` (`127.0.0.1`) and `multi_conn_v6` (`::1`) with real
+  `libjuice-1.7.6` and the standalone Go WSS relay, covering concurrent dials,
+  incompatible ALPN/policy rejection, dynamic `registerProtocol` policy
+  downgrade/re-enable (`allow_direct_ice: true -> false -> true`, detaching
+  active ICE back to relay without closing live connections), route-scoped
+  `negotiateIce` races, sustained bulk backpressure (bounded writes without
+  fixed window assumptions) with an independent small bulk-connection probe
+  (pre-drain observation and post-drain exact recovery), separate peer-echo RTT
+  measurements for `control` and `interactive` (`n=40`, nearest-rank
+  `p50/p95/p99/max`, timeout counts, `.direct` verified before and after),
+  `networkChanged()` -> relay -> bulk-side renegotiation -> direct, closing
+  either connection first (negotiator first and primary first), last-owner
+  cleanup & budget refund, `revokePeer` + `enrollPeer` without relay rebinding,
+  and unrelated peer isolation on the same endpoint. Probe-key-unavailable
+  detach (`surviving_with_keys == 0`), dynamic policy downgrade/unregister
+  detach, and invalidated-agent runtime drift are additionally exercised as
+  deterministic unit tests in `src/endpoint.zig`.
+- **Deferred beyond 4B**: network-impairment controlled simulation, external
+  STUN servers (no external probes are sent), real NAT traversal, OS/mobile
+  interface transitions, path MTU discovery, non-loopback candidate admission
+  policy, multi-peer ICE MUX in the public SDK, and mobile power/memory budgets.

@@ -100,6 +100,10 @@ pub const ProtocolConfig = struct {
     admission_ctx: ?*anyopaque = null,
     handler_fn: ?ConnectionHandlerFn = null,
     handler_ctx: ?*anyopaque = null,
+    /// Whether connections admitted under this protocol may share an ICE-enabled
+    /// direct path route. Defaults to `true`; set `false` for relay-only services
+    /// that must never attach to an ICE peer route (ADR 0002).
+    allow_direct_ice: bool = true,
 };
 
 pub const ConnectOptions = struct {
@@ -286,9 +290,15 @@ const ListenerEngine = struct {
 const PendingDial = struct {
     ssl: ?*c.SSL,
     peer_id: PeerId,
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8 = 0,
     local_cid: path.Cid = .{},
     state: enum { handshaking, connected, failed } = .handshaking,
     err: ?ConnectError = null,
+
+    fn alpnSlice(self: *const PendingDial) []const u8 {
+        return self.alpn_buf[0..self.alpn_len];
+    }
 };
 
 /// Shared single-socket, single-worker QUIC outbound client domain (OpenSSL 3.5+
@@ -406,19 +416,6 @@ const ConnectionState = struct {
     lost: std.atomic.Value(bool) = .init(false),
     probe_keys: ?ProbeKeys = null,
     ice_busy: std.atomic.Value(bool) = .init(false),
-    ice_agent: ?*ice.Agent = null,
-
-    fn detachIceLocked(self: *ConnectionState, route: *path.Route) void {
-        if (!ice.enabled) return;
-        const agent = self.ice_agent orelse return;
-        self.ice_agent = null;
-        route.carrier = null;
-        route.stopProbing();
-        route.choose(.relay, .address_changed);
-        const retired = &self.endpoint.ice_retired;
-        agent.next = retired.load(.acquire);
-        while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
-    }
 
     fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -498,19 +495,41 @@ const ConnectionState = struct {
         }
 
         if (self.owner.port().findRouteByPeer(self.peer_id)) |route| {
-            self.detachIceLocked(route);
-            if (route.auto) |*state| {
-                const connections = switch (self.owner) {
-                    inline else => |eng| eng.connections.items,
-                };
-                for (connections) |other| {
-                    if (!other.closed and other.peer_id.eql(self.peer_id)) break;
-                } else {
+            const connections = switch (self.owner) {
+                inline else => |eng| eng.connections.items,
+            };
+            var surviving: usize = 0;
+            var surviving_with_keys: usize = 0;
+            for (connections) |other| {
+                if (other == self or other.closed or !other.peer_id.eql(self.peer_id)) continue;
+                surviving += 1;
+                if (keysFor(other) != null) surviving_with_keys += 1;
+            }
+            if (surviving == 0) {
+                // Last-owner cleanup: no live connections remain on this route.
+                if (route.ice_checks != null) {
+                    route.ice_epoch +%= 1;
+                    detachRouteIceLocked(self.endpoint, route, .address_changed);
+                    route.active = .relay;
+                    route.reason = .initial;
+                } else if (route.auto) |*state| {
                     state.cancel(route.tracker);
                     state.* = .{ .config = state.config };
                     route.clear();
                     route.active = .relay;
                     route.reason = .initial;
+                }
+            } else if (route.ice_checks != null and route.ice_agent != null) {
+                if (surviving_with_keys == 0) {
+                    // Cannot safely authenticate probes with any surviving connection:
+                    // detach ICE and fall back to authenticated Relay for renegotiation.
+                    route.ice_epoch +%= 1;
+                    detachRouteIceLocked(self.endpoint, route, .address_changed);
+                } else if (route.auto) |*state| {
+                    // Cancel any in-flight probe challenge from the closing connection and
+                    // immediately re-verify using a surviving connection's own TLS keys.
+                    state.cancel(route.tracker);
+                    state.next = std.Io.Clock.awake.now(self.endpoint.io).nanoseconds;
                 }
             }
         }
@@ -642,6 +661,7 @@ const ConnectionState = struct {
         self.streams.deinit(alloc);
         self.incoming_streams.deinit(alloc);
         m.unlock(ep.io);
+        ep.drainIce();
 
         alloc.destroy(self);
     }
@@ -865,6 +885,57 @@ const EndpointState = struct {
             return entry.revoked;
         }
         return oom_failed;
+    }
+
+    fn isProtocolDirectIceAllowedLocked(self: *const EndpointState, alpn: []const u8) bool {
+        // Outbound-only dialers do not register application protocols locally.
+        // Reject only when `alpn` is registered locally with `allow_direct_ice == false`
+        // or has been unregistered.
+        const entry = self.protocols.get(alpn) orelse return true;
+        return !entry.removed and entry.config.allow_direct_ice;
+    }
+
+    fn isProtocolDirectIceAllowed(self: *EndpointState, alpn: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.isProtocolDirectIceAllowedLocked(alpn);
+    }
+
+    /// Atomically detach any active ICE carrier serving live connections of `alpn`
+    /// back to authenticated Relay when policy forbids direct ICE for `alpn`.
+    /// Strict lock order: `client_init_mutex -> engine.mutex -> st.mutex` (zero alloc).
+    /// Already-established connections remain alive over authenticated Relay.
+    fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) void {
+        defer self.drainIce();
+        self.client_init_mutex.lockUncancelable(self.io);
+        defer self.client_init_mutex.unlock(self.io);
+        const session = self.relay_session orelse return;
+        inline for (.{ session.listener, session.client }) |maybe_engine| {
+            if (maybe_engine) |engine| {
+                engine.mutex.lockUncancelable(self.io);
+                defer engine.mutex.unlock(self.io);
+                self.mutex.lockUncancelable(self.io);
+                const disallowed = !self.isProtocolDirectIceAllowedLocked(alpn);
+                if (disallowed) {
+                    for (engine.port.routes) |route| {
+                        if (route.ice_checks == null) continue;
+                        var serves_alpn = false;
+                        for (engine.connections.items) |conn| {
+                            if (!conn.closed and conn.peer_id.eql(route.peer) and std.mem.eql(u8, conn.alpnSlice(), alpn)) {
+                                serves_alpn = true;
+                                break;
+                            }
+                        }
+                        if (serves_alpn) {
+                            route.ice_epoch +%= 1;
+                            detachRouteIceLocked(self, route, .address_changed);
+                        }
+                    }
+                }
+                self.mutex.unlock(self.io);
+                if (disallowed) engine.cond.broadcast(self.io);
+            }
+        }
     }
 
     fn matchRegisteredAlpn(ctx: ?*anyopaque, offered: []const u8) bool {
@@ -1671,7 +1742,7 @@ pub const Endpoint = struct {
                         route.ice_epoch +%= 1;
                         engine.cond.broadcast(st.io);
                         if (!route.failed) {
-                            for (engine.connections.items) |conn| conn.detachIceLocked(route);
+                            detachRouteIceLocked(st, route, .address_changed);
                         }
                     }
                     if (route.auto) |*state| state.networkChanged(route.tracker);
@@ -1959,6 +2030,10 @@ pub const Endpoint = struct {
                         st.mutex.lockUncancelable(st.io);
                         const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
                         if (apply) {
+                            if (lr.ice_checks != null) {
+                                lr.ice_epoch +%= 1;
+                                detachRouteIceLocked(st, lr, .address_changed);
+                            }
                             lr.stopProbing();
                             lr.revoked = true;
                             lr.clear();
@@ -1973,6 +2048,10 @@ pub const Endpoint = struct {
                         st.mutex.lockUncancelable(st.io);
                         const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
                         if (apply) {
+                            if (cr.ice_checks != null) {
+                                cr.ice_epoch +%= 1;
+                                detachRouteIceLocked(st, cr, .address_changed);
+                            }
                             cr.stopProbing();
                             cr.revoked = true;
                             cr.clear();
@@ -2001,42 +2080,64 @@ pub const Endpoint = struct {
         if (persist_err) |err| return err;
     }
 
-    /// RFC 0001 §2 & RFC 0004 §1: Register an application protocol (ALPN) with its own
-    /// independent admission policy and optional handler callback.
+    /// RFC 0001 §2 & RFC 0004 §1: Register or update an application protocol (ALPN) with its
+    /// own independent admission policy and optional handler callback.
+    ///
+    /// If updating an existing protocol sets `allow_direct_ice = false`, new/in-flight ICE
+    /// admissions and `negotiateIce` installs for `alpn` are atomically rejected under
+    /// `ep.mutex`, and any active ICE carrier serving live connections of `alpn` is detached
+    /// back to authenticated Relay (without closing already-established connections).
     pub fn registerProtocol(self: *Endpoint, alpn: []const u8, protocol: ProtocolConfig) error{ InvalidAlpn, EndpointClosed, OutOfMemory }!void {
         try identity.validateAlpn(alpn);
         const st = self.state orelse return error.EndpointClosed;
-        if (st.isClosing()) return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
 
-        st.mutex.lockUncancelable(st.io);
-        defer st.mutex.unlock(st.io);
-        if (st.isClosing()) return error.EndpointClosed;
+        {
+            st.mutex.lockUncancelable(st.io);
+            defer st.mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
 
-        const alloc = st.allocator();
-        if (st.protocols.get(alpn)) |existing| {
-            existing.config = protocol;
-            existing.removed = false;
-            return;
+            const alloc = st.allocator();
+            if (st.protocols.get(alpn)) |existing| {
+                existing.config = protocol;
+                existing.removed = false;
+            } else {
+                const owned_alpn = try alloc.dupe(u8, alpn);
+                errdefer alloc.free(owned_alpn);
+                const entry = try alloc.create(ProtocolEntry);
+                errdefer alloc.destroy(entry);
+                entry.* = .{
+                    .alpn = owned_alpn,
+                    .config = protocol,
+                };
+                try st.protocols.put(alloc, owned_alpn, entry);
+            }
         }
 
-        const owned_alpn = try alloc.dupe(u8, alpn);
-        errdefer alloc.free(owned_alpn);
-        const entry = try alloc.create(ProtocolEntry);
-        errdefer alloc.destroy(entry);
-        entry.* = .{
-            .alpn = owned_alpn,
-            .config = protocol,
-        };
-        try st.protocols.put(alloc, owned_alpn, entry);
+        // An outbound-only ALPN can already have a direct route before first registration.
+        if (!protocol.allow_direct_ice) {
+            st.detachActiveIceForDisallowedProtocol(alpn);
+        }
     }
 
     pub fn unregisterProtocol(self: *Endpoint, alpn: []const u8) void {
         const st = self.state orelse return;
-        st.mutex.lockUncancelable(st.io);
-        defer st.mutex.unlock(st.io);
-        if (st.protocols.get(alpn)) |entry| {
-            entry.removed = true;
-            st.cond.broadcast(st.io);
+        if (!st.beginOp()) return;
+        defer st.endOp();
+
+        var removed_any = false;
+        {
+            st.mutex.lockUncancelable(st.io);
+            defer st.mutex.unlock(st.io);
+            if (st.protocols.get(alpn)) |entry| {
+                entry.removed = true;
+                removed_any = true;
+                st.cond.broadcast(st.io);
+            }
+        }
+        if (removed_any) {
+            st.detachActiveIceForDisallowedProtocol(alpn);
         }
     }
 
@@ -2505,7 +2606,9 @@ fn dialSingleCandidateDualCancel(
     var dial = PendingDial{
         .ssl = null,
         .peer_id = peer_id,
+        .alpn_len = @intCast(alpn.len),
     };
+    @memcpy(dial.alpn_buf[0..alpn.len], alpn);
     // Ensure `&dial` is always detached from `eng.pending_dials` before stack frame exits.
     var dial_registered = false;
     defer if (dial_registered or dial.ssl != null) {
@@ -2533,12 +2636,22 @@ fn dialSingleCandidateDualCancel(
 
         if (eng.port.routes.len > 0) {
             if (eng.port.findRouteByPeer(peer_id)) |route| {
-                if (route.ice_checks != null) {
-                    for (eng.connections.items) |other| if (!other.closed) return error.ResourceExhausted;
-                    if (eng.pending_dials.items.len != 0) return error.ResourceExhausted;
-                }
                 // Known relay peer MUST dial its bound logical address and must be routable.
                 if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
+                if (route.ice_checks != null) {
+                    if (!st.isProtocolDirectIceAllowed(alpn)) return error.AdmissionDenied;
+                    // ICE 4B: only connections to the same PeerId and exact same ALPN may
+                    // share an ICE-enabled peer route. Enforce across live connections and
+                    // concurrent in-flight dials.
+                    for (eng.connections.items) |other| {
+                        if (other.closed or !other.peer_id.eql(peer_id)) continue;
+                        if (!std.mem.eql(u8, other.alpnSlice(), alpn)) return error.ProtocolMismatch;
+                    }
+                    for (eng.pending_dials.items) |other_dial| {
+                        if (!other_dial.peer_id.eql(peer_id)) continue;
+                        if (!std.mem.eql(u8, other_dial.alpnSlice(), alpn)) return error.ProtocolMismatch;
+                    }
+                }
             } else if (eng.port.strict_routes) {
                 return error.NoRoute;
             } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
@@ -2695,8 +2808,16 @@ fn dialSingleCandidateDualCancel(
     eng.mutex.lockUncancelable(st.io);
     defer eng.mutex.unlock(st.io);
     if (dial.state == .failed) return dial.err orelse error.ConnectionLost;
+    var is_ice_route = false;
     if (eng.port.findRouteByPeer(peer_id)) |route| {
         if (!route.accepts(peer_id)) return error.ConnectionLost;
+        if (route.ice_checks != null) {
+            is_ice_route = true;
+            for (eng.connections.items) |other| {
+                if (other.closed or !other.peer_id.eql(peer_id)) continue;
+                if (!std.mem.eql(u8, other.alpnSlice(), alpn)) return error.ProtocolMismatch;
+            }
+        }
     }
     try eng.connections.ensureUnusedCapacity(alloc, 1);
     {
@@ -2704,6 +2825,7 @@ fn dialSingleCandidateDualCancel(
         defer st.mutex.unlock(st.io);
         if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
         if (inflight.revoked or st.isPeerOpRevokedLocked(peer_id, start_rev_seq)) return error.PeerRevoked;
+        if (is_ice_route and !st.isProtocolDirectIceAllowedLocked(alpn)) return error.AdmissionDenied;
         if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
         if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
         if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
@@ -2782,7 +2904,7 @@ const RelaySession = struct {
         if (self.listener) |l| {
             l.mutex.lockUncancelable(ep.io);
             for (self.listener_routes) |r| {
-                if (r.ice_checks != null) for (l.connections.items) |conn| conn.detachIceLocked(r);
+                if (r.ice_checks != null) detachRouteIceLocked(ep, r, .address_changed);
                 r.stopProbing();
                 r.clear();
             }
@@ -2793,7 +2915,7 @@ const RelaySession = struct {
         if (self.client) |cl| {
             cl.mutex.lockUncancelable(ep.io);
             for (self.client_routes) |r| {
-                if (r.ice_checks != null) for (cl.connections.items) |conn| conn.detachIceLocked(r);
+                if (r.ice_checks != null) detachRouteIceLocked(ep, r, .address_changed);
                 r.stopProbing();
                 r.clear();
             }
@@ -3270,6 +3392,25 @@ fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.IncomingMe
     }
 }
 
+fn routeIceAgent(route: *const path.Route) ?*ice.Agent {
+    if (!ice.enabled) return null;
+    const raw = route.ice_agent orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+fn detachRouteIceLocked(ep: *EndpointState, route: *path.Route, reason: adaptive.Reason) void {
+    if (!ice.enabled) return;
+    const agent = routeIceAgent(route) orelse return;
+    agent.invalidate();
+    route.ice_agent = null;
+    route.carrier = null;
+    route.stopProbing();
+    route.choose(.relay, reason);
+    const retired = &ep.ice_retired;
+    agent.next = retired.load(.acquire);
+    while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
+}
+
 fn tickPaths(ep: *EndpointState, engine: anytype) void {
     const port = &engine.port;
     if (port.routes.len == 0 or ep.isClosing()) return;
@@ -3277,14 +3418,15 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
     for (port.routes) |route| {
         if (route.revoked or route.opening) continue;
         if (ice.enabled and route.ice_checks != null and route.carrier != null) {
-            for (engine.connections.items) |conn| {
-                if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
-                if (conn.ice_agent) |agent| {
-                    if (!agent.isPolicyValid()) {
-                        conn.detachIceLocked(route);
-                        if (route.failed) conn.closeLocked(error.ConnectionLost, false);
+            if (routeIceAgent(route)) |agent| {
+                if (!agent.isPolicyValid()) {
+                    route.ice_epoch +%= 1;
+                    detachRouteIceLocked(ep, route, .address_changed);
+                    if (route.failed) {
+                        for (engine.connections.items) |conn| {
+                            if (!conn.closed and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
+                        }
                     }
-                    break;
                 }
             }
         }
@@ -3313,17 +3455,27 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
                 }
             },
             .send => {
-                for (engine.connections.items) |conn| {
-                    if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
-                    const keys = keysFor(conn) orelse continue;
-                    var tx: probe.Tx = undefined;
-                    ep.io.random(&tx);
-                    if (!state.start(now, tx, route.tracker)) break;
-                    var packet: [probe.size]u8 = undefined;
-                    probe.request(&packet, tx, keys.send);
-                    route.sendDirect(&port.socket, ep.io, &packet);
-                    break;
-                } else {
+                const conns = engine.connections.items;
+                var sent = false;
+                if (conns.len > 0) {
+                    const start_idx = route.probe_cursor % conns.len;
+                    for (0..conns.len) |offset| {
+                        const idx = (start_idx + offset) % conns.len;
+                        const conn = conns[idx];
+                        if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
+                        const keys = keysFor(conn) orelse continue;
+                        var tx: probe.Tx = undefined;
+                        ep.io.random(&tx);
+                        if (!state.start(now, tx, route.tracker)) break;
+                        var packet: [probe.size]u8 = undefined;
+                        probe.request(&packet, tx, keys.send);
+                        route.sendDirect(&port.socket, ep.io, &packet);
+                        route.probe_cursor = idx + 1;
+                        sent = true;
+                        break;
+                    }
+                }
+                if (!sent) {
                     // Idle bindings generate no network traffic.
                     state.next = now + 100 * std.time.ns_per_ms;
                 }
@@ -3773,14 +3925,26 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
             return;
         }
     }
+    var is_ice_route = false;
     if (l.port.findRouteByPeer(peer_id)) |route| {
         if (route.ice_checks != null) {
-            for (l.connections.items) |other| {
-                if (other.closed) continue;
+            is_ice_route = true;
+            // Fast-path reject if captured policy already forbids direct ICE; the
+            // authoritative recheck happens atomically under `ep.mutex` at publish time.
+            if (!proto_cfg.allow_direct_ice) {
                 l.mutex.unlock(ep.io);
                 conn.release();
                 conn.release();
                 return;
+            }
+            for (l.connections.items) |other| {
+                if (other.closed or !other.peer_id.eql(peer_id)) continue;
+                if (!std.mem.eql(u8, other.alpnSlice(), alpn)) {
+                    l.mutex.unlock(ep.io);
+                    conn.release();
+                    conn.release();
+                    return;
+                }
             }
         }
     }
@@ -3795,7 +3959,8 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     ep.mutex.lockUncancelable(ep.io);
     const fence_rev = slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
     const pentry = ep.protocols.get(alpn);
-    if (ep.isClosing() or conn.lost.load(.acquire) or fence_rev or pentry == null or pentry.?.removed) {
+    const policy_ok = if (pentry) |pe| (!pe.removed and (!is_ice_route or pe.config.allow_direct_ice)) else false;
+    if (ep.isClosing() or conn.lost.load(.acquire) or fence_rev or !policy_ok) {
         ep.releaseInboundSlotLocked(slot);
         slot_held = false;
         ep.mutex.unlock(ep.io);
@@ -3885,13 +4050,19 @@ pub const Connection = struct {
             mutex.lockUncancelable(ep.io);
             defer mutex.unlock(ep.io);
             const route = try iceRouteLocked(cs);
-            if (cs.ice_agent != null) return error.AlreadyNegotiated;
+            if (route.ice_agent != null) return error.AlreadyNegotiated;
+            if (route.ice_negotiating) return error.AttemptInProgress;
+            if (!ep.isProtocolDirectIceAllowed(cs.alpnSlice())) return error.InvalidRoute;
+            route.ice_negotiating = true;
             stream.state.?.ice_epoch = route.ice_epoch;
             break :blk .{ .epoch = route.ice_epoch, .family = route.ice_family };
         };
         defer {
             mutex.lockUncancelable(ep.io);
             stream.state.?.ice_epoch = null;
+            if (cs.owner.port().findRouteByPeer(cs.peer_id)) |r| {
+                r.ice_negotiating = false;
+            }
             mutex.unlock(ep.io);
         }
         negotiateAttempt(cs, &ch, route_info.epoch, route_info.family) catch |err| {
@@ -3929,11 +4100,20 @@ pub const Connection = struct {
         defer mutex.unlock(ep.io);
         const route = try iceRouteLocked(cs);
         if (epoch != route.ice_epoch) return error.NetworkChanged;
-        if (ep.isClosing()) return error.EndpointClosed;
-        if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
+        if (route.ice_agent != null) return error.AlreadyNegotiated;
         _ = try ch.remaining();
         try agent.verifySelected();
-        cs.ice_agent = agent;
+
+        // Atomically verify closing, revocation, and latest protocol policy under one
+        // `ep.mutex` hold (strict order `owner.mutex() -> ep.mutex`) while installing
+        // the ICE carrier so a concurrent `registerProtocol` cannot slip between check
+        // and install.
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq)) return error.PeerRevoked;
+        if (!ep.isProtocolDirectIceAllowedLocked(cs.alpnSlice())) return error.InvalidRoute;
+        route.ice_agent = agent;
         route.carrier = agent.binding();
         route.auto = .{ .config = route.ice_checks.? };
     }
@@ -4929,4 +5109,244 @@ test "stale revokePeer after second revoke and explicit enrollPeer does not poll
     st.mutex.lockUncancelable(st.io);
     try std.testing.expect(!st.shouldRevokeRouteLocked(unreg_id, true));
     st.mutex.unlock(st.io);
+}
+
+test "protocol allow_direct_ice policy enforcement and unregister isolation" {
+    const srv_id = try Identity.fromSeed(@splat(0xA7));
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+
+    const dummyAdmit = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.admit;
+
+    // Unregistered ALPN (e.g. outbound-only dialer) defaults to allowed.
+    try std.testing.expect(st.isProtocolDirectIceAllowed("dialer-only/v1"));
+
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit });
+    try ep.registerProtocol("relay-only/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+
+    try std.testing.expect(st.isProtocolDirectIceAllowed("ice-ok/v1"));
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("relay-only/v1"));
+
+    // Updating policy to disallow direct ICE takes effect immediately.
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("ice-ok/v1"));
+
+    // Unregistering a protocol also forbids direct ICE negotiation for it.
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+    try std.testing.expect(st.isProtocolDirectIceAllowed("ice-ok/v1"));
+    ep.unregisterProtocol("ice-ok/v1");
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("ice-ok/v1"));
+}
+
+test "ICE route detaches cleanly when surviving connection lacks valid probe keys and on policy drift" {
+    if (!ice.enabled) return error.SkipZigTest;
+    const srv_id = try Identity.fromSeed(@splat(0xA8));
+    const peer_id = (try Identity.fromSeed(@splat(0xA9))).peerId();
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+    const l = st.listener.?;
+
+    // Pre-size `l.connections` so `baseline_mem` isolates ICE agent tracked memory to the byte.
+    l.mutex.lockUncancelable(st.io);
+    try l.connections.ensureTotalCapacity(st.allocator(), 2);
+    l.mutex.unlock(st.io);
+    const baseline_mem = st.tracker.snapshot().tracked_memory_bytes;
+    var route = path.Route{
+        .logical = .{ .ip4 = .loopback(43210) },
+        .peer = peer_id,
+        .active = .direct,
+        .opening = false,
+        .failed = false,
+        .tracker = &st.tracker,
+        .ice_checks = .{},
+        .ice_family = .ip4,
+        .auto = .{ .config = .{} },
+    };
+    var routes = [_]*path.Route{&route};
+
+    // Case 1: Negotiator `c1` closes while sibling `c2` has `ssl == null` (cannot safely derive
+    // independent probe keys -> `surviving_with_keys == 0`). Route MUST detach ICE, bump epoch,
+    // fall back to authenticated `.relay`, and refund the retired ICE agent's tracked memory.
+    {
+        const agent = try ice.Agent.create(&st.budget_alloc, .ip4);
+        var c1 = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = 3,
+            .budget_held = false,
+        };
+        @memcpy(c1.alpn_buf[0..3], "p/1");
+        var c2 = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = 3,
+            .budget_held = false,
+        };
+        @memcpy(c2.alpn_buf[0..3], "p/1");
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        try l.connections.append(st.allocator(), &c1);
+        try l.connections.append(st.allocator(), &c2);
+        route.ice_agent = agent;
+        route.carrier = agent.binding();
+        route.active = .direct;
+        const epoch_before = route.ice_epoch;
+
+        c1.closeLocked(error.ConnectionClosed, false);
+
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch_before);
+        try std.testing.expect(!c2.closed);
+
+        // Clean up test stack connections from listener before unlock.
+        _ = l.connections.pop();
+        _ = l.connections.pop();
+        l.port.routes = &.{};
+        l.mutex.unlock(st.io);
+
+        st.drainIce();
+        try std.testing.expectEqual(baseline_mem, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+    }
+
+    // Case 2: Runtime policy drift (`agent.invalidate()` -> `!agent.isPolicyValid()`) on a shared
+    // ICE route detaches the agent once, bumps `ice_epoch`, falls back to `.relay`, and refunds budget.
+    {
+        const agent = try ice.Agent.create(&st.budget_alloc, .ip4);
+        agent.invalidate();
+        var dummy_buf: [64]u8 = undefined;
+        try std.testing.expect(agent.binding().receive(agent, &dummy_buf) == null);
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        route.ice_agent = agent;
+        route.carrier = agent.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch_before = route.ice_epoch;
+
+        tickPaths(st, l);
+
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch_before);
+        l.port.routes = &.{};
+        l.mutex.unlock(st.io);
+
+        st.drainIce();
+        try std.testing.expectEqual(baseline_mem, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+    }
+
+    // Case 3: Dynamic `registerProtocol(alpn, .allow_direct_ice = false)` and `unregisterProtocol(alpn)`
+    // detach an active ICE carrier serving that ALPN back to authenticated `.relay` without closing
+    // the established connection, bump `ice_epoch`, and refund the retired agent's tracked memory.
+    {
+        const dummyAdmit = struct {
+            fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .admit;
+            }
+        }.admit;
+        const alpn = "pol-toggle/v1";
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+
+        var session = RelaySession{
+            .listener = l,
+            .listener_routes = &routes,
+        };
+        var conn = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = alpn.len,
+            .budget_held = false,
+        };
+        @memcpy(conn.alpn_buf[0..alpn.len], alpn);
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        try l.connections.append(st.allocator(), &conn);
+        l.mutex.unlock(st.io);
+        st.client_init_mutex.lockUncancelable(st.io);
+        st.relay_session = &session;
+        st.client_init_mutex.unlock(st.io);
+        defer {
+            st.client_init_mutex.lockUncancelable(st.io);
+            st.relay_session = null;
+            st.client_init_mutex.unlock(st.io);
+            l.mutex.lockUncancelable(st.io);
+            _ = l.connections.pop();
+            l.port.routes = &.{};
+            l.mutex.unlock(st.io);
+        }
+
+        const mem_before = st.tracker.snapshot().tracked_memory_bytes;
+
+        // 3a. Downgrade `allow_direct_ice: true -> false`: detaches active ICE to `.relay`, conn stays live.
+        const agent1 = try ice.Agent.create(&st.budget_alloc, .ip4);
+        l.mutex.lockUncancelable(st.io);
+        route.ice_agent = agent1;
+        route.carrier = agent1.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch1 = route.ice_epoch;
+        l.mutex.unlock(st.io);
+
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+
+        l.mutex.lockUncancelable(st.io);
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch1);
+        try std.testing.expect(!conn.closed);
+        l.mutex.unlock(st.io);
+        try std.testing.expectEqual(mem_before, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expect(!st.isProtocolDirectIceAllowed(alpn));
+
+        // 3b. Re-enable `allow_direct_ice: false -> true`, then `unregisterProtocol`: also detaches cleanly.
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+        try std.testing.expect(st.isProtocolDirectIceAllowed(alpn));
+
+        const agent2 = try ice.Agent.create(&st.budget_alloc, .ip4);
+        l.mutex.lockUncancelable(st.io);
+        route.ice_agent = agent2;
+        route.carrier = agent2.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch2 = route.ice_epoch;
+        l.mutex.unlock(st.io);
+
+        ep.unregisterProtocol(alpn);
+
+        l.mutex.lockUncancelable(st.io);
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch2);
+        try std.testing.expect(!conn.closed);
+        l.mutex.unlock(st.io);
+        try std.testing.expectEqual(mem_before, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expect(!st.isProtocolDirectIceAllowed(alpn));
+    }
 }

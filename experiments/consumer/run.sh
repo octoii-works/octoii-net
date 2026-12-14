@@ -184,7 +184,7 @@ echo "==> Mode: static-openssl=$STATIC_OPENSSL optimize=$OPTIMIZE"
     fi
     if [[ "$ICE" == true ]]; then
         cd "$REPO_ROOT/experiments/relay"
-        for scenario in normal revoke shutdown budget ipv6 multi_candidate; do
+        for scenario in normal revoke shutdown budget ipv6 multi_candidate multi_conn_v4 multi_conn_v6; do
             OCTOII_ICE_CASE="$scenario" go test -v -count=1 -run '^TestStandalone$' -args -endpoints "$WORK_DIR_PHYS/$binary"
         done
     else

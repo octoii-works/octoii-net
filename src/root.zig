@@ -49,5 +49,6 @@ pub const StreamWriteError = endpoint.StreamWriteError;
 test {
     _ = @import("path.zig");
     _ = @import("ice_control.zig");
+    _ = @import("ice_packets.zig");
     @import("std").testing.refAllDecls(@This());
 }

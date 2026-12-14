@@ -81,12 +81,26 @@ const status = conn.pathStatus();
   replay writes inside the operation. A service that does not permit
   direct traffic must not share an ICE-enabled peer route. Reject an
   implicit downgrade to ordinary UDP through manual address updates.
-- Keep the first implementation to one admitted connection on one peer
-  route. Refuse a second conflicting connection or attempt before it can
-  share the route. Today's route selection is peer/role scoped. Allowing
-  different ALPN policies to share a path requires separate isolation tests.
-  This restriction applies only to the proposed ICE binding. Other peers
-  and existing direct or relay bindings keep their current behavior.
+- Single-connection remains the default. Phase 4B extends route-owned ICE
+  lifecycle so explicit additional connections (such as a primary + separate
+  bulk connection) may share an ICE-enabled peer route **only** when they match
+  the same `PeerId`, exact same ALPN, and compatible direct-path policy
+  (`ProtocolConfig.allow_direct_ice = true`), each running independent mutual
+  authentication and `admission_fn`. Different ALPNs fail with
+  `error.ProtocolMismatch` and `allow_direct_ice = false` services are rejected
+  from the ICE route. ICE agent/carrier ownership lives on `path.Route`:
+  negotiation mutual exclusion (`AttemptInProgress` / `AlreadyNegotiated`) is
+  route-scoped, closing either connection zeroes its TLS exporter probe keys
+  and keeps surviving connections authenticated with their own independent
+  exporter keys (or detaches to authenticated relay for renegotiation when no
+  surviving connection can derive valid probe keys), and closing the last
+  connection detaches/destroys the agent and refunds budgets. Updating a
+  protocol to `allow_direct_ice = false` (or calling `unregisterProtocol`)
+  atomically rejects new/in-flight ICE-route admissions and `negotiateIce`
+  installs under `ep.mutex` and detaches any active ICE carrier serving that
+  ALPN back to authenticated relay without closing already-established
+  connections. Other peers and existing direct or relay bindings keep their
+  current behavior.
 
 ## Ownership and backend direction
 
@@ -150,7 +164,7 @@ before 4B. Keep the following evidence separate by environment.
 | Stage | Environment and status | Required evidence |
 | --- | --- | --- |
 | 4A | Local sockets, exercised | Run `bash experiments/consumer/run.sh --ice` for IPv4 and IPv6 loopback. Wildcard dual-stack is a separate controlled experiment. Post-completion policy drift was simulated. |
-| 4B | Shared ICE route, pending | Repeat the primary and bulk lifecycle from `zig build exp-relay-topology` with ICE. Check independent admission, compatible route policy, closing either connection first, last-owner cleanup, renegotiation, revocation and direct/relay transitions in both address families. |
+| 4B | Shared ICE route (local loopback), exercised | Run `bash experiments/consumer/run.sh --ice` (`multi_conn_v4`, `multi_conn_v6`) with real `libjuice` 1.7.6 and standalone Go relay on `127.0.0.1` and `::1`: concurrent primary + bulk dials, independent admission, incompatible ALPN/policy (`allow_direct_ice = false`) rejection, dynamic `registerProtocol` policy downgrade/re-enable, route-scoped `negotiateIce` race/cancel, sustained bulk backpressure + independent bulk-connection small probe (pre-drain observation + post-drain recovery), separate peer-echo RTTs for `control` and `interactive` (n=40, nearest-rank p50/p95/p99/max, timeouts=0, `.direct` held throughout), `networkChanged` + bulk-side renegotiation, closing either connection first (negotiator first and primary first), last-owner budget refund, revocation + re-enrollment without rebinding, and unrelated peer isolation. Probe-key-unavailable detach, policy-toggle unit checks, and post-completion policy drift are verified via deterministic unit tests (`src/endpoint.zig`). |
 | Network impairment | Controlled simulation, pending | Repeat `zig build exp-topology` with recorded delay, loss, bandwidth, MTU and random seed. Compare active and stalled bulk readers, control and interactive latency, timeouts and bulk recovery on one versus two connections. |
 | Real networks | Unverified, requires separate networks | Record actual IPv4 NAT behavior, approved STUN configuration, IPv6 reachability, rebinding, direct promotion and relay fallback. Verify selected paths and distinguish a failed direct attempt from successful relay delivery. |
 | Mobile | Unverified, requires physical devices | Exercise Wi-Fi to cellular and back, suspend/resume and path loss during concurrent transfers. Record device, OS, network type, recovery time, memory and energy use. |
