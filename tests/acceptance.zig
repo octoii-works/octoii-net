@@ -1906,3 +1906,638 @@ test "concurrent writes on the same stream serialize cleanly without bad write r
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
+test "stream bidirectional half-close, resetWrite, stopRead and sibling isolation" {
+    const server_id = try net.Identity.fromSeed(@splat(0xa1));
+    const client_id = try net.Identity.fromSeed(@splat(0xa2));
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("life/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "life/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("life/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // Sibling stream stays healthy across all independent stream closures.
+    var sib_c = try conn.openStream();
+    defer sib_c.close();
+    try sib_c.writeAll("sib0");
+    var sib_s = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer sib_s.close();
+    var buf: [64]u8 = undefined;
+    try readExact(&sib_s, buf[0..4], 2000);
+    try std.testing.expectEqualStrings("sib0", buf[0..4]);
+
+    // Case A: finishWrite() -> idempotent repeat, write/resetWrite fail, reverse direction works.
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("req");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+
+        try sc.finishWrite();
+        try sc.finishWrite(); // idempotent
+        try std.testing.expectError(error.StreamClosed, sc.write("more"));
+        try std.testing.expectError(error.StreamClosed, sc.resetWrite(1));
+
+        try readExact(&ss, buf[0..3], 2000);
+        try std.testing.expectEqualStrings("req", buf[0..3]);
+        try std.testing.expectEqual(@as(usize, 0), try ss.readWithOptions(buf[0..1], .{ .timeout_ms = 2000 }));
+
+        // Reverse direction continues cleanly after client FIN.
+        try ss.writeAll("resp");
+        try ss.finishWrite();
+        try readExact(&sc, buf[0..4], 2000);
+        try std.testing.expectEqualStrings("resp", buf[0..4]);
+        try std.testing.expectEqual(@as(usize, 0), try sc.readWithOptions(buf[0..1], .{ .timeout_ms = 2000 }));
+    }
+
+    // Case B: resetWrite(code) -> idempotent repeat, write/finishWrite fail with StreamReset,
+    // peer read sees StreamReset, reverse direction continues cleanly.
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("ab");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+
+        try sc.resetWrite(42);
+        try sc.resetWrite(99); // idempotent; first code wins
+        try std.testing.expectError(error.StreamReset, sc.write("after-reset"));
+        try std.testing.expectError(error.StreamReset, sc.finishWrite());
+
+        // Peer read eventually observes StreamReset (draining any already-arrived bytes first).
+        var saw_reset = false;
+        for (0..8) |_| {
+            const r = ss.readWithOptions(&buf, .{ .timeout_ms = 2000 }) catch |err| {
+                try std.testing.expectEqual(error.StreamReset, err);
+                saw_reset = true;
+                break;
+            };
+            if (r == 0) return error.ExpectedResetNotFin;
+        }
+        try std.testing.expect(saw_reset);
+
+        // Reverse direction continues normally after write-side reset!
+        try ss.writeAll("reverse-ok");
+        try ss.finishWrite();
+        try readExact(&sc, buf[0..10], 2000);
+        try std.testing.expectEqualStrings("reverse-ok", buf[0..10]);
+        try std.testing.expectEqual(@as(usize, 0), try sc.readWithOptions(buf[0..1], .{ .timeout_ms = 2000 }));
+    }
+
+    // Case B2: Backward-compatible `reset()` wrapper matches `resetWrite()`.
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("x");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+
+        sc.reset(7);
+        try std.testing.expectError(error.StreamReset, sc.write("nope"));
+        var saw_reset = false;
+        for (0..8) |_| {
+            _ = ss.readWithOptions(&buf, .{ .timeout_ms = 2000 }) catch |err| {
+                try std.testing.expectEqual(error.StreamReset, err);
+                saw_reset = true;
+                break;
+            };
+        }
+        try std.testing.expect(saw_reset);
+    }
+
+    // Case C: stopRead() on bidi stream while write side is open -> local read fails immediately,
+    // write side still delivers data + FIN, and once finishWrite() completes, peer write observes
+    // StreamReset from STOP_SENDING(0).
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("init");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        try readExact(&ss, buf[0..4], 2000);
+
+        try sc.stopRead(7);
+        try sc.stopRead(8); // idempotent
+        try std.testing.expectError(error.StreamClosed, sc.readWithOptions(&buf, .{ .timeout_ms = 500 }));
+
+        // Write direction on client still works completely after stopRead().
+        try sc.writeAll("still-writing");
+        try sc.finishWrite();
+        try sc.finishWrite(); // still idempotent even after underlying SSL freed
+
+        try readExact(&ss, buf[0..13], 2000);
+        try std.testing.expectEqualStrings("still-writing", buf[0..13]);
+        try std.testing.expectEqual(@as(usize, 0), try ss.readWithOptions(buf[0..1], .{ .timeout_ms = 2000 }));
+
+        // Once both local directions ended on `sc`, OpenSSL emitted STOP_SENDING(0),
+        // so `ss` writing back observes StreamReset.
+        var peer_saw_reset = false;
+        const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 2 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(std.testing.io).nanoseconds < deadline) {
+            _ = ss.writeWithOptions("probe", .{ .timeout_ms = 200 }) catch |err| {
+                try std.testing.expectEqual(error.StreamReset, err);
+                peer_saw_reset = true;
+                break;
+            };
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(peer_saw_reset);
+    }
+
+    // Sibling stream still works cleanly.
+    try sib_s.writeAll("sib1");
+    try readExact(&sib_c, buf[0..4], 2000);
+    try std.testing.expectEqualStrings("sib1", buf[0..4]);
+
+    sib_c.close();
+    sib_s.close();
+    conn.close();
+    srv_conn.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "unidirectional stream direction errors, stopRead STOP_SENDING and resetWrite" {
+    const server_id = try net.Identity.fromSeed(@splat(0xa3));
+    const client_id = try net.Identity.fromSeed(@splat(0xa4));
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol("uni/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{ .identity = client_id });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "uni/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("uni/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // 1. Uni stream: WrongDirection on opposite sides + immediate STOP_SENDING(0) via stopRead().
+    {
+        var uc = try conn.openUniStream();
+        defer uc.close();
+        try std.testing.expect(uc.isUnidirectional());
+        var tmp: [8]u8 = undefined;
+        try std.testing.expectError(error.WrongDirection, uc.read(&tmp));
+        try std.testing.expectError(error.WrongDirection, uc.stopRead(1));
+
+        try uc.writeAll("uni1");
+        var us = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer us.close();
+        try std.testing.expect(us.isUnidirectional());
+        try std.testing.expectError(error.WrongDirection, us.write("no"));
+        try std.testing.expectError(error.WrongDirection, us.finishWrite());
+        try std.testing.expectError(error.WrongDirection, us.resetWrite(1));
+
+        try readExact(&us, tmp[0..4], 2000);
+        try std.testing.expectEqualStrings("uni1", tmp[0..4]);
+
+        // Receive-only uni stream stopRead() immediately emits STOP_SENDING(0).
+        try us.stopRead(5);
+        try us.stopRead(6); // idempotent
+        try std.testing.expectError(error.StreamClosed, us.readWithOptions(&tmp, .{ .timeout_ms = 500 }));
+
+        var saw_reset = false;
+        const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 2 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(std.testing.io).nanoseconds < deadline) {
+            _ = uc.writeWithOptions("more", .{ .timeout_ms = 200 }) catch |err| {
+                try std.testing.expectEqual(error.StreamReset, err);
+                saw_reset = true;
+                break;
+            };
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(saw_reset);
+    }
+
+    // 2. Uni stream: resetWrite releases queue bytes and delivers StreamReset to peer.
+    {
+        var uc = try conn.openUniStream();
+        defer uc.close();
+        try uc.writeAll("uni-rst");
+        var us = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer us.close();
+
+        try uc.resetWrite(13);
+        try std.testing.expectEqual(@as(usize, 0), client.budgetSnapshot().queued_bytes);
+        var buf: [32]u8 = undefined;
+        var saw_reset = false;
+        for (0..8) |_| {
+            _ = us.readWithOptions(&buf, .{ .timeout_ms = 2000 }) catch |err| {
+                try std.testing.expectEqual(error.StreamReset, err);
+                saw_reset = true;
+                break;
+            };
+        }
+        try std.testing.expect(saw_reset);
+    }
+
+    // 3. Uni stream: finishWrite delivers clean FIN.
+    {
+        var uc = try conn.openUniStream();
+        defer uc.close();
+        try uc.writeAll("uni-fin");
+        try uc.finishWrite();
+        var us = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer us.close();
+        var buf: [16]u8 = undefined;
+        try readExact(&us, buf[0..7], 2000);
+        try std.testing.expectEqualStrings("uni-fin", buf[0..7]);
+        try std.testing.expectEqual(@as(usize, 0), try us.readWithOptions(buf[0..1], .{ .timeout_ms = 2000 }));
+    }
+
+    conn.close();
+    srv_conn.close();
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "blocked stream read and write wake promptly on cancel, half-close, close, disconnect and shutdown" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xa5));
+    const client_id = try net.Identity.fromSeed(@splat(0xa6));
+    const tight_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 64 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = tight_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("wake/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = tight_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "wake/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("wake/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    // 1. Blocked read woken by CancelToken, stopRead, and local close().
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("w");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        var one: [1]u8 = undefined;
+        try readExact(&ss, &one, 2000);
+
+        // 1a. CancelToken wakes blocked read.
+        {
+            var tok: net.CancelToken = .{};
+            var res: ?anyerror = null;
+            var group: std.Io.Group = .init;
+            defer group.cancel(io);
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            try group.concurrent(io, struct {
+                fn run(s: *net.Stream, ct: *const net.CancelToken, out: *?anyerror) void {
+                    var b: [16]u8 = undefined;
+                    _ = s.readWithOptions(&b, .{ .cancel = ct, .timeout_ms = 5000 }) catch |err| {
+                        out.* = err;
+                    };
+                }
+            }.run, .{ &ss, &tok, &res });
+            try io.sleep(.fromMilliseconds(20), .awake);
+            tok.cancel();
+            try group.await(io);
+            try std.testing.expectEqual(error.Canceled, res.?);
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+        }
+
+        // 1b. stopRead() wakes blocked read with StreamClosed.
+        {
+            var res: ?anyerror = null;
+            var group: std.Io.Group = .init;
+            defer group.cancel(io);
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            try group.concurrent(io, struct {
+                fn run(s: *net.Stream, out: *?anyerror) void {
+                    var b: [16]u8 = undefined;
+                    _ = s.readWithOptions(&b, .{ .timeout_ms = 5000 }) catch |err| {
+                        out.* = err;
+                    };
+                }
+            }.run, .{ &ss, &res });
+            try io.sleep(.fromMilliseconds(20), .awake);
+            try ss.stopRead(1);
+            try group.await(io);
+            try std.testing.expectEqual(error.StreamClosed, res.?);
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+        }
+
+        // 1c. Concurrent local close() wakes blocked read safely without UAF.
+        {
+            var sc2 = try conn.openStream();
+            defer sc2.close();
+            try sc2.writeAll("z");
+            var ss2 = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            try readExact(&ss2, &one, 2000);
+
+            var reader_handle = ss2;
+            var res: ?anyerror = null;
+            var group: std.Io.Group = .init;
+            defer group.cancel(io);
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            try group.concurrent(io, struct {
+                fn run(s: *net.Stream, out: *?anyerror) void {
+                    var b: [16]u8 = undefined;
+                    _ = s.readWithOptions(&b, .{ .timeout_ms = 5000 }) catch |err| {
+                        out.* = err;
+                    };
+                }
+            }.run, .{ &reader_handle, &res });
+            try io.sleep(.fromMilliseconds(20), .awake);
+            ss2.close();
+            try group.await(io);
+            try std.testing.expectEqual(error.StreamClosed, res.?);
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+        }
+    }
+
+    // 2. Blocked write (stalled at backpressure) woken by CancelToken, resetWrite,
+    // finishWrite, and concurrent stream.close().
+    {
+        const WakeKind = enum { cancel, reset_write, finish_write, close_stream };
+        for ([_]WakeKind{ .cancel, .reset_write, .finish_write, .close_stream }) |wake_kind| {
+            var wconn = try client.connect(server_id.peerId(), "wake/v1");
+            defer wconn.close();
+            var wsrv = try server.acceptConnectionWithOptions("wake/v1", .{ .timeout_ms = 3000 });
+            defer wsrv.close();
+
+            var sc = try wconn.openStream();
+            var sc_closed = false;
+            defer if (!sc_closed) sc.close();
+            try sc.writeAll("b");
+            var ss = try wsrv.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            defer ss.close();
+
+            // Saturate stream flow-control/queue until writes block.
+            var fill: [16384]u8 = @splat(0x5A);
+            for (0..400) |_| {
+                _ = sc.writeWithOptions(&fill, .{ .timeout_ms = 50 }) catch |err| switch (err) {
+                    error.DeadlineExceeded => break,
+                    else => return err,
+                };
+            }
+
+            var tok: net.CancelToken = .{};
+            var writer_handle = sc;
+            var res: ?anyerror = null;
+            var group: std.Io.Group = .init;
+            defer group.cancel(io);
+            const start = std.Io.Clock.awake.now(io).nanoseconds;
+            try group.concurrent(io, struct {
+                fn run(s: *net.Stream, payload: []const u8, ct: ?*const net.CancelToken, out: *?anyerror) void {
+                    _ = s.writeWithOptions(payload, .{ .cancel = ct, .timeout_ms = 5000 }) catch |err| {
+                        out.* = err;
+                    };
+                }
+            }.run, .{ &writer_handle, &fill, if (wake_kind == .cancel) &tok else null, &res });
+            try io.sleep(.fromMilliseconds(25), .awake);
+            switch (wake_kind) {
+                .cancel => tok.cancel(),
+                .reset_write => try sc.resetWrite(9),
+                .finish_write => try sc.finishWrite(),
+                .close_stream => {
+                    sc.close();
+                    sc_closed = true;
+                },
+            }
+            try group.await(io);
+            const expected: anyerror = switch (wake_kind) {
+                .cancel => error.Canceled,
+                .reset_write => error.StreamReset,
+                .finish_write, .close_stream => error.StreamClosed,
+            };
+            try std.testing.expectEqual(expected, res.?);
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+            if (wake_kind == .reset_write or wake_kind == .close_stream) {
+                try std.testing.expectEqual(@as(usize, 0), client.budgetSnapshot().queued_bytes);
+            }
+        }
+    }
+
+    // 3. Blocked read woken by remote connection close (ConnectionLost).
+    {
+        var sc = try conn.openStream();
+        defer sc.close();
+        try sc.writeAll("d");
+        var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        var one: [1]u8 = undefined;
+        try readExact(&ss, &one, 2000);
+
+        var res: ?anyerror = null;
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
+        try group.concurrent(io, struct {
+            fn run(s: *net.Stream, out: *?anyerror) void {
+                var b: [16]u8 = undefined;
+                _ = s.readWithOptions(&b, .{ .timeout_ms = 5000 }) catch |err| {
+                    out.* = err;
+                };
+            }
+        }.run, .{ &sc, &res });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        srv_conn.close();
+        try group.await(io);
+        try std.testing.expectEqual(error.ConnectionLost, res.?);
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < 2 * std.time.ns_per_s);
+    }
+
+    // 4. Blocked read woken by Endpoint.shutdown() with EndpointClosed, handles still safely closeable.
+    {
+        var conn2 = try client.connect(server_id.peerId(), "wake/v1");
+        defer conn2.close();
+        var srv_conn2 = try server.acceptConnectionWithOptions("wake/v1", .{ .timeout_ms = 3000 });
+        defer srv_conn2.close();
+        var sc = try conn2.openStream();
+        defer sc.close();
+        try sc.writeAll("e");
+        var ss = try srv_conn2.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+
+        var res: ?anyerror = null;
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
+        try group.concurrent(io, struct {
+            fn run(s: *net.Stream, out: *?anyerror) void {
+                var b: [16]u8 = undefined;
+                _ = s.readWithOptions(&b, .{ .timeout_ms = 5000 }) catch |err| {
+                    out.* = err;
+                };
+            }
+        }.run, .{ &sc, &res });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        client.shutdown();
+        try group.await(io);
+        try std.testing.expectEqual(error.EndpointClosed, res.?);
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - start < std.time.ns_per_s);
+    }
+}
+
+test "writeAllWithOptions enforces one total deadline with partial progress and no automatic replay" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xa7));
+    const client_id = try net.Identity.fromSeed(@splat(0xa8));
+    const tight_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 32 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = tight_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("wall/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = tight_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "wall/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("wall/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var tx = try conn.openStream();
+    defer tx.close();
+    try tx.writeAll("w");
+    var rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer rx.close();
+    var one: [1]u8 = undefined;
+    try readExact(&rx, &one, 2000);
+
+    // With room to make progress, a zero deadline still allows only one chunk.
+    const poll_data: [16 * 1024 + 1]u8 = @splat(0x5a);
+    try std.testing.expectError(error.DeadlineExceeded, tx.writeAllWithOptions(&poll_data, .{ .timeout_ms = 0 }));
+    // The opening byte may still occupy queue space, so delimit the accepted prefix.
+    try tx.writeAllWithOptions("!", .{ .timeout_ms = 2000 });
+    var poll_buf: [16 * 1024 + 2]u8 = undefined;
+    var poll_len: usize = 0;
+    while (poll_len < poll_buf.len) {
+        const n = try rx.readWithOptions(poll_buf[poll_len..], .{ .timeout_ms = 2000 });
+        if (n == 0) return error.UnexpectedEof;
+        poll_len += n;
+        if (poll_buf[poll_len - 1] == '!') break;
+    }
+    try std.testing.expect(poll_len > 1 and poll_len <= poll_data.len);
+    try std.testing.expectEqual(@as(u8, '!'), poll_buf[poll_len - 1]);
+    try std.testing.expectEqualSlices(u8, poll_data[0 .. poll_len - 1], poll_buf[0 .. poll_len - 1]);
+
+    // Fill the peer's receive window first so the next writeAllWithOptions can write
+    // at most a partial prefix before stalling on backpressure.
+    var pre_written: usize = 0;
+    var fill: [16384]u8 = undefined;
+    for (0..400) |_| {
+        fillStreamPattern(&fill, pre_written);
+        const n = tx.writeWithOptions(&fill, .{ .timeout_ms = 60 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+        pre_written += n;
+    }
+
+    // Drain a small 8 KiB slice so writeAllWithOptions(64 KiB, timeout=120ms) makes
+    // partial progress (writes some prefix) and then hits the single 120ms total deadline.
+    try drainAndVerifyPattern(&rx, 8192, 0, 2000);
+    const remaining_pre = pre_written - 8192;
+
+    var big_payload: [64 * 1024]u8 = undefined;
+    fillStreamPattern(&big_payload, pre_written);
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    const write_all_res = tx.writeAllWithOptions(&big_payload, .{ .timeout_ms = 120 });
+    const elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - start;
+    try std.testing.expectError(error.DeadlineExceeded, write_all_res);
+    // Single total deadline (not 4x per-chunk multiplication).
+    try std.testing.expect(elapsed_ns < 800 * std.time.ns_per_ms);
+
+    // Write a distinct sentinel right after timeout and finishWrite():
+    // the SDK must NOT replay any remaining bytes of `big_payload`.
+    const sentinel = "AFTER-PARTIAL-SENTINEL";
+    var write_done_err: ?anyerror = null;
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, struct {
+        fn run(s: *net.Stream, tag: []const u8, out: *?anyerror) void {
+            s.writeAllWithOptions(tag, .{ .timeout_ms = 4000 }) catch |err| {
+                out.* = err;
+                return;
+            };
+            s.finishWrite() catch |err| {
+                out.* = err;
+            };
+        }
+    }.run, .{ &tx, sentinel, &write_done_err });
+
+    // Drain the rest of pre_written first.
+    try drainAndVerifyPattern(&rx, remaining_pre, 8192, 5000);
+
+    // Drain whatever prefix of `big_payload` was committed + `sentinel` until clean FIN.
+    var tail: std.ArrayListUnmanaged(u8) = .empty;
+    defer tail.deinit(std.testing.allocator);
+    var rbuf: [8192]u8 = undefined;
+    while (true) {
+        const n = try rx.readWithOptions(&rbuf, .{ .timeout_ms = 4000 });
+        if (n == 0) break;
+        try tail.appendSlice(std.testing.allocator, rbuf[0..n]);
+    }
+    try group.await(io);
+    if (write_done_err) |err| return err;
+
+    try std.testing.expect(tail.items.len >= sentinel.len);
+    const prefix_len = tail.items.len - sentinel.len;
+    // Partial prefix committed before DeadlineExceeded must be strictly less than big_payload.len
+    // and match big_payload[0..prefix_len] byte-for-byte with sentinel immediately following.
+    try std.testing.expect(prefix_len < big_payload.len);
+    try std.testing.expectEqualSlices(u8, big_payload[0..prefix_len], tail.items[0..prefix_len]);
+    try std.testing.expectEqualStrings(sentinel, tail.items[prefix_len..]);
+
+    tx.close();
+    rx.close();
+    conn.close();
+    srv_conn.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}

@@ -32,6 +32,15 @@ Keep `readAlloc` out of the basic API. Defer any `peek` / `release` interface
 until measurements justify it and the lifetime of outstanding views during
 reset, cancellation and shutdown is specified.
 
+Bidirectional streams terminate each direction independently via `finishWrite`,
+`resetWrite` (backward-compatible wrapper: `reset`), and `stopRead`; `close`
+reclaims the handle and stream budget. `writeWithOptions` commits either
+`n > 0` bytes on success or `0` bytes on error, while `writeAllWithOptions`
+applies one total deadline across chunks and may leave a committed prefix on
+error without automatic replay. OpenSSL 3.6.3 emits `STOP_SENDING(0)` on
+`SSL_free`, so `stopRead` emits it immediately on receive-only streams or once
+the write direction has also ended.
+
 ## Host integration
 
 A host with its own scheduler or allocation strategy can opt in at one point.

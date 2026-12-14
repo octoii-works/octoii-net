@@ -261,6 +261,43 @@ the change with the peer. This API binds one peer and one direction.
 Relay re-registration is opt-in for both APIs.
 [Experiment details](experiments/README.md) cover limits and failure cases.
 
+## Stream lifecycle
+
+Connections support bidirectional (`openStream`) and unidirectional
+(`openUniStream`) QUIC streams. Calling a write operation on a receive-only
+stream or a read operation on a send-only stream returns `error.WrongDirection`.
+
+- **`finishWrite()`** concludes the sending direction with QUIC FIN while
+  keeping the receive direction open on bidirectional streams. Repeated calls
+  are idempotent; calling `finishWrite()` after `resetWrite()` returns
+  `error.StreamReset`.
+- **`resetWrite(app_error_code)`** resets the sending direction with a QUIC
+  `RESET_STREAM` frame (`app_error_code` clamped to `[0, 2^62 - 1]`), releases
+  locally tracked write queue bytes, and wakes blocked writers with
+  `error.StreamReset` while keeping the receive direction open. Repeated calls
+  are idempotent; calling `resetWrite()` after `finishWrite()` returns
+  `error.StreamClosed`. The legacy `reset(app_error_code)` wrapper delegates to
+  `resetWrite`.
+- **`stopRead(app_error_code)`** stops local reading immediately (waking blocked
+  readers with `error.StreamClosed`) while keeping the sending direction open on
+  bidirectional streams. Repeated calls are idempotent. Because OpenSSL 3.6.3
+  exposes QUIC `STOP_SENDING(0)` only via `SSL_free` (with no standalone custom
+  error-code API), `STOP_SENDING(0)` is emitted immediately on receive-only
+  unidirectional streams and on bidirectional streams whose write side is
+  already concluded or reset; when a bidirectional stream's write side is still
+  open, `STOP_SENDING(0)` is deferred until `finishWrite()`, `resetWrite()`, or
+  `close()`.
+- **`writeWithOptions` / `writeAllWithOptions`** never replay bytes
+  automatically. `writeWithOptions` commits either `n > 0` bytes on success or
+  `0` bytes on error (leaving caller buffers free to release after timeout or
+  cancellation). `writeAllWithOptions` enforces one total deadline across all
+  chunks. A zero timeout permits one immediate write attempt. The call may have committed a prefix before returning `DeadlineExceeded`,
+  `Canceled`, `StreamReset`, `StreamClosed`, or `ConnectionLost`.
+- **`close()`** releases the stream handle, stream slot, and tracked queue
+  bytes, wakes any blocked readers/writers with `error.StreamClosed`, concludes
+  an un-reset write side with FIN, and flushes `STOP_SENDING(0)` for an
+  unfinished receive side.
+
 ## License
 
 [MIT](LICENSE)

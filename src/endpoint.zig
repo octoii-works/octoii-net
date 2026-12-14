@@ -319,6 +319,8 @@ const StreamState = struct {
     can_write: bool,
     write_in_progress: bool = false,
     write_concluded: bool = false,
+    write_reset_local: bool = false,
+    read_stopped_local: bool = false,
     closed_local: bool = false,
     remote_reset: bool = false,
     remote_fin: bool = false,
@@ -3792,27 +3794,54 @@ pub const Stream = struct {
         }
     }
 
+    const max_quic_app_error_code: u64 = (@as(u64, 1) << 62) - 1;
+
+    /// Release `st.ssl` once both local directions are inactive so OpenSSL 3.6.3
+    /// emits QUIC STOP_SENDING(0) for an unfinished receive side while preserving
+    /// any already-concluded write buffer + FIN. Caller holds `cs.owner.mutex()`.
+    fn releaseSslIfReadStoppedAndWriteDoneLocked(ep: *EndpointState, st: *StreamState) void {
+        if (!st.read_stopped_local) return;
+        const write_done = !st.can_write or st.write_concluded or st.write_reset_local;
+        if (!write_done) return;
+        if (st.tracked_queued_bytes > 0) {
+            ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+        }
+        if (st.ssl) |stream_ssl| {
+            c.SSL_free(stream_ssl);
+            st.ssl = null;
+        }
+    }
+
     pub fn writeWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!usize {
         if (data.len == 0) return 0;
         const st = self.state orelse return error.StreamClosed;
-        const cs = st.conn;
-        const ep = cs.endpoint;
+        const ep = st.conn.endpoint;
         if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
-
-        if (!st.can_write) return error.WrongDirection;
-
-        // Keep StreamState alive until after mutex unlock even if another task closes the handle.
         st.retain();
         defer st.release();
 
-        // Engine notifications wake ordinary I/O. Atomic cancel tokens
-        // need a shorter check interval only while a caller uses one.
-        const wait_ms: i64 = if (opts.cancel != null) 2 else 20;
         const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
             std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
         else
             null;
+        return writeWithDeadline(st, data, opts.cancel, deadline_ns, opts.timeout_ms == 0);
+    }
+
+    fn writeWithDeadline(
+        st: *StreamState,
+        data: []const u8,
+        cancel: ?*const CancelToken,
+        deadline_ns: ?i96,
+        allow_poll: bool,
+    ) StreamWriteError!usize {
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!st.can_write) return error.WrongDirection;
+
+        // Engine notifications wake ordinary I/O. Atomic cancel tokens
+        // need a shorter check interval only while a caller uses one.
+        const wait_ms: i64 = if (cancel != null) 2 else 20;
 
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
@@ -3822,11 +3851,13 @@ pub const Stream = struct {
         // retries and stream queue reservations never race on one stream SSL object.
         while (st.write_in_progress) {
             if (ep.isClosing()) return error.EndpointClosed;
-            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
             if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local or st.write_concluded) return error.StreamClosed;
+            if (st.closed_local) return error.StreamClosed;
+            if (st.write_reset_local) return error.StreamReset;
+            if (st.write_concluded) return error.StreamClosed;
             try waitWriteCondLocked(ep, cs, m, deadline_ns, wait_ms);
         }
         st.write_in_progress = true;
@@ -3835,16 +3866,26 @@ pub const Stream = struct {
             cs.owner.cond().broadcast(ep.io);
         }
 
+        // A zero timeout allows one immediate attempt across the entire call.
+        var poll_once = allow_poll;
         var retry_len: ?usize = null;
 
         while (true) {
             if (ep.isClosing()) return error.EndpointClosed;
-            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
             if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local or st.write_concluded) return error.StreamClosed;
+            if (st.closed_local) return error.StreamClosed;
+            if (st.write_reset_local) return error.StreamReset;
+            if (st.write_concluded) return error.StreamClosed;
 
+            if (!poll_once) {
+                if (deadline_ns) |dl| {
+                    if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) return error.DeadlineExceeded;
+                }
+            }
+            poll_once = false;
             const stream_ssl = st.ssl orelse return error.StreamClosed;
             cs.syncStreamWriteUsageLocked(st);
 
@@ -3899,10 +3940,31 @@ pub const Stream = struct {
         return self.writeAllWithOptions(data, .{});
     }
 
+    /// Write all bytes in `data` within a single total deadline (`opts.timeout_ms`, if set).
+    ///
+    /// Partial progress & no-replay contract:
+    /// - When returning an error (such as `DeadlineExceeded`, `Canceled`, `StreamReset`,
+    ///   `StreamClosed`, or `ConnectionLost`), a non-empty prefix of `data` may already
+    ///   have been accepted into the QUIC stream.
+    /// - The SDK never recalls committed bytes and never replays data automatically.
+    /// - Callers that require exact committed-byte accounting on timeout or cancellation
+    ///   should loop over `writeWithOptions`, which commits either `n > 0` or `0` bytes.
     pub fn writeAllWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!void {
+        if (data.len == 0) return;
+        const st = self.state orelse return error.StreamClosed;
+        const ep = st.conn.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+        st.retain();
+        defer st.release();
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
         var offset: usize = 0;
         while (offset < data.len) {
-            const n = try self.writeWithOptions(data[offset..], opts);
+            const n = try writeWithDeadline(st, data[offset..], opts.cancel, deadline_ns, offset == 0 and opts.timeout_ms == 0);
             if (n == 0) return error.ConnectionLost;
             offset += n;
         }
@@ -3924,6 +3986,10 @@ pub const Stream = struct {
 
         if (!st.can_read) return error.WrongDirection;
 
+        // Keep StreamState alive until after mutex unlock even if another task closes the handle.
+        st.retain();
+        defer st.release();
+
         // Engine notifications wake ordinary I/O. Atomic cancel tokens
         // need a shorter check interval only while a caller uses one.
         const wait_ms: i64 = if (opts.cancel != null) 2 else 20;
@@ -3942,7 +4008,9 @@ pub const Stream = struct {
             ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapReadTerminalError(cs.terminal_err);
             if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local) return error.StreamClosed;
+            if (st.closed_local or st.read_stopped_local) return error.StreamClosed;
+            if (st.remote_reset) return error.StreamReset;
+            if (st.remote_fin) return 0;
 
             const stream_ssl = st.ssl orelse return error.StreamClosed;
             var read_bytes: usize = 0;
@@ -3976,6 +4044,7 @@ pub const Stream = struct {
             if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
                 openssl.drainOpenSslErrors();
                 if (c.SSL_get_stream_read_state(stream_ssl) == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                    st.remote_reset = true;
                     return error.StreamReset;
                 }
                 return error.ConnectionLost;
@@ -4002,7 +4071,9 @@ pub const Stream = struct {
         }
     }
 
-    /// Half-close the write direction by sending QUIC FIN while preserving the read direction.
+    /// Half-close the write direction cleanly by sending QUIC FIN while preserving
+    /// the read direction on bidirectional streams. Idempotent after a prior `finishWrite`;
+    /// returns `error.StreamReset` if the write direction was already reset locally.
     pub fn finishWrite(self: *Stream) StreamWriteError!void {
         const st = self.state orelse return error.StreamClosed;
         const cs = st.conn;
@@ -4012,12 +4083,18 @@ pub const Stream = struct {
 
         if (!st.can_write) return error.WrongDirection;
 
+        st.retain();
+        defer st.release();
+
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
         defer m.unlock(ep.io);
 
+        if (ep.isClosing()) return error.EndpointClosed;
         if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-        if (st.closed_local or st.write_concluded) return;
+        if (st.closed_local) return error.StreamClosed;
+        if (st.write_reset_local) return error.StreamReset;
+        if (st.write_concluded) return;
         const stream_ssl = st.ssl orelse return error.StreamClosed;
 
         if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
@@ -4028,36 +4105,120 @@ pub const Stream = struct {
             return error.ConnectionLost;
         }
         st.write_concluded = true;
-        _ = c.SSL_handle_events(cs.ssl.?);
-        cs.owner.flushOutgoingLocked(ep.io);
+        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+        if (cs.ssl) |conn_ssl| {
+            _ = c.SSL_handle_events(conn_ssl);
+            cs.owner.flushOutgoingLocked(ep.io);
+        }
         cs.owner.cond().broadcast(ep.io);
     }
 
-    /// Abnormally reset the write direction of this stream with a QUIC application error code.
-    pub fn reset(self: *Stream, app_error_code: u64) void {
-        const st = self.state orelse return;
+    /// Abnormally reset the write direction of this stream with a QUIC `RESET_STREAM`
+    /// frame (`app_error_code` clamped to `[0, 2^62 - 1]`), releasing locally tracked
+    /// write queue bytes while preserving the read direction on bidirectional streams.
+    /// Idempotent after a prior `resetWrite`; returns `error.StreamClosed` if `finishWrite`
+    /// already concluded the write direction cleanly.
+    pub fn resetWrite(self: *Stream, app_error_code: u64) StreamWriteError!void {
+        const st = self.state orelse return error.StreamClosed;
         const cs = st.conn;
         const ep = cs.endpoint;
-        if (!ep.beginOp()) return;
+        if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
+
+        if (!st.can_write) return error.WrongDirection;
+
+        st.retain();
+        defer st.release();
 
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
         defer m.unlock(ep.io);
 
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+        if (st.closed_local) return error.StreamClosed;
+        if (st.write_reset_local) return;
+        if (st.write_concluded) return error.StreamClosed;
+        const stream_ssl = st.ssl orelse return error.StreamClosed;
+
         if (st.tracked_queued_bytes > 0) {
             ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
         }
-        if (st.ssl) |stream_ssl| {
-            const rargs = c.SSL_STREAM_RESET_ARGS{ .quic_error_code = app_error_code };
-            _ = c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS));
-            if (cs.ssl) |conn_ssl| {
-                _ = c.SSL_handle_events(conn_ssl);
-                cs.owner.flushOutgoingLocked(ep.io);
+        const rargs = c.SSL_STREAM_RESET_ARGS{
+            .quic_error_code = @min(app_error_code, max_quic_app_error_code),
+        };
+        if (c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS)) != 1) {
+            openssl.drainOpenSslErrors();
+            const ws = c.SSL_get_stream_write_state(stream_ssl);
+            if (ws == c.SSL_STREAM_STATE_RESET_LOCAL or ws == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                st.write_reset_local = true;
+                releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+                if (cs.ssl) |conn_ssl| {
+                    _ = c.SSL_handle_events(conn_ssl);
+                    cs.owner.flushOutgoingLocked(ep.io);
+                }
+                cs.owner.cond().broadcast(ep.io);
+                return;
             }
+            if (classifyStreamWriteState(ws)) |term_err| return term_err;
+            return error.ConnectionLost;
         }
-        st.write_concluded = true;
+        st.write_reset_local = true;
+        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+        if (cs.ssl) |conn_ssl| {
+            _ = c.SSL_handle_events(conn_ssl);
+            cs.owner.flushOutgoingLocked(ep.io);
+        }
         cs.owner.cond().broadcast(ep.io);
+    }
+
+    /// Stop reading on this stream, waking any blocked `readWithOptions` callers
+    /// immediately with `error.StreamClosed` while preserving the write direction on
+    /// bidirectional streams. Idempotent after a prior `stopRead`.
+    ///
+    /// OpenSSL 3.6.3 wire limitation:
+    /// - OpenSSL 3.6.3 provides no standalone `SSL_stream_stop_sending` API with a
+    ///   custom error code; QUIC `STOP_SENDING(0)` is emitted via `SSL_free`.
+    /// - Therefore, `STOP_SENDING(0)` is sent immediately on peer-initiated
+    ///   unidirectional streams and on bidirectional streams whose write direction is
+    ///   already concluded/reset; if a bidirectional stream's write direction is still
+    ///   open, reads fail locally immediately and `STOP_SENDING(0)` is emitted once
+    ///   `finishWrite`, `resetWrite`, or `close` ends the write side.
+    pub fn stopRead(self: *Stream, app_error_code: u64) StreamReadError!void {
+        _ = app_error_code;
+        const st = self.state orelse return error.StreamClosed;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (!st.can_read) return error.WrongDirection;
+
+        st.retain();
+        defer st.release();
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (cs.closed) return mapReadTerminalError(cs.terminal_err);
+        if (st.closed_local) return error.StreamClosed;
+        if (st.read_stopped_local) return;
+
+        st.read_stopped_local = true;
+        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+        if (cs.ssl) |conn_ssl| {
+            _ = c.SSL_handle_events(conn_ssl);
+            cs.owner.flushOutgoingLocked(ep.io);
+        }
+        cs.owner.cond().broadcast(ep.io);
+    }
+
+    /// Backward-compatible wrapper around `resetWrite(app_error_code)` that ignores
+    /// errors. Prefer `resetWrite` for explicit direction and error reporting.
+    pub fn reset(self: *Stream, app_error_code: u64) void {
+        self.resetWrite(app_error_code) catch {};
     }
 
     pub fn close(self: *Stream) void {
@@ -4073,15 +4234,17 @@ pub const Stream = struct {
             ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
         }
         if (st.ssl) |stream_ssl| {
-            if (!cs.closed and st.can_write and !st.write_concluded) {
+            if (!cs.closed and st.can_write and !st.write_concluded and !st.write_reset_local) {
                 _ = c.SSL_stream_conclude(stream_ssl, 0);
+            }
+            c.SSL_free(stream_ssl);
+            st.ssl = null;
+            if (!cs.closed) {
                 if (cs.ssl) |conn_ssl| {
                     _ = c.SSL_handle_events(conn_ssl);
                     cs.owner.flushOutgoingLocked(ep.io);
                 }
             }
-            c.SSL_free(stream_ssl);
-            st.ssl = null;
         }
         if (st.budget_held) {
             ep.tracker.releaseStream(&cs.active_streams);
