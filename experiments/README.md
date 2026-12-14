@@ -5,14 +5,28 @@ arm64 and unmodified OpenSSL 3.6.3. The probes do not change the SDK.
 
 ## External consumer
 
-Run `bash experiments/consumer/run.sh` from the project root. Add
-`--static-openssl --optimize ReleaseSafe` to verify archive linkage or
-`--openssl-prefix PATH` for an explicit OpenSSL installation. The script
-builds a temporary Zig package outside the repository, uses a relative
-path dependency and imports only the public SDK module.
+Run `bash experiments/consumer/run.sh` from the project root for the full framing
+consumer (`experiments/consumer/main.zig`), or add `--minimal` for the minimal
+public-API consumer (`experiments/consumer/minimal.zig`: `Identity`, `Endpoint.init`
++ `Endpoint.initWithRuntime`, `registerProtocol` admission, `enrollPeer`,
+`connectWithOptions`/`acceptConnectionWithOptions`, bidirectional stream send/recv
+with `finishWrite` + EOF, `pathStatus`, positive/negative `Connection.negotiateIce`
+ICE availability control, and zero-leak `budgetSnapshot`/`shutdown`).
+Add `--static-openssl --optimize ReleaseSafe` to verify archive linkage,
+`--openssl-prefix PATH` / `--libjuice-prefix PATH` for explicit target prefixes,
+or `--target TRIPLE --build-only` (with optional `--sysroot PATH`) for cross-link
+inspection without executing foreign binaries. The script builds a temporary Zig
+package outside the repository, uses a relative `build.zig.zon` path dependency,
+imports only the public `octoii_net` module, verifies target binary format
+(Mach-O / ELF / PE32+) and **both** `libssl` and `libcrypto` dynamic/static
+linkage, and performs SIGPIPE-safe symbol inspection (`llvm-nm` captured to a
+file with separate exit-code and OpenSSL anchor checks, rejecting stripped or
+unreadable binaries as `unverifiable`): asserting `juice_create` is absent on
+default builds and present on explicit `--ice` builds (on Windows PE32+, where
+symbols live in `.pdb`, inspecting the linked COFF object `octoii-consumer_zcu.obj`).
 
 The two endpoints require hybrid key exchange and verify identity and
-ALPN. The consumer owns its framing. It checks split and coalesced reads,
+ALPN. The framing consumer owns its framing. It checks split and coalesced reads,
 32 × 32 KiB payloads with per-frame credit, slow reads under a 16 KiB
 stream limit, FIN and truncated frames. The SDK tests cover cancellation,
 revocation, a classical-only server and isolation between streams.
@@ -23,13 +37,14 @@ dialer in its own process and optionally starts upstream ICE agents.
 ## Static OpenSSL
 
 Run `bash experiments/consumer/static.sh` from the checkout root with Zig,
-Bash, curl, shasum, tar, Perl, make, a native C toolchain and an object
-inspector (otool on macOS or readelf on Linux). Set JOBS to limit parallel
-compilation. The script checks the SHA-256 of the OpenSSL 3.6.3 release
+Bash, curl, `sha256sum` or `shasum`, tar, Perl, make, a native C toolchain and
+an object inspector (`otool` on macOS, `readelf` or `llvm-objdump` on Linux).
+Set `JOBS` to limit parallel compilation. The script checks the SHA-256 of the
+OpenSSL 3.6.3 release (`243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1`)
 before extraction and builds with `no-shared no-tests no-module -Os`.
 It runs the SDK tests against these archives, then builds a ReleaseSmall
 consumer outside the checkout, lists its direct dynamic dependencies and
-runs that exact executable. A dynamic libssl or libcrypto fails the check.
+runs that exact executable. A dynamic `libssl` or `libcrypto` fails the check.
 No system installation is performed. The version pin is a test baseline.
 Update the version and digest together and rebuild consumers for patches.
 
@@ -39,10 +54,105 @@ the build procedure and linkage, without requiring byte-identical output.
 
 - macOS arm64 measured 4,851,104 bytes from pinned sources and
   4,857,664 bytes with Homebrew OpenSSL 3.6.3. Both passed with
-  only libSystem linked dynamically.
-- Linux has a readelf check but no recorded native run.
-- Windows archive naming, system libraries and runtime checks remain open.
-- The [iOS link probe](#ios-device-link-size) uses a separate executable.
+  only `libSystem` linked dynamically.
+- Linux (`x86_64-linux-gnu`, `aarch64-linux-gnu`), Windows (`x86_64-windows-gnu`),
+  and iOS (`aarch64-ios.17.0`) cross-link measurements and missing execution
+  environments are recorded below under Stage 5A.
+
+## Cross-platform build and consumer compatibility (Stage 5A)
+
+Run `bash experiments/consumer/matrix.sh --with-ice` from the repository root
+for the reproducible native matrix and host-aware cross-target `negative-guard`
+(on native Linux without Homebrew static archives, pass `--native-openssl-prefix PATH`
+containing `libssl.a`/`libcrypto.a`, or native static rows are skipped cleanly as
+`missing-target-deps` with instructions). To build pinned target-native OpenSSL
+`3.6.3` and optional `libjuice` `1.7.6` outside the repository without any global
+installs, run:
+
+```sh
+bash experiments/consumer/build_cross_deps.sh --out /tmp/octoii-cross-deps
+```
+
+and execute the printed `bash experiments/consumer/matrix.sh --skip-native ...`
+command (never mixing host libraries).
+
+### Host toolchain and before/after build fixes
+
+Recorded on macOS 27.2 arm64 (`Darwin 27.2.0`), Zig `0.17.1`, OpenSSL `3.6.3`
+(Homebrew & pinned upstream source), Go `1.27.3`, Apple clang `21.0.0`, Xcode
+`iPhoneOS27.2.sdk`, and pinned `libjuice` `1.7.6` (opt-in only; no Docker/Linux
+VM, no Windows runtime, no physical iOS device, and no Android NDK installed).
+
+1. **Host OpenSSL and `pkg-config` leakage on cross-targets (`build.zig`)**:
+   - *Before*: `detectOpenSslPrefix` probed `/opt/homebrew/opt/openssl@3` on all
+     targets and `linkSystemLibrary("ssl", .{})` kept `.use_pkg_config = .yes`,
+     injecting macOS Cellar paths into cross-compiles (`error: not an ELF file`
+     on `x86_64-linux-gnu`; `error: invalid platform: aarch64-macos` on
+     `aarch64-ios`).
+   - *After*: host prefix auto-detection runs only when target OS, CPU arch, and
+     ABI all match the host; `.use_pkg_config` is `.no` whenever `-Dopenssl-prefix`
+     is explicit or the target is non-native. `matrix.sh` automatically selects a
+     guaranteed foreign cross-target (`x86_64-linux-gnu` on Darwin,
+     `aarch64-linux-gnu` on Linux x86_64, `x86_64-linux-gnu` on Linux arm64) and
+     verifies as `negative-guard` that building without `-Dopenssl-prefix` fails
+     because the selected target lacks OpenSSL headers. The guard checks the
+     target in the compiler invocation and rejects unrelated failures, host
+     OpenSSL or Darwin SDK paths, and incompatible binary formats.
+2. **Windows C headers, static archives, and socket handle (`src/c_openssl.h`,
+   `src/relay_client.zig`, `build.zig`)**:
+   - *Before*: `src/c_openssl.h` unconditionally included `<sys/socket.h>`, which
+     does not exist on Windows (`fatal error: 'sys/socket.h' file not found` and
+     62 Darwin/MinGW typedef collisions); `build.zig` emitted `-rpath` on
+     Windows, lacked Windows static OpenSSL/libjuice system libraries, and
+     omitted `-DJUICE_STATIC=1` (causing `__declspec(dllimport)` mismatches on
+     Windows static `libjuice.a`); `src/relay_client.zig` unit-test mock server
+     passed Windows `SOCKET` (`*anyopaque`) directly to `SSL_set_fd`.
+   - *After*: `src/c_openssl.h` uses `<winsock2.h>` under `_WIN32`; `build.zig`
+     supports `lib/` and `lib64/` prefixes (`resolveLibDir`), guards `addRPath`
+     off Windows and non-macOS Darwin, links `ws2_32`/`crypt32`/`advapi32`/`bcrypt`
+     for Windows static OpenSSL and `ws2_32`/`iphlpapi`/`bcrypt` + `-DJUICE_STATIC=1`
+     for static `libjuice.a`, exposes `zig build check` (build+link tests without
+     running), and removes duplicated internal `configureOpenSslLink` calls so
+     module propagation matches external consumers.
+3. **Consumer & script portability (`experiments/consumer/run.sh`, `minimal.zig`,
+   `matrix.sh`, `build_cross_deps.sh`, `static.sh`, `experiments/ice/upstream.sh`)**:
+   - Added `minimal.zig` (with positive/negative runtime `negotiateIce` checks),
+     `build_cross_deps.sh`, real `build.zig.zon` `.paths` packaging via
+     `zig fetch --debug-hash` (verifying hash parity and explicit `--native-openssl-prefix`
+     propagation), target-aware Mach-O/ELF/PE inspection verifying **both** `libssl`
+     and `libcrypto`, SIGPIPE-safe `llvm-nm` positive/negative `juice_create`
+     symbol checks (rejecting stripped/unreadable binaries as `unverifiable`),
+     and `sha256sum`/`CC` fallbacks for Linux hosts.
+
+### Recorded verification matrix (strictly separated levels)
+
+Cross-link checks used `experiments/consumer/build_cross_deps.sh` outside the
+repository (`zig cc` for `x86_64-linux-gnu`, `aarch64-linux-gnu`,
+`x86_64-windows-gnu`; `ios64-xcrun` / `xcrun --sdk iphoneos clang` for `aarch64-ios.17.0`).
+
+| Target & Configuration | Level | Result | Observed binary, linkage & symbol control details |
+| --- | --- | --- | --- |
+| Foreign cross guard (`x86_64-linux-gnu` on Darwin, no prefix) | `negative-guard` | PASS | Expected non-zero failure (`rc=1`), 0 host OpenSSL / `pkg-config` / Darwin SDK leakage |
+| `macos-arm64` SDK `zig build test` (Debug/ReleaseSafe × dyn/static) | `native-run` | PASS | 93/96 pass (3 ICE tests skipped), 0 leaks |
+| `macos-arm64` SDK `zig build test` (+ICE, Debug dyn / ReleaseSafe static) | `native-run` | PASS | 96/96 pass, 0 leaks |
+| `macos-arm64` minimal consumer (Debug dyn / static) | `native-run` | PASS | 2,675,232 B (both `libssl`+`libcrypto.3.dylib`, 5,352 syms, `juice_create=absent`) / 7,791,888 B (`libSystem` only, 22,848 syms, `juice_create=absent`) |
+| `macos-arm64` minimal consumer (ReleaseSafe dyn / static) | `native-run` | PASS | 742,704 B / 5,294,672 B (`libSystem` only, `juice_create=absent`, runtime `IceUnavailable`) |
+| `macos-arm64` framing consumer (Debug dyn / ReleaseSafe static) | `native-run` | PASS | 2,713,664 B / 5,313,600 B (`juice_create=absent`) |
+| `macos-arm64` real `build.zig.zon` `.paths` package (`zig fetch`) | `native-run` | PASS | `zig fetch --debug-hash` verified hash parity (`octoii_net-0.1.0-_9nFPTtECAB2suZ93-45LWhU74EwqH0lBaF1ARShLqMv`), excluded `tests/`/`experiments/`, verified explicit `--native-openssl-prefix` RPATH |
+| `macos-arm64` minimal + ICE consumer (Debug dyn / ReleaseSafe static) | `native-run` | PASS | 3,073,600 B / 5,460,512 B (positive control: `juice_create=present`, runtime `InvalidRoute` not `IceUnavailable`) |
+| `macos-arm64` full ICE relay consumer (Debug dyn / ReleaseSafe static) | `native-run` | PASS | 8/8 scenarios pass (`normal`, `revoke`, `shutdown`, `budget`, `ipv6`, `multi_candidate`, `multi_conn_v4`, `multi_conn_v6`), `juice_create=present` |
+| `x86_64-linux-gnu` `zig build check` + minimal (ReleaseSafe static / dyn / static+ICE + `lib64/` check) | `cross-link` | PASS | ELF64 x86-64: static (`libc`/`ld-linux`/`libpthread`/`libdl`, `juice_create=absent`); dyn 4,874,080 B (both `libssl.so.3`+`libcrypto.so.3`, `juice_create=absent`); static+ICE 11,583,824 B (`juice_create=present`); **not executed on host** |
+| `aarch64-linux-gnu` `zig build check` + minimal (ReleaseSafe static / dyn / static+ICE) | `cross-link` | PASS | ELF64 aarch64: static 10,241,296 B (`juice_create=absent`); dyn 4,723,208 B (both `libssl.so.3`+`libcrypto.so.3`, `juice_create=absent`); static+ICE 11,100,960 B (`juice_create=present`); **not executed on host** |
+| `x86_64-windows-gnu` `zig build check` + minimal (ReleaseSafe static / static+ICE) | `cross-link` | PASS | PE32+ x86-64: static 6,126,592 B (system DLLs only, linked COFF obj 1,375 syms `juice_create=absent`); static+ICE 6,304,256 B (+`bcrypt.dll`, COFF obj 1,464 syms `juice_create=present`); **not executed on host** |
+| `aarch64-ios.17.0` minimal consumer via `build.zig.zon` obj + Xcode `iphoneos` `ld64` (ReleaseSafe static / static+ICE) | `cross-link` | PASS | Mach-O arm64 `platform IOS minos 17.0`: static 5,226,568 B (`libSystem.B.dylib` only, 14,916 syms `juice_create=absent`) / static+ICE 5,405,056 B (15,273 syms `juice_create=present`); **not executed on device** |
+| `aarch64-linux-android` | `missing-target-deps` | SKIP | Android NDK sysroot and target OpenSSL 3.5+ not installed locally |
+
+### Missing environments and explicit boundaries
+
+- **Linux (`x86_64`, `arm64`)**: cross-link and ELF dependency checks pass, but **native Linux execution is unverified** (no Linux host, Docker, or VM runtime on this machine).
+- **Windows**: `x86_64-windows-gnu` static cross-link passes, but **Windows runtime execution, dynamic OpenSSL DLL builds, and MSVC (`x86_64-windows-msvc`) remain unverified**.
+- **iOS**: `aarch64-ios.17.0` cross-link passes when Zig compiles the consumer + `octoii_net` object and Xcode `iphoneos` `ld64` performs the final link. **Known toolchain limit**: Zig `0.17.1`'s built-in Mach-O linker fails to resolve `iPhoneOS27.2.sdk/usr/lib/libSystem.B.tbd` directly (reproducible on a standalone `std.c.getpid()` program), so direct `zig build check -Dtarget=aarch64-ios.17.0` linking fails under Zig `0.17.1` + Xcode `27.2`; **physical iOS device and simulator runtime execution remain unverified**.
+- **Android**: **unverified (`missing-target-deps`)** — requires an Android NDK sysroot and target-built OpenSSL 3.5+ (plus optional `libjuice`).
 
 ## Path continuity
 

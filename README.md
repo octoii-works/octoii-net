@@ -53,18 +53,37 @@ and shutdown rules.
 ## Status
 
 The Zig SDK is a prototype. Run `zig build test` with Zig 0.17.1 and OpenSSL
-3.6.3 to exercise authenticated QUIC connections over loopback. If OpenSSL
-is outside the default paths, pass `-Dopenssl-prefix=/path/to/openssl`.
+3.6.3 to exercise authenticated QUIC connections over loopback (or `zig build check`
+to compile and link the SDK and tests without executing them, including cross-targets).
+Host Homebrew OpenSSL paths and host `pkg-config` are used **only** for native
+builds without an explicit prefix; cross-compilation and custom prefixes require
+`-Dopenssl-prefix=/path/to/target-openssl` (supporting both `lib/` and `lib64/`
+layouts) and never pull host OpenSSL headers or libraries.
 
-For a direct-only embedding check, run `bash experiments/consumer/run.sh`.
-This builds a temporary external Zig package and exercises the SDK with no
-relay service, ICE library or account. Static OpenSSL linkage is opt-in.
-Use `-Dstatic-openssl=true` with a prefix containing `include/`,
-`lib/libssl.a` and `lib/libcrypto.a`. This does not build OpenSSL itself.
+For external consumer checks outside the repository (`build.zig.zon` path
+dependency importing only the public `octoii_net` module):
+
+- Minimal public-API consumer (direct connection, bidirectional stream send/recv,
+  FIN/EOF, zero-leak shutdown, zero `libjuice` symbols):
+  `bash experiments/consumer/run.sh --minimal`
+- Full framing regression: `bash experiments/consumer/run.sh`
+- Reproducible Stage 5A compatibility matrix (native Debug/ReleaseSafe,
+  dynamic/static OpenSSL, default/ICE with positive/negative symbol & runtime
+  controls, real `build.zig.zon` `.paths` packaging via `zig fetch`, host-aware
+  foreign cross-target `negative-guard`, plus optional cross-link targets):
+  `bash experiments/consumer/matrix.sh --with-ice`
+- Reproducible zero-global-install builder for target-native OpenSSL 3.6.3 and
+  optional `libjuice` 1.7.6 cross-link dependencies:
+  `bash experiments/consumer/build_cross_deps.sh --out /tmp/octoii-cross-deps`
+
+Static OpenSSL linkage is opt-in via `-Dstatic-openssl=true` with a target prefix
+containing `include/` and `lib/` (or `lib64/`) archives (`libssl.a`/`libcrypto.a`,
+or `libssl.lib`/`libcrypto.lib` on MSVC). This does not build OpenSSL itself.
 To build pinned OpenSSL sources in a temporary directory and run both
 the SDK tests and external consumer, use `bash experiments/consumer/static.sh`.
-See the [static build checks](experiments/README.md#static-openssl) for
-requirements and platform coverage. See the [resource probe](experiments/idle/README.md) for macOS measurements.
+See the [cross-platform build & consumer compatibility matrix](experiments/README.md#cross-platform-build-and-consumer-compatibility-stage-5a)
+for verified `native-run` vs `cross-link` vs `missing-target-deps` coverage and
+limitations, and the [resource probe](experiments/idle/README.md) for macOS measurements.
 
 The SDK includes a native Zig WSS client for the [standalone Go
 relay](relay/README.md). Both use the experimental `octoii-relay.draft1`

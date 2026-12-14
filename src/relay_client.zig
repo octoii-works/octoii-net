@@ -707,7 +707,11 @@ fn acceptAndUpgradeMock(
 
     const ssl = c.SSL_new(sctx) orelse return error.OpenSslError;
     errdefer c.SSL_free(ssl);
-    if (c.SSL_set_fd(ssl, conn.socket.handle) != 1) return error.OpenSslError;
+    const sock_fd: c_int = if (@import("builtin").os.tag == .windows)
+        @intCast(@intFromPtr(conn.socket.handle))
+    else
+        conn.socket.handle;
+    if (c.SSL_set_fd(ssl, sock_fd) != 1) return error.OpenSslError;
     if (c.SSL_accept(ssl) != 1) return error.HandshakeFailed;
 
     const pcert = c.SSL_get1_peer_certificate(ssl) orelse return error.MissingClientCert;

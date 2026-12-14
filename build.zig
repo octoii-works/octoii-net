@@ -1,15 +1,21 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const resolved_target = target.result;
+    const is_native_target =
+        resolved_target.os.tag == builtin.os.tag and
+        resolved_target.cpu.arch == builtin.cpu.arch and
+        resolved_target.abi == builtin.abi;
 
-    const static_openssl = b.option(bool, "static-openssl", "Link libssl.a and libcrypto.a from the OpenSSL prefix") orelse false;
+    const static_openssl = b.option(bool, "static-openssl", "Link static OpenSSL archives (libssl/libcrypto) from -Dopenssl-prefix") orelse false;
     const openssl_prefix = b.option(
         []const u8,
         "openssl-prefix",
-        "Path prefix containing OpenSSL 3.5+ include/ and lib/ (defaults to Homebrew openssl@3 or system paths)",
-    ) orelse detectOpenSslPrefix(b);
+        "Path prefix containing target OpenSSL 3.5+ include/ and lib/ (or lib64/); auto-detected only on native macOS",
+    ) orelse if (is_native_target) detectOpenSslPrefix(b, resolved_target) else null;
 
     const translate_openssl = b.addTranslateC(.{
         .root_source_file = b.path("src/c_openssl.h"),
@@ -20,9 +26,10 @@ pub fn build(b: *std.Build) void {
     if (openssl_prefix) |prefix| {
         translate_openssl.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
     }
-    const juice_prefix = b.option([]const u8, "libjuice-prefix", "Enable experimental loopback ICE with include/juice/juice.h and lib/libjuice.a");
+    const juice_prefix = b.option([]const u8, "libjuice-prefix", "Enable experimental ICE with target include/juice/juice.h and lib/libjuice.a");
     if (juice_prefix) |prefix| {
         translate_openssl.defineCMacro("OCTOII_WITH_ICE", "1");
+        translate_openssl.defineCMacro("JUICE_STATIC", "1");
         translate_openssl.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
     }
     const c_openssl_mod = translate_openssl.createModule();
@@ -37,14 +44,30 @@ pub fn build(b: *std.Build) void {
         },
     });
     if (juice_prefix) |prefix| {
-        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", "libjuice.a" }) });
+        const juice_lib_dir = resolveLibDir(b, prefix, &.{"libjuice.a"});
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ juice_lib_dir, "libjuice.a" }) });
+        if (resolved_target.os.tag == .windows) {
+            for ([_][]const u8{ "ws2_32", "iphlpapi", "bcrypt" }) |sys_lib| {
+                mod.linkSystemLibrary(sys_lib, .{ .use_pkg_config = .no });
+            }
+        }
     }
     if (static_openssl) {
-        const prefix = openssl_prefix orelse @panic("static OpenSSL needs -Dopenssl-prefix=/path/to/openssl");
-        for ([_][]const u8{ "libssl.a", "libcrypto.a" }) |archive| {
-            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib", archive }) });
+        const prefix = openssl_prefix orelse @panic("static OpenSSL requires -Dopenssl-prefix=/path/to/target-openssl");
+        const archives: [2][]const u8 = if (resolved_target.os.tag == .windows and resolved_target.abi == .msvc)
+            .{ "libssl.lib", "libcrypto.lib" }
+        else
+            .{ "libssl.a", "libcrypto.a" };
+        const ssl_lib_dir = resolveLibDir(b, prefix, &archives);
+        for (archives) |archive| {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ ssl_lib_dir, archive }) });
         }
-    } else configureOpenSslLink(b, mod, openssl_prefix);
+        if (resolved_target.os.tag == .windows) {
+            for ([_][]const u8{ "ws2_32", "crypt32", "advapi32", "bcrypt" }) |sys_lib| {
+                mod.linkSystemLibrary(sys_lib, .{ .use_pkg_config = .no });
+            }
+        }
+    } else configureOpenSslLink(b, mod, resolved_target, is_native_target, openssl_prefix);
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -60,7 +83,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    if (!static_openssl) configureOpenSslLink(b, integration_test_mod, openssl_prefix);
 
     const integration_tests = b.addTest(.{
         .root_module = integration_test_mod,
@@ -71,6 +93,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_integration_tests.step);
 
+    const check_step = b.step("check", "Compile and link SDK unit and acceptance tests without executing them");
+    check_step.dependOn(&mod_tests.step);
+    check_step.dependOn(&integration_tests.step);
+
     const path_mig_mod = b.createModule(.{
         .root_source_file = b.path("tests/path_migration_experiment.zig"),
         .target = target,
@@ -80,7 +106,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    if (!static_openssl) configureOpenSslLink(b, path_mig_mod, openssl_prefix);
 
     const path_mig_exe = b.addExecutable(.{
         .name = "exp-path-migration",
@@ -102,7 +127,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    if (!static_openssl) configureOpenSslLink(b, topology_mod, openssl_prefix);
     const topology_exe = b.addExecutable(.{
         .name = "exp-topology",
         .root_module = topology_mod,
@@ -123,7 +147,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "octoii_net", .module = mod },
         },
     });
-    if (!static_openssl) configureOpenSslLink(b, impairment_mod, openssl_prefix);
     const impairment_tests = b.addTest(.{
         .root_module = impairment_mod,
     });
@@ -163,7 +186,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "octoii_net", .module = mod }},
         });
-        if (!static_openssl) configureOpenSslLink(b, endpoints, openssl_prefix);
         const probe = b.addExecutable(.{ .name = experiment.name, .root_module = endpoints });
         const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
         relay.setCwd(b.path("experiments/relay"));
@@ -174,24 +196,62 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-fn configureOpenSslLink(b: *std.Build, mod: *std.Build.Module, prefix: ?[]const u8) void {
+fn configureOpenSslLink(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    resolved_target: std.Target,
+    is_native_target: bool,
+    prefix: ?[]const u8,
+) void {
+    const use_pkg_config: std.Build.Module.SystemLib.UsePkgConfig =
+        if (prefix == null and is_native_target) .yes else .no;
     if (prefix) |p| {
         const include_dir = b.pathJoin(&.{ p, "include" });
-        const lib_dir = b.pathJoin(&.{ p, "lib" });
+        const lib_dir = resolveLibDir(b, p, &.{
+            "libssl.so",
+            "libssl.dylib",
+            "libssl.dll.a",
+            "libssl.a",
+            "libssl.lib",
+        });
         mod.addIncludePath(.{ .cwd_relative = include_dir });
         mod.addLibraryPath(.{ .cwd_relative = lib_dir });
-        mod.addRPath(.{ .cwd_relative = lib_dir });
+        const supports_rpath = resolved_target.os.tag != .windows and
+            (!resolved_target.os.tag.isDarwin() or resolved_target.os.tag == .macos);
+        if (supports_rpath) {
+            mod.addRPath(.{ .cwd_relative = lib_dir });
+        }
     }
-    mod.linkSystemLibrary("ssl", .{});
-    mod.linkSystemLibrary("crypto", .{});
+    mod.linkSystemLibrary("ssl", .{ .use_pkg_config = use_pkg_config });
+    mod.linkSystemLibrary("crypto", .{ .use_pkg_config = use_pkg_config });
 }
 
-fn detectOpenSslPrefix(b: *std.Build) ?[]const u8 {
-    const candidates = [_][]const u8{
+fn resolveLibDir(b: *std.Build, prefix: []const u8, probes: []const []const u8) []const u8 {
+    const io = b.graph.io;
+    for ([_][]const u8{ "lib", "lib64" }) |subdir| {
+        const dir = b.pathJoin(&.{ prefix, subdir });
+        for (probes) |name| {
+            const candidate = b.pathJoin(&.{ dir, name });
+            if (std.Io.Dir.cwd().access(io, candidate, .{})) |_| {
+                return dir;
+            } else |_| {}
+        }
+    }
+    return b.pathJoin(&.{ prefix, "lib" });
+}
+
+fn detectOpenSslPrefix(b: *std.Build, resolved_target: std.Target) ?[]const u8 {
+    if (resolved_target.os.tag != .macos) return null;
+    const candidates: [4][]const u8 = if (resolved_target.cpu.arch == .aarch64) .{
         "/opt/homebrew/opt/openssl@3",
-        "/usr/local/opt/openssl@3",
         "/opt/homebrew/opt/openssl",
+        "/usr/local/opt/openssl@3",
         "/usr/local/opt/openssl",
+    } else .{
+        "/usr/local/opt/openssl@3",
+        "/usr/local/opt/openssl",
+        "/opt/homebrew/opt/openssl@3",
+        "/opt/homebrew/opt/openssl",
     };
     const io = b.graph.io;
     for (candidates) |candidate| {

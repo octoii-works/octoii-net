@@ -4,7 +4,14 @@
 #ifdef OCTOII_WITH_ICE
 #include <juice/juice.h>
 #endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#else
 #include <sys/socket.h>
+#endif
 #include <openssl/ssl.h>
 #include <openssl/quic.h>
 #include <openssl/err.h>
