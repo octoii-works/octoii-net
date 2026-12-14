@@ -114,6 +114,41 @@ pub fn build(b: *std.Build) void {
     );
     exp_topology_step.dependOn(&run_topology.step);
 
+    const impairment_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/impairment.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+        },
+    });
+    if (!static_openssl) configureOpenSslLink(b, impairment_mod, openssl_prefix);
+    const impairment_tests = b.addTest(.{
+        .root_module = impairment_mod,
+    });
+    const run_impairment_tests = b.addRunArtifact(impairment_tests);
+    test_step.dependOn(&run_impairment_tests.step);
+
+    const impairment_seed = b.option([]const u8, "impairment-seed", "Override Stage 4C PRNG seed (decimal or 0x hex)");
+    const impairment_only = b.option([]const u8, "impairment-only", "Filter Stage 4C scenarios (e.g. baseline, combined, stalled, boundary)");
+    const impairment_exe = b.addExecutable(.{
+        .name = "exp-impairment",
+        .root_module = impairment_mod,
+    });
+    const run_impairment = b.addRunArtifact(impairment_exe);
+    if (impairment_seed) |seed| {
+        run_impairment.addArgs(&.{ "--seed", seed });
+    }
+    if (impairment_only) |only| {
+        run_impairment.addArgs(&.{ "--only", only });
+    }
+    const exp_impairment_step = b.step(
+        "exp-impairment",
+        "Run Stage 4C controlled user-space UDP network impairment suite (single vs separate bulk)",
+    );
+    exp_impairment_step.dependOn(&run_impairment.step);
+
     for ([_]struct { name: []const u8, source: []const u8, description: []const u8 }{
         .{ .name = "exp-relay-switch", .source = "experiments/relay/endpoints.zig", .description = "Exercise a QUIC stream across UDP and loopback WSS routes" },
         .{ .name = "exp-relay-recovery", .source = "experiments/relay/recovery.zig", .description = "Restart the relay and verify fresh admission and direct continuity" },

@@ -384,7 +384,8 @@ stream or a read operation on a send-only stream returns `error.WrongDirection`.
   last-owner cleanup (`bash experiments/consumer/run.sh --ice`, scenarios
   `multi_conn_v4` and `multi_conn_v6`). See
   [experiments/README.md](experiments/README.md#connection-topology-isolation)
-  (`zig build exp-topology`, `zig build exp-relay-topology`).
+  (`zig build exp-topology`, `zig build exp-relay-topology`, and controlled
+  user-space UDP impairment suite `zig build exp-impairment`).
 
 ## License
 

@@ -329,5 +329,116 @@ A separate bulk connection cannot isolate:
 - Shared physical/carrier bottlenecks: single client/listener engine lock and
   UDP socket, host CPU, NIC/network congestion, single WSS relay connection and
   its 32-packet per-peer outbound queue, or carrier outage while active on relay.
-- Experimental loopback ICE routes (`route.ice_checks != null`) currently remain
-  limited to a single active connection per peer route (`error.ResourceExhausted`).
+- Experimental loopback ICE routes (`route.ice_checks != null`) support
+  explicit on-demand multi-connection sharing only for the **same `PeerId`,
+  same ALPN, and `ProtocolConfig.allow_direct_ice = true`** (verified in
+  `bash experiments/consumer/run.sh --ice`, `multi_conn_v4` / `multi_conn_v6`);
+  incompatible ALPNs or `allow_direct_ice = false` protocols are rejected.
+
+## Controlled network impairment (Stage 4C)
+
+Run `zig build exp-impairment` (or `zig build exp-impairment -Doptimize=ReleaseSafe`)
+for the single-command controlled user-space UDP network impairment suite.
+Optional build options `-Dimpairment-seed=<u64>` and `-Dimpairment-only=<name>`
+override the PRNG seed or filter scenarios. Seven deterministic unit tests in
+`experiments/impairment.zig` (IP MTU -> UDP payload filtering, seeded loss
+reproducibility, one-way delay & shared serialization pacing / bounded queue
+tail-drop, nearest-rank percentile indexing, active overlap exclusion guard,
+single-deadline `echoProbeOnce` + late/partial reply frame synchronization, and
+spliced `bulk_probe` pre/post byte-exact verification) are wired directly into
+`zig build test`.
+
+### Transport path and scope boundaries
+
+- **Actual path exercised**: local SDK `ClientEngine` UDP socket <-> user-space
+  loopback UDP impairment proxy (`127.0.0.1`) <-> local SDK `ListenerEngine`
+  UDP socket (direct UDP QUIC on IPv4 loopback). Both `single` and `separate`
+  topologies share the exact same `ClientEngine` UDP socket and therefore
+  traverse the **exact same shared bidirectional proxy queues and rate limiter**
+  (verified via `distinct_client_addrs == 1`).
+- **No OS changes / no external network**: does not modify system network
+  settings (`pfctl`/`dnctl`/`tc`), does not contact external STUN/relay servers,
+  and does **not** exercise real WAN paths, real NAT traversal, mobile
+  handovers, or `libjuice` ICE over impaired links.
+- **Explicit parameter, overlap, percentile, and timeout definitions**:
+  - **PRNG seed**: fixed base seed `0x4c0c701120260001` (per-scenario derived
+    sub-seed via XOR salt) using `std.Random.DefaultPrng`.
+  - **One-way delay vs RTT**: `owd_ms` is applied per direction (`c2s` and
+    `s2c`), so `base_rtt_ms = 2 * owd_ms` plus stack/queueing overhead.
+  - **IP MTU vs UDP payload**: IPv4 overhead is `28 B` (`20 B` IPv4 + `8 B`
+    UDP), so `max_udp_payload = ip_mtu - 28` (`ip_mtu=1500 -> 1472 B`,
+    `1280 -> 1252 B`, `1228 -> 1200 B`, `1200 -> 1172 B`).
+  - **Shared bandwidth bottleneck**: per-direction FIFO serialization pacing at
+    `rate_bps` (counting `udp_payload + 28 B` wire bytes) with a bounded router
+    queue (`max_queue_bytes` converted to max queue wait) that tail-drops excess
+    packets (`qdrop`).
+  - **Active-contention overlap guarantee**: both `.bulk` writers continuously
+    supply deterministic pattern bytes until **after** echo sampling finishes
+    (subject to a minimum volume floor and strict per-stream byte/time ceilings:
+    `max_per_bulk_bytes = 32 MiB` baseline / `8 MiB` impaired, `max_bulk_ms = 20 s`),
+    and echo sampling starts only after both server bulk readers have received
+    live bytes. Every individual echo sample checks that both bulk writers are
+    still active **before and after** the probe (`idle=0`, `n=20/20`) and
+    records actual server-received bulk progress during the echo window
+    (`echo_rx > 0`), preventing idle-link samples from entering active-contention
+    percentiles. End-to-end bulk goodput is timed until both server readers
+    verify every byte + FIN.
+  - **Single-round echo deadline, percentiles, and timeouts**: each `.control`
+    (`64 B`) and `.interactive` (`256 B`) peer-echo round enforces **one total
+    deadline** across request commit and verified echo reply (`echoProbeOnce`).
+    `to` counts rounds that fail to complete within that single deadline; any
+    timed-out round records exact `(req_committed, rep_received)` and is
+    completed/drained (`finishPendingEchoRound`) before subsequent echoes to
+    prevent frame misalignment. Percentiles use **nearest-rank indexing**
+    (`idx = min(ceil(pct * n / 100) - 1, n - 1)`): at `n=20`, `p50` is rank 10,
+    `p95` is rank 19 (distinct from `max`), and `p99 == max` (rank 20); at
+    `n=8` (stalled pre-drain), `p50` is rank 4 and `p95 == p99 == max` (rank 8);
+    at `n=0`, percentiles report `0` with `to > 0`.
+  - **Stalled `bulk_probe` byte accounting**: tracks exact pre-drain committed
+    bytes (`pre_tx/16`), pre-drain received bytes (`pre_rx/16`), uncommitted
+    bytes (`16 - pre_tx`), and committed-but-undelivered bytes (`pre_tx - pre_rx`),
+    then completes any remaining suffix post-drain and verifies the spliced
+    pre+post bytes equal the original `16 B` probe (`orig_ok=true`) before
+    verifying a fresh post-drain probe (`post_ok=true`).
+
+### Measured results (`zig build exp-impairment -Doptimize=ReleaseSafe`, macOS arm64, OpenSSL 3.6.3, seed `0x4c0c701120260001`)
+
+#### 1. Active drained bulk + concurrent peer-echo RTT (`single` vs `separate`, `n=20/20`, `to=0`, `idle=0` everywhere, `max_udp=1200 B`)
+
+| Scenario (parameters) | Topo | `ctrl` RTT p50/p95/max (ms) | `int` RTT p50/p95/max (ms) | Bulk delivered (`echo_rx` during echoes) | Injected proxy counts |
+| --- | --- | --- | --- | --- | --- |
+| `baseline` (`0 ms`, `0%`, unlim, MTU `1500/1472`) | `single` | `0.55 / 0.79 / 0.96` | `0.66 / 0.90 / 0.93` | `109.21 MiB/s` (`916.1 Mbps`, `echo_rx=2.38 MB`) | `rx=4063 tx=4063` |
+| `baseline` | `separate` | `0.25 / 0.65 / 0.89` | `0.26 / 0.45 / 0.58` | `130.94 MiB/s` (`1098.4 Mbps`, `echo_rx=1.40 MB`) | `rx=4158 tx=4158` |
+| `high_delay` (`owd=40 ms` / `RTT=80 ms`, `0%`, unlim, MTU `1500`) | `single` | `160.78 / 160.93 / 160.95` | `160.78 / 160.91 / 160.96` | `0.24 MiB/s` (`1.99 Mbps`, `echo_rx=1.44 MB`) | `del=1981` |
+| `high_delay` | `separate` | `80.27 / 80.34 / 80.38` | `80.29 / 80.37 / 80.38` | `0.27 MiB/s` (`2.24 Mbps`, `echo_rx=757 KB`) | `del=1503` |
+| `loss_3pct` (`owd=10 ms` / `RTT=20 ms`, `3%`, unlim, MTU `1500`) | `single` | `40.57 / 60.84 / 94.12` | `40.54 / 43.54 / 45.59` | `0.23 MiB/s` (`1.90 Mbps`, `echo_rx=364 KB`) | `del=1232 loss=43` |
+| `loss_3pct` | `separate` | `20.31 / 20.43 / 87.65` | `20.31 / 92.12 / 94.36` | `0.23 MiB/s` (`1.95 Mbps`, `echo_rx=243 KB`) | `del=1296 loss=45` |
+| `rate_4m` (`owd=10 ms` / `RTT=20 ms`, `0%`, **shared `4 Mbps`**, `24 KiB` q, MTU `1500`) | `single` | `46.45 / 71.06 / 75.88` | `51.90 / 76.41 / 78.96` | `0.44 MiB/s` (`3.69 Mbps`, `echo_rx=970 KB`) | `paced=2075 qdrop=8` |
+| `rate_4m` | `separate` | `41.67 / 66.34 / 68.66` | `42.86 / 62.44 / 67.33` | `0.44 MiB/s` (`3.68 Mbps`, `echo_rx=798 KB`) | `paced=1948 qdrop=4` |
+| `mtu_1280` (`owd=10 ms` / `RTT=20 ms`, `0%`, unlim, MTU `1280/1252`) | `single` | `40.46 / 40.85 / 40.92` | `40.52 / 40.77 / 40.81` | `1.08 MiB/s` (`9.10 Mbps`, `echo_rx=1.45 MB`) | `del=2051 mtu=0` |
+| `mtu_1280` | `separate` | `20.22 / 20.26 / 20.26` | `20.23 / 20.27 / 20.27` | `0.84 MiB/s` (`7.03 Mbps`, `echo_rx=579 KB`) | `del=1247 mtu=0` |
+| `mtu_1228` (`owd=10 ms` / `RTT=20 ms`, `0%`, unlim, MTU `1228/1200`) | `single` | `40.65 / 40.78 / 40.86` | `40.67 / 40.81 / 40.85` | `0.97 MiB/s` (`8.17 Mbps`, `echo_rx=1.47 MB`) | `del=1982 mtu=0` |
+| `mtu_1228` | `separate` | `20.23 / 20.32 / 20.35` | `20.24 / 20.36 / 20.37` | `0.91 MiB/s` (`7.66 Mbps`, `echo_rx=620 KB`) | `del=1343 mtu=0` |
+| `combined` (`owd=25 ms` / `RTT=50 ms`, `2%`, **shared `4 Mbps`**, `32 KiB` q, MTU `1280/1252`) | `single` | `62.27 / 105.26 / 107.70` | `69.67 / 108.38 / 110.85` | `0.13 MiB/s` (`1.05 Mbps`, `echo_rx=528 KB`) | `paced=1535 loss=27` |
+| `combined` | `separate` | `50.77 / 56.92 / 56.92` | `51.52 / 56.08 / 58.49` | `0.13 MiB/s` (`1.06 Mbps`, `echo_rx=217 KB`) | `paced=1213 loss=23` |
+
+#### 2. Stalled multi-stream bulk readers (`single` vs `separate`, bounded 2 MiB/stream safety cap until sustained backpressure)
+
+| Scenario | Topo | Committed (2 bulk streams) | `bulk_probe` (`pre_tx/rx`, `uncommit/undeliv`, `orig/post`) | Pre-drain `ctrl` (`n/to`, p50/max) | Pre-drain `int` (`n/to`, p50/max) | Post-drain recovery & proxy |
+| --- | --- | --- | --- | --- | --- | --- |
+| `baseline` | `single` | `524,288 + 524,285 B` (`Q=262,144 B`) | `16/0`, `0/16`, `true/true` | `0/1` (stalled) | `0/1` (stalled) | byte-exact + FIN, `post_ok=true/true` |
+| `baseline` | `separate` | `524,288 + 524,287 B` (`Q=262,144 B`) | `16/0`, `0/16`, `true/true` | `8/0`, `0.23 / 0.38 ms` | `8/0`, `0.28 / 0.31 ms` | byte-exact + FIN, `post_ok=true/true` |
+| `combined` (`owd=25 ms`, `2%`, `4 Mbps`, MTU `1280`) | `single` | `524,288 + 524,285 B` (`Q=262,144 B`) | `16/0`, `0/16`, `true/true` | `0/1` (stalled) | `0/1` (stalled) | byte-exact + FIN, `loss=24 paced=1451` |
+| `combined` | `separate` | `524,288 + 524,287 B` (`Q=262,144 B`) | `16/0`, `0/16`, `true/true` | `8/0`, `50.81 / 214.86 ms` | `8/0`, `51.54 / 211.47 ms` | byte-exact + FIN, `loss=24 paced=1525` |
+
+#### 3. Explicit timeout & unusable-path boundaries
+
+- `mtu_1200_unusable` (`ip_mtu=1200`, `max_udp_payload=1172 B` — below RFC 9000's `1200 B` QUIC Initial floor): `connectWithOptions(..., 600 ms)` fails cleanly with `error.DeadlineExceeded`; server accepts no connection; proxy records `rx=3, tx=0, mtu_dropped=3, max_udp=1200`; zero budget leaks.
+- `blackhole_timeout` (`100%` mid-transfer drop after 1 verified echo): subsequent probe fails explicitly with `error.DeadlineExceeded` within the single round deadline (no silent replay); proxy records `rx=32, tx=17, blackhole_dropped=15`; zero budget leaks.
+
+### Observations and limits
+
+1. **Where `separate` helps under impairment**: Under non-saturated high-delay/MTU links (`high_delay`, `mtu_1280`, `mtu_1228`, `loss_3pct`), active bulk on a `single` connection adds ~1 full RTT of connection-level window/congestion queueing (`p50 ~2x base_rtt`), whereas `separate` keeps `control`/`interactive` median RTT at `~1x base_rtt` across all 20 overlapping samples. Under stalled multi-stream bulk readers (both `baseline` and `combined`), `separate` delivers `8/8` pre-drain echoes with `0` timeouts while `single` stalls both classes until bulk drains (`bulk_probe` confirms `pre_tx=16/16`, `pre_rx=0/16` committed-but-undelivered pre-drain and spliced byte-exact delivery post-drain).
+2. **Where `separate` cannot bypass a shared bottleneck**: On `rate_4m` (shared `4 Mbps` link with a `24 KiB` FIFO router buffer under continuous active bulk), **both** `single` (`qdrop=8`, `ctrl p50/max = 46.5/75.9 ms`) and `separate` (`qdrop=4`, `ctrl p50/max = 41.7/68.7 ms`) incur real shared-queue latency and tail drops because both connections share the same physical queue. Under `loss_3pct` / `combined`, packet loss still causes QUIC retransmission tail spikes (`87–215 ms`) on whichever connection loses a packet.
+3. **Observed MTU floor**: OpenSSL 3.6.3 capped UDP datagrams at `1200 B` (`max_udp=1200`), so IPv4 `ip_mtu >= 1228 B` (`max_udp >= 1200 B`) completes with `mtu_dropped=0`, while `ip_mtu = 1200 B` (`max_udp = 1172 B`) is cleanly rejected at handshake (`mtu_dropped=3`, `DeadlineExceeded`).
+4. **Still unverified**: real WAN links, real IPv4/IPv6 NAT & approved STUN traversal, mobile Wi-Fi/cellular handovers and suspend/resume, and `libjuice` ICE over impaired links.

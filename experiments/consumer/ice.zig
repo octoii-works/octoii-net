@@ -1251,6 +1251,9 @@ fn exerciseMultiConn(init: std.process.Init, family: net.IceLoopbackFamily, logi
     defer s3.close();
     try negotiate(io, &c3, &s3);
     try checkValidatedDirect(io, &c3, 5);
+    // Each endpoint counts path switches independently. Both must have
+    // promoted before revocation for the next generation to reach switch 7.
+    try checkValidatedDirect(io, &s3, 5);
 
     try client.revokePeer(peer);
     try server.revokePeer(expected_a);
