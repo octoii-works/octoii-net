@@ -552,3 +552,114 @@ spliced `bulk_probe` pre/post byte-exact verification) are wired directly into
 2. **Where `separate` cannot bypass a shared bottleneck**: On `rate_4m` (shared `4 Mbps` link with a `24 KiB` FIFO router buffer under continuous active bulk), **both** `single` (`qdrop=8`, `ctrl p50/max = 46.5/75.9 ms`) and `separate` (`qdrop=4`, `ctrl p50/max = 41.7/68.7 ms`) incur real shared-queue latency and tail drops because both connections share the same physical queue. Under `loss_3pct` / `combined`, packet loss still causes QUIC retransmission tail spikes (`87–215 ms`) on whichever connection loses a packet.
 3. **Observed MTU floor**: OpenSSL 3.6.3 capped UDP datagrams at `1200 B` (`max_udp=1200`), so IPv4 `ip_mtu >= 1228 B` (`max_udp >= 1200 B`) completes with `mtu_dropped=0`, while `ip_mtu = 1200 B` (`max_udp = 1172 B`) is cleanly rejected at handshake (`mtu_dropped=3`, `DeadlineExceeded`).
 4. **Still unverified**: real WAN links, real IPv4/IPv6 NAT & approved STUN traversal, mobile Wi-Fi/cellular handovers and suspend/resume, and `libjuice` ICE over impaired links.
+
+## SDK lifecycle and bounded soak (Stage 5B)
+
+Long-running soak workloads stay **outside** default `zig build test` (which
+includes a fast, deterministic short lifecycle regression in
+`tests/acceptance.zig`). Use `experiments/soak/run.sh` (`experiments/soak/soak.zig`
++ `experiments/soak/metrics.c`) for one-click short regressions and configurable
+bounded soaks strictly on loopback (`127.0.0.1`):
+
+```sh
+# One-click short lifecycle regression (owned + borrowed + Relay, ~2.8s)
+bash experiments/soak/run.sh --mode short --optimize Debug
+
+# Short regression with static OpenSSL + optional libjuice ICE (~4.1s)
+bash experiments/soak/run.sh --mode short --optimize ReleaseSafe --static-openssl --ice
+
+# Configurable bounded soak (example: 60s ReleaseSafe + standalone Go Relay + ICE; default hard-timeout=duration+90s)
+bash experiments/soak/run.sh --mode soak --duration-s 60 --segment-s 10 --optimize ReleaseSafe --ice
+```
+
+### Method and invariants
+
+Both tracks execute inside **one process** importing only the public `octoii_net`
+module, reusing standalone `octoii-relay` (`CGO_ENABLED=0`), pinned `libjuice`
+`1.7.6` (opt-in), a thread-safe `CountingAllocator` on borrowed runtimes
+(`Endpoint.initWithRuntime`), and in-process `libproc` / `/proc/self` sampling
+(`curr_rss`, `peak_rss`, open FDs, OS threads):
+
+1. **Unified relay controller & independent hard watchdog (`run.sh`)**: a single
+   controller subshell owns, stops, and strictly `wait`-reaps its own direct
+   `octoii-relay` child (including the initial instance) before replying `OK` to
+   `STOP`. An independent wall-clock watchdog (`--hard-timeout-s`, default `60s`
+   for `short`, `duration_s + 90s` for `soak`) covers the entire run phase
+   (including FIFO open/command stalls, `await` hangs, and `shutdown` hangs) and
+   `SIGINT`/`SIGTERM` handlers terminate and reap **only** processes spawned by
+   that invocation.
+2. **Scoped host-pool destruction & honest telemetry (`soak.zig`)**: each full
+   workload phase (Warmup, Track A, ICE, Track B) runs its borrowed endpoints on
+   a dedicated scoped `std.Io.Threaded` pool that is explicitly destroyed after
+   endpoint `deinit()`, asserting exact return to process baseline (`threads ==
+   pre_init.threads`, `fds == pre_init.fds`, `host_live == 0 B / 0 allocs`).
+   Live-quiesce checkpoints strictly assert `conns == 0`, `handshakes == 0`,
+   `streams == 0`, `queued == 0`, and `timers == 0` while reporting/bounding
+   `resident_workers`. Post-deinit checkpoints with zero live endpoints report
+   `sdk_budget=N/A(no_live_endpoints)` instead of synthetic zeroed SDK budgets,
+   and report real verified negative/waiter checks (`neg_verified`).
+3. **Strict blocked-waiter verification (`soak.zig` & `tests/acceptance.zig`)**:
+   every blocked read/write/accept/ICE waiter verifies `entered == true`,
+   settles briefly, asserts `!finished` **before** triggering cancel/close/revoke/
+   relay-stop/shutdown, rejects early completion (`done_ns < trig_ns`), checks
+   exact post-trigger `wake_ms`, and matches the terminal error against an
+   explicit per-operation allowed whitelist.
+4. **Workload coverage**:
+   - **Track A (long-lived owned + borrowed endpoints)**: surviving primary
+     bidirectional stream verifying exact running byte offsets across ephemeral
+     connect/stream churn (`finishWrite`/EOF, `resetWrite`, `stopRead`), primary
+     + on-demand separate `.bulk` connections, concurrent blocked-read cancel/close
+     and blocked-write cancel under flow-control backpressure, `revokePeer` +
+     explicit `enrollPeer` (`error.PeerRevoked`, zero replay), and repeated real
+     standalone WSS Relay stop/restart cycles (`ConnectionLost`, generation
+     advance, surviving direct stream intact).
+   - **Optional ICE renegotiation phase (`--ice`)**: dedicated long-lived
+     ICE-bound endpoints keep a surviving stream byte-continuous across repeated
+     Relay → ICE `.direct` → `networkChanged()` → Relay → canceled `negotiateIce`
+     → fresh ICE renegotiation cycles.
+   - **Track B (repeated Endpoint init/shutdown/deinit churn)**: alternates
+     owned (`Endpoint.init`) and borrowed (`Endpoint.initWithRuntime`) endpoint
+     pairs with 16 KiB stream transfers and concurrent blocked `readWithOptions`
+     + `acceptStreamWithOptions` during `shutdown()`.
+
+### Multi-point telemetry (distinguishing peak, live baseline, and zero residual)
+
+Recorded on macOS 27.2 arm64 (`Darwin 27.2.0`), Zig `0.17.1`, OpenSSL `3.6.3`,
+Go `1.27.3`, pinned `libjuice` `1.7.6`.
+
+#### 1. 60s ReleaseSafe + Relay + ICE bounded soak (`elapsed=62,241 ms`, wall-clock `1m15.38s` incl. build, `max_wake=10 ms`, `neg_verified=2,814`)
+
+Workload: **204** Track A rounds, **468** surviving stream chunks (`479,232 B`
+verified byte-continuous), **204** separate `.bulk` rounds, **612** concurrent
+read/write cancel & close checks, **68** revoke/re-enroll cycles, **34** real
+standalone Go WSS Relay stop/restart recoveries, **6** ICE renegotiation +
+cancel cycles, and **790** Track B endpoint-pair lifecycles (**1,580** `Endpoint`
+init/deinit cycles; **25,806** host-allocator allocations).
+
+| Checkpoint | Category | `sdk_mem` (B) | `host_live` (B / allocs) | `conns/hs/streams/queued/timers` | Open FDs | OS Threads | Current / Peak RSS (KiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `pre_init` (0.0s) | Process baseline | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` | `1` | `2,592 / 2,592` |
+| `post_warmup_post_deinit` (0.1s) | Post-warmup scoped-pool teardown | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` | `1` | `8,304 / 8,560` |
+| `track_a_seg_1` (10.2s, r=51) | Active long-lived segment (`live_eps=3`) | `1,049,790` | `745,748 / 53` | `2/0/2/161/0` | `15` | `13` | `14,816 / 14,832` |
+| `track_a_seg_2` (20.3s, r=107) | Active long-lived segment (`live_eps=3`) | `1,049,790` | `745,748 / 53` | `2/0/2/161/0` | `15` | `13` | `14,816 / 14,864` |
+| `track_a_seg_3` (30.4s, r=160) | Active long-lived segment (`live_eps=3`) | `1,049,790` | `745,748 / 53` | `2/0/2/0/0` | `15` | `13` | `14,864 / 14,880` |
+| `track_a_live_quiesce` (39.2s, r=204) | Live 3-endpoint quiesce (`resident_workers=9`) | `1,048,262` | `745,052 / 50` | `0/0/0/0/0` | `15` (`+9`) | `13` (`+12`) | `13,744 / 14,912` |
+| `track_a_post_deinit` (39.2s) | Post-Track-A scoped-pool teardown | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` (`+0`) | `1` (`+0`) | `12,432 / 14,912` |
+| `ice_seg_3` → `ice_seg_6` (40.0–40.9s) | Active ICE renegotiation (`live_eps=2`) | `473,724 → 473,724` | `236,166 / 21` | `2/0/2/546→547/0` | `10` | `7` | `13,792 → 13,808` |
+| `ice_live_quiesce` (41.1s) | Live 2-endpoint ICE quiesce (`resident_workers=4`) | `472,196` | `235,470 / 18` | `0/0/0/0/0` | `10` | `7` | `13,824 / 14,912` |
+| `ice_post_deinit` (41.1s) | Post-ICE scoped-pool teardown | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` (`+0`) | `1` (`+0`) | `13,040 / 14,912` |
+| `track_b_seg_1` (51.1s, c=382) | Repeated init/deinit churn (scoped pool live) | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` | `6` | `13,312 / 14,912` |
+| `track_b_seg_2` (61.1s, c=755) | Repeated init/deinit churn (scoped pool live) | `N/A` (0 live eps) | `0 / 0` | `N/A` | `6` | `5` | `13,328 / 14,912` |
+| `final_post_deinit` (62.2s, c=790) | **Final post-deinit & scoped-pool teardown** | **`N/A` (0 live eps)** | **`0 / 0`** | **`N/A`** | **`6` (`delta=0`)** | **`1` (`delta_vs_pre=0`)** | **`13,200 / 14,912`** |
+
+#### 2. Short regressions & runner watchdog/interrupt negative verification
+
+- **Short Debug + Relay**: `elapsed=2,797 ms`, `neg_verified=100`, `max_wake=1 ms`, `host_residual=0/0`, `fds=6→6`, `threads=1→1`, `final curr_rss=15,008 KiB` (`peak=16,480 KiB`).
+- **Short ReleaseSafe + static OpenSSL + Relay + ICE**: `elapsed=4,079 ms`, `neg_verified=103`, `max_wake=2 ms`, `host_residual=0/0`, `fds=6→6`, `threads=1→1`, `final curr_rss=13,040 KiB` (`peak=14,160 KiB`).
+- **Unresponsive relay controller negative (`--hard-timeout-s 5 --inject-ctl-stall --pid-log ...`)**: independent hard watchdog fired at `5s` (`HARD_WATCHDOG_EXPIRED`), exited non-zero (`124`), and all `4/4` recorded spawned PIDs (`CTL_PID`, `RELAY_PID`, `SOAK_PID`, `WATCHDOG_PID`) were verified dead (`! kill -0`).
+- **External `SIGTERM` interrupt negative (active soak + `--pid-log ...`)**: sending `SIGTERM` to `run.sh` while `octoii-soak` and `octoii-relay` were active exited non-zero (`143`) and all `4/4` recorded spawned PIDs were verified dead (`! kill -0`), with `ZERO_ORPHAN_PROCESSES`.
+
+### Scope boundaries and unverified items
+
+- **Baseline vs cache vs residual**: While 3 Relay-attached endpoints remain alive, the expected live baseline is `+9` FDs (listener UDP + outbound UDP + WSS TCP per endpoint) and `9` resident SDK workers (`conns=0`, `handshakes=0`, `streams=0`, `queued=0`, `timers=0` at quiesce). Destroying each phase's scoped `std.Io.Threaded` pool after endpoint `deinit()` proves exact `1 → 1` OS threads and `6 → 6` FDs across full Track A, ICE, and Track B load; allocator page retention accounts for the bounded RSS plateau (`12,432–13,200 KiB` vs `8,304 KiB` post-warmup).
+- **Unverified in Stage 5B**: multi-hour / multi-day endurance runs, non-macOS native runtime soaks (Linux/Windows/iOS/Android), real WAN/NAT/mobile network handovers and OS sleep/wake suspension.

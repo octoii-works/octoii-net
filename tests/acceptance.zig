@@ -4537,3 +4537,251 @@ test "linked InboundAdmissionSlot and unrelated live or new handshakes survive 2
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
     try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
 }
+
+test "Stage 5B deterministic short lifecycle stability: long-lived churn and repeated init/deinit zero residual" {
+    const io = std.testing.io;
+    const alpn = "5b-short/v1";
+
+    // Part 1: Repeated Endpoint.init (owned) & Endpoint.initWithRuntime (borrowed) init/traffic/shutdown/deinit.
+    // `std.testing.allocator` detects any leaked host allocation automatically on deinit.
+    for (0..6) |cycle| {
+        const srv_id = try net.Identity.fromSeed(@splat(@as(u8, @truncate(0xd0 + cycle))));
+        const cli_id = try net.Identity.fromSeed(@splat(@as(u8, @truncate(0xe0 + cycle))));
+
+        var srv = try initEndpoint(if (cycle % 2 == 0) .owned else .borrowed, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer srv.deinit();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try initEndpoint(if (cycle % 2 == 0) .borrowed else .owned, .{
+            .identity = cli_id,
+        });
+        defer cli.deinit();
+        try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+        var c = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        defer c.close();
+        var s = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s.close();
+
+        var st_c = try c.openStream();
+        defer st_c.close();
+        try st_c.writeAll("5b-ping");
+        var st_s = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer st_s.close();
+        var buf: [7]u8 = undefined;
+        try readExact(&st_s, &buf, 2000);
+        try std.testing.expectEqualStrings("5b-ping", &buf);
+
+        // Concurrent blocked read during shutdown must wake cleanly within bounded deadline,
+        // strictly verifying the waiter entered and had NOT finished before shutdown triggered.
+        var entered = std.atomic.Value(bool).init(false);
+        var finished = std.atomic.Value(bool).init(false);
+        var done_ns = std.atomic.Value(i64).init(0);
+        var rd_err: ?anyerror = null;
+        var g: std.Io.Group = .init;
+        defer g.cancel(io);
+        try g.concurrent(io, struct {
+            fn run(
+                st: *net.Stream,
+                my_io: std.Io,
+                ent: *std.atomic.Value(bool),
+                fin: *std.atomic.Value(bool),
+                dns: *std.atomic.Value(i64),
+                out_err: *?anyerror,
+            ) void {
+                ent.store(true, .release);
+                var b: [8]u8 = undefined;
+                if (st.readWithOptions(&b, .{ .timeout_ms = 4000 })) |_| {
+                    out_err.* = null;
+                } else |e| {
+                    out_err.* = e;
+                }
+                dns.store(@intCast(std.Io.Clock.awake.now(my_io).nanoseconds), .release);
+                fin.store(true, .release);
+            }
+        }.run, .{ &st_c, io, &entered, &finished, &done_ns, &rd_err });
+
+        const enter_deadline = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (!entered.load(.acquire)) {
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds < enter_deadline);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try io.sleep(.fromMilliseconds(15), .awake);
+        try std.testing.expect(!finished.load(.acquire));
+
+        const trig: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+        cli.shutdown();
+        srv.shutdown();
+        try g.await(io);
+        try std.testing.expect(finished.load(.acquire));
+        const end = done_ns.load(.acquire);
+        try std.testing.expect(end >= trig);
+        const wake_ms = @divTrunc(end - trig, std.time.ns_per_ms);
+        try std.testing.expect(wake_ms < 500);
+        const got = rd_err orelse return error.TestUnexpectedResult;
+        try std.testing.expect(
+            got == error.EndpointClosed or
+                got == error.ConnectionClosed or
+                got == error.StreamClosed or
+                got == error.ConnectionLost,
+        );
+    }
+
+    // Part 2: Long-lived owned + borrowed endpoints with surviving stream byte continuity
+    // across ephemeral connection/stream churn, bulk connection, blocked read/write cancel,
+    // and peer revoke + explicit re-enroll with no replay.
+    const srv_id = try net.Identity.fromSeed(@splat(0xf1));
+    const cli_id = try net.Identity.fromSeed(@splat(0xf2));
+    const rev_id = try net.Identity.fromSeed(@splat(0xf3));
+
+    var srv = try initEndpoint(.owned, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.borrowed, .{ .identity = cli_id });
+    defer cli.deinit();
+
+    var rev = try initEndpoint(.borrowed, .{
+        .identity = rev_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer rev.deinit();
+    try rev.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+    try cli.enrollPeer(rev_id.peerId(), &.{.{ .address = rev.listenAddress().? }});
+
+    var primary_c = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+    var primary_s = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    var surv_c = try primary_c.openStreamWithOptions(.{ .class = .control });
+    try surv_c.writeAll("S000");
+    var surv_s = try primary_s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    var init_tag: [4]u8 = undefined;
+    try readExact(&surv_s, &init_tag, 2000);
+    try std.testing.expectEqualStrings("S000", &init_tag);
+
+    var baseline_sdk_mem: usize = 0;
+    for (0..6) |r| {
+        // Ephemeral separate bulk connection
+        var bc = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        var bs = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        var bst_c = try bc.openStreamWithOptions(.{ .class = .bulk });
+        try bst_c.writeAll("bulk-chunk");
+        try bst_c.finishWrite();
+        var bst_s = try bs.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        var bbuf: [10]u8 = undefined;
+        try readExact(&bst_s, &bbuf, 2000);
+        try std.testing.expectEqualStrings("bulk-chunk", &bbuf);
+        bst_c.close();
+        bst_s.close();
+        bc.close();
+        bs.close();
+
+        // Cancel blocked read on a separate stream with strict armed & non-early checks
+        var q_c = try primary_c.openStream();
+        try q_c.writeAll("Q");
+        var q_s = try primary_s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        var qb: [1]u8 = undefined;
+        try readExact(&q_s, &qb, 2000);
+        var cancel: net.CancelToken = .{};
+        var cr_entered = std.atomic.Value(bool).init(false);
+        var cr_finished = std.atomic.Value(bool).init(false);
+        var cr_done_ns = std.atomic.Value(i64).init(0);
+        var cr_err: ?anyerror = null;
+        var g: std.Io.Group = .init;
+        defer g.cancel(io);
+        try g.concurrent(io, struct {
+            fn run(
+                st: *net.Stream,
+                my_io: std.Io,
+                tok: *net.CancelToken,
+                ent: *std.atomic.Value(bool),
+                fin: *std.atomic.Value(bool),
+                dns: *std.atomic.Value(i64),
+                out: *?anyerror,
+            ) void {
+                ent.store(true, .release);
+                var tmp: [8]u8 = undefined;
+                if (st.readWithOptions(&tmp, .{ .timeout_ms = 3000, .cancel = tok })) |_| {
+                    out.* = null;
+                } else |e| {
+                    out.* = e;
+                }
+                dns.store(@intCast(std.Io.Clock.awake.now(my_io).nanoseconds), .release);
+                fin.store(true, .release);
+            }
+        }.run, .{ &q_c, io, &cancel, &cr_entered, &cr_finished, &cr_done_ns, &cr_err });
+        const cr_dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (!cr_entered.load(.acquire)) {
+            try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds < cr_dl);
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try io.sleep(.fromMilliseconds(15), .awake);
+        try std.testing.expect(!cr_finished.load(.acquire));
+        const cr_trig: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+        cancel.cancel();
+        try g.await(io);
+        try std.testing.expect(cr_finished.load(.acquire));
+        try std.testing.expect(cr_done_ns.load(.acquire) >= cr_trig);
+        try std.testing.expect(@divTrunc(cr_done_ns.load(.acquire) - cr_trig, std.time.ns_per_ms) < 500);
+        try std.testing.expectEqual(@as(?anyerror, error.Canceled), cr_err);
+        q_c.close();
+        q_s.close();
+
+        // Revoke + explicit re-enroll every 2 rounds (no replay)
+        if (r % 2 == 1) {
+            var rc = try cli.connectWithOptions(rev_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+            var rs = try rev.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+            var rst_c = try rc.openStream();
+            try rst_c.writeAll("pre!");
+            var rst_s = try rs.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            var pbuf: [4]u8 = undefined;
+            try readExact(&rst_s, &pbuf, 2000);
+            try std.testing.expectEqualStrings("pre!", &pbuf);
+
+            try cli.revokePeer(rev_id.peerId());
+            try std.testing.expectError(error.PeerRevoked, rst_c.writeWithOptions("no", .{ .timeout_ms = 500 }));
+            rst_c.close();
+            rst_s.close();
+            rc.close();
+            rs.close();
+
+            try std.testing.expectError(error.PeerRevoked, cli.connectWithOptions(rev_id.peerId(), alpn, .{ .timeout_ms = 500 }));
+            try cli.enrollPeer(rev_id.peerId(), &.{.{ .address = rev.listenAddress().? }});
+        }
+
+        // Verify surviving primary stream preserves exact sequence continuity
+        var msg: [8]u8 = undefined;
+        _ = std.fmt.bufPrint(&msg, "SEQ-{d:0>4}", .{r + 1}) catch unreachable;
+        try surv_c.writeAll(&msg);
+        var got_msg: [8]u8 = undefined;
+        try readExact(&surv_s, &got_msg, 2000);
+        try std.testing.expectEqualStrings(&msg, &got_msg);
+
+        if (r == 1) {
+            baseline_sdk_mem = cli.budgetSnapshot().tracked_memory_bytes;
+        } else if (r == 5) {
+            try std.testing.expectEqual(baseline_sdk_mem, cli.budgetSnapshot().tracked_memory_bytes);
+        }
+    }
+
+    surv_c.close();
+    surv_s.close();
+    primary_c.close();
+    primary_s.close();
+
+    const c_snap = cli.budgetSnapshot();
+    const s_snap = srv.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), c_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), c_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), c_snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), s_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), s_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), s_snap.queued_bytes);
+}

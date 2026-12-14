@@ -75,6 +75,13 @@ dependency importing only the public `octoii_net` module):
 - Reproducible zero-global-install builder for target-native OpenSSL 3.6.3 and
   optional `libjuice` 1.7.6 cross-link dependencies:
   `bash experiments/consumer/build_cross_deps.sh --out /tmp/octoii-cross-deps`
+- Stage 5B SDK lifecycle & bounded soak verification (separate from default
+  `zig build test`, which includes only a fast deterministic short lifecycle
+  regression):
+  `bash experiments/soak/run.sh --mode short` (one-click short regression) or
+  `bash experiments/soak/run.sh --mode soak --duration-s 60 --optimize ReleaseSafe --ice`
+  (configurable bounded soak). See
+  [Stage 5B lifecycle & soak measurements](experiments/README.md#sdk-lifecycle-and-bounded-soak-stage-5b).
 
 Static OpenSSL linkage is opt-in via `-Dstatic-openssl=true` with a target prefix
 containing `include/` and `lib/` (or `lib64/`) archives (`libssl.a`/`libcrypto.a`,
