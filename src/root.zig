@@ -20,6 +20,7 @@ pub const CandidateOrigin = identity.CandidateOrigin;
 
 pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
+pub const StreamClass = budget.StreamClass;
 
 pub const Runtime = endpoint.Runtime;
 pub const Config = endpoint.Config;
@@ -29,6 +30,7 @@ pub const AdmissionFn = endpoint.AdmissionFn;
 pub const ConnectionHandlerFn = endpoint.ConnectionHandlerFn;
 pub const ProtocolConfig = endpoint.ProtocolConfig;
 pub const ConnectOptions = endpoint.ConnectOptions;
+pub const StreamOptions = endpoint.StreamOptions;
 pub const IoOptions = endpoint.IoOptions;
 
 pub const Endpoint = endpoint.Endpoint;

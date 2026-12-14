@@ -2541,3 +2541,733 @@ test "writeAllWithOptions enforces one total deadline with partial progress and 
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
+fn readPartialWithTimeout(stream: *net.Stream, dst: []u8, timeout_ms: u32) !usize {
+    var got: usize = 0;
+    while (got < dst.len) {
+        const n = stream.readWithOptions(dst[got..], .{ .timeout_ms = timeout_ms }) catch |err| switch (err) {
+            error.DeadlineExceeded => return got,
+            else => return err,
+        };
+        if (n == 0) return error.UnexpectedEof;
+        got += n;
+    }
+    return got;
+}
+
+test "endpoint queue admission ceilings keep second connection delivering and post-drain recovery intact with 4-5 stalled bulk streams" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xb1));
+    const client_id = try net.Identity.fromSeed(@splat(0xb2));
+    const small_limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 48 * 1024,
+        .max_streams_per_connection = 32,
+        .max_total_streams = 64,
+    };
+
+    // InvalidLimits if reserved_control_bytes leaves zero static ceiling for bulk.
+    try std.testing.expectError(error.InvalidLimits, initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = .{
+            .max_queued_bytes = 48 * 1024,
+            .max_queued_bytes_per_stream = 16 * 1024,
+            .reserved_control_bytes = 48 * 1024,
+        },
+    }));
+
+    for ([_]usize{ 4, 5 }) |slow_count| {
+        var server = try initEndpoint(.borrowed, .{
+            .identity = server_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = small_limits,
+        });
+        defer server.deinit();
+        try server.registerProtocol("p1b/v1", .{ .admission_fn = admitAll });
+
+        var client = try initEndpoint(.borrowed, .{
+            .identity = client_id,
+            .limits = small_limits,
+        });
+        defer client.deinit();
+        try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+        var conn = try client.connect(server_id.peerId(), "p1b/v1");
+        defer conn.close();
+        var srv_conn = try server.acceptConnectionWithOptions("p1b/v1", .{ .timeout_ms = 3000 });
+        defer srv_conn.close();
+
+        var extra = try client.connect(server_id.peerId(), "p1b/v1");
+        defer extra.close();
+        var extra_srv = try server.acceptConnectionWithOptions("p1b/v1", .{ .timeout_ms = 3000 });
+        defer extra_srv.close();
+
+        // Second connection interactive (default class) + control streams.
+        var side_int = try extra.openStream();
+        defer side_int.close();
+        try std.testing.expectEqual(net.StreamClass.interactive, side_int.class());
+        try side_int.writeAll("I");
+        var side_int_rx = try extra_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer side_int_rx.close();
+        var one: [1]u8 = undefined;
+        try readExact(&side_int_rx, &one, 2000);
+
+        var side_ctrl = try extra.openStreamWithOptions(.{ .class = .control });
+        defer side_ctrl.close();
+        try side_ctrl.writeAll("C");
+        var side_ctrl_rx = try extra_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer side_ctrl_rx.close();
+        try readExact(&side_ctrl_rx, &one, 2000);
+
+        // Primary connection control + interactive streams.
+        var ctrl_tx = try conn.openStreamWithOptions(.{ .class = .control });
+        defer ctrl_tx.close();
+        try std.testing.expectEqual(net.StreamClass.control, ctrl_tx.class());
+        try ctrl_tx.writeAll("c");
+        var ctrl_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer ctrl_rx.close();
+        try readExact(&ctrl_rx, &one, 2000);
+
+        var int_tx = try conn.openStreamWithOptions(.{ .class = .interactive });
+        defer int_tx.close();
+        try int_tx.writeAll("i");
+        var int_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer int_rx.close();
+        try readExact(&int_rx, &one, 2000);
+
+        // Open 4 or 5 bulk streams whose receivers stop reading.
+        var writers: [5]net.Stream = undefined;
+        var readers: [5]net.Stream = undefined;
+        var committed: [5]usize = @splat(0);
+        var active: usize = 0;
+        defer for (0..active) |i| {
+            writers[i].close();
+            readers[i].close();
+        };
+
+        for (0..slow_count) |i| {
+            writers[i] = try conn.openStreamWithOptions(.{ .class = .bulk });
+            try std.testing.expectEqual(net.StreamClass.bulk, writers[i].class());
+            const seed_pos = (i + 1) * 1_000_000;
+            const b0 = [1]u8{patternByte(seed_pos)};
+            try writers[i].writeAll(&b0);
+            committed[i] = 1;
+            readers[i] = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            active += 1;
+        }
+
+        // Push bulk data on all 4-5 slow streams until backpressure hits DeadlineExceeded.
+        var chunk: [1024]u8 = undefined;
+        for (0..slow_count) |i| {
+            const seed_pos = (i + 1) * 1_000_000;
+            for (0..1024) |_| {
+                fillStreamPattern(&chunk, seed_pos + committed[i]);
+                const n = writers[i].writeWithOptions(&chunk, .{ .timeout_ms = 20 }) catch |err| switch (err) {
+                    error.DeadlineExceeded => break,
+                    else => return err,
+                };
+                committed[i] += n;
+            }
+        }
+        try io.sleep(.fromMilliseconds(30), .awake);
+
+        // Bulk must stay strictly within its global admission ceiling (36 KiB / 48 KiB).
+        const bulk_snap = client.budgetSnapshot();
+        try std.testing.expect(bulk_snap.queued_bytes <= small_limits.queueCeilingForClass(.bulk));
+        try std.testing.expect(bulk_snap.queued_bytes < small_limits.max_queued_bytes);
+
+        // Observation 1: Second connection control & interactive ACTUALLY DELIVER end-to-end.
+        try side_int.writeAllWithOptions("side-int", .{ .timeout_ms = 500 });
+        var sbuf: [16]u8 = undefined;
+        try readExact(&side_int_rx, sbuf[0..8], 500);
+        try std.testing.expectEqualStrings("side-int", sbuf[0..8]);
+
+        try side_ctrl.writeAllWithOptions("side-ctl", .{ .timeout_ms = 500 });
+        try readExact(&side_ctrl_rx, sbuf[0..8], 500);
+        try std.testing.expectEqualStrings("side-ctl", sbuf[0..8]);
+
+        // Observation 2: Same-connection control & interactive pass local SDK queue admission.
+        // Local write acceptance is NOT treated as peer delivery.
+        try ctrl_tx.writeAllWithOptions("ctrl-ok", .{ .timeout_ms = 500 });
+        try int_tx.writeAllWithOptions("intr-ok", .{ .timeout_ms = 500 });
+        try std.testing.expect(client.budgetSnapshot().queued_bytes <= small_limits.max_queued_bytes);
+
+        // Observation 3: Probe pre-drain peer reception without requiring an OpenSSL stall.
+        var ctrl_recv: [7]u8 = undefined;
+        var int_recv: [7]u8 = undefined;
+        const ctrl_pre = try readPartialWithTimeout(&ctrl_rx, &ctrl_recv, 150);
+        const int_pre = try readPartialWithTimeout(&int_rx, &int_recv, 150);
+
+        // Drain all stalled bulk streams and verify every single committed byte.
+        for (0..slow_count) |i| {
+            const seed_pos = (i + 1) * 1_000_000;
+            try drainAndVerifyPattern(&readers[i], committed[i], seed_pos, 5000);
+        }
+
+        // Observation 4: Post-drain real reception MUST complete byte-exact on both streams.
+        if (ctrl_pre < ctrl_recv.len) try readExact(&ctrl_rx, ctrl_recv[ctrl_pre..], 1500);
+        if (int_pre < int_recv.len) try readExact(&int_rx, int_recv[int_pre..], 1500);
+        try std.testing.expectEqualStrings("ctrl-ok", &ctrl_recv);
+        try std.testing.expectEqualStrings("intr-ok", &int_recv);
+
+        // Post-drain bulk recovery: all bulk streams resume cleanly and deliver exact bytes.
+        var tail_buf: [4096]u8 = undefined;
+        for (0..slow_count) |i| {
+            const seed_pos = (i + 1) * 1_000_000 + committed[i];
+            fillStreamPattern(&tail_buf, seed_pos);
+            try writers[i].writeAllWithOptions(&tail_buf, .{ .timeout_ms = 2000 });
+            try writers[i].finishWrite();
+            try drainAndVerifyPattern(&readers[i], tail_buf.len, seed_pos, 2000);
+            try std.testing.expectEqual(@as(usize, 0), try readers[i].readWithOptions(&one, .{ .timeout_ms = 2000 }));
+        }
+
+        for (0..active) |i| {
+            writers[i].close();
+            readers[i].close();
+        }
+        active = 0;
+        ctrl_tx.close();
+        ctrl_rx.close();
+        int_tx.close();
+        int_rx.close();
+        side_int.close();
+        side_int_rx.close();
+        side_ctrl.close();
+        side_ctrl_rx.close();
+        conn.close();
+        srv_conn.close();
+        extra.close();
+        extra_srv.close();
+
+        const final_snap = client.budgetSnapshot();
+        try std.testing.expectEqual(@as(u32, 0), final_snap.active_connections);
+        try std.testing.expectEqual(@as(u32, 0), final_snap.active_streams);
+        try std.testing.expectEqual(@as(usize, 0), final_snap.queued_bytes);
+    }
+}
+
+test "default limits: pre-drain delivery with 1 stalled bulk, second-connection delivery and post-drain recovery with 2 stalled bulks" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xb3));
+    const client_id = try net.Identity.fromSeed(@splat(0xb4));
+    const default_limits = net.Limits{};
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = default_limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("def/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = default_limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "def/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("def/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var extra = try client.connect(server_id.peerId(), "def/v1");
+    defer extra.close();
+    var extra_srv = try server.acceptConnectionWithOptions("def/v1", .{ .timeout_ms = 3000 });
+    defer extra_srv.close();
+
+    var side = try extra.openStreamWithOptions(.{ .class = .control });
+    defer side.close();
+    try side.writeAll("S");
+    var side_rx = try extra_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer side_rx.close();
+    var one: [1]u8 = undefined;
+    try readExact(&side_rx, &one, 2000);
+
+    var ctrl_tx = try conn.openStreamWithOptions(.{ .class = .control });
+    defer ctrl_tx.close();
+    try ctrl_tx.writeAll("c");
+    var ctrl_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ctrl_rx.close();
+    try readExact(&ctrl_rx, &one, 2000);
+
+    var int_tx = try conn.openStream();
+    defer int_tx.close();
+    try std.testing.expectEqual(net.StreamClass.interactive, int_tx.class());
+    try int_tx.writeAll("i");
+    var int_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer int_rx.close();
+    try readExact(&int_rx, &one, 2000);
+
+    var b0_tx = try conn.openStreamWithOptions(.{ .class = .bulk });
+    defer b0_tx.close();
+    try b0_tx.writeAll(&.{patternByte(10_000_000)});
+    var b0_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b0_rx.close();
+
+    var b1_tx = try conn.openStreamWithOptions(.{ .class = .bulk });
+    defer b1_tx.close();
+    try b1_tx.writeAll(&.{patternByte(20_000_000)});
+    var b1_rx = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b1_rx.close();
+
+    // Part A: Stall 1 bulk stream. Under OpenSSL 3.6.3 initial windows (observed 512 KiB/stream
+    // vs 768 KiB connection MAX_DATA), connection flow-control still has room so same-connection
+    // control and interactive streams actually deliver pre-drain within 500 ms.
+    var b0_sent: usize = 1;
+    var chunk: [4096]u8 = undefined;
+    for (0..512) |_| {
+        fillStreamPattern(&chunk, 10_000_000 + b0_sent);
+        const n = b0_tx.writeWithOptions(&chunk, .{ .timeout_ms = 20 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+        b0_sent += n;
+    }
+    var rbuf: [16]u8 = undefined;
+    try ctrl_tx.writeAllWithOptions("c1", .{ .timeout_ms = 500 });
+    try readExact(&ctrl_rx, rbuf[0..2], 500);
+    try std.testing.expectEqualStrings("c1", rbuf[0..2]);
+
+    try int_tx.writeAllWithOptions("i1", .{ .timeout_ms = 500 });
+    try readExact(&int_rx, rbuf[0..2], 500);
+    try std.testing.expectEqualStrings("i1", rbuf[0..2]);
+
+    // Part B: Stall a second bulk stream. Do not require a version-specific stall;
+    // distinguish second-connection real delivery, pre-drain reception, and post-drain reception.
+    var b1_sent: usize = 1;
+    for (0..512) |_| {
+        fillStreamPattern(&chunk, 20_000_000 + b1_sent);
+        const n = b1_tx.writeWithOptions(&chunk, .{ .timeout_ms = 20 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+        b1_sent += n;
+    }
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    // SDK queue admission stays within the bulk ceiling.
+    try std.testing.expect(client.budgetSnapshot().queued_bytes <= default_limits.queueCeilingForClass(.bulk));
+
+    // Second connection delivers end-to-end immediately regardless of conn's flow-control state.
+    try side.writeAllWithOptions("s2", .{ .timeout_ms = 500 });
+    try readExact(&side_rx, rbuf[0..2], 500);
+    try std.testing.expectEqualStrings("s2", rbuf[0..2]);
+
+    // Local SDK admission succeeds for same-connection control & interactive; probe pre-drain reception.
+    try ctrl_tx.writeAllWithOptions("c2", .{ .timeout_ms = 500 });
+    try int_tx.writeAllWithOptions("i2", .{ .timeout_ms = 500 });
+    var c2_buf: [2]u8 = undefined;
+    var i2_buf: [2]u8 = undefined;
+    const c2_pre = try readPartialWithTimeout(&ctrl_rx, &c2_buf, 150);
+    const i2_pre = try readPartialWithTimeout(&int_rx, &i2_buf, 150);
+
+    // Drain b0_rx (advancing connection flow control if stalled), then assert real post-drain delivery.
+    try drainAndVerifyPattern(&b0_rx, b0_sent, 10_000_000, 5000);
+    if (c2_pre < c2_buf.len) try readExact(&ctrl_rx, c2_buf[c2_pre..], 1500);
+    if (i2_pre < i2_buf.len) try readExact(&int_rx, i2_buf[i2_pre..], 1500);
+    try std.testing.expectEqualStrings("c2", &c2_buf);
+    try std.testing.expectEqualStrings("i2", &i2_buf);
+
+    try drainAndVerifyPattern(&b1_rx, b1_sent, 20_000_000, 5000);
+
+    // Post-drain bulk recovery: both bulk streams deliver subsequent writes + FIN byte-exact.
+    var after: [4096]u8 = undefined;
+    fillStreamPattern(&after, 10_000_000 + b0_sent);
+    try b0_tx.writeAllWithOptions(&after, .{ .timeout_ms = 2000 });
+    try b0_tx.finishWrite();
+    try drainAndVerifyPattern(&b0_rx, after.len, 10_000_000 + b0_sent, 2000);
+    try std.testing.expectEqual(@as(usize, 0), try b0_rx.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+    fillStreamPattern(&after, 20_000_000 + b1_sent);
+    try b1_tx.writeAllWithOptions(&after, .{ .timeout_ms = 2000 });
+    try b1_tx.finishWrite();
+    try drainAndVerifyPattern(&b1_rx, after.len, 20_000_000 + b1_sent, 2000);
+    try std.testing.expectEqual(@as(usize, 0), try b1_rx.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+    b0_tx.close();
+    b0_rx.close();
+    b1_tx.close();
+    b1_rx.close();
+    ctrl_tx.close();
+    ctrl_rx.close();
+    int_tx.close();
+    int_rx.close();
+    side.close();
+    side_rx.close();
+    conn.close();
+    srv_conn.close();
+    extra.close();
+    extra_srv.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "bidirectional stopRead with open write side bounds peer bulk admission and preserves second-connection delivery" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xb5));
+    const client_id = try net.Identity.fromSeed(@splat(0xb6));
+    const limits = net.Limits{
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 48 * 1024,
+    };
+
+    var server = try initEndpoint(.borrowed, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = limits,
+    });
+    defer server.deinit();
+    try server.registerProtocol("stop/v1", .{ .admission_fn = admitAll });
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = client_id,
+        .limits = limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var conn = try client.connect(server_id.peerId(), "stop/v1");
+    defer conn.close();
+    var srv_conn = try server.acceptConnectionWithOptions("stop/v1", .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var extra = try client.connect(server_id.peerId(), "stop/v1");
+    defer extra.close();
+    var extra_srv = try server.acceptConnectionWithOptions("stop/v1", .{ .timeout_ms = 3000 });
+    defer extra_srv.close();
+
+    var side_c = try extra.openStreamWithOptions(.{ .class = .control });
+    defer side_c.close();
+    try side_c.writeAll("e");
+    var side_s = try extra_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer side_s.close();
+    var one: [1]u8 = undefined;
+    try readExact(&side_s, &one, 2000);
+
+    var ctrl_c = try conn.openStreamWithOptions(.{ .class = .control });
+    defer ctrl_c.close();
+    try ctrl_c.writeAll("c");
+    var ctrl_s = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ctrl_s.close();
+    try readExact(&ctrl_s, &one, 2000);
+
+    // Case 1: Single bidi stream calls stopRead() while keeping write side open; remote pushes bulk.
+    var b0_c = try conn.openStreamWithOptions(.{ .class = .bulk });
+    defer b0_c.close();
+    try b0_c.writeAll("0");
+    var b0_s = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b0_s.close();
+    try readExact(&b0_s, &one, 2000);
+    try b0_s.stopRead(1);
+
+    var chunk: [2048]u8 = @splat(0x41);
+    for (0..512) |_| {
+        _ = b0_c.writeWithOptions(&chunk, .{ .timeout_ms = 15 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+    }
+
+    // 1. Client bulk queue stays within its admission ceiling.
+    try std.testing.expect(client.budgetSnapshot().queued_bytes <= limits.queueCeilingForClass(.bulk));
+    // 2. Under initial OpenSSL 3.6.3 windows, 1 stopRead stream leaves connection window for control.
+    var rbuf: [16]u8 = undefined;
+    try ctrl_c.writeAllWithOptions("ping1", .{ .timeout_ms = 500 });
+    try readExact(&ctrl_s, rbuf[0..5], 500);
+    try std.testing.expectEqualStrings("ping1", rbuf[0..5]);
+    // 3. Server's still-open write side on b0_s continues delivering to client.
+    try b0_s.writeAllWithOptions("srv-reply", .{ .timeout_ms = 500 });
+    try readExact(&b0_c, rbuf[0..9], 500);
+    try std.testing.expectEqualStrings("srv-reply", rbuf[0..9]);
+
+    // Case 2: Second bidi stream also calls stopRead() with open write side while remote pushes bulk.
+    var b1_c = try conn.openStreamWithOptions(.{ .class = .bulk });
+    defer b1_c.close();
+    try b1_c.writeAll("1");
+    var b1_s = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b1_s.close();
+    try readExact(&b1_s, &one, 2000);
+    try b1_s.stopRead(2);
+
+    for (0..512) |_| {
+        _ = b1_c.writeWithOptions(&chunk, .{ .timeout_ms = 15 }) catch |err| switch (err) {
+            error.DeadlineExceeded => break,
+            else => return err,
+        };
+    }
+    try std.testing.expect(client.budgetSnapshot().queued_bytes <= limits.queueCeilingForClass(.bulk));
+
+    // Second connection continues delivering end-to-end even when 2 stopRead streams fill conn.
+    try side_c.writeAllWithOptions("extra-ok", .{ .timeout_ms = 500 });
+    try readExact(&side_s, rbuf[0..8], 500);
+    try std.testing.expectEqualStrings("extra-ok", rbuf[0..8]);
+
+    // Concluding both server write sides emits STOP_SENDING(0) so remote writers observe StreamReset.
+    try b0_s.finishWrite();
+    try std.testing.expectEqual(@as(usize, 0), try b0_c.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+    try b1_s.finishWrite();
+    try std.testing.expectEqual(@as(usize, 0), try b1_c.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+    for ([_]*net.Stream{ &b0_c, &b1_c }) |writer| {
+        var saw_reset = false;
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (std.Io.Clock.awake.now(io).nanoseconds < deadline) {
+            _ = writer.writeWithOptions("after-stop", .{ .timeout_ms = 100 }) catch |err| switch (err) {
+                error.StreamReset => {
+                    saw_reset = true;
+                    break;
+                },
+                error.DeadlineExceeded => continue,
+                else => return err,
+            };
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(saw_reset);
+    }
+
+    b0_c.close();
+    b0_s.close();
+    b1_c.close();
+    b1_s.close();
+    ctrl_c.close();
+    ctrl_s.close();
+    side_c.close();
+    side_s.close();
+    conn.close();
+    srv_conn.close();
+    extra.close();
+    extra_srv.close();
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "stream setClass wakes pre-submission bulk writer on upgrade and preserves in-flight retry on downgrade" {
+    const io = std.testing.io;
+    const server_id = try net.Identity.fromSeed(@splat(0xb7));
+    const client_id = try net.Identity.fromSeed(@splat(0xb8));
+
+    // Part A: Upgrading a bulk stream waiting before OpenSSL submission wakes it promptly.
+    {
+        // Bulk ceiling = 18 KiB < per-stream cap = 20 KiB < control ceiling = 24 KiB.
+        const limits = net.Limits{
+            .max_queued_bytes = 24 * 1024,
+            .max_queued_bytes_per_stream = 20 * 1024,
+            .reserved_control_bytes = 6 * 1024,
+        };
+
+        var server = try initEndpoint(.borrowed, .{
+            .identity = server_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = limits,
+        });
+        defer server.deinit();
+        try server.registerProtocol("cls/v1", .{ .admission_fn = admitAll });
+
+        var client = try initEndpoint(.borrowed, .{
+            .identity = client_id,
+            .limits = limits,
+        });
+        defer client.deinit();
+        try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+        var c1 = try client.connect(server_id.peerId(), "cls/v1");
+        defer c1.close();
+        var s1 = try server.acceptConnectionWithOptions("cls/v1", .{ .timeout_ms = 3000 });
+        defer s1.close();
+
+        var c2 = try client.connect(server_id.peerId(), "cls/v1");
+        defer c2.close();
+        var s2 = try server.acceptConnectionWithOptions("cls/v1", .{ .timeout_ms = 3000 });
+        defer s2.close();
+
+        // Open two bulk streams on c1 without reading on s1 so stream 0 fills its 512 KiB
+        // peer window and stream 1 hits connection flow-control, buffering exactly the 18 KiB
+        // client `.bulk` admission ceiling locally.
+        var hold_tx0 = try c1.openStreamWithOptions(.{ .class = .bulk });
+        defer hold_tx0.close();
+        try hold_tx0.writeAll("h");
+        var hold_rx0 = try s1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer hold_rx0.close();
+
+        var hold_tx1 = try c1.openStreamWithOptions(.{ .class = .bulk });
+        defer hold_tx1.close();
+        try hold_tx1.writeAll("k");
+        var hold_rx1 = try s1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer hold_rx1.close();
+
+        var fill: [16384]u8 = @splat(0x33);
+        for ([_]*net.Stream{ &hold_tx0, &hold_tx1 }) |htx| {
+            for (0..64) |_| {
+                _ = htx.writeWithOptions(&fill, .{ .timeout_ms = 30 }) catch |err| switch (err) {
+                    error.DeadlineExceeded => break,
+                    else => return err,
+                };
+            }
+        }
+        try std.testing.expectEqual(limits.queueCeilingForClass(.bulk), client.budgetSnapshot().queued_bytes);
+
+        var up_tx = try c2.openStreamWithOptions(.{ .class = .bulk });
+        defer up_tx.close();
+        var writer_err: ?anyerror = null;
+        var written: usize = 0;
+        var done = std.atomic.Value(bool).init(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try group.concurrent(io, struct {
+            fn run(s: *net.Stream, out_n: *usize, out_err: *?anyerror, finished: *std.atomic.Value(bool)) void {
+                defer finished.store(true, .release);
+                out_n.* = s.writeWithOptions("upgraded", .{ .timeout_ms = 3000 }) catch |err| {
+                    out_err.* = err;
+                    return;
+                };
+            }
+        }.run, .{ &up_tx, &written, &writer_err, &done });
+
+        try io.sleep(.fromMilliseconds(25), .awake);
+        // Bulk writer must still be waiting on the saturated bulk ceiling before upgrade.
+        try std.testing.expect(!done.load(.acquire));
+        up_tx.setClass(.control);
+        try std.testing.expectEqual(net.StreamClass.control, up_tx.class());
+        try group.await(io);
+        if (writer_err) |err| return err;
+        try std.testing.expectEqual(@as(usize, 8), written);
+
+        var up_rx = try s2.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer up_rx.close();
+        var rbuf: [8]u8 = undefined;
+        try readExact(&up_rx, &rbuf, 2000);
+        try std.testing.expectEqualStrings("upgraded", &rbuf);
+
+        hold_tx0.close();
+        hold_rx0.close();
+        hold_tx1.close();
+        hold_rx1.close();
+        up_tx.close();
+        up_rx.close();
+        c1.close();
+        s1.close();
+        c2.close();
+        s2.close();
+
+        const snap = client.budgetSnapshot();
+        try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+        try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+        try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    }
+
+    // Part B: Downgrading a control stream to bulk during an active OpenSSL WANT_WRITE retry
+    // (where retry_len = 20 KiB exceeds the new bulk ceiling = 18 KiB) pins the submitted class
+    // until completion without altering retry_len, and subsequent writes use the new bulk ceiling.
+    {
+        const limits = net.Limits{
+            .max_queued_bytes = 24 * 1024,
+            .max_queued_bytes_per_stream = 20 * 1024,
+            .reserved_control_bytes = 6 * 1024,
+        };
+        try std.testing.expectEqual(@as(usize, 18 * 1024), limits.queueCeilingForClass(.bulk));
+
+        var server = try initEndpoint(.borrowed, .{
+            .identity = server_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = limits,
+        });
+        defer server.deinit();
+        try server.registerProtocol("cls2/v1", .{ .admission_fn = admitAll });
+
+        var client = try initEndpoint(.borrowed, .{
+            .identity = client_id,
+            .limits = limits,
+        });
+        defer client.deinit();
+        try client.enrollPeer(server_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+        var c = try client.connect(server_id.peerId(), "cls2/v1");
+        defer c.close();
+        var s = try server.acceptConnectionWithOptions("cls2/v1", .{ .timeout_ms = 3000 });
+        defer s.close();
+
+        var tx = try c.openStreamWithOptions(.{ .class = .control });
+        defer tx.close();
+        var init_b = [1]u8{patternByte(0)};
+        try tx.writeAll(&init_b);
+        var rx = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer rx.close();
+
+        // Fill peer stream receive window (512 KiB on OpenSSL 3.6.3) so ACKs drain client queued_bytes
+        // to 0 while peer MAX_STREAM_DATA is exhausted, causing the next 20 KiB `.control` write to
+        // submit to OpenSSL and hit real WANT_WRITE with retry_len = 20 KiB > 18 KiB bulk ceiling.
+        var pre_written: usize = 1;
+        var fill: [16384]u8 = undefined;
+        for (0..64) |_| {
+            fillStreamPattern(&fill, pre_written);
+            const n = tx.writeWithOptions(&fill, .{ .timeout_ms = 30 }) catch |err| switch (err) {
+                error.DeadlineExceeded => break,
+                else => return err,
+            };
+            pre_written += n;
+        }
+        try std.testing.expect(limits.queueCeilingForClass(.control) - client.budgetSnapshot().queued_bytes >= 20 * 1024);
+
+        // Start a 20 KiB write under `.control` (> 18 KiB bulk ceiling), let it submit and hit WANT_WRITE,
+        // then downgrade the stream to `.bulk` before draining the peer.
+        var payload: [20 * 1024]u8 = undefined;
+        fillStreamPattern(&payload, pre_written);
+        var active_written: usize = 0;
+        var active_err: ?anyerror = null;
+        var active_done = std.atomic.Value(bool).init(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        try group.concurrent(io, struct {
+            fn run(st: *net.Stream, data: []const u8, out_n: *usize, out_err: *?anyerror, finished: *std.atomic.Value(bool)) void {
+                defer finished.store(true, .release);
+                out_n.* = st.writeWithOptions(data, .{ .timeout_ms = 4000 }) catch |err| {
+                    out_err.* = err;
+                    return;
+                };
+            }
+        }.run, .{ &tx, &payload, &active_written, &active_err, &active_done });
+
+        try io.sleep(.fromMilliseconds(25), .awake);
+        try std.testing.expect(!active_done.load(.acquire));
+        tx.setClass(.bulk);
+        try std.testing.expectEqual(net.StreamClass.bulk, tx.class());
+
+        // Drain the pre-written bytes so the pinned 20 KiB WANT_WRITE retry completes cleanly.
+        try drainAndVerifyPattern(&rx, pre_written, 0, 5000);
+        try group.await(io);
+        if (active_err) |err| return err;
+        // Because `.control` was pinned for the in-flight retry, OpenSSL received the exact 20 KiB
+        // retry (strictly larger than the 18 KiB `.bulk` ceiling) instead of stranding at 0.
+        try std.testing.expectEqual(@as(usize, 20 * 1024), active_written);
+        try drainAndVerifyPattern(&rx, active_written, pre_written, 4000);
+
+        // Subsequent single writeWithOptions call starts unpinned and observes the 18 KiB `.bulk` ceiling.
+        const next_pos = pre_written + active_written;
+        fillStreamPattern(&payload, next_pos);
+        const bulk_n = try tx.writeWithOptions(&payload, .{ .timeout_ms = 2000 });
+        try std.testing.expect(bulk_n > 0);
+        try std.testing.expect(bulk_n <= limits.queueCeilingForClass(.bulk));
+        try tx.finishWrite();
+        try drainAndVerifyPattern(&rx, bulk_n, next_pos, 2000);
+        var one: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), try rx.readWithOptions(&one, .{ .timeout_ms = 2000 }));
+
+        tx.close();
+        rx.close();
+        c.close();
+        s.close();
+
+        const snap = client.budgetSnapshot();
+        try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+        try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+        try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    }
+}

@@ -297,6 +297,36 @@ stream or a read operation on a send-only stream returns `error.WrongDirection`.
   bytes, wakes any blocked readers/writers with `error.StreamClosed`, concludes
   an un-reset write side with FIN, and flushes `STOP_SENDING(0)` for an
   unfinished receive side.
+- **Service classes & endpoint queue admission ceilings** (`StreamClass`:
+  `.control`, `.interactive`, `.bulk`; `openStreamWithOptions`,
+  `openUniStreamWithOptions`, `Stream.setClass`, `Limits.reserved_control_bytes`):
+  `StreamClass` is a local advisory hint (not transmitted on the wire). Streams
+  opened with `openStream` / `openUniStream` or accepted with `acceptStream`
+  default to `.interactive`. Global queue admission ceilings partition
+  `Limits.max_queued_bytes` so `.bulk` streams cannot fill the endpoint queue
+  past `max_queued_bytes - reserved_non_bulk` (default reserve:
+  `min(max_queued_bytes / 4, max_queued_bytes_per_stream)`, always strictly
+  less than `max_queued_bytes` so `.bulk` keeps a non-zero static ceiling and
+  recovers once queued bytes drain), `.interactive` admits up to
+  `max_queued_bytes - reserved_control_only` (a quarter of the non-bulk
+  reserve), and `.control` plus encrypted transport datagrams share the full
+  `max_queued_bytes` pool. Because `.control` and transport packets share the
+  same global ceiling, this mechanism provides SDK queue admission headroom
+  against stalled `.bulk` streams rather than guaranteed fairness under
+  sustained contention or exclusive per-connection isolation. Changing a
+  stream's class via `setClass` applies to subsequent write calls (and any
+  waiting write that has not yet submitted to OpenSSL); an in-flight OpenSSL
+  retry keeps its submitted class until completion.
+  **Measured OpenSSL 3.6.3 single-connection initial flow-control condition**:
+  OpenSSL 3.6.3 exposes no public API to tune QUIC flow-control windows or
+  stream priority; in loopback measurements on OpenSSL 3.6.3, initial receive
+  windows were observed at `512 KiB` per remote bidirectional stream and
+  `768 KiB` for connection-level `MAX_DATA`. Under those initial conditions on
+  a single QUIC connection, one stalled bulk stream left `256 KiB` of
+  connection window for other streams to deliver immediately, whereas two or
+  more concurrently unread bulk streams filled `MAX_DATA` until at least one
+  stalled reader drained (while another connection on the same endpoint kept
+  its own QUIC flow-control window).
 
 ## License
 

@@ -1,6 +1,17 @@
 const std = @import("std");
 const PeerId = @import("identity.zig").PeerId;
 
+/// RFC 0001 §5: Local advisory stream service class hint. Confers no wire
+/// privilege or protocol semantics; partitions local endpoint queue admission
+/// ceilings so `.bulk` streams stay below `Limits.max_queued_bytes` and leave
+/// queue admission headroom for `.interactive`/`.control` streams and transport
+/// datagrams sharing the same endpoint.
+pub const StreamClass = enum {
+    control,
+    interactive,
+    bulk,
+};
+
 /// RFC 0004 §3 & ADR 0001: Finite default resource budgets enforced identically
 /// in both `Endpoint.init` and `Endpoint.initWithRuntime` modes.
 ///
@@ -28,6 +39,13 @@ pub const Limits = struct {
     max_queued_bytes: usize = 4 * 1024 * 1024,
     /// Maximum queued bytes per individual stream.
     max_queued_bytes_per_stream: usize = 256 * 1024,
+    /// Global endpoint queue bytes withheld from `.bulk` admission ceilings so
+    /// `.interactive`, `.control`, and transport packets retain headroom below
+    /// `max_queued_bytes`. `.control` and transport packets may still occupy up
+    /// to 100% of `max_queued_bytes` under sustained contention. `null` defaults
+    /// to `min(max_queued_bytes / 4, max_queued_bytes_per_stream)` (always
+    /// strictly below `max_queued_bytes` so `.bulk` keeps a non-zero static ceiling).
+    reserved_control_bytes: ?usize = null,
     /// Maximum worker tasks spawned by the endpoint runtime.
     max_workers: u32 = 8,
     /// Maximum active timers/deadlines tracked by the endpoint.
@@ -49,8 +67,37 @@ pub const Limits = struct {
         if (self.max_streams_per_connection > self.max_total_streams) return error.InvalidLimits;
         if (self.max_queued_bytes == 0 or self.max_queued_bytes_per_stream == 0) return error.InvalidLimits;
         if (self.max_queued_bytes_per_stream > self.max_queued_bytes) return error.InvalidLimits;
+        if (self.reserved_control_bytes) |reserved| {
+            if (reserved >= self.max_queued_bytes) return error.InvalidLimits;
+        }
         if (self.max_workers == 0 or self.max_timers == 0) return error.InvalidLimits;
         if (self.dial_timeout_ms == 0 or self.drain_timeout_ms == 0 or self.admission_timeout_ms == 0) return error.InvalidLimits;
+    }
+
+    /// Global endpoint queue bytes withheld from `.bulk` admission so `.interactive`,
+    /// `.control`, and transport packets retain admission headroom above the `.bulk` ceiling.
+    pub fn effectiveReservedNonBulkBytes(self: Limits) usize {
+        if (self.reserved_control_bytes) |reserved| return @min(reserved, self.max_queued_bytes -| 1);
+        if (self.max_queued_bytes <= 1) return 0;
+        return @min(self.max_queued_bytes - 1, @min(self.max_queued_bytes / 4, self.max_queued_bytes_per_stream));
+    }
+
+    /// Global endpoint queue bytes withheld from `.interactive` admission so `.control`
+    /// and transport packets retain a higher admission ceiling (`max_queued_bytes`).
+    pub fn effectiveReservedControlOnlyBytes(self: Limits) usize {
+        const non_bulk = self.effectiveReservedNonBulkBytes();
+        if (non_bulk <= 1) return 0;
+        return @max(@as(usize, 1), non_bulk / 4);
+    }
+
+    /// Global endpoint-wide queued-byte admission ceiling for writes of `class`.
+    /// `.control` (and transport packets) may use up to `max_queued_bytes`.
+    pub fn queueCeilingForClass(self: Limits, class: StreamClass) usize {
+        return switch (class) {
+            .control => self.max_queued_bytes,
+            .interactive => self.max_queued_bytes - self.effectiveReservedControlOnlyBytes(),
+            .bulk => self.max_queued_bytes - self.effectiveReservedNonBulkBytes(),
+        };
     }
 };
 
@@ -287,18 +334,31 @@ pub const BudgetTracker = struct {
         self.queued_bytes -= bytes;
     }
 
-    pub fn tryReserveQueueBytes(self: *BudgetTracker, stream_queued: *usize, bytes: usize) bool {
+    pub fn availableQueueBytesForClass(self: *BudgetTracker, stream_queued: usize, class: StreamClass) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const stream_room = self.limits.max_queued_bytes_per_stream -| stream_queued;
+        const ceiling = self.limits.queueCeilingForClass(class);
+        const total_room = ceiling -| self.queued_bytes;
+        return @min(stream_room, total_room);
+    }
+
+    pub fn tryReserveQueueBytesForClass(self: *BudgetTracker, stream_queued: *usize, bytes: usize, class: StreamClass) bool {
         if (bytes == 0) return true;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const next_stream = std.math.add(usize, stream_queued.*, bytes) catch return false;
         if (next_stream > self.limits.max_queued_bytes_per_stream) return false;
         const next_total = std.math.add(usize, self.queued_bytes, bytes) catch return false;
-        if (next_total > self.limits.max_queued_bytes) return false;
+        if (next_total > self.limits.queueCeilingForClass(class)) return false;
         stream_queued.* = next_stream;
         self.queued_bytes = next_total;
         if (self.queued_bytes > self.peak_queued_bytes) self.peak_queued_bytes = self.queued_bytes;
         return true;
+    }
+
+    pub fn tryReserveQueueBytes(self: *BudgetTracker, stream_queued: *usize, bytes: usize) bool {
+        return self.tryReserveQueueBytesForClass(stream_queued, bytes, .control);
     }
 
     pub fn releaseQueueBytes(self: *BudgetTracker, stream_queued: *usize, bytes: usize) void {
@@ -471,5 +531,61 @@ test "BudgetTracker enforces endpoint totals and per-peer limits" {
     try std.testing.expect(!tracker.tryReserveQueueBytes(&q2, 1));
     tracker.releaseQueueBytes(&q1, 60);
     tracker.releaseQueueBytes(&q2, 40);
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().queued_bytes);
+}
+
+test "BudgetTracker enforces global admission ceilings across control, interactive and bulk" {
+    const tight = Limits{
+        .max_queued_bytes = 48 * 1024,
+        .max_queued_bytes_per_stream = 16 * 1024,
+    };
+    try tight.validate();
+    // Default headroom: min(48KiB/4, 16KiB) = 12KiB above bulk ceiling, 3KiB above interactive ceiling.
+    try std.testing.expectEqual(@as(usize, 12 * 1024), tight.effectiveReservedNonBulkBytes());
+    try std.testing.expectEqual(@as(usize, 3 * 1024), tight.effectiveReservedControlOnlyBytes());
+    try std.testing.expectEqual(@as(usize, 36 * 1024), tight.queueCeilingForClass(.bulk));
+    try std.testing.expectEqual(@as(usize, 45 * 1024), tight.queueCeilingForClass(.interactive));
+    try std.testing.expectEqual(@as(usize, 48 * 1024), tight.queueCeilingForClass(.control));
+
+    // Invalid: reserving entire endpoint budget leaves zero static ceiling for bulk.
+    const bad = Limits{
+        .max_queued_bytes = 48 * 1024,
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .reserved_control_bytes = 48 * 1024,
+    };
+    try std.testing.expectError(error.InvalidLimits, bad.validate());
+
+    var tracker = BudgetTracker.init(tight, std.testing.io);
+    defer tracker.deinit(std.testing.allocator);
+
+    var b1: usize = 0;
+    var b2: usize = 0;
+    var b3: usize = 0;
+    var inter: usize = 0;
+    var ctrl: usize = 0;
+
+    // 3 bulk streams can claim up to 36 KiB total, leaving 12 KiB admission headroom.
+    try std.testing.expect(tracker.tryReserveQueueBytesForClass(&b1, 16 * 1024, .bulk));
+    try std.testing.expect(tracker.tryReserveQueueBytesForClass(&b2, 16 * 1024, .bulk));
+    try std.testing.expectEqual(@as(usize, 4 * 1024), tracker.availableQueueBytesForClass(b3, .bulk));
+    try std.testing.expect(!tracker.tryReserveQueueBytesForClass(&b3, 4 * 1024 + 1, .bulk));
+    try std.testing.expect(tracker.tryReserveQueueBytesForClass(&b3, 4 * 1024, .bulk));
+    try std.testing.expectEqual(@as(usize, 0), tracker.availableQueueBytesForClass(b3, .bulk));
+
+    // Interactive can still admit up to 9 KiB above the bulk ceiling.
+    try std.testing.expectEqual(@as(usize, 9 * 1024), tracker.availableQueueBytesForClass(inter, .interactive));
+    try std.testing.expect(tracker.tryReserveQueueBytesForClass(&inter, 9 * 1024, .interactive));
+    try std.testing.expectEqual(@as(usize, 0), tracker.availableQueueBytesForClass(inter, .interactive));
+
+    // Control can still admit the remaining 3 KiB up to max_queued_bytes.
+    try std.testing.expectEqual(@as(usize, 3 * 1024), tracker.availableQueueBytesForClass(ctrl, .control));
+    try std.testing.expect(tracker.tryReserveQueueBytesForClass(&ctrl, 3 * 1024, .control));
+    try std.testing.expectEqual(@as(usize, 48 * 1024), tracker.snapshot().queued_bytes);
+
+    tracker.releaseQueueBytes(&ctrl, ctrl);
+    tracker.releaseQueueBytes(&inter, inter);
+    tracker.releaseQueueBytes(&b3, b3);
+    tracker.releaseQueueBytes(&b2, b2);
+    tracker.releaseQueueBytes(&b1, b1);
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().queued_bytes);
 }

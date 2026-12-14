@@ -18,6 +18,7 @@ pub const AddressCandidate = identity.AddressCandidate;
 pub const CandidateOrigin = identity.CandidateOrigin;
 pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
+pub const StreamClass = budget.StreamClass;
 
 /// ADR 0001: Host-provided runtime facilities for `Endpoint.initWithRuntime`.
 /// Borrowed until `Endpoint.deinit()` returns; never destroyed by the SDK.
@@ -102,6 +103,10 @@ pub const ConnectOptions = struct {
     cancel: ?*const CancelToken = null,
     /// Optional candidate list overriding enrolled candidates for this dial.
     candidates: ?[]const AddressCandidate = null,
+};
+
+pub const StreamOptions = struct {
+    class: StreamClass = .interactive,
 };
 
 pub const IoOptions = struct {
@@ -317,6 +322,7 @@ const StreamState = struct {
     unidirectional: bool,
     can_read: bool,
     can_write: bool,
+    service_class: StreamClass = .interactive,
     write_in_progress: bool = false,
     write_concluded: bool = false,
     write_reset_local: bool = false,
@@ -3571,15 +3577,25 @@ pub const Connection = struct {
 
     /// ADR 0001: Open a bidirectional QUIC stream on this connection.
     pub fn openStream(self: *Connection) StreamOpenError!Stream {
-        return self.openStreamInternal(false);
+        return self.openStreamInternal(false, .interactive);
+    }
+
+    /// Open a bidirectional QUIC stream with explicit service-class hint.
+    pub fn openStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
+        return self.openStreamInternal(false, opts.class);
     }
 
     /// RFC 0001 §5: Open a unidirectional QUIC stream on this connection.
     pub fn openUniStream(self: *Connection) StreamOpenError!Stream {
-        return self.openStreamInternal(true);
+        return self.openStreamInternal(true, .interactive);
     }
 
-    fn openStreamInternal(self: *Connection, unidirectional: bool) StreamOpenError!Stream {
+    /// Open a unidirectional QUIC stream with explicit service-class hint.
+    pub fn openUniStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
+        return self.openStreamInternal(true, opts.class);
+    }
+
+    fn openStreamInternal(self: *Connection, unidirectional: bool, class: StreamClass) StreamOpenError!Stream {
         const cs = self.state orelse return error.ConnectionClosed;
         const ep = cs.endpoint;
         if (!ep.beginOp()) return error.EndpointClosed;
@@ -3619,6 +3635,7 @@ pub const Connection = struct {
             .unidirectional = unidirectional,
             .can_read = !unidirectional,
             .can_write = true,
+            .service_class = class,
         };
         cs.retain(); // held by StreamState until StreamState is destroyed
         cs.streams.append(alloc, st) catch {
@@ -3737,6 +3754,35 @@ pub const Stream = struct {
         return self.state.?.unidirectional;
     }
 
+    /// Return the local advisory service class for this stream.
+    pub fn class(self: *const Stream) StreamClass {
+        const st = self.state orelse return .interactive;
+        const cs = st.conn;
+        const m = cs.owner.mutex();
+        m.lockUncancelable(cs.endpoint.io);
+        defer m.unlock(cs.endpoint.io);
+        return st.service_class;
+    }
+
+    /// Update the local advisory service class for this stream (useful for tagging
+    /// accepted inbound streams as `.control`, `.interactive`, or `.bulk`).
+    pub fn setClass(self: *Stream, new_class: StreamClass) void {
+        const st = self.state orelse return;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return;
+        defer ep.endOp();
+
+        st.retain();
+        defer st.release();
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        st.service_class = new_class;
+        cs.owner.cond().broadcast(ep.io);
+        m.unlock(ep.io);
+    }
+
     /// Write at least one byte (unless `data.len == 0`) from caller-owned `data`.
     /// Borrows `data` strictly for the duration of this call (RFC 0004 §3).
     pub fn write(self: *Stream, data: []const u8) StreamWriteError!usize {
@@ -3749,12 +3795,64 @@ pub const Stream = struct {
         return if (available >= len) len else 0;
     }
 
+    // Once a write attempt has been submitted to OpenSSL (`pinned_class != null`),
+    // keep its admission class fixed until that write call finishes so a concurrent
+    // `setClass` downgrade cannot shrink the ceiling below `retry_len` and strand
+    // the retry forever. Subsequent write calls use the updated `current_class`.
+    fn effectiveWriteClass(current_class: StreamClass, pinned_class: ?StreamClass) StreamClass {
+        return pinned_class orelse current_class;
+    }
+
     test "write retry waits for the original length across budget changes" {
         const initial = writeChunkSize(11630, null);
         try std.testing.expectEqual(@as(usize, 11630), initial);
         try std.testing.expectEqual(@as(usize, 0), writeChunkSize(8192, initial));
         try std.testing.expectEqual(initial, writeChunkSize(11630, initial));
         try std.testing.expectEqual(initial, writeChunkSize(16384, initial));
+    }
+
+    test "in-flight write pins its admission class across setClass downgrade without altering retry_len" {
+        const limits = Limits{
+            .max_queued_bytes = 24 * 1024,
+            .max_queued_bytes_per_stream = 20 * 1024,
+            .reserved_control_bytes = 6 * 1024,
+        };
+        try limits.validate();
+        // bulk ceiling = 18 KiB < 20 KiB retry_len, control ceiling = 24 KiB >= 20 KiB.
+        try std.testing.expectEqual(@as(usize, 18 * 1024), limits.queueCeilingForClass(.bulk));
+        try std.testing.expectEqual(@as(usize, 24 * 1024), limits.queueCeilingForClass(.control));
+
+        var tracker = budget.BudgetTracker.init(limits, std.testing.io);
+        defer tracker.deinit(std.testing.allocator);
+
+        // Before OpenSSL submission (pinned == null), upgrading bulk -> control takes effect immediately.
+        var current: StreamClass = .bulk;
+        var pinned: ?StreamClass = null;
+        try std.testing.expectEqual(StreamClass.bulk, effectiveWriteClass(current, pinned));
+        current = .control;
+        try std.testing.expectEqual(StreamClass.control, effectiveWriteClass(current, pinned));
+
+        // First OpenSSL attempt submits 20 KiB under `.control` and hits WANT_WRITE.
+        const first_class = effectiveWriteClass(current, pinned);
+        const first_avail = tracker.availableQueueBytesForClass(0, first_class);
+        const retry_len = writeChunkSize(first_avail, null);
+        try std.testing.expectEqual(@as(usize, 20 * 1024), retry_len);
+        pinned = first_class;
+
+        // Concurrent `setClass(.bulk)` downgrades the stream while WANT_WRITE retry is pending.
+        current = .bulk;
+        // Without pinning, bulk ceiling (18 KiB) < retry_len (20 KiB) would return 0 forever:
+        try std.testing.expectEqual(@as(usize, 0), writeChunkSize(tracker.availableQueueBytesForClass(0, .bulk), retry_len));
+        // With pinning, the in-flight retry keeps `.control` and retries the exact same 20 KiB length:
+        const retry_class = effectiveWriteClass(current, pinned);
+        try std.testing.expectEqual(StreamClass.control, retry_class);
+        try std.testing.expectEqual(retry_len, writeChunkSize(tracker.availableQueueBytesForClass(0, retry_class), retry_len));
+
+        // Subsequent write call starts unpinned and observes the new `.bulk` class (18 KiB ceiling).
+        pinned = null;
+        const next_class = effectiveWriteClass(current, pinned);
+        try std.testing.expectEqual(StreamClass.bulk, next_class);
+        try std.testing.expectEqual(@as(usize, 18 * 1024), tracker.availableQueueBytesForClass(0, next_class));
     }
 
     fn classifyStreamWriteState(ws: c_int) ?StreamWriteError {
@@ -3869,6 +3967,7 @@ pub const Stream = struct {
         // A zero timeout allows one immediate attempt across the entire call.
         var poll_once = allow_poll;
         var retry_len: ?usize = null;
+        var pinned_class: ?StreamClass = null;
 
         while (true) {
             if (ep.isClosing()) return error.EndpointClosed;
@@ -3893,14 +3992,14 @@ pub const Stream = struct {
                 return term_err;
             }
 
-            // Compute available queue budget under both per-stream and endpoint limits.
-            const snap = ep.tracker.snapshot();
-            const stream_room = ep.limits.max_queued_bytes_per_stream -| st.tracked_queued_bytes;
-            const total_room = ep.limits.max_queued_bytes -| snap.queued_bytes;
-            const avail_cap = @min(data.len, @min(stream_room, total_room));
+            // Compute available queue budget under per-stream limit and class-partitioned endpoint ceiling.
+            // Once an attempt is submitted to OpenSSL, keep its class pinned until this call completes.
+            const write_class = effectiveWriteClass(st.service_class, pinned_class);
+            const avail_cap = @min(data.len, ep.tracker.availableQueueBytesForClass(st.tracked_queued_bytes, write_class));
             const chunk_cap = writeChunkSize(avail_cap, retry_len);
 
-            if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytes(&st.tracked_queued_bytes, chunk_cap)) {
+            if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytesForClass(&st.tracked_queued_bytes, chunk_cap, write_class)) {
+                if (pinned_class == null) pinned_class = write_class;
                 var written: usize = 0;
                 const rc = c.SSL_write_ex(stream_ssl, data.ptr, chunk_cap, &written);
                 const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(stream_ssl, rc);
