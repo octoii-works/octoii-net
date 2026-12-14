@@ -19,6 +19,7 @@ TARGET=""
 SYSROOT=""
 BUILD_ONLY="false"
 MINIMAL="false"
+CONTRACT="false"
 KEEP_TMP="false"
 ICE="false"
 
@@ -61,6 +62,10 @@ while [[ $# -gt 0 ]]; do
             MINIMAL="true"
             shift
             ;;
+        --contract)
+            CONTRACT="true"
+            shift
+            ;;
         --ice)
             ICE="true"
             shift
@@ -73,6 +78,7 @@ while [[ $# -gt 0 ]]; do
             cat <<'USAGE'
 Usage: run.sh [options]
   --minimal                 Use the minimal public-API consumer (minimal.zig)
+  --contract                Use the Stage 5C public API & error contract suite (contract.zig)
   --ice                     Enable optional libjuice ICE support
   --libjuice-prefix PATH    Use prebuilt target libjuice prefix (implies --ice)
   --static-openssl          Link static OpenSSL archives (libssl/libcrypto)
@@ -148,7 +154,10 @@ if [[ "$ICE" == "true" ]]; then
     fi
 fi
 
-if [[ "$MINIMAL" == "true" ]]; then
+if [[ "$CONTRACT" == "true" ]]; then
+    cp "$SCRIPT_DIR/contract.zig" "$WORK_DIR/src/main.zig"
+    CONSUMER_KIND="contract"
+elif [[ "$MINIMAL" == "true" ]]; then
     cp "$SCRIPT_DIR/minimal.zig" "$WORK_DIR/src/main.zig"
     CONSUMER_KIND="minimal"
 elif [[ "$ICE" == "true" ]]; then
@@ -516,7 +525,7 @@ echo "==> Mode: kind=$CONSUMER_KIND target=${TARGET:-native} static-openssl=$STA
     fi
 
     echo "==> Classification: native-run"
-    if [[ "$ICE" == "true" && "$MINIMAL" != "true" ]]; then
+    if [[ "$ICE" == "true" && "$MINIMAL" != "true" && "$CONTRACT" != "true" ]]; then
         cd "$REPO_ROOT/experiments/relay"
         for scenario in normal revoke shutdown budget ipv6 multi_candidate multi_conn_v4 multi_conn_v6; do
             OCTOII_ICE_CASE="$scenario" go test -v -count=1 -run '^TestStandalone$' -args -endpoints "$WORK_DIR_PHYS/$binary"

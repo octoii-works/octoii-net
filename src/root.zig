@@ -1,21 +1,8 @@
-pub const relay_client = @import("relay_client.zig");
-pub const RelayStatus = @import("recovery.zig").Status;
-pub const ReconnectPolicy = @import("recovery.zig").Policy;
-pub const RelayConfig = relay_client.Config;
-pub const RelayBinding = endpoint.RelayBinding;
-pub const RelayPeer = endpoint.RelayPeer;
-pub const IceConfig = endpoint.IceConfig;
-pub const IceLoopbackFamily = endpoint.IceLoopbackFamily;
-pub const IcePrefix = endpoint.IcePrefix;
-pub const IceStunConfig = endpoint.IceStunConfig;
-pub const AutoPathConfig = @import("adaptive.zig").Config;
-pub const PathStatus = @import("path.zig").Status;
-pub const PathKind = @import("path.zig").Kind;
-pub const identity = @import("identity.zig");
-pub const budget = @import("budget.zig");
-pub const openssl = @import("openssl.zig");
-pub const endpoint = @import("endpoint.zig");
+// Public entry point for the `octoii_net` Zig SDK.
+// See `docs/api.md` (distributed with the package) for stability tiers,
+// ownership/concurrency rules, error semantics, and retryability contracts.
 
+// --- Core stable API (Endpoint -> Connection -> Stream, default zero-allocator) ---
 pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
 pub const AddressCandidate = identity.AddressCandidate;
@@ -47,6 +34,27 @@ pub const StreamOpenError = endpoint.StreamOpenError;
 pub const StreamAcceptError = endpoint.StreamAcceptError;
 pub const StreamReadError = endpoint.StreamReadError;
 pub const StreamWriteError = endpoint.StreamWriteError;
+
+// --- Experimental public APIs (RFC 0002 / ADR 0002: Relay, path switching, opt-in ICE) ---
+pub const RelayStatus = @import("recovery.zig").Status;
+pub const ReconnectPolicy = @import("recovery.zig").Policy;
+pub const RelayConfig = relay_client.Config;
+pub const RelayBinding = endpoint.RelayBinding;
+pub const RelayPeer = endpoint.RelayPeer;
+pub const IceConfig = endpoint.IceConfig;
+pub const IceLoopbackFamily = endpoint.IceLoopbackFamily;
+pub const IcePrefix = endpoint.IcePrefix;
+pub const IceStunConfig = endpoint.IceStunConfig;
+pub const AutoPathConfig = @import("adaptive.zig").Config;
+pub const PathStatus = @import("path.zig").Status;
+pub const PathKind = @import("path.zig").Kind;
+
+// --- Legacy submodule re-exports (retained for backward compatibility) ---
+pub const relay_client = @import("relay_client.zig");
+pub const identity = @import("identity.zig");
+pub const budget = @import("budget.zig");
+pub const openssl = @import("openssl.zig");
+pub const endpoint = @import("endpoint.zig");
 
 test {
     _ = @import("path.zig");

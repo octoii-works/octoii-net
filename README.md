@@ -40,6 +40,9 @@ Both modes enforce the same resource limits. Close streams and connections
 when finished. After `shutdown()` you can still close outstanding handles.
 `deinit()` reclaims the remaining state and invalidates every child handle.
 Do not use or close those handles after it returns. See the
+[Public API & error contract](docs/api.md) (distributed with the package via
+`build.zig.zon` `.paths`) for stability tiers, ownership/concurrency rules,
+error semantics, and retryability boundaries, and the
 [SDK runtime decision](docs/adr/0001-sdk-runtime.md) for stream examples
 and shutdown rules.
 
@@ -66,6 +69,9 @@ dependency importing only the public `octoii_net` module):
 - Minimal public-API consumer (direct connection, bidirectional stream send/recv,
   FIN/EOF, zero-leak shutdown, zero `libjuice` symbols):
   `bash experiments/consumer/run.sh --minimal`
+- Public API & error-semantics contract suite (compile-time signature/error-set
+  assertions + positive/negative runtime paths in default zero-ICE or `--ice` mode):
+  `bash experiments/consumer/run.sh --contract`
 - Full framing regression: `bash experiments/consumer/run.sh`
 - Reproducible Stage 5A compatibility matrix (native Debug/ReleaseSafe,
   dynamic/static OpenSSL, default/ICE with positive/negative symbol & runtime

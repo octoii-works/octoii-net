@@ -1,0 +1,166 @@
+# `octoii_net` Zig SDK Public API & Error Contract
+
+This document is distributed with the `octoii_net` Zig package (via `build.zig.zon` `.paths`) and defines the public API tiers, handle ownership rules, stream state machine, error semantics, and retryability boundaries of `@import("octoii_net")`.
+
+## 1. API Stability Tiers & Entry Points
+
+Import only the top-level `octoii_net` module (`const net = @import("octoii_net");`). Do not import internal source files directly.
+
+### Core Stable API (`Endpoint` -> `Connection` -> `Stream`, default zero-allocator)
+
+| Area | Public Symbols | Notes |
+| --- | --- | --- |
+| **Handles** | `Endpoint`, `Connection`, `Stream` | Strict parent-child ownership (`Endpoint` -> `Connection` -> `Stream`). |
+| **Constructors** | `Endpoint.init(Config)`, `Endpoint.initWithRuntime(Runtime, Config)` | `Endpoint.init` owns its allocator and `std.Io.Threaded` runtime (no allocator needed by callers). `initWithRuntime` borrows host `Runtime{ .allocator, .io }`. |
+| **Identity & Trust** | `Identity`, `PeerId`, `AddressCandidate`, `CandidateOrigin` | Ed25519 32-byte public keys (RFC 0001 / RFC 0003). |
+| **Configuration & Limits** | `Config`, `Runtime`, `Limits`, `BudgetSnapshot`, `StreamClass`, `ProtocolConfig`, `AdmissionDecision`, `AdmissionFn`, `ConnectionHandlerFn`, `ConnectOptions`, `StreamOptions`, `IoOptions`, `CancelToken` | Finite defaults enforced identically in owned and borrowed runtime modes (RFC 0004). |
+| **Core Error Sets** | `InitError`, `ConnectError`, `AcceptError`, `StreamOpenError`, `StreamAcceptError`, `StreamReadError`, `StreamWriteError` | Named public error sets for core methods. |
+| **`Endpoint` Methods** | `init`, `initWithRuntime`, `shutdown`, `deinit`, `peerId`, `listenAddress`, `budgetSnapshot`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `connect`, `connectWithOptions`, `acceptConnection`, `acceptConnectionWithOptions` | All mutating/I/O methods check endpoint closing state and participate in `shutdown` draining. |
+| **`Connection` Methods** | `peerId`, `alpn`, `isClosed`, `openStream`, `openStreamWithOptions`, `openUniStream`, `openUniStreamWithOptions`, `acceptStream`, `acceptStreamWithOptions`, `close` | Single connection is default; explicit additional connections to the same `PeerId` and ALPN are supported (bounded by `Limits.max_connections_per_peer`). |
+| **`Stream` Methods** | `id`, `isUnidirectional`, `class`, `setClass`, `write`, `writeWithOptions`, `writeAll`, `writeAllWithOptions`, `read`, `readWithOptions`, `finishWrite`, `resetWrite`, `stopRead`, `close` | `reset(app_error_code)` is retained as a void compatibility wrapper around `resetWrite`; prefer `resetWrite` for explicit error reporting. |
+
+### Experimental Public APIs (RFC 0002 / ADR 0002)
+
+These entry points remain public and supported for controlled Relay, path validation, and opt-in ICE workflows, but their option/error shapes may evolve prior to freezing RFC 0002:
+
+- **Types**: `RelayConfig`, `RelayBinding`, `RelayPeer`, `RelayStatus`, `ReconnectPolicy`, `AutoPathConfig`, `PathStatus`, `PathKind`, `IceConfig`, `IceLoopbackFamily`, `IcePrefix`, `IceStunConfig`.
+- **`Endpoint` methods**: `prepareOutbound`, `attachRelay`, `attachRelayPeers`, `selectPeerPath`, `selectPath`, `relayStatus`, `networkChanged`, `updateDirectAddress`.
+- **`Connection` methods**: `negotiateIce`, `pathStatus`.
+
+### Legacy Submodule Re-exports (Compatibility Only)
+
+`relay_client`, `identity`, `budget`, `openssl`, and `endpoint` remain exported from `src/root.zig` for backward compatibility. External consumers should import top-level symbols from `octoii_net` instead of relying on internal submodule layouts.
+
+---
+
+## 2. Handle Ownership, Concurrency & Lifecycle (`close` / `shutdown` / `deinit`)
+
+### Ownership Hierarchy & Teardown Order
+
+1. `Endpoint` owns all `Connection`s; each `Connection` owns all its `Stream`s.
+2. **Orderly teardown**:
+   - Close child `Stream`s (`stream.close()`), then parent `Connection`s (`conn.close()`), then `endpoint.deinit()`.
+   - When stopping an `Endpoint` concurrently while other tasks are blocked in `connect`, `acceptConnection`, `acceptStream`, `read`, or `write`, call `endpoint.shutdown()` first. `shutdown()` refuses new work, wakes all blocked waiters with `error.EndpointClosed`, and joins internal endpoint workers and in-flight admission/handler callbacks before returning.
+   - After concurrent callers finish and close their derived handles, call `endpoint.deinit()`.
+   - **Self-wait restriction**: never call `endpoint.shutdown()` or `endpoint.deinit()` from inside `admission_fn` or `handler_fn`; `shutdown()` waits for active endpoint operations and tasks (including the running callback) to finish, so calling it from a callback self-deadlocks.
+3. **Host-borrowed `Runtime` (`Endpoint.initWithRuntime`)**:
+   - The host must keep `runtime.allocator` and `runtime.io` valid and progressing until all derived handles are closed **and** `endpoint.deinit()` returns. Calling `endpoint.shutdown()` alone does **not** release borrowed `Runtime` usage: subsequent `Stream.close()`, `Connection.close()`, and `Endpoint.deinit()` still require `runtime.io` (synchronization primitives) and `runtime.allocator` (freeing SDK state).
+   - If `Endpoint.init` or `Endpoint.initWithRuntime` returns an error, all resources acquired by that attempt are released before returning and borrowed facilities remain usable.
+4. **Callback context (`admission_ctx` / `handler_ctx`) lifetime**:
+   - `unregisterProtocol` and superseding `registerProtocol` calls advance the ALPN's registration generation and fence future publication atomically without blocking on already-executing callbacks. Keep `admission_ctx` and `handler_ctx` pointers valid until `endpoint.shutdown()` or `endpoint.deinit()` returns (or until application-level synchronization proves no callback for that registration is still running).
+5. **Idempotency & Post-Close Handle Rules**:
+   - `Stream.close()`, `Connection.close()`, `Endpoint.shutdown()`, and `Endpoint.deinit()` are all idempotent.
+   - **Never** call `Stream.id()`, `Stream.isUnidirectional()` after `Stream.close()` or `Endpoint.deinit()`.
+   - **Never** call `Connection.peerId()`, `Connection.alpn()` after `Connection.close()` or `Endpoint.deinit()`.
+   - **Never** call `Endpoint.peerId()`, `Endpoint.budgetSnapshot()` after `Endpoint.deinit()` (both remain valid after `Endpoint.shutdown()` prior to `deinit()`).
+   - **Never** call `close()` or any method on derived `Connection`/`Stream` handles after `Endpoint.deinit()`.
+   - Safe null/closed queries: `Endpoint.listenAddress()` (`null`), `Endpoint.relayStatus()` (`null`), `Connection.pathStatus()` (`null`), `Connection.isClosed()` (`true`), `Stream.class()` (`.interactive`).
+
+### Concurrency Rules
+
+- **`Endpoint`**: Safe for concurrent calls to `connect*`, `acceptConnection*`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `budgetSnapshot`, and `shutdown`. Do **not** call `deinit()` concurrently with any other call on the endpoint or its children.
+- **`Connection`**: Safe for concurrent `open*Stream*`, `acceptStream*`, `pathStatus`, `isClosed`, and concurrent child `Stream` I/O. Do not race `conn.close()` with `conn.peerId()`/`conn.alpn()` on the same handle variable.
+- **`Stream`**: Safe to run one reader and one writer concurrently on a bidirectional stream. Concurrent non-empty writes on the same stream are serialized **per individual chunk** (protecting OpenSSL `SSL_write_ex` retries and stream queue reservations), **not** as a whole-message lock across all chunks of `writeAll` / `writeAllWithOptions`. Concurrent multi-chunk `writeAll*` calls on the same stream can therefore interleave chunks on the wire; applications requiring whole-message atomicity must serialize writers per stream above the SDK. `close()`, `resetWrite()`, `stopRead()`, and `setClass()` safely wake blocked I/O waiters.
+- **`CancelToken`**: One-shot atomic flag (`cancel()` / `isCanceled()`), safe to cancel from any thread. Must remain alive for the entire duration of every call referencing it. Create a fresh `CancelToken` per operation.
+
+---
+
+## 3. Stream State Machine (`FIN` / `resetWrite` / `stopRead` / Empty Slices)
+
+| Operation | Send-only Uni | Recv-only Uni | Bidirectional | After `finishWrite` | After `resetWrite` | After `stopRead` | After `close` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `write*` / `writeAll*` | Allowed | `WrongDirection` | Allowed | `StreamClosed` | `StreamReset` | Allowed (bidi) | `StreamClosed` |
+| `read*` | `WrongDirection` | Allowed | Allowed | Allowed (bidi) | Allowed (bidi) | `StreamClosed` | `StreamClosed` |
+| `finishWrite` | Allowed | `WrongDirection` | Allowed | Idempotent (`{}`) | `StreamReset` | Allowed (bidi) | `StreamClosed` |
+| `resetWrite` | Allowed | `WrongDirection` | Allowed | `StreamClosed` | Idempotent (`{}`) | Allowed (bidi) | `StreamClosed` |
+| `stopRead` | `WrongDirection` | Allowed | Allowed | Allowed (bidi) | Allowed (bidi) | Idempotent (`{}`) | `StreamClosed` |
+
+Additional stream guarantees:
+- **Clean remote FIN vs abnormal remote reset**: `read` / `readWithOptions` returns `0` on clean peer `FIN` (`finishWrite`), and `error.StreamReset` on peer `RESET_STREAM` (`resetWrite`).
+- **Empty slices (`data.len == 0` / `buf.len == 0`)**: `writeWithOptions`, `writeAllWithOptions`, and `readWithOptions` validate handle state, endpoint state, stream direction, cancellation, and terminal state **first** (never masking `WrongDirection`, `StreamClosed`, `StreamReset`, `PeerRevoked`, `EndpointClosed`, or `Canceled` as `0`). On a live, open, valid-direction stream, an empty read or write returns `0` / `void` immediately without blocking — including empty writes while another task is blocked in a backpressured write on the same stream.
+- **`stopRead` wire note (OpenSSL 3.6.3)**: OpenSSL 3.6.3 exposes QUIC `STOP_SENDING(0)` only via `SSL_free` (no standalone custom error-code API). Local reads fail immediately with `error.StreamClosed`; `STOP_SENDING(0)` is emitted immediately on receive-only unidirectional streams and on bidirectional streams whose write side is already concluded or reset, or deferred until `finishWrite`, `resetWrite`, or `close` ends the write side.
+- **`StreamClass` / `setClass`**: Advisory local queue admission hint (default `.interactive`; no wire privilege). Changing class via `setClass` applies to subsequent write calls (and waiting writes not yet submitted to OpenSSL); an in-flight OpenSSL write retry keeps its submitted class until completion.
+
+---
+
+## 4. Cancellation, Total Deadlines, Partial Writes & No Automatic Replay
+
+- **Buffer borrowing (RFC 0004 §3)**: `read*` and `write*` borrow caller buffers strictly for the duration of the call (including cancellation cleanup). Callers may reuse or free buffers immediately upon return.
+- **`IoOptions.timeout_ms`**:
+  - `null`: wait until completion, cancellation, or terminal state.
+  - `0`: perform one immediate non-blocking poll; return `error.DeadlineExceeded` if not immediately ready.
+  - `> 0`: single **total** monotonic deadline (`std.Io.Clock.awake`) covering the entire operation (including multi-chunk loops in `writeAllWithOptions` and multi-candidate racing in `connectWithOptions`).
+- **Partial write & no-replay contract**:
+  - `writeWithOptions` commits either `n > 0` bytes on success or `0` bytes on error.
+  - `writeAllWithOptions` may commit a non-empty prefix of `data` into the QUIC stream before returning an error (`DeadlineExceeded`, `Canceled`, `StreamReset`, `StreamClosed`, `ConnectionLost`, `PeerRevoked`, `EndpointClosed`). The SDK never recalls committed bytes and never replays bytes automatically. Applications requiring exact committed-byte accounting must loop over `writeWithOptions`.
+  - Disconnection, relay outage, or revocation never replays buffered application bytes onto a new connection.
+
+---
+
+## 5. Identity, Trust, Admission & Revocation Semantics
+
+- **Enrollment (`enrollPeer`)**: Strong exception guarantee on `error.OutOfMemory` (existing peer presence, candidates, revocation state, and epoch remain untouched). On a Relay-attached endpoint, explicit successful re-enrollment atomically restores bound relay routes for that `PeerId` without requiring relay rebinding; it never revives closed or pre-revocation connections.
+- **Candidate updates (`updatePeerCandidates`)**: Strong exception guarantee on `error.OutOfMemory`. Requires an existing peer entry (`error.PeerNotEnrolled` otherwise). Never grants or restores trust for a revoked peer.
+- **Revocation (`revokePeer(peer_id) error{OutOfMemory}!void`)**:
+  - Closed/closing endpoint: idempotent no-op.
+  - Existing peer entry: updates tombstone in place with zero heap allocation (cannot fail).
+  - Unseen peer entry: persists a tombstone for the current `Endpoint` lifetime until explicit `enrollPeer`. If persisting the new tombstone fails with `error.OutOfMemory`, all in-flight handshakes/admissions, queued accepts, live connections, and relay routes for `peer_id` are still terminated immediately and waiters are woken, and `error.OutOfMemory` is returned so the caller knows future reconnections are not guaranteed to be blocked (keep application-level denial active and retry).
+  - Endpoint-local only: revocations do not persist across process restarts.
+- **Handshake & Admission outcomes**:
+  - `IdentityMismatch`, `CertificateInvalid`, and `ProtocolMismatch` (unregistered ALPN) fail deterministically during the TLS 1.3 handshake and are preserved over generic timeouts in multi-candidate dials (both parallel race and sequential fallback).
+  - `AdmissionDenied` (server `admission_fn` returns `.deny` or exceeds `Limits.admission_timeout_ms`): per RFC 0001 §3.4, local QUIC handshake completion on the dialer does not prove remote application acceptance. Depending on packet timing, the dialer observes either `error.AdmissionDenied` / `error.ConnectionLost` during `connect*`, or local `connect*` success followed by `error.ConnectionLost` on stream operations. The server never invokes `handler_fn` or queues the connection.
+- **Protocol registration generations (`registerProtocol` / `unregisterProtocol`)**: Each `ALPN` maintains an independent monotonic registration generation:
+  - `unregisterProtocol(alpn)` atomically marks the protocol removed, advances its generation, detaches its entire `accept_queue` under a single lock hold and closes all unaccepted queued connections outside locks (releasing connection budget immediately), wakes blocked `acceptConnection*` waiters with `error.ProtocolNotRegistered`, and detaches disallowed ICE carriers back to authenticated relay. Already-published connections and unrelated ALPNs remain unaffected.
+  - Overwriting an active ALPN via `registerProtocol(alpn, new_config)` likewise advances its generation, atomically detaches and closes any connections queued under the previous policy, and wakes old-generation `acceptConnection*` waiters with `error.ProtocolNotRegistered`.
+  - Any in-flight `admission_fn` that started under a superseded generation fails closed at atomic publication (never pushing to `accept_queue` or invoking a superseded `handler_fn`), even if `unregisterProtocol` was immediately followed by `registerProtocol`.
+
+### Compatibility & Behavioral Refinements
+
+All exported symbols, core method signatures, and wire formats remain **source- and wire-compatible** (zero removed exports, zero signature breaks). Callers upgrading to this contract should note the following intentional **behavioral tightenings** over earlier prototypes:
+- Empty-slice `read*`/`write*`/`writeAll*` now fail closed on invalid direction, closed/reset/stopped/revoked handles, and canceled tokens (while returning immediately without waiting on active backpressured writes for live valid streams).
+- `unregisterProtocol` and superseding `registerProtocol` now enforce per-ALPN generation isolation (draining unaccepted queued connections, fencing blocked old `admission_fn` publications, and waking old-generation `acceptConnection*` waiters with `error.ProtocolNotRegistered`).
+- Multi-candidate dials (`connect*`) now attempt all enrolled candidates within the total deadline even when `Limits.max_workers` only allows zero or partial parallel workers, while preserving high-signal errors (`IdentityMismatch`, `CertificateInvalid`, `PeerRevoked`, `ProtocolMismatch`, `AdmissionDenied`) over generic timeouts.
+
+---
+
+## 6. Build/Compile-Time Configuration Errors vs Runtime Errors
+
+| Category | Failure Mode | Observable Result |
+| --- | --- | --- |
+| **Build-time configuration** | `-Dstatic-openssl=true` without `-Dopenssl-prefix` (non-macOS or missing prefix) | Zig build fails at configure time (`@panic` / missing header or archive). |
+| **Build-time configuration** | Missing target OpenSSL 3.5+ headers/libraries (`-Dopenssl-prefix` / sysroot) | Zig compile/link fails before runtime; cross-targets never fall back to host OpenSSL paths. |
+| **Compile-time feature disabled** | Built without `-Dlibjuice-prefix` (default zero-ICE build) | `Endpoint.attachRelay` with `.ice != null` and `Connection.negotiateIce` fail closed immediately with `error.IceUnavailable` before any registration or network I/O; zero `juice_*` symbols linked. |
+| **Runtime ICE bind failure** | Built *with* `-Dlibjuice-prefix`, but `libjuice` cannot create/bind the requested local socket | `Connection.negotiateIce` returns `error.IceUnavailable` (distinct from invalid policy/route, which returns `error.InvalidRoute`). |
+
+---
+
+## 7. Named Public Error Sets & Actual Return Paths
+
+- **`InitError`**: `InvalidLimits`, `OutOfMemory`, `OpenSslError`, `ResourceExhausted` (e.g. `max_tracked_memory` too small for `EndpointState` or `max_workers` exhausted when starting listener), `ConcurrencyUnavailable` (host `std.Io` cannot spawn listener task), plus `std.Io.net.IpAddress.BindError`.
+- **`ConnectError`**: `InvalidAlpn`, `EndpointClosed`, `PeerRevoked`, `NoRoute` (unenrolled peer with no override candidates, all candidates expired, or relay route mismatch), `IdentityMismatch`, `CertificateInvalid`, `ProtocolMismatch`, `AdmissionDenied`, `ResourceExhausted` (handshake/connection/worker limit), `DeadlineExceeded`, `Canceled`, `ConnectionLost`, `OutOfMemory`, `OpenSslError`.
+- **`AcceptError`**: `InvalidAlpn`, `ProtocolNotRegistered`, `EndpointClosed`, `DeadlineExceeded`, `Canceled`.
+- **`StreamOpenError`**: `EndpointClosed`, `ConnectionClosed`, `PeerRevoked`, `ConnectionLost`, `ResourceExhausted` (`max_streams_per_connection` / `max_total_streams` / QUIC stream limit), `OutOfMemory`, `OpenSslError` (reserved in the public error set).
+- **`StreamAcceptError`**: `EndpointClosed`, `ConnectionClosed`, `PeerRevoked`, `ConnectionLost`, `DeadlineExceeded`, `Canceled`.
+- **`StreamReadError`**: `EndpointClosed`, `ConnectionClosed`, `PeerRevoked`, `ConnectionLost`, `StreamClosed`, `StreamReset`, `WrongDirection`, `DeadlineExceeded` (`read*` only), `Canceled` (`read*` only).
+- **`StreamWriteError`**: `EndpointClosed`, `ConnectionClosed`, `PeerRevoked`, `ConnectionLost`, `StreamClosed`, `StreamReset`, `WrongDirection`, `ResourceExhausted` (reserved in the public error set; current stream writes apply flow-control backpressure until queue space frees, `DeadlineExceeded`, or `Canceled`), `DeadlineExceeded` (`write*` only), `Canceled` (`write*` only).
+- **Experimental Relay / ICE errors (inferred error sets)**:
+  - `attachRelay` / `attachRelayPeers`: `IceUnavailable`, `InvalidRoute`, `InvalidConfig`, `NotListening`, `RelayAlreadyAttached`, `PortBusy`, `PeerRevoked`, `EndpointClosed`, `ResourceExhausted`, `OutOfMemory`, `ConcurrencyUnavailable`, plus initial WSS registration errors (`Unauthorized`, `DuplicateRegistration`, `RelayUnavailable`, `UpgradeRejected`, `TlsHandshakeFailed`, `ProtocolError`, `DeadlineExceeded`, `Canceled`, `ConnectionLost`, `OpenSslError`, TCP `ConnectError`).
+  - `selectPeerPath` / `selectPath` / `updateDirectAddress`: `EndpointClosed`, `PeerRevoked`, `NoRoute`, `AmbiguousPeer` (`selectPath` only), `InvalidRoute`, `ManualPath` (`updateDirectAddress` only), `RegistrationPending`, `ConnectionLost`.
+  - `Connection.negotiateIce`: `IceUnavailable`, `ConnectionClosed`, `EndpointClosed`, `StreamClosed`, `WrongConnection`, `WrongDirection`, `AttemptInProgress`, `AlreadyNegotiated`, `InvalidRoute`, `PeerRevoked`, `NetworkChanged`, `DeadlineExceeded`, `Canceled`, `ResourceExhausted`, `OutOfMemory`, `Declined`, `InvalidDescription`, `TooManyCandidates`, `SelectedCandidateDisallowed`, `IceGatherFailed`, `IceFailed`, framing errors (`UnsupportedVersion`, `UnexpectedRecord`, `InvalidLength`, `TruncatedRecord`, `TrailingData`), and underlying stream I/O errors.
+
+---
+
+## 8. Retryability & Application-Progress Matrix
+
+| Outcome / Operation | Safe to Retry Directly? | Required Caller Action |
+| --- | --- | --- |
+| `connect*` -> `DeadlineExceeded`, `Canceled`, `NoRoute` (after candidate update), `ResourceExhausted`, `ConnectionLost` | **Yes** (bounded backoff) | No application bytes were sent by the SDK; re-dial once route/capacity is available. |
+| `acceptConnection*`, `acceptStream*`, `readWithOptions` -> `DeadlineExceeded`, `Canceled` | **Yes** | Zero bytes/handles were consumed on error; retry with a fresh `CancelToken` / deadline. |
+| `writeWithOptions` -> `DeadlineExceeded`, `Canceled` | **Yes** (exact 0 bytes committed) | Buffer was not committed; caller may retry the exact same slice or abort cleanly. |
+| `openStream*` -> `ResourceExhausted` | **Yes** (after streams close) | No stream was created; retry after closing completed streams. |
+| `revokePeer` -> `OutOfMemory` | **Yes** (keep local denial active) | Existing connections/queues/routes are already torn down, but future handshakes are not guaranteed to be blocked until a subsequent `revokePeer` succeeds. |
+| `Connection.negotiateIce` -> `DeadlineExceeded`, `Canceled`, `NetworkChanged`, `Declined`, `IceFailed`, `SelectedCandidateDisallowed`, `ResourceExhausted` | **Yes** (on a **fresh** bidirectional stream) | Existing authenticated Relay connection stays usable; close the old signaling stream and retry on a new stream if desired. |
+| `writeAllWithOptions` -> `DeadlineExceeded`, `Canceled`, `StreamReset`, `StreamClosed`, `ConnectionLost`, `PeerRevoked`, `EndpointClosed` | **No — inspect progress first** | A non-empty prefix may already have been accepted into the stream. Reconcile application offsets or use `writeWithOptions` for exact byte accounting. |
+| Any error after `writeWithOptions` returned `n > 0` or `ConnectionLost` during an in-flight RPC | **No — inspect progress first** | Bytes already handed to QUIC may or may not have been processed by the remote application. Application protocol must handle idempotency/recovery. |
+| `InvalidLimits`, `InvalidAlpn`, `InvalidRoute`, `InvalidConfig`, `IceUnavailable` (compile-time disabled), `WrongDirection`, `WrongConnection`, `ProtocolNotRegistered`, `ProtocolMismatch`, `IdentityMismatch`, `CertificateInvalid`, `AdmissionDenied`, `Unauthorized`, `TlsHandshakeFailed` | **No** | Fix configuration, build flags, protocol registration, or trust policy before retrying. |
+| `PeerRevoked`, `EndpointClosed`, `ConnectionClosed`, `StreamClosed`, `StreamReset` | **No** (on the same handle/state) | Terminal for that handle (`PeerRevoked` requires explicit `enrollPeer` before dialing again; closed handles must be replaced with new ones). |

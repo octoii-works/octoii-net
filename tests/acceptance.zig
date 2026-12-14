@@ -4785,3 +4785,537 @@ test "Stage 5B deterministic short lifecycle stability: long-lived churn and rep
     try std.testing.expectEqual(@as(u32, 0), s_snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), s_snap.queued_bytes);
 }
+
+test "Stage 5C regression: empty-slice read/write enforces direction, terminal state, and cancellation" {
+    const alpn = "stage5c.empty/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0x5c));
+    const cli_id = try net.Identity.fromSeed(@splat(0x5d));
+
+    var srv = try initEndpoint(.borrowed, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.owned, .{ .identity = cli_id });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    // Unidirectional stream: empty read on send-only and empty write on recv-only must fail with WrongDirection.
+    var u_tx = try c_conn.openUniStream();
+    defer u_tx.close();
+    try u_tx.writeAll("x");
+    var u_rx = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer u_rx.close();
+
+    var empty_buf: [0]u8 = .{};
+    try std.testing.expectError(error.WrongDirection, u_tx.readWithOptions(&empty_buf, .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.WrongDirection, u_rx.writeWithOptions("", .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.WrongDirection, u_rx.writeAllWithOptions("", .{ .timeout_ms = 200 }));
+
+    // Bidirectional stream: live valid empty read/write remain no-ops, while canceled/finished/reset/stopped/closed fail.
+    var b_c = try c_conn.openStream();
+    defer b_c.close();
+    try b_c.writeAll("a");
+    var b_s = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer b_s.close();
+
+    try std.testing.expectEqual(@as(usize, 0), try b_c.writeWithOptions("", .{ .timeout_ms = 200 }));
+    try b_c.writeAllWithOptions("", .{ .timeout_ms = 200 });
+    try std.testing.expectEqual(@as(usize, 0), try b_c.readWithOptions(&empty_buf, .{ .timeout_ms = 200 }));
+
+    var pre_cancel: net.CancelToken = .{};
+    pre_cancel.cancel();
+    try std.testing.expectError(error.Canceled, b_c.writeWithOptions("", .{ .cancel = &pre_cancel }));
+    try std.testing.expectError(error.Canceled, b_c.writeAllWithOptions("", .{ .cancel = &pre_cancel }));
+    try std.testing.expectError(error.Canceled, b_c.readWithOptions(&empty_buf, .{ .cancel = &pre_cancel }));
+
+    try b_c.finishWrite();
+    try std.testing.expectError(error.StreamClosed, b_c.writeWithOptions("", .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.StreamClosed, b_c.writeAllWithOptions("", .{ .timeout_ms = 200 }));
+
+    try b_c.stopRead(0);
+    try std.testing.expectError(error.StreamClosed, b_c.readWithOptions(&empty_buf, .{ .timeout_ms = 200 }));
+
+    try b_s.resetWrite(7);
+    try std.testing.expectError(error.StreamReset, b_s.writeWithOptions("", .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.StreamReset, b_s.writeAllWithOptions("", .{ .timeout_ms = 200 }));
+
+    b_c.close();
+    try std.testing.expectError(error.StreamClosed, b_c.writeWithOptions("", .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.StreamClosed, b_c.writeAllWithOptions("", .{ .timeout_ms = 200 }));
+    try std.testing.expectError(error.StreamClosed, b_c.readWithOptions(&empty_buf, .{ .timeout_ms = 200 }));
+}
+
+test "Stage 5C regression: multi-candidate sequential fallback preserves IdentityMismatch and ProtocolMismatch over timeout" {
+    const alpn = "stage5c.race-signal/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0x5e));
+    const wrong_id = try net.Identity.fromSeed(@splat(0x5a));
+    const cli_id = try net.Identity.fromSeed(@splat(0x5f));
+
+    var srv = try initEndpoint(.borrowed, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    // Bind a silent UDP socket that never replies so the second candidate hits DeadlineExceeded.
+    const dead_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer dead_sock.close(std.testing.io);
+
+    // max_workers = 1 forces sequential fallback (1 worker used by clientEngineLoop, 0 left for race_group).
+    var seq_cli = try initEndpoint(.borrowed, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 1 },
+    });
+    defer seq_cli.deinit();
+
+    // Case 1: Candidate 0 returns IdentityMismatch; candidate 1 times out -> must preserve IdentityMismatch.
+    try seq_cli.enrollPeer(wrong_id.peerId(), &.{
+        .{ .address = srv.listenAddress().? },
+        .{ .address = dead_sock.address },
+    });
+    try std.testing.expectError(
+        error.IdentityMismatch,
+        seq_cli.connectWithOptions(wrong_id.peerId(), alpn, .{ .timeout_ms = 400 }),
+    );
+
+    // Case 2: Candidate 0 returns ProtocolMismatch; candidate 1 times out -> must preserve ProtocolMismatch.
+    try seq_cli.enrollPeer(srv.peerId(), &.{
+        .{ .address = srv.listenAddress().? },
+        .{ .address = dead_sock.address },
+    });
+    try std.testing.expectError(
+        error.ProtocolMismatch,
+        seq_cli.connectWithOptions(srv.peerId(), "stage5c.unknown/v1", .{ .timeout_ms = 400 }),
+    );
+}
+
+test "Stage 5C regression: unregisterProtocol drains queued unaccepted connections and releases budget" {
+    const alpn = "stage5c.unreg-drain/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0x60));
+    const cli_id = try net.Identity.fromSeed(@splat(0x61));
+
+    var srv = try initEndpoint(.borrowed, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.owned, .{ .identity = cli_id });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    // Dial and let server admit into accept_queue WITHOUT calling acceptConnection yet.
+    var c_conn = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer c_conn.close();
+
+    // Wait until server's inbound admission finishes publishing into accept_queue
+    // (`active_connections >= 1` and `active_handshakes == 0`).
+    const q_deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 2000 * std.time.ns_per_ms;
+    while (true) {
+        const snap = srv.budgetSnapshot();
+        if (snap.active_connections >= 1 and snap.active_handshakes == 0) break;
+        try std.testing.expect(std.Io.Clock.awake.now(std.testing.io).nanoseconds < q_deadline);
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    // Unregistering the protocol must immediately close & release unaccepted queued connections.
+    srv.unregisterProtocol(alpn);
+    try std.testing.expectEqual(@as(u32, 0), srv.budgetSnapshot().active_connections);
+    try std.testing.expectError(
+        error.ProtocolNotRegistered,
+        srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 50 }),
+    );
+
+    // Re-registering the same ALPN with denyAll must NEVER surface the stale pre-unregister connection.
+    try srv.registerProtocol(alpn, .{ .admission_fn = denyAll });
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 50 }),
+    );
+}
+
+test "Stage 5C closure regression: per-ALPN registration generation fences >16 queued accepts, blocked admission, old accept waiter, and isolates unrelated ALPN" {
+    const io = std.testing.io;
+    const alpn = "stage5c.gen/v1";
+    const other_alpn = "stage5c.other/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0x62));
+    const cli_id = try net.Identity.fromSeed(@splat(0x63));
+
+    var srv = try initEndpoint(.borrowed, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_connections = 64,
+            .max_connections_per_peer = 32,
+            .max_handshakes = 32,
+            .max_handshakes_per_peer = 32,
+        },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    try srv.registerProtocol(other_alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.owned, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_connections = 64,
+            .max_connections_per_peer = 32,
+            .max_handshakes = 32,
+            .max_handshakes_per_peer = 32,
+        },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    // 1. Keep 1 already-published connection on `alpn` and 1 on `other_alpn`.
+    var pub_c = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer pub_c.close();
+    var pub_s = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer pub_s.close();
+
+    var oth_c = try cli.connectWithOptions(srv.peerId(), other_alpn, .{ .timeout_ms = 3000 });
+    defer oth_c.close();
+    var oth_s = try srv.acceptConnectionWithOptions(other_alpn, .{ .timeout_ms = 3000 });
+    defer oth_s.close();
+
+    // Queue 20 (>16 batch size) unaccepted connections on `alpn`.
+    var queued_cli: [20]net.Connection = undefined;
+    var queued_count: usize = 0;
+    defer for (queued_cli[0..queued_count]) |*c| c.close();
+    for (&queued_cli) |*slot| {
+        slot.* = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+        queued_count += 1;
+    }
+    const q_dl = std.Io.Clock.awake.now(io).nanoseconds + 4000 * std.time.ns_per_ms;
+    while (true) {
+        const snap = srv.budgetSnapshot();
+        if (snap.active_connections >= 22 and snap.active_handshakes == 0) break;
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds < q_dl);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    // Single atomic detach must drain all 20 queued connections without touching pub_s or oth_s.
+    srv.unregisterProtocol(alpn);
+    try std.testing.expectEqual(@as(u32, 2), srv.budgetSnapshot().active_connections);
+    for (queued_cli[0..queued_count]) |*c| c.close();
+    queued_count = 0;
+
+    // Verify both already-published connections remain fully usable.
+    {
+        var st_c = try pub_c.openStream();
+        defer st_c.close();
+        try st_c.writeAll("pub-ok");
+        var st_s = try pub_s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer st_s.close();
+        var buf: [6]u8 = undefined;
+        try readExact(&st_s, &buf, 2000);
+        try std.testing.expectEqualStrings("pub-ok", &buf);
+    }
+    {
+        var st_c = try oth_c.openStream();
+        defer st_c.close();
+        try st_c.writeAll("oth-ok");
+        var st_s = try oth_s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer st_s.close();
+        var buf: [6]u8 = undefined;
+        try readExact(&st_s, &buf, 2000);
+        try std.testing.expectEqualStrings("oth-ok", &buf);
+    }
+
+    // 2. Blocked old admission_fn + direct registerProtocol overwrite with stricter policy:
+    //    old admission_fn returning .admit MUST NOT publish or invoke old handler_fn.
+    const Gate = struct {
+        io: std.Io,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        old_handler_calls: std.atomic.Value(u32) = .init(0),
+
+        fn admit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            return .admit;
+        }
+        fn onConn(ctx: ?*anyopaque, conn: net.Connection) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.old_handler_calls.fetchAdd(1, .acq_rel);
+            var c = conn;
+            c.close();
+        }
+    };
+    var gate = Gate{ .io = io };
+    try srv.registerProtocol(alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+        .handler_fn = Gate.onConn,
+        .handler_ctx = &gate,
+    });
+
+    var stale_c = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer stale_c.close();
+    const ent_dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+    while (!gate.entered.load(.acquire)) {
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds < ent_dl);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // Directly overwrite `alpn` with stricter `denyAll` policy (no unregisterProtocol first).
+    try srv.registerProtocol(alpn, .{ .admission_fn = denyAll });
+    gate.release.store(true, .release);
+
+    // Wait for admission task to finish; old handler must NOT run and no connection may publish.
+    const rel_dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+    while (srv.budgetSnapshot().active_handshakes > 0) {
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds < rel_dl);
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 0), gate.old_handler_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), srv.budgetSnapshot().active_connections);
+    try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 50 }));
+
+    // 3. Old acceptConnection waiter across rapid unregisterProtocol + registerProtocol
+    //    must fail with ProtocolNotRegistered and never steal new-generation connections.
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    var w_entered = std.atomic.Value(bool).init(false);
+    var w_finished = std.atomic.Value(bool).init(false);
+    var w_err: ?anyerror = null;
+    var wg: std.Io.Group = .init;
+    defer wg.cancel(io);
+    try wg.concurrent(io, struct {
+        fn run(ep: *net.Endpoint, proto: []const u8, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool), out: *?anyerror) void {
+            ent.store(true, .release);
+            if (ep.acceptConnectionWithOptions(proto, .{ .timeout_ms = 3000 })) |cval| {
+                var c = cval;
+                c.close();
+                out.* = null;
+            } else |e| {
+                out.* = e;
+            }
+            fin.store(true, .release);
+        }
+    }.run, .{ &srv, alpn, &w_entered, &w_finished, &w_err });
+    while (!w_entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(15), .awake);
+    try std.testing.expect(!w_finished.load(.acquire));
+
+    // Rapidly unregister AND immediately re-register before the old waiter wakes.
+    srv.unregisterProtocol(alpn);
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    try wg.await(io);
+    try std.testing.expect(w_finished.load(.acquire));
+    try std.testing.expectEqual(@as(?anyerror, error.ProtocolNotRegistered), w_err);
+
+    // New-generation connection succeeds cleanly for a fresh acceptConnection caller.
+    var new_c = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer new_c.close();
+    var new_s = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer new_s.close();
+    try std.testing.expect(new_s.peerId().eql(cli.peerId()));
+}
+
+test "Stage 5C closure regression: empty-slice write returns immediately while another write is blocked under backpressure" {
+    const io = std.testing.io;
+    const alpn = "stage5c.empty-bp/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0x64));
+    const cli_id = try net.Identity.fromSeed(@splat(0x65));
+
+    var srv = try initEndpoint(.borrowed, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.borrowed, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_queued_bytes = 32 * 1024,
+            .max_queued_bytes_per_stream = 16 * 1024,
+        },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var st_c = try c_conn.openStreamWithOptions(.{ .class = .bulk });
+    defer st_c.close();
+    try st_c.writeAll("init");
+    var st_s = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer st_s.close();
+    var init_b: [4]u8 = undefined;
+    try readExact(&st_s, &init_b, 2000);
+
+    // Fill flow-control / queue budget while server stops reading.
+    const chunk: [32 * 1024]u8 = @splat(0xab);
+    var filled: usize = 0;
+    while (filled < 1024 * 1024) {
+        if (st_c.writeWithOptions(&chunk, .{ .timeout_ms = 50 })) |n| {
+            filled += n;
+        } else |e| {
+            try std.testing.expectEqual(error.DeadlineExceeded, e);
+            break;
+        }
+    }
+
+    // Launch a worker blocked inside writeWithOptions (`st.write_in_progress == true`).
+    var cancel: net.CancelToken = .{};
+    var entered = std.atomic.Value(bool).init(false);
+    var finished = std.atomic.Value(bool).init(false);
+    var wr_err: ?anyerror = null;
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, struct {
+        fn run(
+            st: *net.Stream,
+            buf: []const u8,
+            tok: *const net.CancelToken,
+            ent: *std.atomic.Value(bool),
+            fin: *std.atomic.Value(bool),
+            out: *?anyerror,
+        ) void {
+            ent.store(true, .release);
+            if (st.writeWithOptions(buf, .{ .timeout_ms = 4000, .cancel = tok })) |_| {
+                out.* = null;
+            } else |e| {
+                out.* = e;
+            }
+            fin.store(true, .release);
+        }
+    }.run, .{ &st_c, &chunk, &cancel, &entered, &finished, &wr_err });
+
+    while (!entered.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(30), .awake);
+    try std.testing.expect(!finished.load(.acquire));
+
+    // Empty writes MUST return immediately without waiting for `write_in_progress`,
+    // while still honoring CancelToken and terminal-state checks.
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectEqual(@as(usize, 0), try st_c.writeWithOptions("", .{ .timeout_ms = 100 }));
+    try st_c.writeAllWithOptions("", .{ .timeout_ms = 100 });
+    var pre_cancel: net.CancelToken = .{};
+    pre_cancel.cancel();
+    try std.testing.expectError(error.Canceled, st_c.writeWithOptions("", .{ .cancel = &pre_cancel }));
+    try std.testing.expectError(error.Canceled, st_c.writeAllWithOptions("", .{ .cancel = &pre_cancel }));
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 100);
+    try std.testing.expect(!finished.load(.acquire));
+
+    cancel.cancel();
+    try g.await(io);
+    try std.testing.expectEqual(@as(?anyerror, error.Canceled), wr_err);
+}
+
+test "Stage 5C closure regression: dialRaceCandidates partial worker budget tries unscheduled candidates and preserves error priority" {
+    const io = std.testing.io;
+    const alpn = "stage5c.partial-race/v1";
+    const good_id = try net.Identity.fromSeed(@splat(0x66));
+    const wrong_id = try net.Identity.fromSeed(@splat(0x67));
+    const cli_id = try net.Identity.fromSeed(@splat(0x68));
+
+    var good_srv = try initEndpoint(.borrowed, .{
+        .identity = good_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer good_srv.deinit();
+    try good_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var wrong_srv = try initEndpoint(.borrowed, .{
+        .identity = wrong_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer wrong_srv.deinit();
+    try wrong_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    const dead_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer dead_sock.close(io);
+
+    // max_workers = 2: 1 resident clientEngineLoop + only 1 extra worker for 2 candidates!
+    var cli = try initEndpoint(.borrowed, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 2 },
+    });
+    defer cli.deinit();
+
+    // Case 1: Candidate 0 fails fast with IdentityMismatch; Candidate 1 is valid -> MUST succeed!
+    try cli.enrollPeer(good_srv.peerId(), &.{
+        .{ .address = wrong_srv.listenAddress().? },
+        .{ .address = good_srv.listenAddress().? },
+    });
+    {
+        var c = try cli.connectWithOptions(good_srv.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try good_srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        try std.testing.expect(c.peerId().eql(good_srv.peerId()));
+    }
+
+    // Case 2: Candidate 0 is a silent dead UDP socket; Candidate 1 is valid -> MUST succeed well before timeout!
+    try cli.updatePeerCandidates(good_srv.peerId(), &.{
+        .{ .address = dead_sock.address },
+        .{ .address = good_srv.listenAddress().? },
+    });
+    {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        var c = try cli.connectWithOptions(good_srv.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        const dt_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+        try std.testing.expect(dt_ms < 1000);
+        var s = try good_srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+    }
+
+    // Case 3: Candidate 0 fails with IdentityMismatch; Candidate 1 times out -> MUST preserve IdentityMismatch!
+    try cli.updatePeerCandidates(good_srv.peerId(), &.{
+        .{ .address = wrong_srv.listenAddress().? },
+        .{ .address = dead_sock.address },
+    });
+    try std.testing.expectError(
+        error.IdentityMismatch,
+        cli.connectWithOptions(good_srv.peerId(), alpn, .{ .timeout_ms = 400 }),
+    );
+
+    // Both addresses authenticate the same peer. Only the winner may retain
+    // client resources when connect returns, even if both dials succeed.
+    var alternate = try initEndpoint(.borrowed, .{
+        .identity = good_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer alternate.deinit();
+    try alternate.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    try cli.updatePeerCandidates(good_id.peerId(), &.{
+        .{ .address = good_srv.listenAddress().? },
+        .{ .address = alternate.listenAddress().? },
+    });
+    for (0..4) |_| {
+        var winner = try cli.connectWithOptions(good_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer winner.close();
+        const snap = cli.budgetSnapshot();
+        try std.testing.expectEqual(@as(u32, 1), snap.active_connections);
+        try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+        winner.close();
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_connections);
+    }
+}
