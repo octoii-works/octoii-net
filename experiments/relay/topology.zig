@@ -235,7 +235,7 @@ pub fn main(init: std.process.Init) !void {
     try exchangeExact(&b2_tx, &b2_rx, "bulk2-after-relay-stop", 2000);
     std.debug.print("both connections survived relay shutdown while on direct path\n", .{});
 
-    a.revokePeer(b_id.peerId());
+    try a.revokePeer(b_id.peerId());
     if (ctrl_tx.writeWithOptions("after-revoke", .{ .timeout_ms = 500 })) |_| {
         return error.RevokedPrimaryNotClosed;
     } else |err| {

@@ -10,6 +10,13 @@ const Tracker = @import("budget.zig").BudgetTracker;
 
 pub const Kind = enum { direct, relay };
 
+/// Strictly loopback-bound address family for experimental public SDK ICE bindings.
+/// Wildcard dual-stack sockets are never exposed in the public SDK.
+pub const IceLoopbackFamily = enum {
+    ip4,
+    ip6,
+};
+
 pub const Status = struct {
     active: Kind,
     automatic: bool,
@@ -96,6 +103,7 @@ pub const Carrier = struct {
 pub const Route = struct {
     carrier: ?Carrier = null,
     ice_checks: ?adaptive.Config = null,
+    ice_family: IceLoopbackFamily = .ip4,
     ice_epoch: u64 = 0,
 
     logical: Address,

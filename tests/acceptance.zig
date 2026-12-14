@@ -538,7 +538,7 @@ test "RFC 0001: revoke during admission fences publication and revoke during tra
         try std.testing.expect(gate.entered.load(.acquire));
 
         // Revoke peer BEFORE admission returns `.admit`!
-        server.revokePeer(client_id.peerId());
+        try server.revokePeer(client_id.peerId());
         gate.proceed.store(true, .release);
 
         try dial_group.await(std.testing.io);
@@ -571,16 +571,21 @@ test "RFC 0001: revoke during admission fences publication and revoke during tra
     try readExact(&ss, b[0..2], 3000);
 
     // Block on server stream read; revoke client2 from another task.
+    var revoke_err: ?anyerror = null;
     var revoke_group: std.Io.Group = .init;
     try revoke_group.concurrent(std.testing.io, struct {
-        fn run(ep: *net.Endpoint, pid: net.PeerId) void {
+        fn run(ep: *net.Endpoint, pid: net.PeerId, out_err: *?anyerror) void {
             std.testing.io.sleep(.fromMilliseconds(30), .awake) catch {};
-            ep.revokePeer(pid);
+            ep.revokePeer(pid) catch |err| {
+                out_err.* = err;
+            };
         }
-    }.run, .{ &server, client2_id.peerId() });
+    }.run, .{ &server, client2_id.peerId(), &revoke_err });
     defer revoke_group.cancel(std.testing.io);
 
     try std.testing.expectError(error.PeerRevoked, ss.readWithOptions(&b, .{ .timeout_ms = 3000 }));
+    try revoke_group.await(std.testing.io);
+    if (revoke_err) |err| return err;
     try std.testing.expectError(error.PeerRevoked, s2.openStream());
 }
 
@@ -1613,6 +1618,7 @@ test "stream write retry under oscillating queue budget preserves bytes and sibl
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
+
 test "stream write partial progress, timeout and cancel free caller buffers cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1750,6 +1756,7 @@ test "stream write partial progress, timeout and cancel free caller buffers clea
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
 
 test "concurrent writes on the same stream serialize cleanly without bad write retry" {
     const io = std.testing.io;
@@ -1906,6 +1913,7 @@ test "concurrent writes on the same stream serialize cleanly without bad write r
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
 
 test "stream bidirectional half-close, resetWrite, stopRead and sibling isolation" {
     const server_id = try net.Identity.fromSeed(@splat(0xa1));
@@ -2072,6 +2080,7 @@ test "stream bidirectional half-close, resetWrite, stopRead and sibling isolatio
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
+
 test "unidirectional stream direction errors, stopRead STOP_SENDING and resetWrite" {
     const server_id = try net.Identity.fromSeed(@splat(0xa3));
     const client_id = try net.Identity.fromSeed(@splat(0xa4));
@@ -2173,6 +2182,7 @@ test "unidirectional stream direction errors, stopRead STOP_SENDING and resetWri
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
 
 test "blocked stream read and write wake promptly on cancel, half-close, close, disconnect and shutdown" {
     const io = std.testing.io;
@@ -2542,6 +2552,7 @@ test "writeAllWithOptions enforces one total deadline with partial progress and 
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
+
 fn readPartialWithTimeout(stream: *net.Stream, dst: []u8, timeout_ms: u32) !usize {
     var got: usize = 0;
     while (got < dst.len) {
@@ -2907,6 +2918,7 @@ test "default limits: pre-drain delivery with 1 stalled bulk, second-connection 
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
+
 test "bidirectional stopRead with open write side bounds peer bulk admission and preserves second-connection delivery" {
     const io = std.testing.io;
     const server_id = try net.Identity.fromSeed(@splat(0xb5));
@@ -3048,6 +3060,7 @@ test "bidirectional stopRead with open write side bounds peer bulk admission and
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
+
 
 test "stream setClass wakes pre-submission bulk writer on upgrade and preserves in-flight retry on downgrade" {
     const io = std.testing.io;
@@ -3639,7 +3652,7 @@ test "same-peer same-ALPN multi-connection enforces independent admission, close
     defer b2_rx.close();
     try readExact(&b2_rx, buf[0..1], 2000);
 
-    client.revokePeer(server_id.peerId());
+    try client.revokePeer(server_id.peerId());
     const p_err = ctrl_tx.writeWithOptions("revoked", .{ .timeout_ms = 500 });
     try std.testing.expect(p_err == error.PeerRevoked or p_err == error.ConnectionLost);
     const b_err = b2_tx.writeWithOptions("revoked", .{ .timeout_ms = 500 });
@@ -3659,4 +3672,868 @@ test "same-peer same-ALPN multi-connection enforces independent admission, close
     try std.testing.expectEqual(@as(u32, 0), final_snap.active_connections);
     try std.testing.expectEqual(@as(u32, 0), final_snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), final_snap.queued_bytes);
+}
+
+const ToggleFailAllocator = struct {
+    backing: std.mem.Allocator,
+    fail_all: std.atomic.Value(bool) = .init(false),
+    fail_on_index: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    alloc_count: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *ToggleFailAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn resetIndex(self: *ToggleFailAllocator, index_to_fail: usize) void {
+        self.fail_all.store(false, .release);
+        self.alloc_count.store(0, .release);
+        self.fail_on_index.store(index_to_fail, .release);
+    }
+
+    fn disarm(self: *ToggleFailAllocator) void {
+        self.fail_all.store(false, .release);
+        self.fail_on_index.store(std.math.maxInt(usize), .release);
+    }
+
+    fn shouldFail(self: *ToggleFailAllocator) bool {
+        if (self.fail_all.load(.acquire)) return true;
+        const idx = self.alloc_count.fetchAdd(1, .acq_rel);
+        return idx >= self.fail_on_index.load(.acquire);
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ToggleFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.shouldFail()) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ToggleFailAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and self.shouldFail()) return false;
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ToggleFailAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and self.shouldFail()) return null;
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ToggleFailAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "enrollPeer and updatePeerCandidates provide strong exception guarantee and identity binding" {
+    const io = std.testing.io;
+    const alpn = "p0-enroll/v1";
+
+    // Server A (old address) and Server A2 (same PeerId on a new address), plus Server B (different PeerId).
+    const id_a = try net.Identity.fromSeed(@splat(0xd1));
+    const id_b = try net.Identity.fromSeed(@splat(0xd2));
+    const id_client = try net.Identity.fromSeed(@splat(0xd3));
+
+    var srv_a_old = try initEndpoint(.borrowed, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_a_old.deinit();
+    try srv_a_old.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var srv_a_new = try initEndpoint(.borrowed, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_a_new.deinit();
+    try srv_a_new.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var srv_b = try initEndpoint(.borrowed, .{
+        .identity = id_b,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_b.deinit();
+    try srv_b.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var fa = ToggleFailAllocator{ .backing = std.testing.allocator };
+    var client = try net.Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = io }, .{
+        .identity = id_client,
+    });
+    defer client.deinit();
+
+    // 1. New enrollment OOM at EVERY allocation point (candidates alloc index 0 AND map alloc index 1):
+    //    peer MUST NOT exist in `st.peers` after failure (repro 1A).
+    {
+        const unseen_pid = (try net.Identity.fromSeed(@splat(0xd4))).peerId();
+        const cands = [_]net.AddressCandidate{.{ .address = .{ .ip4 = .loopback(19001) } }};
+        for ([_]usize{ 0, 1 }) |fail_idx| {
+            const mem_before = client.budgetSnapshot().tracked_memory_bytes;
+            fa.resetIndex(fail_idx);
+            try std.testing.expectError(error.OutOfMemory, client.enrollPeer(unseen_pid, &cands));
+            fa.disarm();
+            // Existence preserved: peer must remain unenrolled and tracked memory must not leak.
+            try std.testing.expectError(error.PeerNotEnrolled, client.updatePeerCandidates(unseen_pid, &cands));
+            try std.testing.expectError(error.NoRoute, client.connectWithOptions(unseen_pid, alpn, .{ .timeout_ms = 200 }));
+            try std.testing.expectEqual(mem_before, client.budgetSnapshot().tracked_memory_bytes);
+        }
+    }
+
+    // Enroll Server A at old address and Server B at its address.
+    try client.enrollPeer(id_a.peerId(), &.{.{ .address = srv_a_old.listenAddress().? }});
+    try client.enrollPeer(id_b.peerId(), &.{.{ .address = srv_b.listenAddress().? }});
+
+    var big_cands: [32]net.AddressCandidate = undefined;
+    for (&big_cands, 0..) |*c, i| c.* = .{ .address = .{ .ip4 = .loopback(@intCast(25000 + i)) } };
+
+    // 2. Re-enrolling already-enrolled peer OOM preserves old candidates (repro 1B).
+    {
+        const mem_before = client.budgetSnapshot().tracked_memory_bytes;
+        fa.fail_all.store(true, .release);
+        try std.testing.expectError(error.OutOfMemory, client.enrollPeer(id_a.peerId(), &big_cands));
+        fa.disarm();
+        try std.testing.expectEqual(mem_before, client.budgetSnapshot().tracked_memory_bytes);
+
+        // Old candidate (srv_a_old) MUST still connect and exchange bytes!
+        var c = try client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try srv_a_old.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        var tx = try c.openStream();
+        defer tx.close();
+        try tx.writeAll("old-ok");
+        var rx = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer rx.close();
+        var buf: [6]u8 = undefined;
+        try readExact(&rx, &buf, 2000);
+        try std.testing.expectEqualStrings("old-ok", &buf);
+    }
+
+    // 3. `updatePeerCandidates` OOM preserves old candidates (repro 1D).
+    {
+        const mem_before = client.budgetSnapshot().tracked_memory_bytes;
+        fa.fail_all.store(true, .release);
+        try std.testing.expectError(error.OutOfMemory, client.updatePeerCandidates(id_a.peerId(), &big_cands));
+        fa.disarm();
+        try std.testing.expectEqual(mem_before, client.budgetSnapshot().tracked_memory_bytes);
+
+        var c = try client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try srv_a_old.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+    }
+
+    // 4. Revoked peer: failed re-enroll OOM AND `updatePeerCandidates` (both OOM and success!)
+    //    MUST preserve `revoked == true` and old candidates (repro 1C).
+    {
+        try client.revokePeer(id_a.peerId());
+        const mem_before = client.budgetSnapshot().tracked_memory_bytes;
+
+        // 4a. Failed explicit re-enroll after revocation MUST NOT un-revoke or drop old candidates!
+        fa.fail_all.store(true, .release);
+        try std.testing.expectError(error.OutOfMemory, client.enrollPeer(id_a.peerId(), &big_cands));
+        fa.disarm();
+        try std.testing.expectEqual(mem_before, client.budgetSnapshot().tracked_memory_bytes);
+        try std.testing.expectError(error.PeerRevoked, client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 500 }));
+
+        // 4b. Failed `updatePeerCandidates` on revoked peer keeps revoked state.
+        fa.fail_all.store(true, .release);
+        try std.testing.expectError(error.OutOfMemory, client.updatePeerCandidates(id_a.peerId(), &big_cands));
+        fa.disarm();
+        try std.testing.expectEqual(mem_before, client.budgetSnapshot().tracked_memory_bytes);
+        try std.testing.expectError(error.PeerRevoked, client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 500 }));
+
+        // 4c. Successful `updatePeerCandidates` on revoked peer MUST NOT change trust (stays revoked!).
+        try client.updatePeerCandidates(id_a.peerId(), &.{.{ .address = srv_a_new.listenAddress().? }});
+        try std.testing.expectError(error.PeerRevoked, client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 500 }));
+
+        // 4d. Explicit successful `enrollPeer` un-revokes and switches cleanly to new address.
+        try client.enrollPeer(id_a.peerId(), &.{.{ .address = srv_a_new.listenAddress().? }});
+        var c = try client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try srv_a_new.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        var tx = try c.openStream();
+        defer tx.close();
+        try tx.writeAll("new-addr");
+        var rx = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer rx.close();
+        var buf: [8]u8 = undefined;
+        try readExact(&rx, &buf, 2000);
+        try std.testing.expectEqualStrings("new-addr", &buf);
+    }
+
+    // 5. Same PeerId address switch via `updatePeerCandidates` (old -> new) succeeds cleanly.
+    {
+        try client.updatePeerCandidates(id_a.peerId(), &.{.{ .address = srv_a_old.listenAddress().? }});
+        var c1 = try client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c1.close();
+        var s1 = try srv_a_old.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s1.close();
+
+        try client.updatePeerCandidates(id_a.peerId(), &.{.{ .address = srv_a_new.listenAddress().? }});
+        var c2 = try client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 });
+        defer c2.close();
+        var s2 = try srv_a_new.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s2.close();
+        var tx = try c2.openStream();
+        defer tx.close();
+        try tx.writeAll("moved-ok");
+        var rx = try s2.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer rx.close();
+        var buf: [8]u8 = undefined;
+        try readExact(&rx, &buf, 2000);
+        try std.testing.expectEqualStrings("moved-ok", &buf);
+    }
+
+    // 6. Wrongly pointing Peer A's candidate to another enrolled device (Server B) MUST fail
+    //    with IdentityMismatch and deliver ZERO connections/data to Server B!
+    {
+        try client.updatePeerCandidates(id_a.peerId(), &.{.{ .address = srv_b.listenAddress().? }});
+        try std.testing.expectError(error.IdentityMismatch, client.connectWithOptions(id_a.peerId(), alpn, .{ .timeout_ms = 2000 }));
+        try std.testing.expectError(error.DeadlineExceeded, srv_b.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 80 }));
+    }
+
+    const snap = client.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "revokePeer is zero-allocation for enrolled peers across multi-batch connections, buffered data, and waiters" {
+    const alpn = "rev-oom-2b/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0xE1));
+    const cli_id = try net.Identity.fromSeed(@splat(0xE2));
+
+    var fa = ToggleFailAllocator{ .backing = std.testing.allocator };
+    defer fa.disarm();
+
+    const limits = net.Limits{
+        .max_connections_per_peer = 24,
+        .max_connections = 32,
+        .max_streams_per_connection = 8,
+        .max_total_streams = 64,
+        .max_queued_bytes_per_stream = 16 * 1024,
+        .max_queued_bytes = 32 * 1024,
+    };
+
+    var server = try net.Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = limits,
+    });
+    defer {
+        fa.disarm();
+        server.deinit();
+    }
+    try server.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    // Pre-enroll client on server so `st.peers` already has an entry.
+    try server.enrollPeer(cli_id.peerId(), &.{});
+
+    var client = try initEndpoint(.borrowed, .{
+        .identity = cli_id,
+        .limits = limits,
+    });
+    defer client.deinit();
+    try client.enrollPeer(srv_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // Open 18 concurrent connections (primary + bulk + 16 extras) to exercise the
+    // fixed-stack [16] multi-batch close loop with zero heap allocation (repro 2B).
+    const conn_count = 18;
+    var c_conns: [conn_count]net.Connection = undefined;
+    var s_conns: [conn_count]net.Connection = undefined;
+    var opened: usize = 0;
+    defer {
+        for (0..opened) |i| {
+            c_conns[i].close();
+            s_conns[i].close();
+        }
+    }
+    while (opened < conn_count) : (opened += 1) {
+        c_conns[opened] = try client.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        errdefer c_conns[opened].close();
+        s_conns[opened] = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    }
+
+    // Connection 0 (primary): open an interactive stream with unread data buffered on server
+    // AND a sync stream to prove the data arrived on the server before revocation.
+    var c_buf_tx = try c_conns[0].openStreamWithOptions(.{ .class = .interactive });
+    defer c_buf_tx.close();
+    try c_buf_tx.writeAll("secret-buffered-before-revoke");
+    var s_buf_rx = try s_conns[0].acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_buf_rx.close();
+
+    // Connection 1 (separate bulk connection): open a bulk stream for blocked-reader wakeup,
+    // and saturate a server->client write stream to verify blocked-writer wakeup too.
+    var c_bulk_tx = try c_conns[1].openStreamWithOptions(.{ .class = .bulk });
+    defer c_bulk_tx.close();
+    try c_bulk_tx.writeAll("b");
+    var s_bulk_rx = try s_conns[1].acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_bulk_rx.close();
+    var one: [1]u8 = undefined;
+    try readExact(&s_bulk_rx, &one, 2000);
+    try std.testing.expectEqualStrings("b", &one);
+
+    // Sync via a second stream on connection 0 so QUIC packets for `c_buf_tx` have been delivered.
+    var c_sync = try c_conns[0].openStreamWithOptions(.{ .class = .control });
+    defer c_sync.close();
+    try c_sync.writeAll("ok");
+    var s_sync = try s_conns[0].acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_sync.close();
+    var two: [2]u8 = undefined;
+    try readExact(&s_sync, &two, 2000);
+
+    // Connection 2: saturate a server->client bulk stream's flow-control/queue window so a
+    // blocked writer also wakes promptly with PeerRevoked under total allocator OOM.
+    var s_write_st = try s_conns[2].openStreamWithOptions(.{ .class = .bulk });
+    defer s_write_st.close();
+    const fill_chunk: [16384]u8 = @splat(0x5A);
+    var saturated = false;
+    for (0..256) |_| {
+        _ = s_write_st.writeWithOptions(&fill_chunk, .{ .timeout_ms = 20 }) catch |err| {
+            if (err == error.DeadlineExceeded) {
+                saturated = true;
+                break;
+            }
+            return err;
+        };
+    }
+    try std.testing.expect(saturated);
+
+    // Spawn blocked waiters on server: blocked stream read, blocked stream write, and blocked acceptStream.
+    var read_err: ?anyerror = null;
+    var write_err: ?anyerror = null;
+    var accept_err: ?anyerror = null;
+    var waiter_group: std.Io.Group = .init;
+    try waiter_group.concurrent(std.testing.io, struct {
+        fn run(st: *net.Stream, out: *?anyerror) void {
+            var tmp: [32]u8 = undefined;
+            if (st.readWithOptions(&tmp, .{ .timeout_ms = 3000 })) |_| {
+                out.* = error.UnexpectedSuccess;
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.run, .{ &s_bulk_rx, &read_err });
+    try waiter_group.concurrent(std.testing.io, struct {
+        fn run(st: *net.Stream, payload: []const u8, out: *?anyerror) void {
+            if (st.writeWithOptions(payload, .{ .timeout_ms = 3000 })) |_| {
+                out.* = error.UnexpectedSuccess;
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.run, .{ &s_write_st, &fill_chunk, &write_err });
+    try waiter_group.concurrent(std.testing.io, struct {
+        fn run(conn: *net.Connection, out: *?anyerror) void {
+            if (conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 })) |st| {
+                var s = st;
+                s.close();
+                out.* = error.UnexpectedSuccess;
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.run, .{ &s_conns[0], &accept_err });
+    defer waiter_group.cancel(std.testing.io);
+
+    // Give waiters a moment to enter cond.wait.
+    try std.testing.io.sleep(.fromMilliseconds(20), .awake);
+
+    // Arm total allocator failure (both budget_alloc and backing_allocator fail every alloc!).
+    // Call `revokePeer` concurrently from two tasks — BOTH must succeed with zero allocation!
+    fa.fail_all.store(true, .release);
+    var dup_err: ?anyerror = null;
+    var dup_group: std.Io.Group = .init;
+    try dup_group.concurrent(std.testing.io, struct {
+        fn run(ep: *net.Endpoint, pid: net.PeerId, out: *?anyerror) void {
+            ep.revokePeer(pid) catch |err| {
+                out.* = err;
+            };
+        }
+    }.run, .{ &server, cli_id.peerId(), &dup_err });
+    try server.revokePeer(cli_id.peerId());
+    try dup_group.await(std.testing.io);
+    if (dup_err) |err| return err;
+
+    // Waiters MUST wake promptly with PeerRevoked while allocator is still armed!
+    try waiter_group.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), read_err);
+    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), write_err);
+    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), accept_err);
+
+    // Every single one of the 18 connections MUST be closed, buffered data MUST NOT be delivered,
+    // and new streams MUST fail with PeerRevoked.
+    for (0..conn_count) |i| {
+        try std.testing.expect(s_conns[i].isClosed());
+    }
+    var unread_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.PeerRevoked, s_buf_rx.readWithOptions(&unread_buf, .{ .timeout_ms = 500 }));
+    try std.testing.expectError(error.PeerRevoked, s_conns[0].openStream());
+    try std.testing.expectError(error.PeerRevoked, s_conns[1].openStream());
+
+    // Disarm OOM and verify future reconnects remain blocked for this Endpoint lifetime.
+    fa.disarm();
+    var redial_group: std.Io.Group = .init;
+    var redial_conn: ?net.Connection = null;
+    try redial_group.concurrent(std.testing.io, struct {
+        fn dial(ep: *net.Endpoint, pid: net.PeerId, out: *?net.Connection) void {
+            if (ep.connectWithOptions(pid, alpn, .{ .timeout_ms = 300 })) |c| {
+                out.* = c;
+            } else |_| {}
+        }
+    }.dial, .{ &client, srv_id.peerId(), &redial_conn });
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 200 }),
+    );
+    try redial_group.await(std.testing.io);
+    if (redial_conn) |*rc| rc.close();
+
+    // Explicit re-enrollment allows a brand-new connection while old connections stay revoked.
+    try server.enrollPeer(cli_id.peerId(), &.{});
+    try std.testing.expectError(error.PeerRevoked, s_conns[0].openStream());
+    var c_new = try client.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_new.close();
+    var s_new = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_new.close();
+    var n_tx = try c_new.openStream();
+    defer n_tx.close();
+    try n_tx.writeAll("re-enrolled");
+    var n_rx = try s_new.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer n_rx.close();
+    var n_buf: [11]u8 = undefined;
+    try readExact(&n_rx, &n_buf, 2000);
+    try std.testing.expectEqualStrings("re-enrolled", &n_buf);
+    n_tx.close();
+    n_rx.close();
+    c_new.close();
+    s_new.close();
+
+    // Shutdown endpoint and confirm `revokePeer` on a closed endpoint is an idempotent no-op even under OOM.
+    s_write_st.close();
+    s_sync.close();
+    c_sync.close();
+    s_bulk_rx.close();
+    c_bulk_tx.close();
+    s_buf_rx.close();
+    c_buf_tx.close();
+    for (0..opened) |i| {
+        c_conns[i].close();
+        s_conns[i].close();
+    }
+    opened = 0;
+    const srv_snap = server.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), srv_snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_handshakes);
+
+    server.shutdown();
+    fa.fail_all.store(true, .release);
+    const unseen_id = try net.Identity.fromSeed(@splat(0xE9));
+    try server.revokePeer(unseen_id.peerId());
+    fa.disarm();
+}
+
+test "revokePeer handles missing-entry OOM without resurrecting in-flight admissions or harming unrelated peers" {
+    const alpn = "rev-oom-2a/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0xF1));
+    const cli_rev_id = try net.Identity.fromSeed(@splat(0xF2));
+    const cli_other_id = try net.Identity.fromSeed(@splat(0xF3));
+
+    var fa = ToggleFailAllocator{ .backing = std.testing.allocator };
+    defer fa.disarm();
+
+    const Gate = struct {
+        target_peer: net.PeerId,
+        arm_block: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+
+        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const g: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (g.arm_block.load(.acquire) and peer.eql(g.target_peer)) {
+                g.entered.store(true, .release);
+                var spins: usize = 0;
+                while (!g.proceed.load(.acquire) and spins < 400) : (spins += 1) {
+                    std.testing.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .target_peer = cli_rev_id.peerId() };
+
+    var server = try net.Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .admission_timeout_ms = 5000 },
+    });
+    defer {
+        gate.proceed.store(true, .release);
+        fa.disarm();
+        server.deinit();
+    }
+    try server.registerProtocol(alpn, .{ .admission_fn = Gate.admit, .admission_ctx = &gate });
+
+    // IMPORTANT: `cli_rev_id` is NEVER enrolled on `server` (`st.peers` has NO entry; pre_epoch = 0).
+    var cli_rev = try initEndpoint(.borrowed, .{ .identity = cli_rev_id });
+    defer cli_rev.deinit();
+    try cli_rev.enrollPeer(srv_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var cli_other = try initEndpoint(.borrowed, .{ .identity = cli_other_id });
+    defer cli_other.deinit();
+    try cli_other.enrollPeer(srv_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    // 1. Live connection for unrelated peer `cli_other`.
+    var c_other = try cli_other.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_other.close();
+    var s_other = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_other.close();
+    var other_tx = try c_other.openStream();
+    defer other_tx.close();
+    try other_tx.writeAll("keep-alive-1");
+    var other_rx = try s_other.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer other_rx.close();
+    var obuf: [12]u8 = undefined;
+    try readExact(&other_rx, &obuf, 2000);
+    try std.testing.expectEqualStrings("keep-alive-1", &obuf);
+
+    // 2. Live connection for unenrolled `cli_rev`.
+    var c_live = try cli_rev.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_live.close();
+    var s_live = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_live.close();
+
+    // 3. Queued-but-unaccepted connection for unenrolled `cli_rev` sitting in `accept_queue`.
+    var c_queued = try cli_rev.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_queued.close();
+    // Wait briefly so server completes admission and appends `c_queued` to `accept_queue`.
+    try std.testing.io.sleep(.fromMilliseconds(40), .awake);
+
+    // 4. In-flight blocked admission for unenrolled `cli_rev` (`pre_epoch = 0`, missing `st.peers` entry).
+    gate.arm_block.store(true, .release);
+    var inflight_conn: ?net.Connection = null;
+    var dial_group: std.Io.Group = .init;
+    try dial_group.concurrent(std.testing.io, struct {
+        fn dial(ep: *net.Endpoint, pid: net.PeerId, out: *?net.Connection) void {
+            if (ep.connectWithOptions(pid, alpn, .{ .timeout_ms = 3000 })) |c| {
+                out.* = c;
+            } else |_| {}
+        }
+    }.dial, .{ &cli_rev, srv_id.peerId(), &inflight_conn });
+    defer dial_group.cancel(std.testing.io);
+
+    var waited: usize = 0;
+    while (!gate.entered.load(.acquire) and waited < 400) : (waited += 1) {
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(gate.entered.load(.acquire));
+
+    // 5. Arm OOM on `server` and revoke unenrolled `cli_rev` (repro 2A):
+    //    - MUST return `error.OutOfMemory` (tombstone put failed; no false future-block claim)
+    //    - MUST STILL close `s_live` and drop `c_queued` from `accept_queue`
+    //    - MUST STILL invalidate the blocked in-flight admission
+    //    - MUST NOT affect unrelated `cli_other`!
+    fa.fail_all.store(true, .release);
+    try std.testing.expectError(error.OutOfMemory, server.revokePeer(cli_rev_id.peerId()));
+    fa.disarm();
+
+    try std.testing.expect(s_live.isClosed());
+    try std.testing.expectError(error.PeerRevoked, s_live.openStream());
+    try std.testing.expect(!s_other.isClosed());
+
+    // Unrelated peer `cli_other` MUST still transfer data undisturbed.
+    try other_tx.writeAll("keep-alive-2");
+    try readExact(&other_rx, &obuf, 2000);
+    try std.testing.expectEqualStrings("keep-alive-2", &obuf);
+
+    // 6. Even if the application explicitly calls `enrollPeer(cli_rev)` AFTER the OOM revoke
+    //    and BEFORE the old in-flight admission returns `.admit`, the old pre-revocation
+    //    admission MUST NOT resurrect!
+    try server.enrollPeer(cli_rev_id.peerId(), &.{});
+    gate.proceed.store(true, .release);
+    try dial_group.await(std.testing.io);
+    if (inflight_conn) |*ic| ic.close();
+
+    // Neither `c_queued` nor the late-returning `inflight_conn` may appear in `accept_queue`!
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 120 }),
+    );
+
+    // 7. A brand-new connection from `cli_rev` started AFTER explicit `enrollPeer` MUST succeed,
+    //    and a brand-new connection from unrelated `cli_other` MUST also succeed.
+    gate.arm_block.store(false, .release);
+    var c_fresh = try cli_rev.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_fresh.close();
+    var s_fresh = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_fresh.close();
+    var f_tx = try c_fresh.openStream();
+    defer f_tx.close();
+    try f_tx.writeAll("fresh-ok");
+    var f_rx = try s_fresh.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer f_rx.close();
+    var fbuf: [8]u8 = undefined;
+    try readExact(&f_rx, &fbuf, 2000);
+    try std.testing.expectEqualStrings("fresh-ok", &fbuf);
+
+    // 8. Concurrent outbound dial to an UNREGISTERED peer (using `opts.candidates`, pre_epoch=0)
+    //    MUST abort with `error.PeerRevoked` even when `revokePeer` on the client hits OOM!
+    var cli_fa = ToggleFailAllocator{ .backing = std.testing.allocator };
+    defer cli_fa.disarm();
+    var cli_unreg = try net.Endpoint.initWithRuntime(.{ .allocator = cli_fa.allocator(), .io = std.testing.io }, .{
+        .identity = try net.Identity.fromSeed(@splat(0xF4)),
+    });
+    defer {
+        cli_fa.disarm();
+        cli_unreg.deinit();
+    }
+    // Bind a silent blackhole UDP socket so the outbound handshake stays in-flight.
+    const blackhole = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer blackhole.close(std.testing.io);
+    const bh_addr = std.Io.net.IpAddress{ .ip4 = .loopback(blackhole.address.getPort()) };
+
+    var out_err: ?anyerror = null;
+    var out_group: std.Io.Group = .init;
+    try out_group.concurrent(std.testing.io, struct {
+        fn dial(ep: *net.Endpoint, pid: net.PeerId, addr: std.Io.net.IpAddress, out: *?anyerror) void {
+            if (ep.connectWithOptions(pid, alpn, .{
+                .timeout_ms = 3000,
+                .candidates = &.{.{ .address = addr }},
+            })) |c| {
+                var cc = c;
+                cc.close();
+                out.* = error.UnexpectedSuccess;
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.dial, .{ &cli_unreg, srv_id.peerId(), bh_addr, &out_err });
+    defer out_group.cancel(std.testing.io);
+
+    try std.testing.io.sleep(.fromMilliseconds(30), .awake);
+    cli_fa.fail_all.store(true, .release);
+    try std.testing.expectError(error.OutOfMemory, cli_unreg.revokePeer(srv_id.peerId()));
+    cli_fa.disarm();
+
+    try out_group.await(std.testing.io);
+    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), out_err);
+
+    f_tx.close();
+    f_rx.close();
+    c_fresh.close();
+    s_fresh.close();
+    other_tx.close();
+    other_rx.close();
+    c_other.close();
+    s_other.close();
+    c_live.close();
+    s_live.close();
+    c_queued.close();
+
+    const srv_snap = server.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), srv_snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), srv_snap.active_handshakes);
+
+    const cli_snap = cli_unreg.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), cli_snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), cli_snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), cli_snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), cli_snap.active_handshakes);
+}
+
+test "linked InboundAdmissionSlot and unrelated live or new handshakes survive 20 OOM ring evictions" {
+    const alpn = "rev-evict-e2e/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0xC1));
+    const cli_target_id = try net.Identity.fromSeed(@splat(0xC2));
+    const cli_unrelated_id = try net.Identity.fromSeed(@splat(0xC3));
+
+    var fa = ToggleFailAllocator{ .backing = std.testing.allocator };
+    defer fa.disarm();
+
+    const Gate = struct {
+        target_peer: net.PeerId,
+        unrelated_peer: net.PeerId,
+        arm_hold: std.atomic.Value(bool) = .init(false),
+        target_entered: std.atomic.Value(bool) = .init(false),
+        unrelated_entered: std.atomic.Value(bool) = .init(false),
+        proceed: std.atomic.Value(bool) = .init(false),
+
+        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const g: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (g.arm_hold.load(.acquire)) {
+                if (peer.eql(g.target_peer)) {
+                    g.target_entered.store(true, .release);
+                } else if (peer.eql(g.unrelated_peer)) {
+                    g.unrelated_entered.store(true, .release);
+                } else {
+                    return .admit;
+                }
+                var spins: usize = 0;
+                while (!g.proceed.load(.acquire) and spins < 400) : (spins += 1) {
+                    std.testing.io.sleep(.fromMilliseconds(5), .awake) catch break;
+                }
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{
+        .target_peer = cli_target_id.peerId(),
+        .unrelated_peer = cli_unrelated_id.peerId(),
+    };
+
+    var server = try net.Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .admission_timeout_ms = 5000 },
+    });
+    defer {
+        gate.proceed.store(true, .release);
+        fa.disarm();
+        server.deinit();
+    }
+    try server.registerProtocol(alpn, .{ .admission_fn = Gate.admit, .admission_ctx = &gate });
+
+    // 1. Live connection for unrelated peer BEFORE any OOM revokes.
+    var cli_unrelated = try initEndpoint(.borrowed, .{ .identity = cli_unrelated_id });
+    defer cli_unrelated.deinit();
+    try cli_unrelated.enrollPeer(srv_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var cli_target = try initEndpoint(.borrowed, .{ .identity = cli_target_id });
+    defer cli_target.deinit();
+    try cli_target.enrollPeer(srv_id.peerId(), &.{.{ .address = server.listenAddress().? }});
+
+    var c_live_unrel = try cli_unrelated.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_live_unrel.close();
+    var s_live_unrel = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_live_unrel.close();
+    var u_tx = try c_live_unrel.openStream();
+    defer u_tx.close();
+    try u_tx.writeAll("unrel-1");
+    var u_rx = try s_live_unrel.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer u_rx.close();
+    var ubuf: [7]u8 = undefined;
+    try readExact(&u_rx, &ubuf, 2000);
+    try std.testing.expectEqualStrings("unrel-1", &ubuf);
+
+    // 2. Put BOTH an unregistered `cli_target` handshake AND an unregistered `cli_unrelated`
+    //    handshake into blocked `admission_fn` (each holds a stable pre-allocated InboundAdmissionSlot).
+    gate.arm_hold.store(true, .release);
+    var c_linked_unrel: ?net.Connection = null;
+    var c_linked_target: ?net.Connection = null;
+    var dial_group: std.Io.Group = .init;
+    try dial_group.concurrent(std.testing.io, struct {
+        fn dial(ep: *net.Endpoint, pid: net.PeerId, out: *?net.Connection) void {
+            if (ep.connectWithOptions(pid, alpn, .{ .timeout_ms = 3000 })) |c| {
+                out.* = c;
+            } else |_| {}
+        }
+    }.dial, .{ &cli_unrelated, srv_id.peerId(), &c_linked_unrel });
+    try dial_group.concurrent(std.testing.io, struct {
+        fn dial(ep: *net.Endpoint, pid: net.PeerId, out: *?net.Connection) void {
+            if (ep.connectWithOptions(pid, alpn, .{ .timeout_ms = 3000 })) |c| {
+                out.* = c;
+            } else |_| {}
+        }
+    }.dial, .{ &cli_target, srv_id.peerId(), &c_linked_target });
+    defer dial_group.cancel(std.testing.io);
+
+    var waited: usize = 0;
+    while ((!gate.target_entered.load(.acquire) or !gate.unrelated_entered.load(.acquire)) and waited < 400) : (waited += 1) {
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(gate.target_entered.load(.acquire));
+    try std.testing.expect(gate.unrelated_entered.load(.acquire));
+
+    // 3. Arm OOM: revoke target peer + 20 unrelated peers (completely wraps & evicts 16-slot ring!).
+    fa.fail_all.store(true, .release);
+    try std.testing.expectError(error.OutOfMemory, server.revokePeer(cli_target_id.peerId()));
+    for (0..20) |i| {
+        var seed: [32]u8 = @splat(0xD0);
+        seed[0] = @intCast(i + 1);
+        const other = try net.Identity.fromSeed(seed);
+        try std.testing.expectError(error.OutOfMemory, server.revokePeer(other.peerId()));
+    }
+    fa.disarm();
+
+    // 4. Even after explicit `enrollPeer(cli_target)` before releasing the gate, the old
+    //    `cli_target` admission MUST NOT resurrect, while `cli_unrelated`'s admission MUST succeed!
+    try server.enrollPeer(cli_target_id.peerId(), &.{});
+    // First enrollment of the unaffected peer must preserve its pending admission.
+    try server.enrollPeer(cli_unrelated_id.peerId(), &.{});
+    gate.proceed.store(true, .release);
+
+    var s_linked_unrel = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_linked_unrel.close();
+    try std.testing.expect(s_linked_unrel.peerId().eql(cli_unrelated_id.peerId()));
+    try dial_group.await(std.testing.io);
+    if (c_linked_unrel) |*cu| cu.close();
+    if (c_linked_target) |*ct| ct.close();
+
+    // No stale `cli_target` connection may have been published to `accept_queue`.
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 120 }),
+    );
+
+    // 5. Unrelated peer's live connection MUST remain completely usable!
+    try std.testing.expect(!s_live_unrel.isClosed());
+    try u_tx.writeAll("unrel-2");
+    try readExact(&u_rx, &ubuf, 2000);
+    try std.testing.expectEqualStrings("unrel-2", &ubuf);
+
+    // 6. Brand-new handshakes from BOTH unrelated peer and explicitly re-enrolled target peer
+    //    started AFTER the 21 OOM revokes MUST succeed cleanly!
+    gate.arm_hold.store(false, .release);
+    var c_new_unrel = try cli_unrelated.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_new_unrel.close();
+    var s_new_unrel = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_new_unrel.close();
+    try std.testing.expect(s_new_unrel.peerId().eql(cli_unrelated_id.peerId()));
+
+    var c_new_target = try cli_target.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 });
+    defer c_new_target.close();
+    var s_new_target = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_new_target.close();
+    try std.testing.expect(s_new_target.peerId().eql(cli_target_id.peerId()));
+    var n_tx = try c_new_target.openStream();
+    defer n_tx.close();
+    try n_tx.writeAll("new-ok");
+    var n_rx = try s_new_target.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer n_rx.close();
+    var nbuf: [6]u8 = undefined;
+    try readExact(&n_rx, &nbuf, 2000);
+    try std.testing.expectEqualStrings("new-ok", &nbuf);
+
+    n_tx.close();
+    n_rx.close();
+    c_new_target.close();
+    s_new_target.close();
+    c_new_unrel.close();
+    s_new_unrel.close();
+    s_linked_unrel.close();
+    u_tx.close();
+    u_rx.close();
+    c_live_unrel.close();
+    s_live_unrel.close();
+
+    const snap = server.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
 }

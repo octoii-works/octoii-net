@@ -139,11 +139,23 @@ experiment](experiments/README.md#automatic-direct-checks).
 ## Experimental single-peer ICE
 
 The public prototype is limited to two trusted endpoints on the **same
-machine**. It accepts one IPv4 loopback host candidate from libjuice 1.7.6.
-There is no public STUN server, TURN or NAT traversal in this profile.
-The default build has no libjuice dependency. To exercise the opt-in build
-on macOS, run the [external Zig consumer](experiments/consumer/ice.zig)
-against a temporary relay from the checkout root.
+machine** with **strictly loopback-bound sockets** (`127.0.0.1` for the default
+`.ip4`, or `::1` when `IceConfig.loopback_family = .ip6`) using pinned
+`libjuice` 1.7.6. It accepts bounded multi-candidate loopback descriptions
+(1–16 UDP `typ host` candidates on `127.0.0.1` or `::1`, ≤ 255 bytes per
+candidate line, ≤ 4,095 bytes total, deduplicated and family-filtered) and
+verifies both before carrier installation and continuously at runtime that
+`libjuice`'s actually selected remote address, port, and `typ host` candidate
+match the negotiated loopback set (normalizing IPv4-mapped addresses and
+rejecting peer-reflexive `prflx` or drifted pairs while keeping the
+authenticated relay active). Wildcard dual-stack (`::`) sockets are **not**
+exposed in the public SDK or default builds; they remain restricted to the
+explicit controlled experiment (`sh experiments/ice/dual_stack.sh`). There is
+no public STUN server, TURN or NAT traversal in this profile, and ICE routes
+keep a single-connection-per-peer guard. The default build has no `libjuice`
+dependency. To exercise the opt-in build on macOS, run the [external Zig
+consumer](experiments/consumer/ice.zig) against a temporary relay from the
+checkout root.
 
 ```sh
 bash experiments/consumer/run.sh --ice --static-openssl --optimize ReleaseSafe
@@ -154,12 +166,14 @@ pass `-Dlibjuice-prefix=/path/to/prefix` with `include/juice/juice.h` and
 `lib/libjuice.a` for the target. Without that option an ICE binding fails
 with `error.IceUnavailable` before registration.
 
-Use `attachRelay` with `.ice = .{}` at both ends, once with `.role = .dialer`
+Use `attachRelay` with `.ice = .{}` (default `.loopback_family = .ip4`) or
+`.ice = .{ .loopback_family = .ip6 }` at both ends, once with `.role = .dialer`
 and once with `.role = .listener`. Leave the initial path on relay and omit
-`.automatic`. The IPv4 logical address identifies the route. ICE does not
-send UDP to this placeholder. After admission the application protocol
-must identify a dedicated bidirectional stream on that connection. Both
-peers call the following with their own end of the stream.
+`.automatic`. The IPv4 or IPv6 logical address identifies the route (matching
+the endpoint's bound family). ICE does not send UDP to this placeholder. After
+admission the application protocol must identify a dedicated bidirectional
+stream on that connection. Both peers call the following with their own end of
+the stream.
 
 ```zig
 {
@@ -341,7 +355,12 @@ stream or a read operation on a send-only stream returns `error.WrongDirection`.
   and shares the existing engine pumps (zero extra worker threads). Shared
   failure domains remain un-isolated: endpoint `max_queued_bytes` under
   `.control` + transport packet contention, peer/global connection limits,
-  `revokePeer` (terminates all connections to that `PeerId`), `Endpoint.shutdown`,
+  `revokePeer(...) error{OutOfMemory}!void` (terminates all connections, queued
+  accepts, in-flight admissions/dials, and relay routes to that `PeerId` with
+  zero heap allocation; returns `error.OutOfMemory` only if persisting a new
+  tombstone for an unenrolled peer fails, while still completing all immediate
+  teardown; explicit `enrollPeer` on a Relay-attached endpoint restores that
+  peer's existing bound relay routes without rebinding), `Endpoint.shutdown`,
   and shared UDP/Relay/CPU path congestion or carrier outages. Experimental
   loopback ICE routes (`route.ice_checks != null`) currently remain limited to
   one connection per peer route. See [experiments/README.md](experiments/README.md#connection-topology-isolation)

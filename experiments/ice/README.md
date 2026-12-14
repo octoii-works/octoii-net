@@ -206,3 +206,78 @@ exchange are for testing only. The switching test also passed five consecutive R
 on loopback. The outage simulates a silent data-path failure. ICE consent loss,
 agent restart, real NAT traversal, mobility and mobile power use remain
 unverified.
+
+## Controlled multi-candidate and IPv6 loopback (Phase 4A)
+
+Run `bash experiments/consumer/run.sh --ice` from the repository root (builds
+pinned `libjuice-1.7.6` in a scratch directory and keeps the default SDK build
+free of `libjuice`). The external consumer exercises six strictly
+loopback-bound public SDK scenarios over the standalone Go WSS relay using real
+sockets and real `libjuice`:
+
+- Existing IPv4 loopback compatibility: `normal`, `revoke`, `shutdown`, `budget`.
+- `ipv6`: pure IPv6 loopback (`IceLoopbackFamily.ip6`, socket bound strictly to
+  `::1`) with an IPv6 logical trap socket (asserting zero UDP leaks),
+  authenticated direct probe promotion (`reason == .direct_validated`),
+  `networkChanged()` fallback to relay, fresh IPv6 ICE re-negotiation, and
+  `revokePeer()`.
+- `multi_candidate`: exercises the RFC 0002 §6.1 wire protocol on real streams
+  for both strictly loopback-bound `.ip4` (`127.0.0.1`) and `.ip6` (`::1`)
+  public SDK endpoints:
+  - Mixed-family multi-candidate offers with an unreachable other-family
+    candidate, an unreachable same-family preferred candidate, and duplicate
+    reachable same-family candidates -> filters, deduplicates, falls back,
+    verifies selected `typ host` address/port, and promotes only after
+    authenticated direct probes.
+  - Incompatible family rejection (`.ip4 <-> .ip6` -> `error.NoUsableCandidates`)
+    with zero budget leaks and relay stream continuity.
+  - Real end-to-end peer-reflexive (`prflx`) rejection: when `libjuice` reaches
+    `JUICE_STATE_COMPLETED` on an un-negotiated remote loopback port,
+    `negotiateIce` fails with `error.SelectedCandidateDisallowed`, refuses
+    carrier installation, refunds budgets, and preserves the relay stream.
+  - Negative bounds (non-loopback IPv4/IPv6, hostnames, 17 candidates
+    `TooManyCandidates`, 4096 B `InvalidLength`, all-unreachable 250 ms
+    deadline), `networkChanged()`, and `revokePeer()`.
+
+For explicit wildcard dual-stack (`[::]:P`, `IPV6_V6ONLY = 0`) verification —
+**intentionally excluded from the public SDK and default builds** because a
+single POSIX socket cannot bind both `127.0.0.1` and `::1` without wildcard
+listening — run `sh experiments/ice/dual_stack.sh`. It verifies cross-family
+fallback (`::1:<dead> -> 127.0.0.1:<live>` and `127.0.0.1:<dead> -> ::1:<live>`),
+`dual_stack <-> ip4`/`ip6` interop, IPv4-mapped selected-address normalization
+without trusting `libjuice`'s wildcard local candidate slot, and wildcard
+`prflx` rejection.
+
+Enforced bounds and runtime checks in `src/ice.zig`, `src/ice_control.zig`, and
+`src/endpoint.zig`:
+
+- `max_description_bytes = 4095`, `max_candidates = 16`,
+  `max_candidate_line_bytes = 255`, single finite total deadline
+  (`IoOptions.timeout_ms orelse 5000`), and pre-request `BudgetedAllocator` +
+  `max_timers` reservation.
+- Strictly allows literal `127.0.0.1` and `::1` UDP `typ host` component-1
+  candidates, deduplicates by `(family, port)` keeping highest priority, and
+  filters by local socket family (`.ip4` or `.ip6` in the public SDK).
+- Selected-pair verification (`verifySelectedPair`): normalizes IPv4-mapped
+  `::ffff:127.0.0.1`, verifies `typ host` (rejecting `typ prflx`), verifies
+  normalized remote IP/port matches the negotiated candidate set and local
+  family, verifies loopback local address on public sockets (never trusting
+  wildcard local info), and re-checks before installation and continuously in
+  `tickPaths` / `send` / `receive` (detaching back to `.relay` and retiring the
+  agent outside engine locks via `drainIce()` on any post-completion drift).
+
+### Unverified deployment items and P2 interaction
+
+- **Deferred beyond 4A**: external STUN servers (no external probes are sent),
+  real NAT traversal, OS/mobile interface transitions, path MTU discovery,
+  non-loopback candidate admission policy, and mobile power/memory budgets.
+- **P2 dual-connection vs ICE single-route guard**: the single-connection guard
+  on ICE routes (`src/endpoint.zig`) is intentionally retained in 4A. Today
+  `cs.ice_agent` is owned by a single `ConnectionState` and installed onto the
+  peer/role-scoped `path.Route.carrier`; removing the guard prematurely would
+  let closing one connection tear down the other's ICE carrier or mix ALPN
+  direct-traffic policies. Supporting P2's same-`PeerId`/same-ALPN separate
+  bulk connection over ICE in a later step requires moving ICE agent/carrier
+  ownership from `ConnectionState` to `path.Route` with explicit route-level
+  policy compatibility checks (while reusing existing QUIC CID demux and
+  multi-connection `receiveDirect` probe verification).

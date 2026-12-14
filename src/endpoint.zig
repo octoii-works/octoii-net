@@ -27,9 +27,13 @@ pub const Runtime = struct {
     io: std.Io,
 };
 
-/// Experimental single-peer, IPv4 loopback-only profile.
+/// Experimental single-peer, strictly loopback-bound ICE profile.
+/// Defaults to IPv4 loopback (`.ip4`, `127.0.0.1`); `.ip6` binds `::1`.
+/// Wildcard dual-stack binds are never exposed in the public SDK.
+pub const IceLoopbackFamily = path.IceLoopbackFamily;
 pub const IceConfig = struct {
     checks: adaptive.Config = .{},
+    loopback_family: IceLoopbackFamily = .ip4,
 };
 
 /// Dedicated, paired route. The address is the remote UDP tuple that QUIC
@@ -229,7 +233,23 @@ const OwnedRuntime = struct {
 const PeerEntry = struct {
     candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty,
     revoked: bool = false,
-    revocation_epoch: u64 = 0,
+    last_revoke_seq: u64 = 0,
+};
+
+const OomRevokeMark = struct {
+    peer_id: PeerId = .{ .bytes = @splat(0) },
+    seq: u64 = 0,
+};
+
+const InFlightPeerOp = struct {
+    peer_id: PeerId,
+    revoked: bool = false,
+    next: ?*InFlightPeerOp = null,
+};
+
+const InboundAdmissionSlot = struct {
+    in_use: bool = false,
+    op: InFlightPeerOp = .{ .peer_id = .{ .bytes = @splat(0) } },
 };
 
 const ProtocolEntry = struct {
@@ -242,6 +262,7 @@ const ProtocolEntry = struct {
 const PendingInbound = struct {
     ssl: *c.SSL,
     started_at_ns: i96,
+    started_rev_seq: u64,
     handshaking: bool = true,
 };
 
@@ -255,6 +276,10 @@ const ListenerEngine = struct {
     cond: std.Io.Condition = .init,
     pending: std.ArrayListUnmanaged(PendingInbound) = .empty,
     connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    /// Pre-allocated pool (sized to `limits.max_handshakes`, protected by `ep.mutex`)
+    /// so every inbound handshake gets a stable, non-evictable `InFlightPeerOp` the
+    /// instant its peer identity is authenticated in `listenerLoop` (zero runtime alloc).
+    admission_slots: []InboundAdmissionSlot = &.{},
     worker_reserved: bool = false,
 };
 
@@ -371,6 +396,8 @@ const ConnectionState = struct {
     streams: std.ArrayListUnmanaged(*StreamState) = .empty,
     incoming_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
     published: bool = false,
+    started_rev_seq: u64 = 0,
+    closed_atomic: std.atomic.Value(bool) = .init(false),
     /// Client-side QUIC local SCID captured on the Initial packet for direction
     /// demultiplexing over a shared dual-role WSS relay.
     local_cid: path.Cid = .{},
@@ -413,6 +440,7 @@ const ConnectionState = struct {
             if (self.terminal_err == null and terminal_err != null) {
                 self.terminal_err = terminal_err;
             }
+            self.closed_atomic.store(true, .release);
             return;
         }
         self.closed = true;
@@ -486,6 +514,7 @@ const ConnectionState = struct {
                 }
             }
         }
+        self.closed_atomic.store(true, .release);
         self.owner.cond().broadcast(self.endpoint.io);
     }
 
@@ -645,6 +674,18 @@ const EndpointState = struct {
     protocols: std.StringHashMapUnmanaged(*ProtocolEntry) = .empty,
     /// All active connections registered for lookup/revocation/shutdown.
     all_connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
+    /// Intrusive stack-allocated list of in-flight inbound admissions and outbound dials
+    /// (protected by `mutex`). Allows zero-allocation revocation even when persisting a
+    /// missing peer tombstone into `peers` fails with `OutOfMemory`.
+    inflight_peer_ops: ?*InFlightPeerOp = null,
+    /// Bounded zero-allocation ring recording `(peer_id, seq)` when `revokePeer` hits
+    /// `OutOfMemory` inserting a missing tombstone; closes the unknown-identity window
+    /// before an inbound handshake links its stable `InboundAdmissionSlot`.
+    /// `oom_revoked_evicted_seq` records the highest evicted `seq` so unlinked handshakes
+    /// started strictly before an eviction fail closed without harming live/linked/new ops.
+    oom_revoked: [16]OomRevokeMark = @splat(.{}),
+    oom_revoked_next: usize = 0,
+    oom_revoked_evicted_seq: u64 = 0,
 
     /// Leaf-locked ownership registries of every live `ConnectionState` / `StreamState`
     /// allocated by this endpoint. Kept intact across `shutdown()` so caller handles may
@@ -708,6 +749,76 @@ const EndpointState = struct {
         }
     }
 
+    fn linkInFlightPeerOpLocked(self: *EndpointState, node: *InFlightPeerOp) void {
+        node.next = self.inflight_peer_ops;
+        self.inflight_peer_ops = node;
+    }
+
+    fn unlinkInFlightPeerOpLocked(self: *EndpointState, target: *InFlightPeerOp) void {
+        var link = &self.inflight_peer_ops;
+        while (link.*) |node| {
+            if (node == target) {
+                link.* = node.next;
+                target.next = null;
+                return;
+            }
+            link = &node.next;
+        }
+    }
+
+    fn acquireInboundSlotLocked(self: *EndpointState, l: *ListenerEngine, peer_id: PeerId) ?*InboundAdmissionSlot {
+        for (l.admission_slots) |*slot| {
+            if (!slot.in_use) {
+                slot.in_use = true;
+                slot.op = .{
+                    .peer_id = peer_id,
+                    .revoked = false,
+                    .next = null,
+                };
+                self.linkInFlightPeerOpLocked(&slot.op);
+                return slot;
+            }
+        }
+        return null;
+    }
+
+    fn releaseInboundSlotLocked(self: *EndpointState, slot: *InboundAdmissionSlot) void {
+        self.unlinkInFlightPeerOpLocked(&slot.op);
+        slot.in_use = false;
+    }
+
+    fn recordOomRevokeLocked(self: *EndpointState, peer_id: PeerId, seq: u64) void {
+        const idx = self.oom_revoked_next % self.oom_revoked.len;
+        const prev = self.oom_revoked[idx];
+        if (prev.seq > self.oom_revoked_evicted_seq) {
+            self.oom_revoked_evicted_seq = prev.seq;
+        }
+        self.oom_revoked[idx] = .{
+            .peer_id = peer_id,
+            .seq = seq,
+        };
+        self.oom_revoked_next +%= 1;
+    }
+
+    fn latestOomRevokeSeqLocked(self: *const EndpointState, peer_id: PeerId) u64 {
+        var latest: u64 = 0;
+        for (self.oom_revoked) |mark| {
+            if (mark.seq > latest and mark.peer_id.eql(peer_id)) {
+                latest = mark.seq;
+            }
+        }
+        return latest;
+    }
+
+    fn hasOomRevokeSinceLocked(self: *const EndpointState, peer_id: PeerId, started_rev_seq: u64) bool {
+        for (self.oom_revoked) |mark| {
+            if (mark.seq > started_rev_seq and mark.peer_id.eql(peer_id)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn isPeerRevoked(self: *EndpointState, peer_id: PeerId) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -717,13 +828,43 @@ const EndpointState = struct {
         return false;
     }
 
-    fn peerRevocationEpoch(self: *EndpointState, peer_id: PeerId) struct { revoked: bool, epoch: u64 } {
+    /// Pre-link revocation check used ONLY when an inbound handshake's peer identity first
+    /// becomes known (before acquiring its stable `InboundAdmissionSlot`). If OOM revocation
+    /// history after `started_rev_seq` was evicted while identity was unknown, fail closed
+    /// so this old handshake retries; live connections, already-linked ops, and newer
+    /// handshakes are completely unaffected.
+    fn isPreLinkInboundRevokedLocked(self: *const EndpointState, peer_id: PeerId, started_rev_seq: u64) bool {
+        if (self.isPeerOpRevokedLocked(peer_id, started_rev_seq)) return true;
+        return started_rev_seq < self.oom_revoked_evicted_seq;
+    }
+
+    /// Trust check for an operation already tracked on `inflight_peer_ops` or `all_connections`.
+    /// Does NOT depend on evictable history: `inflight_peer_ops` / `all_connections` receive
+    /// exact per-peer revocation directly.
+    fn isPeerOpRevokedLocked(self: *const EndpointState, peer_id: PeerId, started_rev_seq: u64) bool {
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            if (entry.revoked or entry.last_revoke_seq > started_rev_seq) return true;
+        }
+        return self.hasOomRevokeSinceLocked(peer_id, started_rev_seq);
+    }
+
+    fn isPeerOpRevoked(self: *EndpointState, peer_id: PeerId, started_rev_seq: u64, inflight: ?*const InFlightPeerOp) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.peers.get(peer_id.bytes)) |entry| {
-            return .{ .revoked = entry.revoked, .epoch = entry.revocation_epoch };
+        if (inflight) |op| {
+            if (op.revoked) return true;
         }
-        return .{ .revoked = false, .epoch = 0 };
+        return self.isPeerOpRevokedLocked(peer_id, started_rev_seq);
+    }
+
+    /// Authoritative route revocation predicate evaluated atomically under
+    /// `client_init_mutex -> owner.mutex() -> st.mutex`. Stale/delayed revocations observe
+    /// `entry.revoked == false` after explicit re-enrollment and do not pollute the route.
+    fn shouldRevokeRouteLocked(self: *const EndpointState, peer_id: PeerId, oom_failed: bool) bool {
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            return entry.revoked;
+        }
+        return oom_failed;
     }
 
     fn matchRegisteredAlpn(ctx: ?*anyopaque, offered: []const u8) bool {
@@ -983,6 +1124,7 @@ const EndpointState = struct {
         if (self.listener) |l| {
             l.pending.deinit(alloc);
             l.connections.deinit(alloc);
+            if (l.admission_slots.len > 0) alloc.free(l.admission_slots);
             if (l.listener_ssl) |lssl| c.SSL_free(lssl);
             l.port.close(self.io);
             l.dgram_pair.deinit();
@@ -1104,6 +1246,10 @@ pub const Endpoint = struct {
         const eng = try alloc.create(ListenerEngine);
         errdefer alloc.destroy(eng);
 
+        const admission_slots = try alloc.alloc(InboundAdmissionSlot, state.limits.max_handshakes);
+        errdefer alloc.free(admission_slots);
+        @memset(admission_slots, .{});
+
         const sock = try listen_addr.bind(state.io, .{
             .mode = .dgram,
             .protocol = .udp,
@@ -1119,6 +1265,7 @@ pub const Endpoint = struct {
             .server_ctx = undefined,
             .listener_ssl = undefined,
             .dgram_pair = undefined,
+            .admission_slots = admission_slots,
             .worker_reserved = true,
         };
 
@@ -1187,7 +1334,7 @@ pub const Endpoint = struct {
         defer st.endOp();
         if (binding.ice) |cfg| {
             if (!ice.enabled) return error.IceUnavailable;
-            if (binding.automatic != null or binding.initial != .relay or binding.logical != .ip4) return error.InvalidRoute;
+            if (binding.automatic != null or binding.initial != .relay) return error.InvalidRoute;
             try cfg.checks.validate();
         }
         if (binding.automatic) |config_auto| {
@@ -1228,6 +1375,7 @@ pub const Endpoint = struct {
             route_storage[0] = .{
                 .logical = binding.logical,
                 .ice_checks = if (binding.ice) |cfg| cfg.checks else null,
+                .ice_family = if (binding.ice) |cfg| cfg.loopback_family else .ip4,
                 .auto = if (binding.automatic) |cfg| .{ .config = cfg } else null,
                 .peer = binding.remote,
                 .active = .relay,
@@ -1244,6 +1392,7 @@ pub const Endpoint = struct {
             peer_slots[0] = .{
                 .peer = binding.remote,
                 .initial = binding.initial,
+                .automatic = binding.automatic,
                 .listener_route = if (binding.role == .listener) &route_storage[0] else null,
                 .client_route = if (binding.role == .dialer) &route_storage[0] else null,
             };
@@ -1359,6 +1508,7 @@ pub const Endpoint = struct {
                 peer_slots[idx] = .{
                     .peer = p.remote,
                     .initial = p.initial,
+                    .automatic = p.automatic,
                     .listener_route = lr,
                     .client_route = cr,
                 };
@@ -1576,96 +1726,45 @@ pub const Endpoint = struct {
     }
 
     /// Provision/enroll a peer key and its address candidates (RFC 0003 §2 minimum direct profile).
+    /// Strong exception guarantee: any allocation failure leaves peer existence, existing
+    /// candidates, revocation state, and revocation epoch completely unchanged.
+    ///
+    /// On a Relay-attached endpoint, explicit successful re-enrollment atomically restores
+    /// previously revoked relay routes bound to `peer_id` without requiring relay rebinding.
     pub fn enrollPeer(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, OutOfMemory }!void {
         const st = self.state orelse return error.EndpointClosed;
-        if (st.isClosing()) return error.EndpointClosed;
-
-        st.mutex.lockUncancelable(st.io);
-        defer st.mutex.unlock(st.io);
-        if (st.isClosing()) return error.EndpointClosed;
-
-        const alloc = st.allocator();
-        const gop = try st.peers.getOrPut(alloc, peer_id.bytes);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{};
-        } else {
-            gop.value_ptr.candidates.clearRetainingCapacity();
-            gop.value_ptr.revoked = false;
-        }
-        try gop.value_ptr.candidates.appendSlice(alloc, candidates);
-    }
-
-    /// Update address candidates for an already-enrolled peer without changing trust.
-    pub fn updatePeerCandidates(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, PeerNotEnrolled, OutOfMemory }!void {
-        const st = self.state orelse return error.EndpointClosed;
-        if (st.isClosing()) return error.EndpointClosed;
-
-        st.mutex.lockUncancelable(st.io);
-        defer st.mutex.unlock(st.io);
-        const entry = st.peers.getPtr(peer_id.bytes) orelse return error.PeerNotEnrolled;
-        entry.candidates.clearRetainingCapacity();
-        try entry.candidates.appendSlice(st.allocator(), candidates);
-    }
-
-    /// RFC 0001 §4 & RFC 0003 §2.5: Revoke a peer. Invalidates pending admissions,
-    /// prevents new streams, terminates all matching connections immediately, and wakes waiters.
-    pub fn revokePeer(self: *Endpoint, peer_id: PeerId) void {
-        const st = self.state orelse return;
-        if (!st.beginOp()) return;
+        if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
 
-        var to_close: std.ArrayListUnmanaged(*ConnectionState) = .empty;
-        defer to_close.deinit(st.backing_allocator);
+        {
+            st.mutex.lockUncancelable(st.io);
+            defer st.mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
 
-        st.mutex.lockUncancelable(st.io);
-        _ = st.revocation_seq.fetchAdd(1, .acq_rel);
-        if (st.peers.getPtr(peer_id.bytes)) |entry| {
-            entry.revoked = true;
-            entry.revocation_epoch += 1;
-        } else {
-            st.peers.put(st.allocator(), peer_id.bytes, .{
-                .revoked = true,
-                .revocation_epoch = 1,
-            }) catch {};
-        }
+            const alloc = st.allocator();
+            var new_candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+            errdefer new_candidates.deinit(alloc);
+            try new_candidates.appendSlice(alloc, candidates);
 
-        // Remove any queued-but-unpublished connections for this peer from protocol accept queues.
-        var proto_it = st.protocols.valueIterator();
-        while (proto_it.next()) |pptr| {
-            const p = pptr.*;
-            var i: usize = 0;
-            while (i < p.accept_queue.items.len) {
-                if (p.accept_queue.items[i].peer_id.eql(peer_id)) {
-                    const dropped = p.accept_queue.orderedRemove(i);
-                    dropped.release();
-                } else {
-                    i += 1;
-                }
+            if (st.peers.getPtr(peer_id.bytes)) |entry| {
+                entry.candidates.deinit(alloc);
+                entry.candidates = new_candidates;
+                entry.revoked = false;
+            } else {
+                try st.peers.put(alloc, peer_id.bytes, .{
+                    .candidates = new_candidates,
+                    .revoked = false,
+                    // Only pre-link handshakes consult the global eviction watermark.
+                    // Linked operations already carry exact per-peer invalidation.
+                    .last_revoke_seq = st.latestOomRevokeSeqLocked(peer_id),
+                });
             }
         }
 
-        // Snapshot matching live connections under `ep.mutex` with retained refs,
-        // then close OUTSIDE `ep.mutex` to preserve strict lock ordering.
-        for (st.all_connections.items) |conn| {
-            if (conn.peer_id.eql(peer_id)) {
-                conn.retain();
-                to_close.append(st.backing_allocator, conn) catch {
-                    conn.release();
-                };
-            }
-        }
-        st.cond.broadcast(st.io);
-        st.mutex.unlock(st.io);
-
-        for (to_close.items) |conn| {
-            const m = conn.owner.mutex();
-            m.lockUncancelable(st.io);
-            conn.closeLocked(error.PeerRevoked, true);
-            m.unlock(st.io);
-            conn.release();
-        }
-
-        // Mark only this peer's relay routes revoked and clear its pending relay queues.
+        // Zero-allocation atomic relay route restoration under strict lock order
+        // `client_init_mutex -> owner.mutex() -> st.mutex`. Serializes cleanly with
+        // concurrent/delayed `revokePeer` Phase 3 so stale revocations never pollute
+        // re-enrolled routes and concurrent revocations are never undone.
         {
             st.client_init_mutex.lockUncancelable(st.io);
             defer st.client_init_mutex.unlock(st.io);
@@ -1674,20 +1773,212 @@ pub const Endpoint = struct {
                     if (slot.listener_route) |lr| {
                         const l = session.listener.?;
                         l.mutex.lockUncancelable(st.io);
-                        lr.stopProbing();
-                        lr.revoked = true;
-                        lr.clear();
-                        l.cond.broadcast(st.io);
-                        l.mutex.unlock(st.io);
+                        defer l.mutex.unlock(st.io);
+                        st.mutex.lockUncancelable(st.io);
+                        const restore = if (st.peers.get(peer_id.bytes)) |entry| !entry.revoked and lr.revoked else false;
+                        if (restore) {
+                            lr.clear();
+                            lr.revoked = false;
+                            lr.active = slot.initial;
+                            lr.reason = .initial;
+                            lr.ice_epoch += 1;
+                            if (slot.automatic) |cfg| lr.auto = .{ .config = cfg };
+                        }
+                        st.mutex.unlock(st.io);
+                        if (restore) l.cond.broadcast(st.io);
                     }
                     if (slot.client_route) |cr| {
                         const cl = session.client.?;
                         cl.mutex.lockUncancelable(st.io);
-                        cr.stopProbing();
-                        cr.revoked = true;
-                        cr.clear();
-                        cl.cond.broadcast(st.io);
-                        cl.mutex.unlock(st.io);
+                        defer cl.mutex.unlock(st.io);
+                        st.mutex.lockUncancelable(st.io);
+                        const restore = if (st.peers.get(peer_id.bytes)) |entry| !entry.revoked and cr.revoked else false;
+                        if (restore) {
+                            cr.clear();
+                            cr.revoked = false;
+                            cr.active = slot.initial;
+                            cr.reason = .initial;
+                            cr.ice_epoch += 1;
+                            if (slot.automatic) |cfg| cr.auto = .{ .config = cfg };
+                        }
+                        st.mutex.unlock(st.io);
+                        if (restore) cl.cond.broadcast(st.io);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Update address candidates for an already-enrolled peer without changing trust or revocation epoch.
+    /// Strong exception guarantee: any allocation failure leaves existing candidates and trust unchanged.
+    pub fn updatePeerCandidates(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, PeerNotEnrolled, OutOfMemory }!void {
+        const st = self.state orelse return error.EndpointClosed;
+        if (st.isClosing()) return error.EndpointClosed;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+
+        const entry = st.peers.getPtr(peer_id.bytes) orelse return error.PeerNotEnrolled;
+        const alloc = st.allocator();
+        var new_candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        errdefer new_candidates.deinit(alloc);
+        try new_candidates.appendSlice(alloc, candidates);
+
+        entry.candidates.deinit(alloc);
+        entry.candidates = new_candidates;
+    }
+
+    /// RFC 0001 §4 & RFC 0003 §2.5: Revoke a peer. Invalidates in-flight admissions/dials,
+    /// clears queued connections and relay routes, terminates all matching live connections
+    /// with zero heap allocation, and wakes waiters.
+    ///
+    /// - Closed/closing endpoint: idempotent no-op.
+    /// - Existing peer entry: updates tombstone in place with zero allocation (cannot fail).
+    /// - Missing peer entry: persists a tombstone for this Endpoint's lifetime until explicit
+    ///   successful `enrollPeer`. If inserting the tombstone fails with `error.OutOfMemory`,
+    ///   all in-flight operations, live connections, queues, and relay routes are still torn
+    ///   down and waiters are woken, and `error.OutOfMemory` is returned to indicate future
+    ///   reconnections are not guaranteed to be blocked.
+    pub fn revokePeer(self: *Endpoint, peer_id: PeerId) error{OutOfMemory}!void {
+        const st = self.state orelse return;
+        if (!st.beginOp()) return;
+        defer st.endOp();
+
+        var persist_err: ?error{OutOfMemory} = null;
+        var target_seq: u64 = 0;
+
+        {
+            st.mutex.lockUncancelable(st.io);
+            defer st.mutex.unlock(st.io);
+            if (st.isClosing()) return;
+
+            target_seq = st.revocation_seq.fetchAdd(1, .acq_rel) + 1;
+            if (st.peers.getPtr(peer_id.bytes)) |entry| {
+                entry.revoked = true;
+                entry.last_revoke_seq = target_seq;
+            } else {
+                st.peers.put(st.allocator(), peer_id.bytes, .{
+                    .revoked = true,
+                    .last_revoke_seq = target_seq,
+                }) catch {
+                    persist_err = error.OutOfMemory;
+                    st.recordOomRevokeLocked(peer_id, target_seq);
+                };
+            }
+
+            // Invalidate every in-flight inbound admission and outbound dial for this peer.
+            var op_node = st.inflight_peer_ops;
+            while (op_node) |node| {
+                if (node.peer_id.eql(peer_id)) {
+                    node.revoked = true;
+                }
+                op_node = node.next;
+            }
+
+            // Remove any queued-but-unpublished pre-revocation connections from accept queues.
+            // Each queued connection also holds a ref in `st.all_connections`, so dropping the
+            // queue ref here cannot drop refs to zero while holding `st.mutex`.
+            var proto_it = st.protocols.valueIterator();
+            while (proto_it.next()) |pptr| {
+                const p = pptr.*;
+                var i: usize = 0;
+                while (i < p.accept_queue.items.len) {
+                    const queued = p.accept_queue.items[i];
+                    if (queued.peer_id.eql(peer_id) and queued.started_rev_seq < target_seq) {
+                        const dropped = p.accept_queue.orderedRemove(i);
+                        dropped.release();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+
+            st.cond.broadcast(st.io);
+        }
+
+        // Close all matching pre-revocation live connections with zero heap allocation using
+        // a fixed stack batch loop, strictly unlocking `st.mutex` before `conn.owner.mutex()`.
+        const BatchItem = struct {
+            conn: *ConnectionState,
+            published: bool,
+        };
+        while (true) {
+            var batch: [16]BatchItem = undefined;
+            var batch_len: usize = 0;
+
+            st.mutex.lockUncancelable(st.io);
+            for (st.all_connections.items) |conn| {
+                if (conn.peer_id.eql(peer_id) and
+                    conn.started_rev_seq < target_seq and
+                    !conn.closed_atomic.load(.acquire))
+                {
+                    conn.retain();
+                    batch[batch_len] = .{
+                        .conn = conn,
+                        .published = conn.published,
+                    };
+                    batch_len += 1;
+                    if (batch_len == batch.len) break;
+                }
+            }
+            st.mutex.unlock(st.io);
+
+            if (batch_len == 0) break;
+
+            for (batch[0..batch_len]) |item| {
+                const conn = item.conn;
+                const m = conn.owner.mutex();
+                m.lockUncancelable(st.io);
+                conn.closeLocked(error.PeerRevoked, true);
+                if (!item.published) {
+                    conn.detachStreamsLocked();
+                }
+                m.unlock(st.io);
+
+                if (!item.published) {
+                    if (st.unregisterConnection(conn)) conn.release();
+                }
+                conn.release();
+            }
+        }
+
+        // Atomically check current trust state and revoke/clear this peer's relay routes
+        // under strict lock order `client_init_mutex -> owner.mutex() -> st.mutex` (zero
+        // allocation). Stale/delayed revocations observe `entry.revoked == false` after
+        // explicit re-enrollment and never pollute the new generation's routes.
+        {
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            if (st.relay_session) |session| {
+                if (session.findPeerSlot(peer_id)) |slot| {
+                    if (slot.listener_route) |lr| {
+                        const l = session.listener.?;
+                        l.mutex.lockUncancelable(st.io);
+                        defer l.mutex.unlock(st.io);
+                        st.mutex.lockUncancelable(st.io);
+                        const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
+                        if (apply) {
+                            lr.stopProbing();
+                            lr.revoked = true;
+                            lr.clear();
+                        }
+                        st.mutex.unlock(st.io);
+                        if (apply) l.cond.broadcast(st.io);
+                    }
+                    if (slot.client_route) |cr| {
+                        const cl = session.client.?;
+                        cl.mutex.lockUncancelable(st.io);
+                        defer cl.mutex.unlock(st.io);
+                        st.mutex.lockUncancelable(st.io);
+                        const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
+                        if (apply) {
+                            cr.stopProbing();
+                            cr.revoked = true;
+                            cr.clear();
+                        }
+                        st.mutex.unlock(st.io);
+                        if (apply) cl.cond.broadcast(st.io);
                     }
                 }
             }
@@ -1701,6 +1992,13 @@ pub const Endpoint = struct {
                 cl.mutex.unlock(st.io);
             }
         }
+        if (st.listener) |l| {
+            l.mutex.lockUncancelable(st.io);
+            l.cond.broadcast(st.io);
+            l.mutex.unlock(st.io);
+        }
+
+        if (persist_err) |err| return err;
     }
 
     /// RFC 0001 §2 & RFC 0004 §1: Register an application protocol (ALPN) with its own
@@ -1761,11 +2059,21 @@ pub const Endpoint = struct {
         const alloc = st.allocator();
         const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
 
-        // Snapshot revocation epoch & eligible non-expired candidates.
+        // Snapshot revocation seq & eligible non-expired candidates, and register
+        // stack-local in-flight revocation tracking atomically under `st.mutex`.
         var candidates: std.ArrayListUnmanaged(AddressCandidate) = .empty;
         defer candidates.deinit(alloc);
 
-        const start_epoch = blk: {
+        var inflight = InFlightPeerOp{ .peer_id = peer_id };
+        var inflight_linked = false;
+        defer if (inflight_linked) {
+            st.mutex.lockUncancelable(st.io);
+            st.unlinkInFlightPeerOpLocked(&inflight);
+            inflight_linked = false;
+            st.mutex.unlock(st.io);
+        };
+
+        const start_rev_seq = blk: {
             st.mutex.lockUncancelable(st.io);
             defer st.mutex.unlock(st.io);
             if (st.isClosing()) return error.EndpointClosed;
@@ -1778,9 +2086,11 @@ pub const Endpoint = struct {
                         }
                     }
                 }
-                break :blk entry.revocation_epoch;
             }
-            break :blk @as(u64, 0);
+            const seq = st.revocation_seq.load(.acquire);
+            st.linkInFlightPeerOpLocked(&inflight);
+            inflight_linked = true;
+            break :blk seq;
         };
 
         if (opts.candidates) |override_cands| {
@@ -1799,11 +2109,11 @@ pub const Endpoint = struct {
         // Try candidates sequentially or within single total dial deadline (RFC 0002 §2.2).
         // If multiple candidates exist, split/race cleanly while selecting at most one winner.
         if (candidates.items.len == 1) {
-            return dialSingleCandidate(st, peer_id, alpn, candidates.items[0].address, deadline_ns, start_epoch, opts.cancel);
+            return dialSingleCandidate(st, peer_id, alpn, candidates.items[0].address, deadline_ns, start_rev_seq, &inflight, opts.cancel);
         }
 
         // Bounded candidate racing (RFC 0001 §4: at most one winner, cancel losers immediately).
-        return dialRaceCandidates(st, peer_id, alpn, candidates.items, deadline_ns, start_epoch, opts.cancel);
+        return dialRaceCandidates(st, peer_id, alpn, candidates.items, deadline_ns, start_rev_seq, &inflight, opts.cancel);
     }
 
     pub fn acceptConnection(self: *Endpoint, alpn: []const u8) AcceptError!Connection {
@@ -1836,10 +2146,10 @@ pub const Endpoint = struct {
 
             if (entry.accept_queue.items.len > 0) {
                 const conn = entry.accept_queue.orderedRemove(0);
-                // A restored WSS registration must not publish an old
-                // connection left in the application accept queue.
-                const revoked = if (st.peers.get(conn.peer_id.bytes)) |pe| pe.revoked else false;
-                if (revoked or conn.lost.load(.acquire)) {
+                // A restored WSS registration or revocation (even across re-enrollment) must not
+                // publish an old pre-revocation or already-closed connection from the accept queue.
+                const revoked = st.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq);
+                if (revoked or conn.lost.load(.acquire) or conn.closed_atomic.load(.acquire)) {
                     st.mutex.unlock(st.io);
                     const m = conn.owner.mutex();
                     m.lockUncancelable(st.io);
@@ -1884,7 +2194,8 @@ fn dialRaceCandidates(
     alpn: []const u8,
     candidates: []const AddressCandidate,
     deadline_ns: i96,
-    start_epoch: u64,
+    start_rev_seq: u64,
+    inflight: *const InFlightPeerOp,
     caller_cancel: ?*const CancelToken,
 ) ConnectError!Connection {
     const RaceShared = struct {
@@ -1908,7 +2219,8 @@ fn dialRaceCandidates(
             proto: []const u8,
             addr: std.Io.net.IpAddress,
             dl: i96,
-            epoch: u64,
+            rev_seq: u64,
+            op: *const InFlightPeerOp,
             ext_cancel: ?*const CancelToken,
             sh: *RaceShared,
         ) void {
@@ -1921,7 +2233,7 @@ fn dialRaceCandidates(
             };
             _ = CombinedCancel;
             // Use race_cancel token; poll ext_cancel inside a tiny wrapper check if needed.
-            const res = dialSingleCandidateDualCancel(ep, pid, proto, addr, dl, epoch, ext_cancel, &sh.race_cancel);
+            const res = dialSingleCandidateDualCancel(ep, pid, proto, addr, dl, rev_seq, op, ext_cancel, &sh.race_cancel);
             sh.mutex.lockUncancelable(ep.io);
             defer {
                 sh.completed += 1;
@@ -1961,14 +2273,15 @@ fn dialRaceCandidates(
                 proto: []const u8,
                 addr: std.Io.net.IpAddress,
                 dl: i96,
-                epoch: u64,
+                rev_seq: u64,
+                op: *const InFlightPeerOp,
                 ext_cancel: ?*const CancelToken,
                 sh: *RaceShared,
             ) void {
                 defer ep.tracker.releaseWorker();
-                Worker.run(ep, pid, proto, addr, dl, epoch, ext_cancel, sh);
+                Worker.run(ep, pid, proto, addr, dl, rev_seq, op, ext_cancel, sh);
             }
-        }.entry, .{ st, peer_id, alpn, cand.address, deadline_ns, start_epoch, caller_cancel, &shared }) catch {
+        }.entry, .{ st, peer_id, alpn, cand.address, deadline_ns, start_rev_seq, inflight, caller_cancel, &shared }) catch {
             st.tracker.releaseWorker();
             break;
         };
@@ -1979,7 +2292,7 @@ fn dialRaceCandidates(
         // Fallback: no extra workers available; try candidates sequentially within deadline.
         var last_err: ConnectError = error.NoRoute;
         for (candidates) |cand| {
-            if (dialSingleCandidate(st, peer_id, alpn, cand.address, deadline_ns, start_epoch, caller_cancel)) |conn| {
+            if (dialSingleCandidate(st, peer_id, alpn, cand.address, deadline_ns, start_rev_seq, inflight, caller_cancel)) |conn| {
                 return conn;
             } else |err| {
                 last_err = err;
@@ -2037,6 +2350,11 @@ fn dialRaceCandidates(
             w.close();
             return error.EndpointClosed;
         }
+        if (st.isPeerOpRevoked(peer_id, start_rev_seq, inflight)) {
+            var w = winner;
+            w.close();
+            return error.PeerRevoked;
+        }
         return winner;
     }
 
@@ -2053,10 +2371,11 @@ fn dialSingleCandidate(
     alpn: []const u8,
     remote_addr: std.Io.net.IpAddress,
     deadline_ns: i96,
-    start_epoch: u64,
+    start_rev_seq: u64,
+    inflight: *const InFlightPeerOp,
     cancel_a: ?*const CancelToken,
 ) ConnectError!Connection {
-    return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_epoch, cancel_a, null);
+    return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null);
 }
 
 fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) ConnectError!*ClientEngine {
@@ -2145,7 +2464,8 @@ fn dialSingleCandidateDualCancel(
     alpn: []const u8,
     remote_addr: std.Io.net.IpAddress,
     deadline_ns: i96,
-    start_epoch: u64,
+    start_rev_seq: u64,
+    inflight: *const InFlightPeerOp,
     cancel_a: ?*const CancelToken,
     cancel_b: ?*const CancelToken,
 ) ConnectError!Connection {
@@ -2289,10 +2609,10 @@ fn dialSingleCandidateDualCancel(
                 observed_rev_seq = cur_rev_seq;
                 eng.mutex.unlock(st.io);
                 locked = false;
-                const rev = st.peerRevocationEpoch(peer_id);
+                const revoked = st.isPeerOpRevoked(peer_id, start_rev_seq, inflight);
                 eng.mutex.lockUncancelable(st.io);
                 locked = true;
-                if (rev.revoked or rev.epoch != start_epoch) return error.PeerRevoked;
+                if (revoked) return error.PeerRevoked;
                 if (dial.state != .handshaking) break;
             }
 
@@ -2342,8 +2662,7 @@ fn dialSingleCandidateDualCancel(
 
     // Recheck revocation & endpoint closing fence before publishing (RFC 0001 §4).
     if (st.isClosing()) return error.EndpointClosed;
-    const rev_end = st.peerRevocationEpoch(peer_id);
-    if (rev_end.revoked or rev_end.epoch != start_epoch) return error.PeerRevoked;
+    if (st.isPeerOpRevoked(peer_id, start_rev_seq, inflight)) return error.PeerRevoked;
 
     // Reserve connection budget BEFORE publishing (zero extra worker needed!).
     st.tracker.reserveConnection(st.backing_allocator, peer_id) catch |err| switch (err) {
@@ -2364,6 +2683,7 @@ fn dialSingleCandidateDualCancel(
         .peer_id = peer_id,
         .alpn_len = @intCast(alpn.len),
         .published = true,
+        .started_rev_seq = start_rev_seq,
         .local_cid = dial.local_cid,
     };
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
@@ -2383,9 +2703,7 @@ fn dialSingleCandidateDualCancel(
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
         if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
-        if (st.peers.get(peer_id.bytes)) |entry| {
-            if (entry.revoked or entry.revocation_epoch != start_epoch) return error.PeerRevoked;
-        }
+        if (inflight.revoked or st.isPeerOpRevokedLocked(peer_id, start_rev_seq)) return error.PeerRevoked;
         if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
         if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
         if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
@@ -2434,6 +2752,7 @@ fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
 const RelayPeerSlot = struct {
     peer: PeerId,
     initial: path.Kind,
+    automatic: ?adaptive.Config = null,
     listener_route: ?*path.Route = null,
     client_route: ?*path.Route = null,
 };
@@ -2957,6 +3276,18 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
     const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
     for (port.routes) |route| {
         if (route.revoked or route.opening) continue;
+        if (ice.enabled and route.ice_checks != null and route.carrier != null) {
+            for (engine.connections.items) |conn| {
+                if (conn.closed or !conn.peer_id.eql(route.peer)) continue;
+                if (conn.ice_agent) |agent| {
+                    if (!agent.isPolicyValid()) {
+                        conn.detachIceLocked(route);
+                        if (route.failed) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                    break;
+                }
+            }
+        }
         if (route.carrier) |carrier| {
             var buffer: [2048]u8 = undefined;
             for (0..32) |_| {
@@ -3165,6 +3496,7 @@ fn listenerLoop(ep: *EndpointState) void {
             l.pending.append(ep.allocator(), .{
                 .ssl = accepted,
                 .started_at_ns = now_ns,
+                .started_rev_seq = ep.revocation_seq.load(.acquire),
             }) catch {
                 ep.tracker.releaseHandshake(null);
                 closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
@@ -3176,8 +3508,10 @@ fn listenerLoop(ep: *EndpointState) void {
         // Advance pending inbound handshakes.
         const ReadyInbound = struct {
             started_at_ns: i96,
+            started_rev_seq: u64,
             ssl: *c.SSL,
             peer_id: PeerId,
+            slot: *InboundAdmissionSlot,
             alpn_buf: [255]u8,
             alpn_len: u8,
         };
@@ -3234,10 +3568,28 @@ fn listenerLoop(ep: *EndpointState) void {
                 };
 
                 if (newly_ready_count < newly_ready.len) {
+                    // The instant peer identity is authenticated, check pre-link revocation
+                    // (including any evicted unknown-identity OOM window) and register a stable
+                    // non-evictable `InboundAdmissionSlot` atomically under `l.mutex -> ep.mutex`.
+                    const maybe_slot: ?*InboundAdmissionSlot = blk: {
+                        ep.mutex.lockUncancelable(ep.io);
+                        defer ep.mutex.unlock(ep.io);
+                        if (ep.isClosing() or ep.isPreLinkInboundRevokedLocked(peer_id, p.started_rev_seq)) {
+                            break :blk null;
+                        }
+                        break :blk ep.acquireInboundSlotLocked(l, peer_id);
+                    };
+                    const slot = maybe_slot orelse {
+                        ep.tracker.releaseHandshake(null);
+                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                        continue;
+                    };
                     var item = ReadyInbound{
                         .started_at_ns = p.started_at_ns,
+                        .started_rev_seq = p.started_rev_seq,
                         .ssl = p.ssl,
                         .peer_id = peer_id,
+                        .slot = slot,
                         .alpn_buf = undefined,
                         .alpn_len = @intCast(sel_alpn.len),
                     };
@@ -3294,28 +3646,42 @@ fn listenerLoop(ep: *EndpointState) void {
                 ep.group.concurrent(ep.io, struct {
                     fn run(a: Args) void {
                         defer a.ep.tracker.releaseWorker();
-                        completeInboundAdmission(a.ep, a.ready.ssl, a.ready.peer_id, a.ready.alpn_buf[0..a.ready.alpn_len], a.ready.started_at_ns);
+                        completeInboundAdmission(a.ep, a.ready.ssl, a.ready.peer_id, a.ready.alpn_buf[0..a.ready.alpn_len], a.ready.started_at_ns, a.ready.started_rev_seq, a.ready.slot);
                     }
                 }.run, .{args}) catch {
                     ep.tracker.releaseWorker();
-                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns);
+                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns, item.started_rev_seq, item.slot);
                 };
             } else |_| {
-                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns);
+                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns, item.started_rev_seq, item.slot);
             }
         }
     }
 }
 
-fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96) void {
+fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96, started_rev_seq: u64, slot: *InboundAdmissionSlot) void {
     const l = ep.listener orelse {
+        ep.mutex.lockUncancelable(ep.io);
+        ep.releaseInboundSlotLocked(slot);
+        ep.mutex.unlock(ep.io);
         ep.tracker.releaseHandshake(null);
         c.SSL_free(ssl);
         return;
     };
 
+    // LIFO defer order: `slot_held` releases the `InboundAdmissionSlot` FIRST,
+    // THEN `hs_held` releases the handshake slot so a new handshake can never
+    // observe all pre-allocated slots occupied.
     var hs_held = true;
     defer if (hs_held) ep.tracker.releaseHandshake(null);
+
+    var slot_held = true;
+    defer if (slot_held) {
+        ep.mutex.lockUncancelable(ep.io);
+        ep.releaseInboundSlotLocked(slot);
+        slot_held = false;
+        ep.mutex.unlock(ep.io);
+    };
 
     if (!ep.beginOp()) {
         l.mutex.lockUncancelable(ep.io);
@@ -3327,17 +3693,14 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
 
     // The listener may acquire ep.mutex from its ALPN callback. Drop
     // ep.mutex before freeing a rejected connection under the listener lock.
-    var pre_epoch: u64 = 0;
     const policy: ?ProtocolConfig = blk: {
         ep.mutex.lockUncancelable(ep.io);
         defer ep.mutex.unlock(ep.io);
         if (ep.isClosing()) break :blk null;
-        if (ep.peers.get(peer_id.bytes)) |pe| {
-            if (pe.revoked) break :blk null;
-            pre_epoch = pe.revocation_epoch;
-        }
+        if (slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq)) break :blk null;
         const entry = ep.protocols.get(alpn) orelse break :blk null;
-        break :blk if (entry.removed) null else entry.config;
+        if (entry.removed) break :blk null;
+        break :blk entry.config;
     };
     const proto_cfg = policy orelse {
         l.mutex.lockUncancelable(ep.io);
@@ -3352,12 +3715,10 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(ep.io).nanoseconds - start_ns, std.time.ns_per_ms);
 
     // Fail closed on denial, timeout, shutdown, or revocation race (RFC 0001 §2, §4).
-    const post_rev = ep.peerRevocationEpoch(peer_id);
     if (decision != .admit or
         elapsed_ms > ep.limits.admission_timeout_ms or
         ep.isClosing() or
-        post_rev.revoked or
-        post_rev.epoch != pre_epoch)
+        ep.isPeerOpRevoked(peer_id, started_rev_seq, &slot.op))
     {
         l.mutex.lockUncancelable(ep.io);
         closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
@@ -3389,6 +3750,7 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
         .ssl = ssl,
         .peer_id = peer_id,
         .alpn_len = @intCast(alpn.len),
+        .started_rev_seq = started_rev_seq,
     };
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
 
@@ -3431,21 +3793,31 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
     l.mutex.unlock(ep.io);
 
     ep.mutex.lockUncancelable(ep.io);
-    const fence_rev = if (ep.peers.get(peer_id.bytes)) |pe| (pe.revoked or pe.revocation_epoch != pre_epoch) else false;
+    const fence_rev = slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
     const pentry = ep.protocols.get(alpn);
     if (ep.isClosing() or conn.lost.load(.acquire) or fence_rev or pentry == null or pentry.?.removed) {
+        ep.releaseInboundSlotLocked(slot);
+        slot_held = false;
         ep.mutex.unlock(ep.io);
+        l.mutex.lockUncancelable(ep.io);
+        conn.closeLocked(if (fence_rev) error.PeerRevoked else error.ConnectionClosed, true);
+        l.mutex.unlock(ep.io);
         conn.release();
         conn.release();
         return;
     }
 
     ep.all_connections.append(alloc, conn) catch {
+        ep.releaseInboundSlotLocked(slot);
+        slot_held = false;
         ep.mutex.unlock(ep.io);
         conn.release();
         conn.release();
         return;
     };
+    // Atomic handoff: `conn` is now visible in `ep.all_connections` before releasing `slot`.
+    ep.releaseInboundSlotLocked(slot);
+    slot_held = false;
 
     // Release handshake slot now that connection is established.
     hs_held = false;
@@ -3509,20 +3881,20 @@ pub const Connection = struct {
         var ch = try control.Channel.init(self, stream, opts);
         defer ch.deinit();
         const mutex = cs.owner.mutex();
-        const epoch = blk: {
+        const route_info = blk: {
             mutex.lockUncancelable(ep.io);
             defer mutex.unlock(ep.io);
             const route = try iceRouteLocked(cs);
             if (cs.ice_agent != null) return error.AlreadyNegotiated;
             stream.state.?.ice_epoch = route.ice_epoch;
-            break :blk route.ice_epoch;
+            break :blk .{ .epoch = route.ice_epoch, .family = route.ice_family };
         };
         defer {
             mutex.lockUncancelable(ep.io);
             stream.state.?.ice_epoch = null;
             mutex.unlock(ep.io);
         }
-        negotiateAttempt(cs, &ch, epoch) catch |err| {
+        negotiateAttempt(cs, &ch, route_info.epoch, route_info.family) catch |err| {
             if (err == error.Canceled) {
                 mutex.lockUncancelable(ep.io);
                 defer mutex.unlock(ep.io);
@@ -3532,14 +3904,14 @@ pub const Connection = struct {
         };
     }
 
-    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64) !void {
+    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64, family: IceLoopbackFamily) !void {
         const ep = cs.endpoint;
         const mutex = cs.owner.mutex();
         _ = try ch.remaining();
         try ep.tracker.reserveTimer();
         defer ep.tracker.releaseTimer();
         // Reject local exhaustion before inviting the peer to gather.
-        const agent = try ice.Agent.create(&ep.budget_alloc);
+        const agent = try ice.Agent.create(&ep.budget_alloc, family);
         errdefer agent.destroy(ep.allocator());
         try ch.request();
         try agent.exchange(ch, cs.owner == .client);
@@ -3558,8 +3930,9 @@ pub const Connection = struct {
         const route = try iceRouteLocked(cs);
         if (epoch != route.ice_epoch) return error.NetworkChanged;
         if (ep.isClosing()) return error.EndpointClosed;
-        if (ep.isPeerRevoked(cs.peer_id)) return error.PeerRevoked;
+        if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
         _ = try ch.remaining();
+        try agent.verifySelected();
         cs.ice_agent = agent;
         route.carrier = agent.binding();
         route.auto = .{ .config = route.ice_checks.? };
@@ -3619,7 +3992,7 @@ pub const Connection = struct {
         if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
 
-        if (ep.isPeerRevoked(cs.peer_id)) return error.PeerRevoked;
+        if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
 
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
@@ -3695,12 +4068,12 @@ pub const Connection = struct {
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
 
+            if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
             if (cs.incoming_streams.items.len > 0) {
                 const st = cs.incoming_streams.orderedRemove(0);
                 return .{ .state = st };
             }
 
-            if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
             cs.pollIncomingStreamsLocked();
             if (cs.incoming_streams.items.len > 0) {
                 const st = cs.incoming_streams.orderedRemove(0);
@@ -4436,4 +4809,124 @@ test "ICE binding rejects unavailable or conflicting policies before registratio
         .ice = .{},
     }));
     try std.testing.expect(ep.relayStatus() == null);
+}
+
+test "pre-link eviction watermark fails closed for old unknown-identity handshake without harming linked ops or newer handshakes" {
+    const srv_id = try Identity.fromSeed(@splat(0xA1));
+    const target_id = try Identity.fromSeed(@splat(0xA2));
+    const unrelated_id = try Identity.fromSeed(@splat(0xA3));
+
+    const Failing = struct {
+        backing: std.mem.Allocator,
+        fail: std.atomic.Value(bool) = .init(false),
+        fn alloc(ctx: *anyopaque, len: usize, align_val: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire)) return null;
+            return self.backing.rawAlloc(len, align_val, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire) and new_len > memory.len) return false;
+            return self.backing.rawResize(memory, align_val, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire) and new_len > memory.len) return null;
+            return self.backing.rawRemap(memory, align_val, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, align_val, ret_addr);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+
+    var fa = Failing{ .backing = std.testing.allocator };
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        fa.fail.store(false, .release);
+        ep.deinit();
+    }
+    const st = ep.state.?;
+    const l = st.listener.?;
+    const started_before = st.revocation_seq.load(.acquire);
+
+    // Link two stable InboundAdmissionSlots (one for target, one for unrelated) before OOM revokes.
+    st.mutex.lockUncancelable(st.io);
+    const target_slot = st.acquireInboundSlotLocked(l, target_id.peerId()).?;
+    const unrelated_slot = st.acquireInboundSlotLocked(l, unrelated_id.peerId()).?;
+    st.mutex.unlock(st.io);
+    defer {
+        st.mutex.lockUncancelable(st.io);
+        st.releaseInboundSlotLocked(target_slot);
+        st.releaseInboundSlotLocked(unrelated_slot);
+        st.mutex.unlock(st.io);
+    }
+
+    // Target peer (missing in st.peers) revoked under OOM, followed by 16 unrelated OOM revokes
+    // that completely wrap and evict target_id from the 16-slot `oom_revoked` ring.
+    fa.fail.store(true, .release);
+    try std.testing.expectError(error.OutOfMemory, ep.revokePeer(target_id.peerId()));
+    for (0..16) |i| {
+        var seed: [32]u8 = @splat(0xB0);
+        seed[0] = @intCast(i + 1);
+        const other = try Identity.fromSeed(seed);
+        try std.testing.expectError(error.OutOfMemory, ep.revokePeer(other.peerId()));
+    }
+    fa.fail.store(false, .release);
+    const started_after = st.revocation_seq.load(.acquire);
+
+    // First enrollment after unrelated evictions must not revoke a linked admission.
+    try ep.enrollPeer(unrelated_id.peerId(), &.{});
+
+    st.mutex.lockUncancelable(st.io);
+    defer st.mutex.unlock(st.io);
+    // 1. Old unknown-identity PendingInbound (unlinked before eviction) MUST fail closed.
+    try std.testing.expect(st.isPreLinkInboundRevokedLocked(target_id.peerId(), started_before));
+    // 2. Stable linked slot for target MUST stay revoked even after 16 evictions.
+    try std.testing.expect(target_slot.op.revoked);
+    // 3. Stable linked slot for unrelated peer MUST NOT be revoked or harmed by eviction.
+    try std.testing.expect(!unrelated_slot.op.revoked);
+    try std.testing.expect(!st.isPeerOpRevokedLocked(unrelated_id.peerId(), started_before));
+    // 4. Newer handshakes started after the OOM revokes MUST NOT be falsely rejected.
+    try std.testing.expect(!st.isPreLinkInboundRevokedLocked(unrelated_id.peerId(), started_after));
+}
+
+test "stale revokePeer after second revoke and explicit enrollPeer does not pollute route" {
+    const srv_id = try Identity.fromSeed(@splat(0xA4));
+    const peer_id = (try Identity.fromSeed(@splat(0xA5))).peerId();
+    const unreg_id = (try Identity.fromSeed(@splat(0xA6))).peerId();
+
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+
+    // Sequence: enroll -> revoke #1 (delayed) -> revoke #2 -> explicit enrollPeer.
+    try ep.enrollPeer(peer_id, &.{});
+    try ep.revokePeer(peer_id);
+    try ep.revokePeer(peer_id);
+    try ep.enrollPeer(peer_id, &.{});
+
+    st.mutex.lockUncancelable(st.io);
+    // Authoritative route predicate MUST be false for both normal and delayed-OOM revokes
+    // once explicit re-enrollment has cleared `entry.revoked`.
+    try std.testing.expect(!st.shouldRevokeRouteLocked(peer_id, false));
+    try std.testing.expect(!st.shouldRevokeRouteLocked(peer_id, true));
+    // Unregistered peer whose tombstone OOM-failed (still absent from st.peers) MUST still revoke route.
+    try std.testing.expect(st.shouldRevokeRouteLocked(unreg_id, true));
+    try std.testing.expect(!st.shouldRevokeRouteLocked(unreg_id, false));
+    st.mutex.unlock(st.io);
+
+    // Explicit enrollPeer for previously unregistered peer prevents delayed OOM revoke from polluting route.
+    try ep.enrollPeer(unreg_id, &.{});
+    st.mutex.lockUncancelable(st.io);
+    try std.testing.expect(!st.shouldRevokeRouteLocked(unreg_id, true));
+    st.mutex.unlock(st.io);
 }

@@ -5,6 +5,7 @@ pub const RelayConfig = relay_client.Config;
 pub const RelayBinding = endpoint.RelayBinding;
 pub const RelayPeer = endpoint.RelayPeer;
 pub const IceConfig = endpoint.IceConfig;
+pub const IceLoopbackFamily = endpoint.IceLoopbackFamily;
 pub const AutoPathConfig = @import("adaptive.zig").Config;
 pub const PathStatus = @import("path.zig").Status;
 pub const PathKind = @import("path.zig").Kind;

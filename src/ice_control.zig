@@ -6,7 +6,9 @@ const net = @import("endpoint.zig");
 const Kind = enum(u8) { request = 1, offer = 2, answer = 3, decline = 4 };
 const version = 1;
 pub const Buffer = [4096]u8;
-const max_description = @sizeOf(Buffer) - 1;
+pub const max_description_bytes = @sizeOf(Buffer) - 1;
+pub const max_candidates: usize = 16;
+const max_description = max_description_bytes;
 
 fn checkLength(kind: Kind, n: usize) !void {
     switch (kind) {
@@ -28,7 +30,7 @@ fn validate(body: []const u8) !void {
         if (std.mem.startsWith(u8, line, "a=candidate:")) {
             if (line.len == "a=candidate:".len) return error.InvalidDescription;
             candidates += 1;
-            if (candidates > 16) return error.TooManyCandidates;
+            if (candidates > max_candidates) return error.TooManyCandidates;
         }
         inline for (.{ "a=ice-ufrag:", "a=ice-pwd:" }, .{ &ufrag, &password }) |prefix, seen| {
             if (std.mem.startsWith(u8, line, prefix)) {

@@ -75,7 +75,49 @@ policy. Net can verify signatures and seal a key for each recipient. It cannot
 decide which devices deserve that key or whether a signed record is current.
 A transport revocation cannot erase plaintext or keys already held by a device.
 
+### Revocation result
+
+The Zig API is `revokePeer(peer_id) error{OutOfMemory}!void`.
+Callers must handle the result. An existing peer record can be revoked in
+place. Closing live connections must not require allocating a snapshot.
+Success blocks this identity on the current endpoint until explicit
+re-enrollment succeeds. Revocation on a closed endpoint is a no-op.
+
+If storing a new revocation record fails, terminate existing connections,
+invalidate pending admissions and wake waiters before returning
+`error.OutOfMemory`. The caller cannot assume that future handshakes will
+be denied. Applications should keep their own denial in force and retry.
+Endpoint-local revocation does not persist across process restarts.
+
+If allocation failures exhaust the bounded revocation history, an older
+inbound handshake whose identity was still unknown may need to retry, even
+for an unrelated peer. Once identified, pending admissions and established
+connections use per-peer invalidation. First enrollment must not copy the
+global eviction watermark into an unrelated peer's revocation state.
+
 ## 5. Acceptance cases
+
+Before ICE 4B, reproduce each allocation failure on the previous implementation
+and repeat the same case after the fix. Record the failing allocation, the
+observable result and the final resource counts.
+
+- Fail each allocation during initial enrollment, candidate replacement and
+  explicit re-enrollment after revocation. Preserve entry existence, previous
+  candidates, revocation state and epoch on failure. A successful address
+  update alone must never grant or restore trust. Redirect a candidate to a
+  different enrolled device and verify that no application bytes reach it.
+- Exhaust memory when recording revocation for an unknown peer and when
+  closing multiple live connections. A failed record must never be reported
+  as successful. Exercise pending handshakes, blocked admission callbacks,
+  queued accepts, primary and bulk streams, relay fallback and path changes.
+  Once revocation takes effect, wake blocked operations and reject late
+  publication, new streams and delivery of unread buffered data. Re-enrollment
+  cannot revive stale operations. Verify another peer remains usable.
+
+Host configuration, aliases, default host selection, device approval and
+execution permissions belong to the application.
+
+Other acceptance cases follow.
 
 - Change a peer address while retaining its key. Admission still requires the
   same peer proof. Substitute a different key at the old address and reject it.

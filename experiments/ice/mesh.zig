@@ -59,7 +59,7 @@ const Leg = struct {
     fn deinit(self: Leg) void {
         // Stop SDK traffic first. Drain libjuice callbacks outside the engine
         // lock before releasing their storage back to the endpoint budget.
-        self.ep.revokePeer(self.remote);
+        self.ep.revokePeer(self.remote) catch @panic("mesh Leg.deinit revokePeer failed");
         self.bindRoute(false);
         if (self.queue.agent) |agent| juice_destroy(agent);
         self.ep.state.?.budget_alloc.allocator().destroy(self.queue);
@@ -234,7 +234,7 @@ pub fn run(port: u16, ca: [:0]const u8) !void {
     try pair.receive(&b.rx, "during loss");
     try b.check(4, 2);
     try c.check(5, 1);
-    a.revokePeer(nodes[1].peerId());
+    try a.revokePeer(nodes[1].peerId());
     if (!b.out.isClosed()) return error.RevocationFailed;
     b.close();
     if (a.connect(nodes[1].peerId(), alpn)) |_| return error.RevokedDialAccepted else |err| if (err != error.PeerRevoked) return err;

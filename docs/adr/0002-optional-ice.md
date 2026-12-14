@@ -2,10 +2,14 @@
 
 **Status** — Explicit stream handoff accepted as the design direction.
 The [public prototype](../../experiments/consumer/ice.zig) implements
-`RelayBinding.ice` and `Connection.negotiateIce` for single-peer IPv4
-loopback tests with a dedicated POLL socket. The default build has no
-libjuice dependency. Multi-peer MUX and conflict handling remain
-[experiments](../../experiments/ice/README.md).
+`RelayBinding.ice` (`IceConfig.loopback_family`: `.ip4` default binding
+`127.0.0.1`, or `.ip6` binding `::1`) and `Connection.negotiateIce` for
+single-peer strictly loopback-bound multi-candidate tests with a dedicated POLL
+socket and runtime selected-address enforcement. Wildcard dual-stack (`::`)
+binds remain restricted to the controlled experiment
+(`experiments/ice/dual_stack.sh`) and are not exposed in the public SDK. The
+default build has no libjuice dependency. Multi-peer MUX and conflict handling
+remain [experiments](../../experiments/ice/README.md).
 
 ## What a caller needs
 
@@ -55,13 +59,21 @@ const status = conn.pathStatus();
   I/O. Do not retain application buffers, cancel tokens or stream handles.
   Normal completion means the local agent has processed the exchange
   and selected a candidate. It says nothing about remote readiness. Path status remains authoritative.
-- For this first profile require a relay-first binding. Reject simultaneous
+- For this loopback profile require a relay-first binding. Reject simultaneous
   `.automatic`, direct initial selection or an unavailable ICE build at
-  registration. Only IPv4 loopback host candidates are accepted. A future
-  profile may copy explicitly approved STUN addresses into endpoint storage.
-  No implicit public servers, broadcast discovery or TURN. The logical address is only a QUIC routing
-  key. Never send a UDP probe or application packet to it on this binding,
-  including before setup and after an unsuccessful attempt.
+  registration. Public SDK sockets bind strictly to loopback (`127.0.0.1` for
+  default `.ip4`, `::1` for `.ip6`); bounded multi-candidate loopback host
+  descriptions (1–16 UDP `typ host` candidates on `127.0.0.1` or `::1`, ≤ 4,095
+  bytes) are sanitized, deduplicated, and family-filtered before `libjuice`,
+  and the actually selected remote address/port and `typ host` candidate are
+  verified before carrier installation and continuously at runtime (rejecting
+  `prflx` or un-negotiated drift back to relay). Wildcard dual-stack (`::`) is
+  not exposed in the public SDK and lives only in the controlled experiment. A
+  future profile may copy explicitly approved STUN addresses into endpoint
+  storage. No implicit public servers, broadcast discovery or TURN. The IPv4 or
+  IPv6 logical address is only a QUIC routing key. Never send a UDP probe or
+  application packet to it on this binding, including before setup and after an
+  unsuccessful attempt.
 - Bound the whole attempt with one finite deadline. Unsupported profile,
   resource exhaustion, timeout or cancellation ends only that attempt.
   A caller may continue using the existing connection if it is still live.
@@ -129,3 +141,24 @@ use this profile.
 4. **Deployment.** Validate multi-candidate and IPv6 behavior, real NAT,
    interface changes, different path MTUs and mobile resource costs. Keep
    direct-only builds and the relay independently usable throughout.
+
+### Deployment evidence
+
+Run the [device trust failure cases](../rfcs/0003-device-trust.md#5-acceptance-cases)
+before 4B. Keep the following evidence separate by environment.
+
+| Stage | Environment and status | Required evidence |
+| --- | --- | --- |
+| 4A | Local sockets, exercised | Run `bash experiments/consumer/run.sh --ice` for IPv4 and IPv6 loopback. Wildcard dual-stack is a separate controlled experiment. Post-completion policy drift was simulated. |
+| 4B | Shared ICE route, pending | Repeat the primary and bulk lifecycle from `zig build exp-relay-topology` with ICE. Check independent admission, compatible route policy, closing either connection first, last-owner cleanup, renegotiation, revocation and direct/relay transitions in both address families. |
+| Network impairment | Controlled simulation, pending | Repeat `zig build exp-topology` with recorded delay, loss, bandwidth, MTU and random seed. Compare active and stalled bulk readers, control and interactive latency, timeouts and bulk recovery on one versus two connections. |
+| Real networks | Unverified, requires separate networks | Record actual IPv4 NAT behavior, approved STUN configuration, IPv6 reachability, rebinding, direct promotion and relay fallback. Verify selected paths and distinguish a failed direct attempt from successful relay delivery. |
+| Mobile | Unverified, requires physical devices | Exercise Wi-Fi to cellular and back, suspend/resume and path loss during concurrent transfers. Record device, OS, network type, recovery time, memory and energy use. |
+
+For each run retain the revision, build options, exact commands, topology,
+sample count, peer-observed byte sequence, RTT p50/p95/p99, timeout count,
+bulk throughput and resource counts after teardown where applicable. Check
+for duplicate or missing bytes on surviving streams and explicit failure
+without replay on lost connections. Report unavailable environments and
+missing measurements separately. Local path changes cannot establish mobile
+handover or NAT traversal.

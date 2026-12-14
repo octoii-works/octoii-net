@@ -196,12 +196,42 @@ pub fn main(init: std.process.Init) !void {
     try a.selectPeerPath(c.peerId(), .relay);
     try c.selectPeerPath(a.peerId(), .relay);
     for (&edges) |*edge| try edge.exchange(3);
-    a.revokePeer(b.peerId());
+    try a.revokePeer(b.peerId());
     if (!edges[0].outgoing.?.isClosed() or !edges[1].incoming.?.isClosed()) return error.RevocationFailed;
     if (a.connect(b.peerId(), alpn)) |_| return error.RevokedDialAccepted else |err| if (err != error.PeerRevoked) return err;
     if (a.selectPeerPath(b.peerId(), .direct)) return error.RevokedSwitchAccepted else |err| if (err != error.PeerRevoked) return err;
     for (edges[2..]) |*edge| try edge.exchange(4);
     std.debug.print("offline peer isolated; A revoked B, A-C and B-C still bidirectional via relay\n", .{});
+
+    // Explicit re-enrollment on the same Relay-attached endpoint restores B's existing
+    // bound relay routes without rebinding, while keeping A-C and B-C undisturbed.
+    edges[0].close();
+    edges[1].close();
+    try a.enrollPeer(b.peerId(), &.{.{ .address = nodes[B].listener }});
+    try a.selectPeerPath(b.peerId(), .relay);
+    {
+        var re_out = try a.connectWithOptions(b.peerId(), alpn, .{ .timeout_ms = 3000 });
+        defer re_out.close();
+        var re_in = try b.acceptConnectionWithOptions(alpn, timeout);
+        defer re_in.close();
+        if (!re_in.peerId().eql(a.peerId())) return error.WrongPeer;
+        var re_tx = try re_out.openStream();
+        defer re_tx.close();
+        try re_tx.writeAllWithOptions("re-enrolled", timeout);
+        var re_rx = try re_in.acceptStreamWithOptions(timeout);
+        defer re_rx.close();
+        var re_buf: [11]u8 = undefined;
+        var got: usize = 0;
+        while (got < re_buf.len) {
+            const n = try re_rx.readWithOptions(re_buf[got..], timeout);
+            if (n == 0) return error.UnexpectedEof;
+            got += n;
+        }
+        if (!std.mem.eql(u8, &re_buf, "re-enrolled")) return error.Corrupt;
+    }
+    try a.revokePeer(b.peerId());
+    if (a.connect(b.peerId(), alpn)) |_| return error.RevokedDialAccepted else |err| if (err != error.PeerRevoked) return err;
+    std.debug.print("relay re-enrollment restored B route without rebind, then re-revoked cleanly\n", .{});
 
     try a.selectPeerPath(c.peerId(), .direct);
     try c.selectPeerPath(a.peerId(), .direct);
