@@ -1339,7 +1339,9 @@ pub fn stepRelayIngressOnReactor(
         return out;
     }
 
+    var unblocked_from_write = false;
     if (sock_writable or client.wantsWrite()) {
+        const was_want_write = !client.wantsRead();
         const progressed = client.flushTxNonBlock() catch |err| {
             out.did_work = true;
             handleRelayLinkFailureOnReactor(ep, session, err);
@@ -1348,6 +1350,7 @@ pub fn stepRelayIngressOnReactor(
         if (progressed) {
             out.did_work = true;
             session.tx_stall_deadline_ns = 0;
+            if (was_want_write and client.wantsRead()) unblocked_from_write = true;
         }
         updateTxStallDeadline(session, client, now_ns) catch |err| {
             out.did_work = true;
@@ -1367,7 +1370,7 @@ pub fn stepRelayIngressOnReactor(
             return out;
         }
     }
-    if (latest != session.reactor_epoch and session.ping_deadline_ns == 0) {
+    if (latest != session.reactor_epoch and session.ping_deadline_ns == 0 and !client.wantsWrite()) {
         // Coalesce interface changes. A reachable link need not be torn down.
         if (ep.tracker.reserveTimer()) |_| {
             session.reactor_epoch = latest;
@@ -1385,8 +1388,9 @@ pub fn stepRelayIngressOnReactor(
         } else |_| {}
     }
 
-    // Bounded non-blocking RX drain (16 WebSocket events/turn fairness cap).
-    var allow_sock_read = sock_readable;
+    // Bounded non-blocking RX drain (16 WebSocket items/turn fairness cap, counting data,
+    // matching Pong, AND server Ping / unmatched Pong control frames identically).
+    var allow_sock_read = sock_readable or unblocked_from_write;
     var rx_count: usize = 0;
     while (rx_count < 16) : (rx_count += 1) {
         if (!allow_sock_read and !client.hasBufferedInput()) break;
@@ -1410,11 +1414,15 @@ pub fn stepRelayIngressOnReactor(
                     ep.tracker.releaseTimer();
                 }
             },
+            .control => {
+                out.did_work = true;
+                _ = ep.relay_sched.control_wakes.fetchAdd(1, .monotonic);
+            },
             .need_more => break,
         }
     }
 
-    if (rx_count == 16 or client.hasBufferedInput()) {
+    if ((rx_count == 16 and !client.isRxBlocked()) or client.hasBufferedInput()) {
         out.needs_immediate_next = true;
     }
     updateTxStallDeadline(session, client, now_ns) catch |err| {

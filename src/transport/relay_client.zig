@@ -53,6 +53,9 @@ pub const PollOutcome = union(enum) {
 pub const StepRecvOutcome = union(enum) {
     event: Event,
     pong,
+    /// One WebSocket control frame (server Ping or unmatched Pong) was processed and
+    /// counted toward the caller's per-turn Reactor fairness budget.
+    control,
     need_more,
 };
 
@@ -82,6 +85,24 @@ pub const PollError = ws.WsError || error{
 /// Uses `std.Io` TCP + OpenSSL TLS 1.3 memory BIOs so all waits honor finite
 /// deadlines and cooperative `std.Io` task cancellation without holding endpoint locks.
 pub const Client = struct {
+    /// Hard upper bound on staged + OpenSSL `wbio` pending outbound ciphertext bytes.
+    /// Sized to always admit one max-size RFC 0002 frame (65,503 B + WS/TLS overhead)
+    /// while preventing TCP backpressure (including server Ping bursts) from growing `wbio`
+    /// unboundedly.
+    pub const max_tx_pending_bytes: usize = 64 * 1024 + 4096;
+    /// Maximum non-blocking TCP `recv()` chunks drained per single `stepRecvNonBlock` call.
+    const max_rx_net_reads_per_step: usize = 4;
+
+    const RxBlocked = enum {
+        none,
+        /// Last RX step drained all actionable buffered bytes and hit `SSL_ERROR_WANT_READ`
+        /// with no further kernel TCP bytes ready (`EAGAIN`). Must wait for `POLLIN`.
+        want_read,
+        /// Last RX step hit `SSL_ERROR_WANT_WRITE` or TX backpressure (`pending_pong` waiting
+        /// for `txPendingBytes()` headroom) while TCP send buffer was full. Must wait for `POLLOUT`.
+        want_write,
+    };
+
     allocator: std.mem.Allocator,
     io: std.Io,
     io_timeout_ms: u32,
@@ -107,6 +128,12 @@ pub const Client = struct {
     tx_out_buf: [16 * 1024]u8 = undefined,
     tx_out_off: usize = 0,
     tx_out_len: usize = 0,
+    /// Tracks whether buffered RX bytes are currently unactionable until TCP readiness.
+    rx_blocked: RxBlocked = .none,
+    /// Bounded 1-slot deferred Pong buffer used when a server Ping arrives while TCP TX
+    /// is at `max_tx_pending_bytes` backpressure (prevents unbounded `wbio` growth).
+    pending_pong_buf: [125]u8 = undefined,
+    pending_pong_len: ?u8 = null,
 
     /// Synchronously connect TCP, perform TLS 1.3 mTLS with server cert chain &
     /// `server_name` verification, upgrade WebSocket (`octoii-relay.draft1`, no compression),
@@ -254,10 +281,18 @@ pub const Client = struct {
         return self.tcp.socket.handle;
     }
 
-    /// Switch the underlying TCP socket to non-blocking mode on Windows before handing
-    /// steady-state I/O to the Reactor (POSIX uses per-call `MSG.DONTWAIT`).
+    /// Switch the underlying TCP socket to non-blocking mode before handing steady-state I/O
+    /// to the Reactor. POSIX MUST set `O_NONBLOCK` (not just `MSG_DONTWAIT`), because Darwin's
+    /// `send(2)` ignores `MSG_DONTWAIT` on blocking sockets and would block the Reactor thread
+    /// under TCP backpressure.
     pub fn prepareNonBlockForReactor(self: *Client) void {
-        if (wake.is_windows) {
+        if (wake.is_posix) {
+            const fl = std.c.fcntl(self.tcp.socket.handle, std.c.F.GETFL, @as(c_int, 0));
+            if (fl >= 0) {
+                const nonblock_bit: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+                _ = std.c.fcntl(self.tcp.socket.handle, std.c.F.SETFL, fl | nonblock_bit);
+            }
+        } else if (wake.is_windows) {
             const ws2 = std.os.windows.ws2_32;
             const FIONBIO: c_long = @bitCast(@as(u32, 0x8004667e));
             var nonblock: u32 = 1;
@@ -265,28 +300,45 @@ pub const Client = struct {
         }
     }
 
-    /// True while staged ciphertext or OpenSSL `wbio` bytes await non-blocking TCP write.
-    pub fn wantsWrite(self: *const Client) bool {
-        return self.tx_out_off < self.tx_out_len or c.BIO_ctrl_pending(self.wbio) > 0;
+    /// Current staged ciphertext + OpenSSL `wbio` bytes awaiting TCP write.
+    pub fn txPendingBytes(self: *const Client) usize {
+        const staged = self.tx_out_len - self.tx_out_off;
+        const wbio_pending: usize = @intCast(@max(c.BIO_ctrl_pending(self.wbio), 0));
+        return staged + wbio_pending;
     }
 
-    /// True while decrypted WebSocket bytes, pending TLS application bytes, or unread
-    /// ciphertext remain buffered in memory (requiring an immediate Reactor step even
-    /// if the kernel TCP socket is not newly readable).
+    /// True while staged ciphertext, OpenSSL `wbio` bytes, or a deferred Pong await TCP write.
+    pub fn wantsWrite(self: *const Client) bool {
+        return self.tx_out_off < self.tx_out_len or c.BIO_ctrl_pending(self.wbio) > 0 or self.pending_pong_len != null;
+    }
+
+    /// False while RX is paused on TCP TX backpressure (`WANT_WRITE`), so the Reactor
+    /// waits for `POLLOUT` instead of level-trigger spinning on unread `POLLIN` bytes.
+    pub fn wantsRead(self: *const Client) bool {
+        return self.rx_blocked != .want_write;
+    }
+
+    pub fn isRxBlocked(self: *const Client) bool {
+        return self.rx_blocked != .none;
+    }
+
+    /// True ONLY while actionable buffered input remains in memory that can advance without
+    /// waiting for further TCP `POLLIN`/`POLLOUT` readiness. Returns `false` when trailing
+    /// bytes in `parser`/`rbio` are an incomplete header/payload/TLS record (`WANT_READ`)
+    /// or RX is paused on TCP write backpressure (`WANT_WRITE`), preventing Reactor spin.
     pub fn hasBufferedInput(self: *const Client) bool {
+        if (self.rx_blocked != .none) return false;
         return self.parser.rawBufferedLen() > 0 or c.SSL_pending(self.ssl) > 0 or c.BIO_ctrl_pending(self.rbio) > 0;
     }
 
-    /// Flush staged ciphertext and OpenSSL `wbio` via non-blocking TCP sends.
-    /// Returns `true` if at least 1 byte was accepted by the kernel TCP socket.
-    pub fn flushTxNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
+    fn flushTxBytesNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
         try self.checkCanceled();
         var progressed = false;
         while (true) {
             if (self.tx_out_off < self.tx_out_len) {
                 const slice = self.tx_out_buf[self.tx_out_off..self.tx_out_len];
                 const sent = try self.tryTcpSendNonBlock(slice);
-                if (sent == 0) return progressed;
+                if (sent == 0) break;
                 self.tx_out_off += sent;
                 progressed = true;
                 if (self.tx_out_off == self.tx_out_len) {
@@ -295,19 +347,47 @@ pub const Client = struct {
                 }
                 continue;
             }
-            if (c.BIO_ctrl_pending(self.wbio) <= 0) return progressed;
+            if (c.BIO_ctrl_pending(self.wbio) <= 0) break;
             const n = c.BIO_read(self.wbio, &self.tx_out_buf, @intCast(self.tx_out_buf.len));
-            if (n <= 0) return progressed;
+            if (n <= 0) break;
             self.tx_out_off = 0;
             self.tx_out_len = @intCast(n);
         }
+        return progressed;
+    }
+
+    /// Flush staged ciphertext, OpenSSL `wbio`, and any backpressure-deferred Pong via
+    /// non-blocking TCP sends. Returns `true` if at least 1 byte was accepted by TCP.
+    pub fn flushTxNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
+        var progressed = try self.flushTxBytesNonBlock();
+        if (self.pending_pong_len) |plen| {
+            const needed = 14 + @as(usize, plen) + 64;
+            if (self.txPendingBytes() == 0 or self.txPendingBytes() + needed <= max_tx_pending_bytes) {
+                var mask: [4]u8 = undefined;
+                self.io.random(&mask);
+                var ctrl_buf: [14 + 125]u8 = undefined;
+                const frame = ws.encodeClientFrame(&ctrl_buf, ws.opcode_pong, self.pending_pong_buf[0..plen], mask) catch return error.ConnectionLost;
+                if (self.tlsWriteNonBlock(frame)) |_| {
+                    self.pending_pong_len = null;
+                    if (try self.flushTxBytesNonBlock()) progressed = true;
+                } else |err| switch (err) {
+                    error.WouldBlock => {},
+                    else => return error.ConnectionLost,
+                }
+            }
+        }
+        if (progressed and self.rx_blocked == .want_write and self.pending_pong_len == null) {
+            self.rx_blocked = .none;
+        }
+        return progressed;
     }
 
     /// Encode one RFC 0002 `0x02` frame into OpenSSL `wbio` and flush non-blockingly.
-    /// Never blocks the Reactor; check `wantsWrite()` before queuing further frames so
-    /// in-memory `wbio` remains O(1) bounded under TCP backpressure.
+    /// Rejects with `error.WouldBlock` if prior ciphertext/control is still pending so
+    /// in-memory `wbio` stays strictly bounded under TCP backpressure.
     pub fn queueSendToRouteNonBlock(self: *Client, dst: PeerId, dst_route_id: u64, data: []const u8) !void {
         try self.checkCanceled();
+        if (self.wantsWrite()) return error.WouldBlock;
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
         const frame = switch (self.protocol) {
@@ -322,21 +402,42 @@ pub const Client = struct {
     }
 
     /// Enqueue a WebSocket Ping frame non-blockingly and arm `ping_token`.
+    /// Rejects with `error.WouldBlock` when TX is backpressured.
     pub fn queuePingNonBlock(self: *Client) !void {
         try self.checkCanceled();
+        if (self.wantsWrite()) return error.WouldBlock;
         var token: [12]u8 = undefined;
         self.io.random(&token);
         try self.sendControlNonBlock(ws.opcode_ping, &token);
         self.ping_token = token;
     }
 
-    /// Single non-blocking Reactor RX step: drains buffered WS frames, decrypts TLS records
-    /// from `rbio`, and performs at most one non-blocking TCP read when `sock_readable` is set.
-    /// Automatically replies to server Ping frames via non-blocking `wbio` writes.
+    /// Single non-blocking Reactor RX step: drains at most ONE WebSocket item (data event,
+    /// matching Pong, or control frame) so control bursts share the caller's per-turn fairness
+    /// budget. Parks cleanly with `rx_blocked != .none` (`hasBufferedInput() == false`) when
+    /// only an incomplete header/payload/TLS record remains (`WANT_READ`) or TCP TX is full
+    /// (`WANT_WRITE`), guaranteeing zero Reactor busy-spin.
     pub fn stepRecvNonBlock(self: *Client, sock_readable: bool) !StepRecvOutcome {
         try self.checkCanceled();
-        var allow_tcp_read = sock_readable;
 
+        // If a prior server Ping reply is still waiting for TCP TX headroom, try flushing
+        // before reading any more frames so `wbio` can never grow past `max_tx_pending_bytes`.
+        if (self.pending_pong_len != null) {
+            _ = try self.flushTxNonBlock();
+            if (self.pending_pong_len != null) {
+                self.rx_blocked = .want_write;
+                return .need_more;
+            }
+        }
+        if (self.rx_blocked == .want_write) {
+            _ = try self.flushTxNonBlock();
+            if (self.rx_blocked == .want_write) return .need_more;
+        }
+        if (sock_readable) {
+            self.rx_blocked = .none;
+        }
+
+        var net_reads: usize = 0;
         while (true) {
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
@@ -353,8 +454,23 @@ pub const Client = struct {
                 .ping => |ping_payload| {
                     var payload_copy: [125]u8 = undefined;
                     @memcpy(payload_copy[0..ping_payload.len], ping_payload);
-                    try self.sendControlNonBlock(ws.opcode_pong, payload_copy[0..ping_payload.len]);
-                    continue;
+                    const needed = 14 + ping_payload.len + 64;
+                    if (self.txPendingBytes() == 0 or self.txPendingBytes() + needed <= max_tx_pending_bytes) {
+                        self.sendControlNonBlock(ws.opcode_pong, payload_copy[0..ping_payload.len]) catch |err| switch (err) {
+                            error.WouldBlock => {
+                                @memcpy(self.pending_pong_buf[0..ping_payload.len], payload_copy[0..ping_payload.len]);
+                                self.pending_pong_len = @intCast(ping_payload.len);
+                                self.rx_blocked = .want_write;
+                            },
+                            else => return err,
+                        };
+                    } else {
+                        @memcpy(self.pending_pong_buf[0..ping_payload.len], payload_copy[0..ping_payload.len]);
+                        self.pending_pong_len = @intCast(ping_payload.len);
+                        self.rx_blocked = .want_write;
+                    }
+                    // Yield 1 item to caller so server Ping bursts obey per-turn fairness budget.
+                    return .control;
                 },
                 .pong => |payload| {
                     if (self.ping_token) |token| {
@@ -363,7 +479,8 @@ pub const Client = struct {
                             return .pong;
                         }
                     }
-                    continue;
+                    // Yield 1 item to caller so unmatched Pong bursts obey per-turn fairness budget.
+                    return .control;
                 },
                 .close => return error.RelayClosed,
                 .need_more => {},
@@ -384,6 +501,7 @@ pub const Client = struct {
             if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.RelayClosed;
             if (err_code == c.SSL_ERROR_WANT_WRITE) {
                 if (try self.flushTxNonBlock()) continue;
+                self.rx_blocked = .want_write;
                 return .need_more;
             }
             if (err_code != c.SSL_ERROR_WANT_READ) {
@@ -393,13 +511,21 @@ pub const Client = struct {
 
             _ = try self.flushTxNonBlock();
 
-            if (allow_tcp_read) {
-                allow_tcp_read = false;
+            if (sock_readable and net_reads < max_rx_net_reads_per_step) {
+                net_reads += 1;
                 switch (try self.pumpNetNonBlockToRbio()) {
                     .read => continue,
                     .eof => return error.RelayClosed,
-                    .would_block => return .need_more,
+                    .would_block => {
+                        self.rx_blocked = .want_read;
+                        return .need_more;
+                    },
                 }
+            }
+            // If `sock_readable` hit `max_rx_net_reads_per_step` while TCP still yielded data,
+            // leave `rx_blocked = .none` for fair next-turn continuation; otherwise park on POLLIN.
+            if (!sock_readable) {
+                self.rx_blocked = .want_read;
             }
             return .need_more;
         }
@@ -563,6 +689,12 @@ pub const Client = struct {
     }
 
     fn tlsWriteNonBlock(self: *Client, data: []const u8) !void {
+        // Hard upper bound on dynamic OpenSSL `wbio` + staged ciphertext buffer.
+        // Always permits queuing a single frame when TX is idle (`txPendingBytes() == 0`).
+        const pending = self.txPendingBytes();
+        if (pending > 0 and pending + data.len + 64 > max_tx_pending_bytes) {
+            return error.WouldBlock;
+        }
         var offset: usize = 0;
         while (offset < data.len) {
             var written: usize = 0;
@@ -573,9 +705,9 @@ pub const Client = struct {
             }
             const err_code = c.SSL_get_error(self.ssl, rc);
             if (err_code == c.SSL_ERROR_WANT_WRITE) {
-                // `wbio` is an in-memory BIO; retry after attempting non-blocking flush.
-                _ = try self.flushTxNonBlock();
-                continue;
+                // Never spin infinitely on zero-progress WANT_WRITE.
+                if (try self.flushTxBytesNonBlock()) continue;
+                return error.ConnectionLost;
             }
             openssl.drainOpenSslErrors();
             return error.ConnectionLost;
@@ -1778,29 +1910,33 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         }
 
         // Wait until the single coalesced TLS record arrives on the socket, then verify
-        // frame 1 arrives with `sock_readable = true`, `hasBufferedInput()` remains `true`,
-        // and frames 2 + pong drain with `sock_readable = false` (zero missed buffered frames!).
+        // server Ping returns `.control` (counted toward per-turn budget!), `hasBufferedInput()`
+        // stays `true`, and frames 1, 2, + matching Pong drain with `sock_readable = false`!
         var wsig = try wake.WakeSignal.init();
         defer wsig.deinit();
         const dl_wait = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
-        var got_f1 = false;
-        while (!got_f1) {
+        var got_srv_ping = false;
+        while (!got_srv_ping) {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wait) return error.DeadlineExceeded;
             const out = wsig.waitSocket(io, cli.socketHandle(), true, cli.wantsWrite(), 20);
             if (out.socket_writable) _ = try cli.flushTxNonBlock();
             if (out.socket_readable or cli.hasBufferedInput()) {
                 switch (try cli.stepRecvNonBlock(out.socket_readable)) {
-                    .event => |ev| {
-                        try std.testing.expectEqual(@as(u64, 11), ev.packet.route_id);
-                        try std.testing.expectEqualStrings("f1", ev.packet.data);
-                        got_f1 = true;
-                    },
+                    .control => got_srv_ping = true,
                     .need_more => {},
-                    .pong => return error.TestUnexpectedResult,
+                    else => return error.TestUnexpectedResult,
                 }
             }
         }
-        // Frame 2 + Pong MUST still be buffered in memory even without another socket read!
+        // Frames 1, 2, + Pong MUST still be buffered in memory even without another socket read!
+        try std.testing.expect(cli.hasBufferedInput());
+        switch (try cli.stepRecvNonBlock(false)) {
+            .event => |ev| {
+                try std.testing.expectEqual(@as(u64, 11), ev.packet.route_id);
+                try std.testing.expectEqualStrings("f1", ev.packet.data);
+            },
+            else => return error.TestUnexpectedResult,
+        }
         try std.testing.expect(cli.hasBufferedInput());
         switch (try cli.stepRecvNonBlock(false)) {
             .event => |ev| {
@@ -1836,5 +1972,387 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         try g.await(io);
         try std.testing.expect(seen_client_msg);
         try std.testing.expect(seen_client_pong);
+    }
+
+    // --- 10. Phase C regression: split WS header & partial 126-extended header across delayed TLS records ---
+    //         MUST NOT report `hasBufferedInput() == true` or busy-spin during delay; delivers immediately on tail!
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, peer: PeerId) void {
+                const conn = ts.accept(my_io) catch return;
+                defer conn.close(my_io);
+                const ssl = c.SSL_new(ctx) orelse return;
+                defer c.SSL_free(ssl);
+                const sock_fd: c_int = if (builtin.os.tag == .windows)
+                    @intCast(@intFromPtr(conn.socket.handle))
+                else
+                    conn.socket.handle;
+                if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
+                if (c.SSL_accept(ssl) != 1) return;
+
+                var req: [4096]u8 = undefined;
+                var req_len: usize = 0;
+                while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                    var r: usize = 0;
+                    if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                    req_len += r;
+                }
+                var ws_key: []const u8 = "";
+                var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+                while (lines.next()) |line| {
+                    if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                        ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                        break;
+                    }
+                }
+                const accept = ws.computeAcceptKey(ws_key);
+                var resp_buf: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&resp_buf);
+                w.print(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    .{accept},
+                ) catch return;
+                mockTlsWrite(ssl, w.buffered()) catch return;
+
+                var fbuf: [512]u8 = undefined;
+                var reg: [9]u8 = undefined;
+                reg[0] = ws.frame_registered;
+                std.mem.writeInt(u64, reg[1..9], 78, .big);
+                mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
+
+                // Build a 160-byte payload (>= 126 so WS uses a 4-byte extended header).
+                var body: [41 + 160]u8 = undefined;
+                body[0] = ws.frame_deliver;
+                @memcpy(body[1..33], &peer.bytes);
+                std.mem.writeInt(u64, body[33..41], 42, .big);
+                @memset(body[41..], 'Z');
+                const frame = buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &body);
+
+                // Split 1: single 1st byte of WS header in its own TLS record, then sleep 80ms!
+                mockTlsWrite(ssl, frame[0..1]) catch return;
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+
+                // Split 2: next 2 bytes (partial 4-byte extended header, 3/4 bytes total), then sleep 80ms!
+                mockTlsWrite(ssl, frame[1..3]) catch return;
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+
+                // Split 3: 4th header byte + half payload (incomplete payload), then sleep 60ms!
+                mockTlsWrite(ssl, frame[3..80]) catch return;
+                my_io.sleep(.fromMilliseconds(60), .awake) catch {};
+
+                // Split 4: remaining tail -> frame must deliver immediately!
+                mockTlsWrite(ssl, frame[80..]) catch return;
+            }
+        }.run, .{ &tcp_srv, io, sctx, peer_b });
+
+        const cli = try Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .protocol = .draft2,
+            .role = .dialer,
+            .timeout_ms = 3000,
+        }, &cli_bundle);
+        defer cli.close();
+        cli.prepareNonBlockForReactor();
+
+        var wsig = try wake.WakeSignal.init();
+        defer wsig.deinit();
+        const dl_wait = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        var loop_turns: usize = 0;
+        var got_frame = false;
+        while (!got_frame) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wait) return error.DeadlineExceeded;
+            const wait_ms: ?u32 = if (cli.hasBufferedInput()) 0 else 500;
+            const out = wsig.waitSocket(io, cli.socketHandle(), true, cli.wantsWrite(), wait_ms);
+            loop_turns += 1;
+            if (out.socket_writable) _ = try cli.flushTxNonBlock();
+            if (out.socket_readable or cli.hasBufferedInput()) {
+                switch (try cli.stepRecvNonBlock(out.socket_readable)) {
+                    .event => |ev| {
+                        try std.testing.expectEqual(@as(u64, 42), ev.packet.route_id);
+                        try std.testing.expectEqual(@as(usize, 160), ev.packet.data.len);
+                        got_frame = true;
+                    },
+                    .need_more => {
+                        // Incomplete header/payload MUST NOT leave `hasBufferedInput() == true`!
+                        try std.testing.expect(!cli.hasBufferedInput());
+                    },
+                    else => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        // Only 4 split TLS records arrived (~4-8 socket wakes), NEVER hundreds/thousands of spin turns!
+        try std.testing.expect(loop_turns <= 12);
+        try g.await(io);
+    }
+
+    // --- 11. Phase C regression: partial TLS ciphertext record in `rbio` (`WANT_READ`) MUST NOT spin,
+    //         and control-frame flood (Ping + unmatched Pong) + slow-reading server TX backpressure
+    //         MUST obey per-item fairness budget, hard `max_tx_pending_bytes` cap, and zero spin! ---
+    {
+        // Set small SO_RCVBUF on the listening socket BEFORE handshake so TCP SYN/ACK advertises
+        // a small window instead of 128 KiB auto-tuned loopback window!
+        if (wake.is_posix) {
+            var rcv_sz: c_int = 4096;
+            _ = std.c.setsockopt(tcp_srv.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&rcv_sz), @sizeOf(c_int));
+        }
+        var tx_filled_ev = std.Io.Event.unset;
+        var server_resume_read = std.Io.Event.unset;
+        var server_pongs_seen = std.atomic.Value(usize).init(0);
+        var server_data_seen = std.atomic.Value(usize).init(0);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(
+                ts: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                peer: PeerId,
+                tx_filled: *std.Io.Event,
+                resume_ev: *std.Io.Event,
+                pongs_seen: *std.atomic.Value(usize),
+                data_seen: *std.atomic.Value(usize),
+            ) void {
+                const conn = ts.accept(my_io) catch return;
+                defer conn.close(my_io);
+                if (wake.is_posix) {
+                    var rcv_sz: c_int = 4096;
+                    _ = std.c.setsockopt(conn.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&rcv_sz), @sizeOf(c_int));
+                }
+                const ssl = c.SSL_new(ctx) orelse return;
+                defer c.SSL_free(ssl);
+                const sock_fd: c_int = if (builtin.os.tag == .windows)
+                    @intCast(@intFromPtr(conn.socket.handle))
+                else
+                    conn.socket.handle;
+                if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
+                if (c.SSL_accept(ssl) != 1) return;
+
+                var req: [4096]u8 = undefined;
+                var req_len: usize = 0;
+                while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                    var r: usize = 0;
+                    if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                    req_len += r;
+                }
+                var ws_key: []const u8 = "";
+                var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+                while (lines.next()) |line| {
+                    if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                        ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                        break;
+                    }
+                }
+                const accept = ws.computeAcceptKey(ws_key);
+                var resp_buf: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&resp_buf);
+                w.print(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    .{accept},
+                ) catch return;
+                mockTlsWrite(ssl, w.buffered()) catch return;
+
+                var fbuf: [256]u8 = undefined;
+                var reg: [9]u8 = undefined;
+                reg[0] = ws.frame_registered;
+                std.mem.writeInt(u64, reg[1..9], 79, .big);
+                mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
+
+                // Wait until client has filled client->server TCP buffers (with server NOT reading!),
+                // then push 450 max-size (125 B) Server Pings + 20 unmatched Pongs + 1 trailing `END`
+                // while client drains RX so server->client TCP flow control can never deadlock!
+                tx_filled.waitUncancelable(my_io);
+                const ping_payload: [125]u8 = @splat('P');
+                var sent_burst_buf: [160]u8 = undefined;
+                for (0..520) |_| {
+                    const pf = buildMockServerWsFrame(&sent_burst_buf, true, ws.opcode_ping, &ping_payload);
+                    mockTlsWrite(ssl, pf) catch return;
+                }
+                for (0..20) |_| {
+                    const up = buildMockServerWsFrame(&sent_burst_buf, true, ws.opcode_pong, "unmatched");
+                    mockTlsWrite(ssl, up) catch return;
+                }
+                var tail_body: [44]u8 = undefined;
+                tail_body[0] = ws.frame_deliver;
+                @memcpy(tail_body[1..33], &peer.bytes);
+                std.mem.writeInt(u64, tail_body[33..41], 55, .big);
+                @memcpy(tail_body[41..44], "END");
+                const tf = buildMockServerWsFrame(&sent_burst_buf, true, ws.opcode_binary, &tail_body);
+                mockTlsWrite(ssl, tf) catch return;
+
+                // Wait until client confirms TX backpressure and hard `wbio` bound, then drain all client frames!
+                resume_ev.waitUncancelable(my_io);
+
+                while (true) {
+                    var hdr: [2]u8 = undefined;
+                    mockTlsReadExact(ssl, &hdr) catch break;
+                    const op: u4 = @truncate(hdr[0] & 0x0F);
+                    const len7: usize = hdr[1] & 0x7F;
+                    var plen: usize = len7;
+                    if (len7 == 126) {
+                        var ext: [2]u8 = undefined;
+                        mockTlsReadExact(ssl, &ext) catch break;
+                        plen = std.mem.readInt(u16, &ext, .big);
+                    }
+                    var mask_k: [4]u8 = undefined;
+                    mockTlsReadExact(ssl, &mask_k) catch break;
+                    var left: usize = plen;
+                    var scratch: [2048]u8 = undefined;
+                    while (left > 0) {
+                        const take = @min(left, scratch.len);
+                        mockTlsReadExact(ssl, scratch[0..take]) catch break;
+                        left -= take;
+                    }
+                    if (left > 0) break;
+                    if (op == ws.opcode_pong) {
+                        _ = pongs_seen.fetchAdd(1, .release);
+                    } else if (op == ws.opcode_binary) {
+                        _ = data_seen.fetchAdd(1, .release);
+                    }
+                    if (pongs_seen.load(.acquire) >= 520) break;
+                }
+            }
+        }.run, .{ &tcp_srv, io, sctx, peer_b, &tx_filled_ev, &server_resume_read, &server_pongs_seen, &server_data_seen });
+        defer {
+            tx_filled_ev.set(io);
+            server_resume_read.set(io);
+        }
+
+        const cli = try Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .protocol = .draft2,
+            .role = .dialer,
+            .timeout_ms = 3000,
+        }, &cli_bundle);
+        defer cli.close();
+        cli.prepareNonBlockForReactor();
+
+        // Part A: Inject a synthetic 5-byte incomplete TLS record header into `rbio` so
+        // `BIO_ctrl_pending(rbio) > 0` while `SSL_read_ex` returns `SSL_ERROR_WANT_READ`,
+        // verifying `hasBufferedInput() == false` (no spin on partial TLS record!).
+        // (First check on a fresh empty `rbio` before reading the server's burst.)
+        if (wake.is_posix) {
+            var snd_sz: c_int = 4096;
+            _ = std.c.setsockopt(cli.socketHandle(), std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&snd_sz), @sizeOf(c_int));
+        }
+
+        // Fill BOTH client kernel SO_SNDBUF and server kernel SO_RCVBUF until `wantsWrite()`
+        // remains true even after loopback TCP drains in-flight segments into the server's recv buffer.
+        var filler: [1024]u8 = @splat(0xAB);
+        var queued_data: usize = 0;
+        var steady_stalls: usize = 0;
+        while (steady_stalls < 15 and queued_data < 4096) {
+            if (!cli.wantsWrite()) {
+                try cli.queueSendToRouteNonBlock(peer_b, 90, &filler);
+                queued_data += 1;
+                steady_stalls = 0;
+            } else {
+                try io.sleep(.fromMilliseconds(10), .awake);
+                if (try cli.flushTxNonBlock()) {
+                    steady_stalls = 0;
+                } else {
+                    steady_stalls += 1;
+                }
+            }
+        }
+        try std.testing.expect(cli.wantsWrite());
+        // Additional data send while backpressured MUST reject with `WouldBlock` and keep `txPendingBytes()` bounded!
+        try std.testing.expectError(error.WouldBlock, cli.queueSendToRouteNonBlock(peer_b, 90, &filler));
+        try std.testing.expectError(error.WouldBlock, cli.queuePingNonBlock());
+        try std.testing.expect(cli.txPendingBytes() <= Client.max_tx_pending_bytes);
+        tx_filled_ev.set(io);
+
+        // Now step RX while TCP TX is backed up: every Ping / unmatched Pong MUST return `.control`
+        // (counted 1-for-1 toward per-turn budget), `txPendingBytes()` MUST NEVER exceed `max_tx_pending_bytes`,
+        // and once `wbio` reaches `max_tx_pending_bytes`, `rx_blocked` MUST flip to `.want_write`
+        // with `wantsRead() == false` and `hasBufferedInput() == false` (zero POLLIN spin!).
+        var wsig = try wake.WakeSignal.init();
+        defer wsig.deinit();
+        var ctrl_items: usize = 0;
+        var saw_end = false;
+        var hit_want_write_pause = false;
+        const pause_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (ctrl_items < 540 and !hit_want_write_pause) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= pause_dl) break;
+            const wait_ms: ?u32 = if (cli.hasBufferedInput()) 0 else 50;
+            const out = wsig.waitSocket(io, cli.socketHandle(), cli.wantsRead(), false, wait_ms);
+            if (!out.socket_readable and !cli.hasBufferedInput()) continue;
+            const step = try cli.stepRecvNonBlock(out.socket_readable);
+            try std.testing.expect(cli.txPendingBytes() <= Client.max_tx_pending_bytes);
+            switch (step) {
+                .control => {
+                    ctrl_items += 1;
+                    if (!cli.wantsRead()) {
+                        hit_want_write_pause = true;
+                        try std.testing.expect(!cli.hasBufferedInput());
+                        try std.testing.expect(cli.pending_pong_len != null);
+                        const before_pending = cli.txPendingBytes();
+                        // Further RX step while paused on WANT_WRITE MUST return `.need_more` with 0 growth!
+                        try std.testing.expectEqual(StepRecvOutcome.need_more, try cli.stepRecvNonBlock(false));
+                        try std.testing.expectEqual(before_pending, cli.txPendingBytes());
+                    }
+                },
+                .need_more => {
+                    try std.testing.expect(!cli.hasBufferedInput());
+                    continue;
+                },
+                .event => |ev| {
+                    try std.testing.expectEqual(@as(u64, 55), ev.packet.route_id);
+                    saw_end = true;
+                    break;
+                },
+                .pong => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expect(hit_want_write_pause);
+        try std.testing.expect(ctrl_items > 0 and ctrl_items < 520);
+        try std.testing.expect(cli.txPendingBytes() <= Client.max_tx_pending_bytes);
+
+        // Resume the slow server and verify ALL partial writes, ALL 450 Pongs (including deferred!),
+        // ALL 20 unmatched Pongs, and the trailing `END` packet complete cleanly with zero spin!
+        server_resume_read.set(io);
+        const dl_done = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+        while (!saw_end or cli.wantsWrite()) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_done) return error.DeadlineExceeded;
+            const wait_ms: ?u32 = if (cli.hasBufferedInput()) 0 else 50;
+            const out = wsig.waitSocket(io, cli.socketHandle(), cli.wantsRead(), cli.wantsWrite(), wait_ms);
+            const was_want_write = !cli.wantsRead();
+            var unblocked = false;
+            if (out.socket_writable) {
+                if (try cli.flushTxNonBlock()) {
+                    if (was_want_write and cli.wantsRead()) unblocked = true;
+                }
+            }
+            if (out.socket_readable or unblocked or cli.hasBufferedInput()) {
+                const step = try cli.stepRecvNonBlock(out.socket_readable or unblocked);
+                try std.testing.expect(cli.txPendingBytes() <= Client.max_tx_pending_bytes);
+                switch (step) {
+                    .control => ctrl_items += 1,
+                    .event => |ev| {
+                        try std.testing.expectEqual(@as(u64, 55), ev.packet.route_id);
+                        try std.testing.expectEqualStrings("END", ev.packet.data);
+                        saw_end = true;
+                    },
+                    .need_more => try std.testing.expect(!cli.hasBufferedInput()),
+                    .pong => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        // All 520 Server Pings + 20 unmatched Pongs were individually accounted as `.control`!
+        try std.testing.expectEqual(@as(usize, 540), ctrl_items);
+        try g.await(io);
+        try std.testing.expectEqual(@as(usize, 520), server_pongs_seen.load(.acquire));
+        try std.testing.expect(server_data_seen.load(.acquire) == queued_data);
+
+        // Part B: Verify incomplete TLS ciphertext in `rbio` (`WANT_READ`) sets `rx_blocked = .want_read`
+        // so `hasBufferedInput() == false` (no spin on half-received TLS record!).
+        const partial_tls_hdr = [_]u8{ 0x17, 0x03, 0x03, 0x00, 0x40, 0xde, 0xad };
+        try std.testing.expect(c.BIO_write(cli.rbio, &partial_tls_hdr, partial_tls_hdr.len) == partial_tls_hdr.len);
+        try std.testing.expect(c.BIO_ctrl_pending(cli.rbio) > 0);
+        try std.testing.expectEqual(StepRecvOutcome.need_more, try cli.stepRecvNonBlock(false));
+        try std.testing.expect(!cli.hasBufferedInput());
     }
 }

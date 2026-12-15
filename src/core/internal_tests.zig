@@ -5721,3 +5721,457 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
         try std.testing.expectEqual(@as(usize, 1), canceled_n);
     }
 }
+
+test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader TX backpressure fairness with sibling direct UDP and timers" {
+    const builtin = @import("builtin");
+    const relay_ws = @import("../transport/ws.zig");
+    const relay_client = @import("../transport/relay_client.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // 1. Self-signed TLS 1.3 cert for loopback mock WSS Relay (SAN = DNS:localhost).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const seed: [32]u8 = @splat(0x6D);
+    const pkey = c.EVP_PKEY_new_raw_private_key(c.EVP_PKEY_ED25519, null, &seed, seed.len) orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    if (c.X509_set_version(cert, 2) != 1) return error.OpenSslError;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 77) != 1) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -300) == null) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600) == null) return error.OpenSslError;
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.OpenSslError;
+    const subj = c.X509_get_subject_name(cert) orelse return error.OpenSslError;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0) != 1) return error.OpenSslError;
+    if (c.X509_set_issuer_name(cert, subj) != 1) return error.OpenSslError;
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [*:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, @constCast(val)) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/ca.pem", .{tmp.sub_path}, 0);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    const bind_addr = std.Io.net.IpAddress{ .ip4 = .loopback(0) };
+    var tcp_srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    if (wake.is_posix) {
+        var rcv_sz: c_int = 4096;
+        _ = std.c.setsockopt(tcp_srv.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&rcv_sz), @sizeOf(c_int));
+    }
+    const srv_addr = tcp_srv.socket.address;
+
+    const id_a = try Identity.fromSeed(@splat(0xA7));
+    const id_b = try Identity.fromSeed(@splat(0xB7));
+    const id_relay_peer = try Identity.fromSeed(@splat(0xC7));
+    const alpn_direct = "/octoii/fair-sibling/1";
+    const alpn_timer = "/octoii/fair-timer/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var phase1_go = std.Io.Event.unset;
+    var phase1_sent_tail = std.Io.Event.unset;
+    var phase2_burst_go = std.Io.Event.unset;
+    var server_resume_read = std.Io.Event.unset;
+    var server_can_close = std.Io.Event.unset;
+    var server_pongs_seen = std.atomic.Value(usize).init(0);
+
+    const buildWsFrame = struct {
+        fn build(out: []u8, opcode: u4, payload: []const u8) []const u8 {
+            out[0] = 0x80 | @as(u8, opcode);
+            var off: usize = 2;
+            if (payload.len < 126) {
+                out[1] = @intCast(payload.len);
+            } else {
+                out[1] = 126;
+                std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+                off = 4;
+            }
+            @memcpy(out[off .. off + payload.len], payload);
+            return out[0 .. off + payload.len];
+        }
+        fn tlsWrite(ssl: *c.SSL, data: []const u8) !void {
+            var off: usize = 0;
+            while (off < data.len) {
+                var w: usize = 0;
+                if (c.SSL_write_ex(ssl, data.ptr + off, data.len - off, &w) != 1 or w == 0) return error.WriteFailed;
+                off += w;
+            }
+        }
+        fn tlsReadExact(ssl: *c.SSL, dst: []u8) !void {
+            var off: usize = 0;
+            while (off < dst.len) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl, dst.ptr + off, dst.len - off, &r) != 1 or r == 0) return error.ReadFailed;
+                off += r;
+            }
+        }
+    };
+
+    var srv_group: std.Io.Group = .init;
+    try srv_group.concurrent(io, struct {
+        fn run(
+            ts: *std.Io.net.Server,
+            my_io: std.Io,
+            ctx: *c.SSL_CTX,
+            relay_peer: PeerId,
+            p1_go: *std.Io.Event,
+            p1_tail: *std.Io.Event,
+            p2_go: *std.Io.Event,
+            resume_ev: *std.Io.Event,
+            close_ev: *std.Io.Event,
+            pongs_seen: *std.atomic.Value(usize),
+        ) void {
+            const conn = ts.accept(my_io) catch return;
+            defer conn.close(my_io);
+            if (wake.is_posix) {
+                var rcv_sz: c_int = 4096;
+                _ = std.c.setsockopt(conn.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&rcv_sz), @sizeOf(c_int));
+            }
+            const ssl = c.SSL_new(ctx) orelse return;
+            defer c.SSL_free(ssl);
+            const sock_fd: c_int = if (builtin.os.tag == .windows)
+                @intCast(@intFromPtr(conn.socket.handle))
+            else
+                conn.socket.handle;
+            if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
+            if (c.SSL_accept(ssl) != 1) return;
+
+            var req: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                req_len += r;
+            }
+            var ws_key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            const accept_key = relay_ws.computeAcceptKey(ws_key);
+            var resp_buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&resp_buf);
+            w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                .{accept_key},
+            ) catch return;
+            buildWsFrame.tlsWrite(ssl, w.buffered()) catch return;
+
+            var fbuf: [512]u8 = undefined;
+            var reg: [9]u8 = undefined;
+            reg[0] = relay_ws.frame_registered;
+            std.mem.writeInt(u64, reg[1..9], 0, .big);
+            buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_binary, &reg)) catch return;
+
+            // Phase 1: Split a 160-byte 0x02 frame header across 3 delayed TLS records!
+            p1_go.waitUncancelable(my_io);
+            var body: [41 + 160]u8 = undefined;
+            body[0] = relay_ws.frame_deliver;
+            @memcpy(body[1..33], &relay_peer.bytes);
+            std.mem.writeInt(u64, body[33..41], 0, .big);
+            @memset(body[41..], 'S');
+            const frame = buildWsFrame.build(&fbuf, relay_ws.opcode_binary, &body);
+            buildWsFrame.tlsWrite(ssl, frame[0..1]) catch return;
+            my_io.sleep(.fromMilliseconds(90), .awake) catch {};
+            buildWsFrame.tlsWrite(ssl, frame[1..3]) catch return;
+            my_io.sleep(.fromMilliseconds(90), .awake) catch {};
+            buildWsFrame.tlsWrite(ssl, frame[3..]) catch return;
+            p1_tail.set(my_io);
+
+            // Phase 2: Wait until client TCP TX is backed up, then blast 1024 max-size Pings
+            // + 40 unmatched Pongs while STILL pausing server reads!
+            p2_go.waitUncancelable(my_io);
+            const ping_payload: [125]u8 = @splat('Q');
+            for (0..1024) |_| {
+                buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_ping, &ping_payload)) catch return;
+            }
+            for (0..40) |_| {
+                buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_pong, "noise")) catch return;
+            }
+
+            resume_ev.waitUncancelable(my_io);
+            while (true) {
+                var hdr: [2]u8 = undefined;
+                buildWsFrame.tlsReadExact(ssl, &hdr) catch break;
+                const op: u4 = @truncate(hdr[0] & 0x0F);
+                const len7: usize = hdr[1] & 0x7F;
+                var plen: usize = len7;
+                if (len7 == 126) {
+                    var ext: [2]u8 = undefined;
+                    buildWsFrame.tlsReadExact(ssl, &ext) catch break;
+                    plen = std.mem.readInt(u16, &ext, .big);
+                }
+                var mask_k: [4]u8 = undefined;
+                buildWsFrame.tlsReadExact(ssl, &mask_k) catch break;
+                var left: usize = plen;
+                var scratch: [2048]u8 = undefined;
+                while (left > 0) {
+                    const take = @min(left, scratch.len);
+                    buildWsFrame.tlsReadExact(ssl, scratch[0..take]) catch break;
+                    left -= take;
+                }
+                if (left > 0) break;
+                if (op == relay_ws.opcode_pong) {
+                    if (pongs_seen.fetchAdd(1, .release) + 1 >= 1024) break;
+                }
+            }
+            close_ev.waitUncancelable(my_io);
+        }
+    }.run, .{ &tcp_srv, io, sctx, id_relay_peer.peerId(), &phase1_go, &phase1_sent_tail, &phase2_burst_go, &server_resume_read, &server_can_close, &server_pongs_seen });
+    defer {
+        phase1_go.set(io);
+        phase2_burst_go.set(io);
+        server_resume_read.set(io);
+        server_can_close.set(io);
+        srv_group.cancel(io);
+    }
+
+    var ep_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer ep_a.deinit();
+    try ep_a.registerProtocol(alpn_direct, .{ .admission_fn = AdmitAll.admit });
+    try ep_a.registerProtocol(alpn_timer, .{ .admission_fn = AdmitAll.admit });
+
+    const relay_peers = [_]endpoint.RelayPeer{.{
+        .remote = id_relay_peer.peerId(),
+        .dial_address = .{ .ip4 = .loopback(49100) },
+        .listen_address = .{ .ip4 = .loopback(49101) },
+        .initial = .relay,
+    }};
+    try ep_a.attachRelayPeers(.{
+        .address = srv_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .protocol = .draft2,
+        .role = .listener,
+        .timeout_ms = 5000,
+    }, &relay_peers);
+
+    // Phase 1: Split WS header across 2 × 90ms delays on the live Reactor -> ZERO busy-spin!
+    const s1_before = ep_a.scheduleSnapshot();
+    const d1_before = s1_before.reactor;
+    const r1_before = s1_before.relay_link;
+    phase1_go.set(io);
+    phase1_sent_tail.waitUncancelable(io);
+    // Give Reactor up to 300ms to deliver the completed tail frame.
+    const p1_dl = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
+    while (ep_a.scheduleSnapshot().relay_link.udp_rx_wakes <= r1_before.udp_rx_wakes) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= p1_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const d1_after = ep_a.scheduleSnapshot().reactor;
+    try std.testing.expectEqual(@as(u64, 0), d1_after.empty_turns - d1_before.empty_turns);
+    try std.testing.expect(d1_after.turns - d1_before.turns <= 24);
+
+    // Phase 2: Establish a sibling direct UDP connection + stream on Endpoint A's SAME Reactor!
+    var ep_b = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = id_b,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep_b.deinit();
+    try ep_b.enrollPeer(id_a.peerId(), &.{.{ .address = ep_a.listenAddress().? }});
+    try ep_a.enrollPeer(id_b.peerId(), &.{.{ .address = ep_b.listenAddress().? }});
+
+    const readExactStream = struct {
+        fn call(s: *Stream, dst: []u8) !void {
+            var off: usize = 0;
+            while (off < dst.len) {
+                const n = try s.read(dst[off..]);
+                if (n == 0) return error.UnexpectedEof;
+                off += n;
+            }
+        }
+    }.call;
+
+    var echo_group: std.Io.Group = .init;
+    var conn_b = try ep_b.connect(id_a.peerId(), alpn_direct);
+    defer conn_b.close();
+    var conn_a = try ep_a.acceptConnectionWithOptions(alpn_direct, .{ .timeout_ms = 2000 });
+    defer conn_a.close();
+    var sb = try conn_b.openStream();
+    defer sb.close();
+    try sb.writeAll("init");
+    var sa = try conn_a.acceptStream();
+    defer sa.close();
+    var init_buf: [4]u8 = undefined;
+    try readExactStream(&sa, &init_buf);
+    try std.testing.expectEqualStrings("init", &init_buf);
+
+    const RelayClientSnap = struct {
+        has_client: bool = false,
+        wants_write: bool = false,
+        wants_read: bool = true,
+        has_buffered: bool = false,
+        tx_pending: usize = 0,
+    };
+    const inspectRelayClient = struct {
+        fn query(ep_st: *EndpointState, set_small_sndbuf: bool) RelayClientSnap {
+            const Ctx = struct {
+                node: cmd.CmdNode,
+                st: *EndpointState,
+                set_snd: bool,
+                out: RelayClientSnap = .{},
+                fn run(n: *cmd.CmdNode) void {
+                    const self: *@This() = @fieldParentPtr("node", n);
+                    const rs = self.st.relay_session orelse return;
+                    const rc = rs.active_client orelse return;
+                    if (self.set_snd and wake.is_posix) {
+                        var snd_sz: c_int = 4096;
+                        _ = std.c.setsockopt(rc.socketHandle(), std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&snd_sz), @sizeOf(c_int));
+                    }
+                    self.out = .{
+                        .has_client = true,
+                        .wants_write = rc.wantsWrite(),
+                        .wants_read = rc.wantsRead(),
+                        .has_buffered = rc.hasBufferedInput(),
+                        .tx_pending = rc.txPendingBytes(),
+                    };
+                }
+            };
+            var ctx = Ctx{
+                .node = .{ .exec = Ctx.run },
+                .st = ep_st,
+                .set_snd = set_small_sndbuf,
+            };
+            _ = ep_st.submitReactorCmd(&ctx.node);
+            return ctx.out;
+        }
+    }.query;
+
+    // Fill Endpoint A's Relay TCP send buffer via the Reactor's client route while mock server
+    // is NOT reading, so real O_NONBLOCK EAGAIN partial writes + TX backpressure engage!
+    const st_a = ep_a.state.?;
+    const rs_a = st_a.relay_session.?;
+    _ = inspectRelayClient(st_a, true);
+    const cr_a = rs_a.peers[0].client_route.?;
+    const cl_a = rs_a.client.?;
+    var payload_fill: [2048]u8 = @splat(0xEF);
+    const fill_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    var steady_stalls: usize = 0;
+    while (steady_stalls < 12) {
+        const snap = inspectRelayClient(st_a, false);
+        if (std.Io.Clock.awake.now(io).nanoseconds >= fill_dl) return error.DeadlineExceeded;
+        try std.testing.expect(snap.has_client);
+        if (!snap.wants_write) {
+            steady_stalls = 0;
+            cl_a.mutex.lockUncancelable(io);
+            for (0..24) |_| cr_a.enqueue(io, &payload_fill);
+            cl_a.mutex.unlock(io);
+            st_a.reactor_wake.signal();
+            try io.sleep(.fromMilliseconds(1), .awake);
+        } else {
+            steady_stalls += 1;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+    try std.testing.expect(inspectRelayClient(st_a, false).tx_pending <= relay_client.Client.max_tx_pending_bytes);
+
+    // Trigger the 480-Ping + 40-Pong flood from the slow-reading Relay server!
+    phase2_burst_go.set(io);
+
+    // Wait briefly until `rx_blocked == .want_write` (`!wantsRead()`) engages on the Reactor!
+    const stall_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        const snap = inspectRelayClient(st_a, false);
+        try std.testing.expect(snap.tx_pending <= relay_client.Client.max_tx_pending_bytes);
+        if (!snap.wants_read) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= stall_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const paused_snap = inspectRelayClient(st_a, false);
+    try std.testing.expect(!paused_snap.wants_read);
+    try std.testing.expect(!paused_snap.has_buffered);
+    try std.testing.expect(paused_snap.tx_pending <= relay_client.Client.max_tx_pending_bytes);
+
+    // Verify ZERO POLLIN busy-spin while Relay is paused on WANT_WRITE (80ms quiet window).
+    const spin_before = ep_a.scheduleSnapshot().reactor;
+    try io.sleep(.fromMilliseconds(80), .awake);
+    const spin_after = ep_a.scheduleSnapshot().reactor;
+    try std.testing.expectEqual(@as(u64, 0), spin_after.empty_turns - spin_before.empty_turns);
+    try std.testing.expect(spin_after.turns - spin_before.turns <= 12);
+
+    // While Relay is STILL stalled on WANT_WRITE with 100+ unread control frames waiting in TCP:
+    // 1) Run 10 round-trip echoes on sibling direct UDP stream on the SAME Endpoint A Reactor!
+    try echo_group.concurrent(io, struct {
+        fn echoServer(s: *Stream) void {
+            var buf: [16]u8 = undefined;
+            for (0..10) |_| {
+                var off: usize = 0;
+                while (off < buf.len) {
+                    const n = s.read(buf[off..]) catch return;
+                    if (n == 0) return;
+                    off += n;
+                }
+                s.writeAll(&buf) catch return;
+            }
+        }
+    }.echoServer, .{&sa});
+    const sib_start = std.Io.Clock.awake.now(io).nanoseconds;
+    for (0..10) |i| {
+        var req_b: [16]u8 = undefined;
+        _ = std.fmt.bufPrint(&req_b, "sibling-msg-{d:0>4}", .{i}) catch unreachable;
+        try sb.writeAll(&req_b);
+        var rep_b: [16]u8 = undefined;
+        try readExactStream(&sb, &rep_b);
+        try std.testing.expectEqualStrings(&req_b, &rep_b);
+        try std.testing.expect(inspectRelayClient(st_a, false).tx_pending <= relay_client.Client.max_tx_pending_bytes);
+    }
+    try echo_group.await(io);
+    const sib_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - sib_start, std.time.ns_per_ms);
+    try std.testing.expect(sib_ms < 1000);
+
+    // 2) Verify a 35ms timer on the SAME Endpoint A Reactor fires cleanly on time!
+    const t_start = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(
+        error.DeadlineExceeded,
+        ep_a.acceptConnectionWithOptions(alpn_timer, .{ .timeout_ms = 35 }),
+    );
+    const t_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t_start, std.time.ns_per_ms);
+    try std.testing.expect(t_ms >= 20 and t_ms < 400);
+
+    // Resume the slow-reading Relay server -> all 1024 Pongs flush cleanly & Relay stays online!
+    server_resume_read.set(io);
+    const drain_dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    while (server_pongs_seen.load(.acquire) < 1024) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= drain_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 1024), server_pongs_seen.load(.acquire));
+    const final_st = ep_a.relayStatus().?;
+    try std.testing.expectEqual(@TypeOf(final_st.phase).online, final_st.phase);
+}

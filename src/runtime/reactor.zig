@@ -648,7 +648,7 @@ fn reactorLoop(ep: *EndpointState) void {
                 relay_idx = n_socks;
                 interests[n_socks] = .{
                     .fd = rc.socketHandle(),
-                    .want_read = true,
+                    .want_read = rc.wantsRead(),
                     .want_write = rc.wantsWrite(),
                 };
                 n_socks += 1;
