@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
         .ca_file = args[2],
     };
     try exercise(init.io, cfg, true, true);
+    try exercisePeerAddressRelay(init.io, cfg);
     try exercise(init.io, cfg, true, false);
     try exercise(init.io, cfg, false, false);
 }
@@ -126,4 +127,171 @@ fn exercise(io: std.Io, cfg: net.RelayConfig, borrowed: bool, relay_only: bool) 
 
 fn alternate(kind: net.PathKind) net.PathKind {
     return if (kind == .relay) .direct else .relay;
+}
+
+fn assertUdpTrapEmpty(io: std.Io, trap: *const std.Io.net.Socket) !void {
+    var msg_buf: [64]u8 = undefined;
+    if (trap.receiveTimeout(io, &msg_buf, .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) },
+    })) |_| {
+        return error.UnexpectedUdpDatagram;
+    } else |err| switch (err) {
+        error.Timeout => return,
+        else => return err,
+    }
+}
+
+/// Stage 6A A3.3 Route tests against the real standalone Go `octoii-relay` binary:
+/// matching RelayHint, identity-only preconfigured Relay binding, mismatched service,
+/// logical UDP trap, disallowed IP family, direct+mismatched/expired hint fail-closed,
+/// revocation + re-enrollment, zero unexpected datagrams, and zero budget drift.
+fn exercisePeerAddressRelay(io: std.Io, cfg: net.RelayConfig) !void {
+    const client_id = try net.Identity.fromSeed(@splat(0x45));
+    const server_id = try net.Identity.fromSeed(@splat(0x46));
+    var expected = client_id.peerId();
+    const alpn = "addr6a-relay/v1";
+
+    var server = try initEndpoint(io, true, .{
+        .identity = server_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer server.deinit();
+    try server.registerProtocol(alpn, .{ .admission_fn = admit, .admission_ctx = &expected });
+
+    var client = try initEndpoint(io, true, .{ .identity = client_id });
+    defer client.deinit();
+
+    // Real loopback UDP traps for: (a) synthetic logical port, (b) mismatched Relay service port,
+    // (c) unconfigured direct port. ZERO datagrams may hit any of these sockets!
+    const trap_logical = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_logical.close(io);
+    const trap_wrong_relay = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_wrong_relay.close(io);
+    const trap_direct = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_direct.close(io);
+
+    const server_binding = net.RelayBinding{
+        .remote = client_id.peerId(),
+        .logical = .{ .ip4 = .loopback(2) },
+        .role = .listener,
+        .initial = .relay,
+    };
+    const client_binding = net.RelayBinding{
+        .remote = server_id.peerId(),
+        .logical = trap_logical.address,
+        .role = .dialer,
+        .initial = .relay,
+    };
+    try server.attachRelay(cfg, server_binding);
+    try client.attachRelay(cfg, client_binding);
+
+    // 1. Dedicated synthetic Relay listener exports identity-only PeerAddress.
+    const srv_exported = try server.address();
+    if (!srv_exported.peer_id.eql(server_id.peerId()) or !srv_exported.isIdentityOnly()) {
+        return error.ExpectedIdentityOnlyRelayListener;
+    }
+
+    const now_utc_s: u64 = @intCast(@max(@as(i64, 1), @divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s)));
+    const past_s: u64 = if (now_utc_s > 60) now_utc_s - 60 else 0;
+    const future_s: u64 = now_utc_s + 300;
+
+    // 2. Matching unexpired RelayHint (encoded/decoded ticket, NO enrollPeer!) -> real delivery over Go Relay!
+    var pa_relay = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_relay.setRelayHint(.{ .address = cfg.address, .expires_at_unix_s = future_s });
+    var tbuf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+    const dec_relay = try net.PeerAddress.decode(try pa_relay.encode(&tbuf));
+    {
+        var out = try client.connectAddressWithOptions(dec_relay, alpn, .{ .timeout_ms = 3000 });
+        defer out.close();
+        var inc = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer inc.close();
+        if (out.pathStatus().?.active != .relay or inc.pathStatus().?.active != .relay) {
+            return error.ExpectedRelayPath;
+        }
+        var tx = try out.openStream();
+        defer tx.close();
+        try tx.writeAllWithOptions("relay-hint-6a", .{ .timeout_ms = 3000 });
+        try tx.finishWrite();
+        var rx = try inc.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer rx.close();
+        try receive(&rx, "relay-hint-6a");
+        try rx.writeAllWithOptions("relay-hint-ok", .{ .timeout_ms = 3000 });
+        try rx.finishWrite();
+        try receive(&tx, "relay-hint-ok");
+    }
+
+    // 3. Identity-only PeerAddress uses preconfigured local Relay binding (NO enrollPeer!).
+    {
+        var out = try client.connectAddressWithOptions(srv_exported, alpn, .{ .timeout_ms = 3000 });
+        defer out.close();
+        var inc = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer inc.close();
+        if (out.pathStatus().?.active != .relay) return error.ExpectedRelayPath;
+    }
+
+    // 4. Mismatched RelayHint -> NoRoute (never dials hint as UDP, no new registration!).
+    var pa_mismatch = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_mismatch.setRelayHint(.{ .address = trap_wrong_relay.address, .expires_at_unix_s = future_s });
+    if (client.connectAddressWithOptions(pa_mismatch, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.MismatchedRelayAccepted;
+    } else |err| if (err != error.NoRoute) return err;
+
+    // 5. Expired matching RelayHint -> NoRoute (never falls back to PeerId-only!).
+    var pa_exp_relay = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_exp_relay.setRelayHint(.{ .address = cfg.address, .expires_at_unix_s = past_s });
+    if (client.connectAddressWithOptions(pa_exp_relay, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.ExpiredRelayAccepted;
+    } else |err| if (err != error.NoRoute) return err;
+
+    // 6. Logical UDP trap: direct-only PeerAddress carrying synthetic logical address -> NoRoute!
+    var pa_logical_trap = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_logical_trap.addDirect(trap_logical.address, future_s);
+    if (client.connectAddressWithOptions(pa_logical_trap, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.LogicalTrapAccepted;
+    } else |err| if (err != error.NoRoute) return err;
+
+    // 7. Direct + mismatched/expired RelayHint on Relay-bound peer -> fail closed NoRoute (no direct bypass!).
+    var pa_mixed_bad = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_mixed_bad.addDirect(trap_direct.address, future_s);
+    try pa_mixed_bad.setRelayHint(.{ .address = trap_wrong_relay.address, .expires_at_unix_s = future_s });
+    if (client.connectAddressWithOptions(pa_mixed_bad, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.MixedBadRelayAccepted;
+    } else |err| if (err != error.NoRoute) return err;
+
+    // 8. Disallowed family (IPv6 direct & IPv6 RelayHint on IPv4 Relay binding) -> NoRoute!
+    var pa_v6 = net.PeerAddress.fromPeerId(server_id.peerId());
+    try pa_v6.addDirect(.{ .ip6 = .loopback(4433) }, future_s);
+    if (client.connectAddressWithOptions(pa_v6, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.DisallowedFamilyAccepted;
+    } else |err| if (err != error.NoRoute) return err;
+
+    // 9. Revocation + fresh matching RelayHint -> PeerRevoked, then explicit enrollPeer restores Relay route!
+    try client.revokePeer(server_id.peerId());
+    if (client.connectAddressWithOptions(dec_relay, alpn, .{ .timeout_ms = 500 })) |_| {
+        return error.RevokedRelayAccepted;
+    } else |err| if (err != error.PeerRevoked) return err;
+
+    try client.enrollPeer(server_id.peerId(), &.{});
+    {
+        var out = try client.connectAddressWithOptions(dec_relay, alpn, .{ .timeout_ms = 3000 });
+        defer out.close();
+        var inc = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer inc.close();
+        if (out.pathStatus().?.active != .relay) return error.ExpectedRelayPath;
+    }
+
+    // Verify ZERO unexpected UDP datagrams reached any trap socket and ZERO budget drift!
+    try assertUdpTrapEmpty(io, &trap_logical);
+    try assertUdpTrapEmpty(io, &trap_wrong_relay);
+    try assertUdpTrapEmpty(io, &trap_direct);
+
+    const csnap = client.budgetSnapshot();
+    const ssnap = server.budgetSnapshot();
+    if (csnap.active_connections != 0 or csnap.active_streams != 0 or csnap.active_handshakes != 0 or csnap.queued_bytes != 0) {
+        return error.ClientBudgetDrift;
+    }
+    if (ssnap.active_connections != 0 or ssnap.active_streams != 0 or ssnap.active_handshakes != 0 or ssnap.queued_bytes != 0) {
+        return error.ServerBudgetDrift;
+    }
+    std.debug.print("PeerAddress standalone Go Relay route tests: PASS (0 trap UDP, 0 budget drift)\n", .{});
 }

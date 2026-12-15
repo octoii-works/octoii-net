@@ -35,23 +35,43 @@ var endpoint = try net.Endpoint.init(config);
 defer endpoint.deinit();
 ```
 
+For zero-directory peer exchange, an endpoint with an explicitly bound shareable
+listener can export a bounded portable ASCII ticket (`octoii1_...`) and another
+endpoint can decode, verify the expected `PeerId`, and dial without mutating
+persistent enrollment:
+
+```zig
+// Host
+var buf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+const ticket = try (try host.address()).encode(&buf);
+
+// Client (always verify expected_id before dialing an execution ALPN)
+const peer = try net.PeerAddress.decode(ticket);
+if (!peer.peer_id.eql(expected_id)) return error.IdentityMismatch;
+var conn = try client.connectAddress(peer, "example/v1");
+defer conn.close();
+```
+
 Hosts that manage their own runtime can opt into `initWithRuntime`.
 Both modes enforce the same resource limits. Close streams and connections
 when finished. After `shutdown()` you can still close outstanding handles.
 `deinit()` reclaims the remaining state and invalidates every child handle.
 Do not use or close those handles after it returns. See the
-[Public API & error contract](docs/api.md) (distributed with the package via
-`build.zig.zon` `.paths`) for stability tiers, ownership/concurrency rules,
+[Public API & error contract](docs/api.md#8-bounded-peeraddress-portable-tickets-octoii1_-and-simplified-dialing)
+(distributed with the package via `build.zig.zon` `.paths`) for stability tiers,
+portable ticket format, resolution precedence, ownership/concurrency rules,
 error semantics, and retryability boundaries, and the
 [SDK runtime decision](docs/adr/0001-sdk-runtime.md) for stream examples
 and shutdown rules.
 
-## Draft RFCs
+## Draft RFCs & ADRs
 
 1. [Endpoints and authenticated connections](docs/rfcs/0001-endpoints-and-connections.md)
 2. [Adaptive paths and blind relay](docs/rfcs/0002-paths-and-relay.md)
 3. [Device trust and cryptographic operations](docs/rfcs/0003-device-trust.md)
 4. [Embedding and resource ownership](docs/rfcs/0004-endpoint-embedding.md)
+5. [Self-hosted Relay first-pairing and dynamic peer routes (6D design)](docs/rfcs/0005-self-hosted-relay-pairing.md)
+6. [ADR 0003: Endpoint path policy and scope boundaries (6C design)](docs/adr/0003-path-policy-and-scope.md)
 
 ## Status
 

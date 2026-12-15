@@ -1618,7 +1618,6 @@ test "stream write retry under oscillating queue budget preserves bytes and sibl
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
-
 test "stream write partial progress, timeout and cancel free caller buffers cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1756,7 +1755,6 @@ test "stream write partial progress, timeout and cancel free caller buffers clea
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
-
 
 test "concurrent writes on the same stream serialize cleanly without bad write retry" {
     const io = std.testing.io;
@@ -1913,7 +1911,6 @@ test "concurrent writes on the same stream serialize cleanly without bad write r
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
-
 
 test "stream bidirectional half-close, resetWrite, stopRead and sibling isolation" {
     const server_id = try net.Identity.fromSeed(@splat(0xa1));
@@ -2080,7 +2077,6 @@ test "stream bidirectional half-close, resetWrite, stopRead and sibling isolatio
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
-
 test "unidirectional stream direction errors, stopRead STOP_SENDING and resetWrite" {
     const server_id = try net.Identity.fromSeed(@splat(0xa3));
     const client_id = try net.Identity.fromSeed(@splat(0xa4));
@@ -2182,7 +2178,6 @@ test "unidirectional stream direction errors, stopRead STOP_SENDING and resetWri
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
-
 
 test "blocked stream read and write wake promptly on cancel, half-close, close, disconnect and shutdown" {
     const io = std.testing.io;
@@ -2552,7 +2547,6 @@ test "writeAllWithOptions enforces one total deadline with partial progress and 
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
-
 fn readPartialWithTimeout(stream: *net.Stream, dst: []u8, timeout_ms: u32) !usize {
     var got: usize = 0;
     while (got < dst.len) {
@@ -2918,7 +2912,6 @@ test "default limits: pre-drain delivery with 1 stalled bulk, second-connection 
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
 
-
 test "bidirectional stopRead with open write side bounds peer bulk admission and preserves second-connection delivery" {
     const io = std.testing.io;
     const server_id = try net.Identity.fromSeed(@splat(0xb5));
@@ -3060,7 +3053,6 @@ test "bidirectional stopRead with open write side bounds peer bulk admission and
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }
-
 
 test "stream setClass wakes pre-submission bulk writer on upgrade and preserves in-flight retry on downgrade" {
     const io = std.testing.io;
@@ -5318,4 +5310,258 @@ test "Stage 5C closure regression: dialRaceCandidates partial worker budget trie
         winner.close();
         try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_connections);
     }
+}
+
+test "Stage 6A: PeerAddress export privacy, owned/borrowed runtimes, and shutdown semantics" {
+    const id_v4 = try net.Identity.fromSeed(@splat(0xb1));
+    const id_v6 = try net.Identity.fromSeed(@splat(0xb2));
+    const id_wc4 = try net.Identity.fromSeed(@splat(0xb3));
+    const id_wc6 = try net.Identity.fromSeed(@splat(0xb4));
+    const id_none = try net.Identity.fromSeed(@splat(0xb5));
+
+    // Owned runtime with explicit IPv4 loopback -> exports concrete bound port.
+    var ep_v4 = try initEndpoint(.owned, .{
+        .identity = id_v4,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep_v4.deinit();
+    const addr_v4 = try ep_v4.address();
+    try std.testing.expect(addr_v4.peer_id.eql(id_v4.peerId()));
+    try std.testing.expectEqual(@as(usize, 1), addr_v4.directEndpoints().len);
+    try std.testing.expect(addr_v4.relayHint() == null);
+    try std.testing.expectEqual(ep_v4.listenAddress().?.getPort(), addr_v4.directEndpoints()[0].address.getPort());
+
+    // Borrowed runtime with explicit IPv6 loopback -> exports concrete bound port.
+    var ep_v6 = try initEndpoint(.borrowed, .{
+        .identity = id_v6,
+        .listen_address = .{ .ip6 = .loopback(0) },
+    });
+    defer ep_v6.deinit();
+    const addr_v6 = try ep_v6.address();
+    try std.testing.expect(addr_v6.peer_id.eql(id_v6.peerId()));
+    try std.testing.expectEqual(@as(usize, 1), addr_v6.directEndpoints().len);
+    try std.testing.expectEqual(ep_v6.listenAddress().?.getPort(), addr_v6.directEndpoints()[0].address.getPort());
+
+    // Wildcard IPv4 (0.0.0.0:0) -> identity-only (wildcard privacy, no interface enumeration).
+    var ep_wc4 = try initEndpoint(.borrowed, .{
+        .identity = id_wc4,
+        .listen_address = .{ .ip4 = .unspecified(0) },
+    });
+    defer ep_wc4.deinit();
+    const addr_wc4 = try ep_wc4.address();
+    try std.testing.expect(addr_wc4.peer_id.eql(id_wc4.peerId()));
+    try std.testing.expect(addr_wc4.isIdentityOnly());
+
+    // Wildcard IPv6 (:::0) -> identity-only (wildcard privacy).
+    var ep_wc6 = try initEndpoint(.borrowed, .{
+        .identity = id_wc6,
+        .listen_address = .{ .ip6 = .unspecified(0) },
+    });
+    defer ep_wc6.deinit();
+    const addr_wc6 = try ep_wc6.address();
+    try std.testing.expect(addr_wc6.peer_id.eql(id_wc6.peerId()));
+    try std.testing.expect(addr_wc6.isIdentityOnly());
+
+    // No listener -> identity-only (never shares client engine socket).
+    var ep_none = try initEndpoint(.owned, .{ .identity = id_none });
+    defer ep_none.deinit();
+    const addr_none = try ep_none.address();
+    try std.testing.expect(addr_none.peer_id.eql(id_none.peerId()));
+    try std.testing.expect(addr_none.isIdentityOnly());
+
+    // Shutdown -> both `address()` and `connectAddress()` fail cleanly with `EndpointClosed`.
+    ep_v4.shutdown();
+    try std.testing.expectError(error.EndpointClosed, ep_v4.address());
+    try std.testing.expectError(error.EndpointClosed, ep_v4.connectAddress(addr_v6, "addr/v1"));
+}
+
+test "Stage 6A: PeerAddress dialing, candidate replacement, overrides preserving enrollment, wrong key, and cancel" {
+    const io = std.testing.io;
+    const alpn = "addr6a/v1";
+    const host_id = try net.Identity.fromSeed(@splat(0xb6));
+    const other_id = try net.Identity.fromSeed(@splat(0xb7));
+    const cli_id = try net.Identity.fromSeed(@splat(0xb8));
+
+    var host1 = try initEndpoint(.owned, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer host1.deinit();
+    try host1.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    // Alternate host running with the SAME identity on a distinct port (candidate replacement).
+    var host2 = try initEndpoint(.borrowed, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer host2.deinit();
+    try host2.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    // Another enrolled device with a different identity (must reject with IdentityMismatch).
+    var other = try initEndpoint(.borrowed, .{
+        .identity = other_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer other.deinit();
+    try other.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.borrowed, .{ .identity = cli_id });
+    defer cli.deinit();
+
+    // 1. Unknown peer with identity-only PeerAddress -> NoRoute.
+    const id_only = net.PeerAddress.fromPeerId(host_id.peerId());
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 500 }));
+
+    // 2. Ticket encode -> decode -> connectAddress without enrollment -> succeeds and does NOT enroll.
+    var tbuf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+    const ticket1 = try (try host1.address()).encode(&tbuf);
+    const dec1 = try net.PeerAddress.decode(ticket1);
+    {
+        var c = try cli.connectAddress(dec1, alpn);
+        defer c.close();
+        var s = try host1.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        var cs = try c.openStream();
+        defer cs.close();
+        try cs.writeAll("ping6a");
+        var ss = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer ss.close();
+        var rb: [6]u8 = undefined;
+        try readExact(&ss, &rb, 2000);
+        try std.testing.expectEqualStrings("ping6a", &rb);
+    }
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 500 }));
+
+    // 3. Enroll host1 AND other; verify successful AND failed explicit overrides preserve enrolled host1!
+    try cli.enrollPeer(host_id.peerId(), &.{.{ .address = host1.listenAddress().? }});
+    try cli.enrollPeer(other_id.peerId(), &.{.{ .address = other.listenAddress().? }});
+
+    // 3a. Successful override pointing to host2 (same identity, replaced port).
+    const ticket2 = try (try host2.address()).encode(&tbuf);
+    const dec2 = try net.PeerAddress.decode(ticket2);
+    {
+        var c = try cli.connectAddressWithOptions(dec2, alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try host2.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        try std.testing.expect(c.peerId().eql(host_id.peerId()));
+    }
+
+    // 3b. Wrong-key override: PeerAddress claims host_id but points at another enrolled device (`other`).
+    var wrong_key = net.PeerAddress.fromPeerId(host_id.peerId());
+    try wrong_key.addDirect(other.listenAddress().?, null);
+    try std.testing.expectError(error.IdentityMismatch, cli.connectAddressWithOptions(wrong_key, alpn, .{ .timeout_ms = 2000 }));
+    // Other device must receive zero accepted connections/application bytes.
+    try std.testing.expectError(error.DeadlineExceeded, other.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 80 }));
+
+    // 3c. Failed unreachable override does not clobber enrolled host1.
+    const dead_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer dead_sink.close(io);
+    var bad_ov = net.PeerAddress.fromPeerId(host_id.peerId());
+    try bad_ov.addDirect(dead_sink.address, null);
+    try std.testing.expectError(error.DeadlineExceeded, cli.connectAddressWithOptions(bad_ov, alpn, .{ .timeout_ms = 120 }));
+
+    // 3d. Identity-only dial STILL resolves to original enrolled host1!
+    {
+        var c = try cli.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try host1.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        try std.testing.expect(c.peerId().eql(host_id.peerId()));
+    }
+
+    // 4. Pre-canceled and mid-dial cancellation.
+    var tok: net.CancelToken = .{};
+    tok.cancel();
+    try std.testing.expectError(error.Canceled, cli.connectAddressWithOptions(dec1, alpn, .{ .cancel = &tok }));
+
+    var mid_tok: net.CancelToken = .{};
+    var dial_err: ?anyerror = null;
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, struct {
+        fn run(ep: *net.Endpoint, pa: net.PeerAddress, proto: []const u8, ct: *const net.CancelToken, out: *?anyerror) void {
+            if (ep.connectAddressWithOptions(pa, proto, .{ .timeout_ms = 4000, .cancel = ct })) |c| {
+                var conn = c;
+                conn.close();
+            } else |e| {
+                out.* = e;
+            }
+        }
+    }.run, .{ &cli, bad_ov, alpn, &mid_tok, &dial_err });
+    try io.sleep(.fromMilliseconds(30), .awake);
+    mid_tok.cancel();
+    try g.await(io);
+    try std.testing.expectEqual(error.Canceled, dial_err.?);
+}
+
+test "Stage 6A: revoked peer with fresh ticket, re-enrollment, all-expired overrides, and mixed live/expired entries" {
+    const io = std.testing.io;
+    const alpn = "addr6a-exp/v1";
+    const host_id = try net.Identity.fromSeed(@splat(0xb9));
+    const cli_id = try net.Identity.fromSeed(@splat(0xba));
+
+    var host = try initEndpoint(.borrowed, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer host.deinit();
+    try host.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try initEndpoint(.borrowed, .{ .identity = cli_id });
+    defer cli.deinit();
+
+    const trap = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap.close(io);
+
+    const now_utc_s: u64 = @intCast(@max(@as(i64, 1), @divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s)));
+    const past_s: u64 = if (now_utc_s > 60) now_utc_s - 60 else 0;
+    const future_s: u64 = now_utc_s + 300;
+
+    // 1. Enroll valid host, then pass an ALL-EXPIRED explicit PeerAddress:
+    //    MUST return NoRoute without silently falling back to enrolled host!
+    try cli.enrollPeer(host_id.peerId(), &.{.{ .address = host.listenAddress().? }});
+    var all_expired = net.PeerAddress.fromPeerId(host_id.peerId());
+    try all_expired.addDirect(trap.address, past_s);
+    try all_expired.addDirect(host.listenAddress().?, past_s);
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(all_expired, alpn, .{ .timeout_ms = 500 }));
+
+    // 2. Mixed expired + live explicit entries -> skips expired trap and connects via live host!
+    var mixed = net.PeerAddress.fromPeerId(host_id.peerId());
+    try mixed.addDirect(trap.address, past_s);
+    try mixed.addDirect(host.listenAddress().?, future_s);
+    {
+        var c = try cli.connectAddressWithOptions(mixed, alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try host.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        try std.testing.expect(c.peerId().eql(host_id.peerId()));
+    }
+
+    // 3. Revoked peer with fresh valid ticket -> PeerRevoked BEFORE dialing (0 datagrams to trap!).
+    try cli.revokePeer(host_id.peerId());
+    var fresh_trap = net.PeerAddress.fromPeerId(host_id.peerId());
+    try fresh_trap.addDirect(trap.address, future_s);
+    try std.testing.expectError(error.PeerRevoked, cli.connectAddressWithOptions(fresh_trap, alpn, .{ .timeout_ms = 500 }));
+    try std.testing.expectError(error.PeerRevoked, cli.connectAddressWithOptions(all_expired, alpn, .{ .timeout_ms = 500 }));
+
+    // Verify UDP trap socket received ZERO datagrams across expired & revoked attempts.
+    var msg_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.Timeout, trap.receiveTimeout(io, &msg_buf, .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) },
+    }));
+
+    // 4. Explicit re-enrollment restores dialing with fresh ticket!
+    try cli.enrollPeer(host_id.peerId(), &.{});
+    var fresh_host = net.PeerAddress.fromPeerId(host_id.peerId());
+    try fresh_host.addDirect(host.listenAddress().?, future_s);
+    {
+        var c = try cli.connectAddressWithOptions(fresh_host, alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try host.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+        defer s.close();
+        try std.testing.expect(c.peerId().eql(host_id.peerId()));
+    }
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_connections);
+    try std.testing.expectEqual(@as(u32, 0), host.budgetSnapshot().active_connections);
 }

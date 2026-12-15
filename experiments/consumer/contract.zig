@@ -802,6 +802,88 @@ fn checkCompileVsRuntimeIceContract(rt: net.Runtime) !void {
     std.debug.print("[ok] compile-time vs runtime ICE/Relay boundary (expect_ice={})\n", .{build_options.expect_ice});
 }
 
+fn checkPeerAddressContract(io: std.Io, rt: net.Runtime) !void {
+    const alpn = "contract-addr6a/v1";
+    const srv_id = try net.Identity.fromSeed(@splat(0xd1));
+    const other_id = try net.Identity.fromSeed(@splat(0xd2));
+    const cli_id = try net.Identity.fromSeed(@splat(0xd3));
+
+    var srv = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var other = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = other_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer other.deinit();
+    try other.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try net.Endpoint.initWithRuntime(rt, .{ .identity = cli_id });
+    defer cli.deinit();
+
+    // 1. Export concrete listener PeerAddress, encode portable ticket, decode, dial without enrollment.
+    var tbuf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+    const exported = try srv.address();
+    try check(exported.directEndpoints().len == 1, "expected 1 direct endpoint on loopback listener");
+    const ticket = try exported.encode(&tbuf);
+    const decoded = try net.PeerAddress.decode(ticket);
+    try check(decoded.peer_id.eql(srv.peerId()), "decoded PeerId mismatch");
+
+    {
+        var c = try cli.connectAddress(decoded, alpn);
+        defer c.close();
+        var s = try srv.acceptConnectionWithOptions(alpn, io_opts);
+        defer s.close();
+        var cs = try c.openStream();
+        defer cs.close();
+        try cs.writeAllWithOptions("6a-contract", io_opts);
+        try cs.finishWrite();
+        var ss = try s.acceptStreamWithOptions(io_opts);
+        defer ss.close();
+        var rb: [11]u8 = undefined;
+        try readExact(&ss, &rb);
+        var eof_b: [1]u8 = undefined;
+        try check((try ss.readWithOptions(&eof_b, io_opts)) == 0, "expected EOF after finishWrite");
+        try check(std.mem.eql(u8, &rb, "6a-contract"), "payload mismatch");
+    }
+
+    // 2. Confirm no persistent enrollment created -> identity-only fails with NoRoute.
+    const id_only = net.PeerAddress.fromPeerId(srv.peerId());
+    try expectErr(error.NoRoute, cli.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 500 }));
+
+    // 3. Wrong-key PeerAddress pointing at `other` -> IdentityMismatch.
+    var wrong_key = net.PeerAddress.fromPeerId(srv.peerId());
+    try wrong_key.addDirect(other.listenAddress().?, null);
+    try expectErr(error.IdentityMismatch, cli.connectAddressWithOptions(wrong_key, alpn, .{ .timeout_ms = 2000 }));
+
+    // 4. All-expired ticket with valid enrollment -> NoRoute (no implicit fallback).
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+    const now_utc_s: u64 = @intCast(@max(@as(i64, 1), @divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s)));
+    var expired = net.PeerAddress.fromPeerId(srv.peerId());
+    try expired.addDirect(srv.listenAddress().?, if (now_utc_s > 10) now_utc_s - 10 else 0);
+    try expectErr(error.NoRoute, cli.connectAddressWithOptions(expired, alpn, .{ .timeout_ms = 500 }));
+
+    // 5. Revoked peer with fresh ticket -> PeerRevoked before dialing.
+    try cli.revokePeer(srv.peerId());
+    try expectErr(error.PeerRevoked, cli.connectAddressWithOptions(decoded, alpn, .{ .timeout_ms = 500 }));
+
+    // 6. Wildcard listener exports identity-only.
+    var wc = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = try net.Identity.fromSeed(@splat(0xd4)),
+        .listen_address = .{ .ip4 = .unspecified(0) },
+    });
+    defer wc.deinit();
+    try check((try wc.address()).isIdentityOnly(), "wildcard listener must export identity-only");
+
+    try check(cli.budgetSnapshot().active_connections == 0, "PeerAddress contract client leak");
+    try check(srv.budgetSnapshot().active_connections == 0, "PeerAddress contract server leak");
+    std.debug.print("[ok] Stage 6A PeerAddress ticket, export privacy, no-enroll dial, expiry, and revocation contract\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     verifyCompileTimeApiContract();
     std.debug.print("[ok] compile-time public API & error-set contract verified\n", .{});
@@ -816,6 +898,7 @@ pub fn main(init: std.process.Init) !void {
     try checkProtocolIdentityRevokeAndRace(init.io, rt);
     try checkStreamLifecycleCancelPartialAndLimits(init.io, rt);
     try checkCompileVsRuntimeIceContract(rt);
+    try checkPeerAddressContract(init.io, rt);
 
     try check(counting.live_bytes.load(.acquire) == 0, "borrowed host allocator leaked bytes");
     try check(counting.live_allocs.load(.acquire) == 0, "borrowed host allocator leaked allocations");

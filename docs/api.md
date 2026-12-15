@@ -12,10 +12,10 @@ Import only the top-level `octoii_net` module (`const net = @import("octoii_net"
 | --- | --- | --- |
 | **Handles** | `Endpoint`, `Connection`, `Stream` | Strict parent-child ownership (`Endpoint` -> `Connection` -> `Stream`). |
 | **Constructors** | `Endpoint.init(Config)`, `Endpoint.initWithRuntime(Runtime, Config)` | `Endpoint.init` owns its allocator and `std.Io.Threaded` runtime (no allocator needed by callers). `initWithRuntime` borrows host `Runtime{ .allocator, .io }`. |
-| **Identity & Trust** | `Identity`, `PeerId`, `AddressCandidate`, `CandidateOrigin` | Ed25519 32-byte public keys (RFC 0001 / RFC 0003). |
+| **Identity & Addressing** | `Identity`, `PeerId`, `AddressCandidate`, `CandidateOrigin`, `PeerAddress`, `DirectEndpoint`, `RelayHint` | Ed25519 32-byte public keys (RFC 0001 / RFC 0003) and bounded portable contact tickets (`octoii1_...`). |
 | **Configuration & Limits** | `Config`, `Runtime`, `Limits`, `BudgetSnapshot`, `StreamClass`, `ProtocolConfig`, `AdmissionDecision`, `AdmissionFn`, `ConnectionHandlerFn`, `ConnectOptions`, `StreamOptions`, `IoOptions`, `CancelToken` | Finite defaults enforced identically in owned and borrowed runtime modes (RFC 0004). |
 | **Core Error Sets** | `InitError`, `ConnectError`, `AcceptError`, `StreamOpenError`, `StreamAcceptError`, `StreamReadError`, `StreamWriteError` | Named public error sets for core methods. |
-| **`Endpoint` Methods** | `init`, `initWithRuntime`, `shutdown`, `deinit`, `peerId`, `listenAddress`, `budgetSnapshot`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `connect`, `connectWithOptions`, `acceptConnection`, `acceptConnectionWithOptions` | All mutating/I/O methods check endpoint closing state and participate in `shutdown` draining. |
+| **`Endpoint` Methods** | `init`, `initWithRuntime`, `shutdown`, `deinit`, `peerId`, `listenAddress`, `address`, `budgetSnapshot`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `connect`, `connectWithOptions`, `connectAddress`, `connectAddressWithOptions`, `acceptConnection`, `acceptConnectionWithOptions` | All mutating/I/O methods check endpoint closing state and participate in `shutdown` draining. |
 | **`Connection` Methods** | `peerId`, `alpn`, `isClosed`, `openStream`, `openStreamWithOptions`, `openUniStream`, `openUniStreamWithOptions`, `acceptStream`, `acceptStreamWithOptions`, `close` | Single connection is default; explicit additional connections to the same `PeerId` and ALPN are supported (bounded by `Limits.max_connections_per_peer`). |
 | **`Stream` Methods** | `id`, `isUnidirectional`, `class`, `setClass`, `write`, `writeWithOptions`, `writeAll`, `writeAllWithOptions`, `read`, `readWithOptions`, `finishWrite`, `resetWrite`, `stopRead`, `close` | `reset(app_error_code)` is retained as a void compatibility wrapper around `resetWrite`; prefer `resetWrite` for explicit error reporting. |
 
@@ -71,7 +71,7 @@ These entry points remain public and supported for controlled Relay, path valida
 
 ### Concurrency Rules
 
-- **`Endpoint`**: Safe for concurrent calls to `connect*`, `acceptConnection*`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `budgetSnapshot`, and `shutdown`. Do **not** call `deinit()` concurrently with any other call on the endpoint or its children.
+- **`Endpoint`**: Safe for concurrent calls to `connect*`, `address`, `acceptConnection*`, `enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `budgetSnapshot`, and `shutdown`. Do **not** call `deinit()` concurrently with any other call on the endpoint or its children.
 - **`Connection`**: Safe for concurrent `open*Stream*`, `acceptStream*`, `pathStatus`, `isClosed`, and concurrent child `Stream` I/O. Do not race `conn.close()` with `conn.peerId()`/`conn.alpn()` on the same handle variable.
 - **`Stream`**: Safe to run one reader and one writer concurrently on a bidirectional stream. Concurrent non-empty writes on the same stream are serialized **per individual chunk** (protecting OpenSSL `SSL_write_ex` retries and stream queue reservations), **not** as a whole-message lock across all chunks of `writeAll` / `writeAllWithOptions`. Concurrent multi-chunk `writeAll*` calls on the same stream can therefore interleave chunks on the wire; applications requiring whole-message atomicity must serialize writers per stream above the SDK. `close()`, `resetWrite()`, `stopRead()`, and `setClass()` safely wake blocked I/O waiters.
 - **`CancelToken`**: One-shot atomic flag (`cancel()` / `isCanceled()`), safe to cancel from any thread. Must remain alive for the entire duration of every call referencing it. Create a fresh `CancelToken` per operation.
@@ -147,7 +147,85 @@ All exported symbols, core method signatures, and wire formats remain **source- 
 
 ---
 
-## 7. Named Public Error Sets & Actual Return Paths
+## 8. Bounded `PeerAddress`, Portable Tickets (`octoii1_`), and Simplified Dialing
+
+`PeerAddress` provides a bounded, allocator-free, self-contained peer contact value and canonical ASCII ticket format suitable for QR codes and copy/paste without a central directory, account, or local daemon.
+
+### 8.1 Callable API
+
+```zig
+// Host (after binding a concrete shareable listener and registering the protocol)
+var buf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+const local = try host.address();
+const ticket = try local.encode(&buf);
+
+// Client (after receiving `ticket` over an application-selected channel)
+const peer = try net.PeerAddress.decode(ticket);
+if (!peer.peer_id.eql(expected_id)) return error.IdentityMismatch;
+var conn = try client.connectAddress(peer, "example/v1");
+defer conn.close();
+var stream = try conn.openStream();
+defer stream.close();
+```
+
+> **Security boundary (no automatic trust-on-first-use)**: Decoded candidates are untrusted contact hints. Always compare `peer.peer_id` against a locally established trust anchor before connecting to an execution ALPN. For first-time pairing where no `expected_id` exists yet, use an isolated pairing-only protocol and independently verify the device binding before approving persistent access.
+
+- **Constructors & mutators**:
+  - `PeerAddress.fromPeerId(peer_id)` — identity-only value (`directEndpoints().len == 0`, `relayHint() == null`).
+  - `addDirect(address, expires_at_unix_s: ?u64)` — appends a validated numeric IP endpoint (max `PeerAddress.max_direct_candidates == 8`, rejects duplicates and invalid addresses, preserves insertion order).
+  - `setRelayHint(hint: ?RelayHint)` — sets or clears the single optional numeric Relay service selector (`RelayHint{ .address, .expires_at_unix_s }`).
+  - `clearDirect()`, `directEndpoints()`, `relayHint()`, `isIdentityOnly()`, `validate()`.
+  - `encode(out: []u8) EncodeError![]const u8` — validates then writes canonical ASCII ticket into caller buffer (`max_encoded_len == 379`, zero heap allocation).
+  - `PeerAddress.decode(input: []const u8) DecodeError!PeerAddress` — validates and decodes into an owned value with zero heap allocation and no reference to `input`.
+- **Endpoint methods**:
+  - `Endpoint.address() error{EndpointClosed}!PeerAddress` — exports the local `PeerId` plus the actual bound listener IP/port **only** when the endpoint has an explicitly bound, shareable (non-wildcard, non-scoped, non-synthetic-relay) UDP listener. No listener, wildcard binds (`0.0.0.0`, `::`), or dedicated synthetic Relay listeners (`strict_routes == true`) export identity only. Never enumerates interfaces, infers public reachability, shares client sockets, or implicitly exports Relay/STUN/ICE configuration.
+  - `Endpoint.connectAddress(peer, alpn) ConnectError!Connection` and `Endpoint.connectAddressWithOptions(peer, alpn, opts: IoOptions) ConnectError!Connection` — dials `peer` using the endpoint's existing dial machinery (single total deadline, cancellation, shutdown, revocation fencing, identity/ALPN verification, bounded racing, loser cleanup, and error priorities) without mutating peer enrollment.
+
+### 8.2 Canonical Portable Ticket Format (`octoii1_`)
+
+- **ASCII envelope**: `"octoii1_"` (8 bytes) followed by canonical unpadded Base64URL (RFC 4648 §5, alphabet `A-Z a-z 0-9 - _`, no `=`, no whitespace, unused trailing bits MUST be zero). Unknown `octoii<digits>_` prefixes or inner version bytes `!= 1` return `error.UnsupportedVersion`.
+- **Binary payload (big-endian / network byte order, `35..=278` bytes; max ASCII `379` bytes)**:
+  1. `version: u8 = 0x01`
+  2. `flags: u8` — bit 0 (`0x01`) = `has_relay_hint`; bits `1..7` reserved (`0`, non-zero rejected as `error.MalformedTicket`).
+  3. `peer_id: [32]u8` — raw Ed25519 verification key.
+  4. `direct_count: u8` — `0..=8` (`> 8` rejected as `error.TooManyCandidates`).
+  5. `direct_count` direct endpoint records (caller order preserved), followed by `1` relay hint record if `has_relay_hint == 1`. Each record is:
+     - `tag: u8`: low nibble `0x04` (IPv4, 4 bytes) or `0x06` (IPv6, 16 bytes); bit 7 (`0x80`) = `has_expiry`; bits `4..6` reserved (`0`). Valid tags are strictly `0x04`, `0x84`, `0x06`, `0x86`.
+     - `ip`: 4 bytes (IPv4) or 16 bytes (IPv6).
+     - `port: u16` big-endian (`1..=65535`; `0` rejected).
+     - `expires_at_unix_s: u64` big-endian (present iff `tag & 0x80 != 0`): UTC seconds since `1970-01-01T00:00:00Z`.
+  6. Trailing bytes after the last record are rejected (`error.MalformedTicket`).
+- **Address validation & duplicate policy**:
+  - Rejects port `0`, IPv4 `0.0.0.0/8` (unspecified/source-only), IPv4 multicast (`224.0.0.0/4`), limited broadcast (`255.255.255.255`), IPv6 unspecified (`::`), IPv6 multicast (`ff00::/8`), nonportable scoped IPv6 (`interface.index != 0` or link-local `fe80::/10`), and ambiguous IPv4-mapped (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), or deprecated IPv4-compatible (`::/96` other than `::1`) addresses.
+  - Explicit loopback (`127.0.0.0/8`, `::1`) is permitted for controlled local tests and always refers to the **recipient's** host.
+  - Exact duplicate direct endpoints `(family, ip, port)` are rejected (`error.DuplicateCandidate`) on `addDirect`, `encode`, and `decode`.
+  - Never serializes private keys, origin tags, local clock ticks, interface indices, synthetic routing addresses, route IDs, epochs, ICE credentials, TLS state, invitations, or permissions.
+
+A ticket is public contact data. A matching key does not authenticate the
+list of addresses. Inspect destinations before dialing and share only addresses
+that the recipient may contact. Omit local routing placeholders when building
+a ticket manually. A numeric Relay hint selects a preconfigured binding and
+never forces Relay-only traffic. A locally authorized binding may already be
+using ICE direct. Strict interface controls and public first-contact pairing
+are outside the 6A implementation.
+
+### 8.3 Resolution Precedence, UTC Freshness & Local Route Constraints
+
+| Input `PeerAddress` | Resolution Behavior |
+| --- | --- |
+| Revoked `peer_id` (any hints) | `error.PeerRevoked` immediately before address validation, fallback, or dialing. |
+| Identity only (`direct == 0`, `relay_hint == null`) | Uses an eligible preconfigured local Relay binding for `peer_id`, else unexpired enrolled candidates (for non-strict endpoints), else `error.NoRoute`. |
+| Explicit direct list only (`direct > 0`, `relay_hint == null`) | On an endpoint with a strict Relay client or a preconfigured Relay route for `peer_id`: fails closed with `error.NoRoute` (no bypass, no synthetic logical UDP trap). Otherwise dials unexpired explicit direct candidates only without mutating enrollment (no implicit enrolled fallback if all expired or rejected). |
+| Explicit `RelayHint` only (`direct == 0`, `relay_hint != null`) | Requires an already-attached Relay session whose exact numeric `RelayConfig.address` matches `relay_hint.address`, an unexpired `relay_hint`, and a preconfigured local outbound route for `peer_id`; otherwise `error.NoRoute`. Never dials `relay_hint.address` as a peer UDP endpoint and never auto-attaches or alters CA settings. |
+| Direct list + `RelayHint` | **Local route constraints take precedence**: (1) If `peer_id` has a local Relay route, only an unexpired matching `RelayHint` is accepted (mismatched or expired `RelayHint` fails closed with `error.NoRoute`, never bypassing the local Relay route via direct hints); (2) If the endpoint has strict Relay routing with no slot for `peer_id`, fails closed with `error.NoRoute`; (3) Otherwise (no local Relay binding for `peer_id`), ignores the unconfigured `RelayHint` and dials unexpired explicit direct candidates only (no enrolled fallback). |
+| Address points at another device | Rejects with `error.IdentityMismatch` during TLS 1.3 mutual auth; delivers zero application bytes. |
+
+- **UTC freshness**: Expired hints (`now_utc >= expires_at_unix_s`) are rejected at resolution without silently falling back to enrolled candidates. Remaining positive UTC lifetime is converted to a bounded, overflow-safe local monotonic deadline (`std.Io.Clock.awake`), clamping per-candidate dial deadlines and skipping candidates that expire while waiting for a dial slot (including a final expiry check under the engine mutex before emitting the first packet). When a single candidate expires early while global `IoOptions.timeout_ms` still has time remaining, remaining live candidates are still attempted. Legacy `connect` / `connectWithOptions` behavior remains unchanged.
+- **Route/service-swap protection**: `.relay_route` dials re-verify under `client_init_mutex -> engine.mutex` that the attached `RelaySession` still matches the expected Relay service address and retains the bound route for `peer_id`, preventing synthetic logical destinations from ever reaching an unconstrained UDP socket across failed registration, teardown, or Relay replacement.
+
+---
+
+## 9. Named Public Error Sets & Actual Return Paths
 
 - **`InitError`**: `InvalidLimits`, `OutOfMemory`, `OpenSslError`, `ResourceExhausted` (e.g. `max_tracked_memory` too small for `EndpointState` or `max_workers` exhausted when starting listener), `ConcurrencyUnavailable` (host `std.Io` cannot spawn listener task), plus `std.Io.net.IpAddress.BindError`.
 - **`ConnectError`**: `InvalidAlpn`, `EndpointClosed`, `PeerRevoked`, `NoRoute` (unenrolled peer with no override candidates, all candidates expired, or relay route mismatch), `IdentityMismatch`, `CertificateInvalid`, `ProtocolMismatch`, `AdmissionDenied`, `ResourceExhausted` (handshake/connection/worker limit), `DeadlineExceeded`, `Canceled`, `ConnectionLost`, `OutOfMemory`, `OpenSslError`.
