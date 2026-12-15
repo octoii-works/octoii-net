@@ -29,6 +29,13 @@ pub const IoOptions = endpoint.IoOptions;
 pub const Endpoint = endpoint.Endpoint;
 pub const Connection = endpoint.Connection;
 pub const Stream = endpoint.Stream;
+pub const OpId = endpoint.OpId;
+pub const HostWaker = endpoint.HostWaker;
+pub const DrainResult = endpoint.DrainResult;
+pub const EventBuffer = endpoint.EventBuffer;
+pub const EndpointEvent = endpoint.EndpointEvent;
+pub const OpResult = endpoint.OpResult;
+pub const SubmitError = endpoint.SubmitError;
 
 pub const InitError = endpoint.InitError;
 pub const ConnectError = endpoint.ConnectError;

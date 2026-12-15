@@ -25,7 +25,7 @@ Applications can use the Zig library in their own process. When a direct path is
 | **Standalone Go Relay** (`octoii-relay`) | **Available on main** | Zero-CGO TLS 1.3 WSS blind datagram forwarder with client Ed25519 leaf allowlisting; `octoii-relay.draft1` (single session per peer) and `octoii-relay.draft2` (one stable listener + multiple ephemeral dialers with contact-authorized return routes). |
 | **SDK Relay Attachment & Path Probing** | **Experimental** | `attachRelay`, `attachRelayPeers`, `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. API and wire profiles may evolve. |
 | **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
-| **Single-Reactor Event Loop** | **In Progress** | Per-Endpoint unified Reactor replacing legacy per-direction polling loops; see [RFC-0006](rfcs/0006-endpoint-reactor.md) and [RFC-0005](rfcs/0005-verification-and-roadmap.md). |
+| **Single-Reactor Event Loop** | **In Progress (Phase 2 Shipped)** | Per-Endpoint single-writer QUIC Reactor with non-blocking `HostWaker` + budgeted `drainEvents` + O(1) lock-free `cancelOp`; Relay/ICE unification next. See [RFC-0006](rfcs/0006-endpoint-reactor.md) and [RFC-0005](rfcs/0005-verification-and-roadmap.md). |
 | **Daemon / Forwarder & Control Plane** | **Planned** | Process-isolated forwarder mode, strict interface/VPN-aware binding, UDP-blocked first-contact transport, and optional advisory Control Plane. |
 
 ---

@@ -288,6 +288,25 @@ pub fn build(b: *std.Build) void {
         "exp-eventloop-baseline-relay",
         "Measure Relay (and optional ICE) Endpoint Reactor scheduling baseline against standalone octoii-relay",
     ).dependOn(&el_relay_run.step);
+
+    const host_loop_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/consumer/host_loop.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+        },
+    });
+    const host_loop_exe = b.addExecutable(.{
+        .name = "exp-host-loop",
+        .root_module = host_loop_mod,
+    });
+    const run_host_loop = b.addRunArtifact(host_loop_exe);
+    b.step(
+        "exp-host-loop",
+        "Run independent kqueue/epoll external consumer proving HostWaker + budgeted drainEvents + reliable rearm",
+    ).dependOn(&run_host_loop.step);
 }
 
 fn configureOpenSslLink(

@@ -80,6 +80,19 @@ An `Endpoint` can run in two runtime modes with identical resource-budget enforc
   - `Connection.alpn()` returns the negotiated ALPN slice valid for the lifetime of the `Connection`.
   - `Connection.isClosed()` reports whether the connection has closed or failed.
 
+### 3.3 Single-Loop Non-Blocking Host Integration (`HostWaker` and Async Operations)
+
+In addition to the synchronous methods above, single-loop applications (such as `kqueue` or `epoll` host loops) may interact with an `Endpoint` without blocking on transport waits:
+
+- **Wakeup registration and budgeted draining**:
+  - `Endpoint.setHostWaker(waker)` registers a non-blocking `HostWaker{ .ctx, .wake_fn }` callback invoked at most once per coalesced unread batch when completions are published.
+  - `Endpoint.drainEvents(out_slice)` copies up to `out_slice.len` completed `EndpointEvent` entries without blocking and returns `DrainResult{ .count, .has_more }`. When `has_more` is false, calling `Endpoint.rearmHostWaker()` atomically re-enables host notifications (and immediately signals if a concurrent event arrived in the window).
+  - Read payloads returned in `EventBuffer` come from the endpoint's bounded shared buffer pool and must be returned via `Endpoint.releaseEventBuffer(buf)`.
+- **Non-blocking operations and O(1) lock-free cancel**:
+  - `submitOpenStream`, `submitOpenUniStream`, `submitRead`, `submitWrite`, `submitFinishWrite`, `submitResetWrite`, `submitStopRead`, `submitRevokePeer`, and `submitShutdown` enqueue bounded work onto the Reactor without blocking on synchronous command waits and return a generation-tagged `OpId`.
+  - `Endpoint.cancelOp(op_id)` performs a strictly O(1), lock-free atomic flag update plus coalescing Reactor wake; the Reactor emits a terminal `Canceled` completion on the next turn.
+  - Terminal lifecycle events (`peer_revoked` and `shutdown_complete`) use dedicated reserved ring slots so data backpressure cannot drop lifecycle results. See [RFC-0006](0006-endpoint-reactor.md) for the underlying Reactor execution model.
+
 ---
 
 ## 4. Stream Semantics and Directional Termination

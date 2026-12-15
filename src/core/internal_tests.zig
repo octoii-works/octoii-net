@@ -3557,3 +3557,130 @@ test "sustained Reactor command burst does not starve sibling stream or real dea
     // 40ms deadline fired promptly (well under 500ms even under heavy command flood).
     try std.testing.expect(dl_ms >= 30 and dl_ms < 500);
 }
+
+test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness deadline without polling" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m23-keepalive-idle/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    const srv_id = try Identity.fromSeed(@splat(0x83));
+    const cli_id = try Identity.fromSeed(@splat(0x84));
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(49200) };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv_id.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    // Let handshake settle so Reactor is idle in infinite sleep.
+    try io.sleep(.fromMilliseconds(60), .awake);
+
+    const st = srv.state.?;
+    const l = st.listener.?;
+    const s_conn_st = s_conn.state.?;
+
+    // Install an ephemeral route on the Reactor thread itself (honoring single-writer guard)
+    // linked to `s_conn_st` (for real TLS exporter probe keys) with a 150ms quiet period
+    // and 400ms liveness timeout.
+    const Setup = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        peer: PeerId,
+        logical: std.Io.net.IpAddress,
+        conn: *ConnectionState,
+        route: ?*EphemeralRelayRoute = null,
+        err: ?anyerror = null,
+
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.l.mutex.lockUncancelable(self.ep.io);
+            defer self.l.mutex.unlock(self.ep.io);
+            const now = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            self.l.active_relay_gen = 1;
+            self.l.ephemeral_liveness_quiet_ms = 150;
+            self.l.ephemeral_liveness_timeout_ms = 400;
+            const r = findOrCreateEphemeralRouteLocked(self.ep, self.l, self.peer, 42, 1, self.logical, now) catch |e| {
+                self.err = e;
+                return;
+            };
+            r.active_refs = 1;
+            r.ever_connected = true;
+            r.active = .relay;
+            r.last_activity_ns = now;
+            r.liveness_state = .idle;
+            self.conn.ephemeral_route = r;
+            self.route = r;
+        }
+    };
+    var setup = Setup{
+        .node = .{ .exec = Setup.exec },
+        .ep = st,
+        .l = l,
+        .peer = cli_id.peerId(),
+        .logical = logical,
+        .conn = s_conn_st,
+    };
+    srv.resetScheduleStats();
+    try std.testing.expect(st.submitReactorCmd(&setup.node));
+    if (setup.err) |e| return e;
+    const r = setup.route.?;
+
+    // Sleep 230ms spanning the exact 150ms liveness quiet period (well before 150+400=550ms expiry).
+    try io.sleep(.fromMilliseconds(230), .awake);
+    const snap = srv.scheduleSnapshot();
+
+    // Detach synthetic link on the Reactor thread before `s_conn.close()`.
+    const Teardown = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        conn: *ConnectionState,
+        r: *EphemeralRelayRoute,
+        saw_queued: bool = false,
+
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.l.mutex.lockUncancelable(self.ep.io);
+            defer self.l.mutex.unlock(self.ep.io);
+            self.saw_queued = (self.r.liveness_state == .queued and self.r.liveness_pending_pkt != null);
+            self.conn.ephemeral_route = null;
+            self.r.active_refs = 0;
+            self.r.clearPackets();
+            self.r.resetLivenessLocked();
+        }
+    };
+    var td = Teardown{
+        .node = .{ .exec = Teardown.exec },
+        .ep = st,
+        .l = l,
+        .conn = s_conn_st,
+        .r = r,
+    };
+    try std.testing.expect(st.submitReactorCmd(&td.node));
+
+    // Prove the Reactor slept in one long wait up to the 150ms liveness deadline, woke
+    // right on deadline to queue the authenticated liveness probe, and did NOT poll.
+    try std.testing.expect(td.saw_queued);
+    try std.testing.expect(snap.reactor.max_wait_ms >= 100);
+    try std.testing.expect(snap.reactor.turns <= 6);
+    try std.testing.expect(snap.reactor.timeout_empty_wakes <= 2);
+}

@@ -27,6 +27,9 @@ pub const ScheduleSnapshot = struct {
     listener: EngineWakeStats = .{},
     relay_link: EngineWakeStats = .{},
     sync_wait_timeouts: u64 = 0,
+    cmd_submits: u64 = 0,
+    cmd_submit_wait_ns: u64 = 0,
+    cmd_exec_ns: u64 = 0,
 };
 
 pub const AtomicEngineWakeStats = struct {

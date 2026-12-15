@@ -14,6 +14,7 @@ const engines = @import("engines.zig");
 const stream_mod = @import("stream.zig");
 const connection_mod = @import("connection.zig");
 const relay_session = @import("relay_session.zig");
+const async_api = @import("async_api.zig");
 const PeerId = identity.PeerId;
 const Identity = identity.Identity;
 const AddressCandidate = identity.AddressCandidate;
@@ -123,6 +124,8 @@ pub const EndpointState = struct {
     reactor_worker_reserved: bool = false,
     cmd_queue: cmd.Queue = .{},
     writer_guard: cmd.WriterGuard = .{},
+    async_state: ?*async_api.AsyncState = null,
+    async_state_atomic: std.atomic.Value(?*async_api.AsyncState) = .init(null),
     group: std.Io.Group = .init,
 
     // Detach under the route's engine lock (`agent.invalidate()` callback barrier).

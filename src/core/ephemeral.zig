@@ -495,6 +495,9 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
                                 r.liveness_deadline_ns = 0;
                                 r.liveness_next_ns = 0;
                                 did_work = true;
+                            } else {
+                                // Budget temporarily full: back off 50ms instead of spinning at 0ms deadline.
+                                r.liveness_next_ns = now_ns +| 50 * std.time.ns_per_ms;
                             }
                         }
                     },
@@ -527,6 +530,9 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
                         }
                     },
                 }
+            } else if (r.liveness_state == .idle and (now_ns - r.last_activity_ns) >= quiet_before_probe_ns) {
+                // No live connection with exporter keys yet; back off 50ms so nearest-deadline wait never spins.
+                r.liveness_next_ns = now_ns +| 50 * std.time.ns_per_ms;
             }
         }
 

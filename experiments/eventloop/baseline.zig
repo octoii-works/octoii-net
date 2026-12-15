@@ -103,6 +103,16 @@ fn printWindowReport(
     if (srv_s.relay_link.turns > 0) printEngineStats("srv.relay   ", srv_s.relay_link);
     printEngineStats("cli.client  ", cli_s.client);
     if (cli_s.relay_link.turns > 0) printEngineStats("cli.relay   ", cli_s.relay_link);
+    if (srv_s.cmd_submits > 0 or cli_s.cmd_submits > 0) {
+        const srv_wait_us = if (srv_s.cmd_submits > 0) (srv_s.cmd_submit_wait_ns / srv_s.cmd_submits) / 1000 else 0;
+        const srv_exec_us = if (srv_s.cmd_submits > 0) (srv_s.cmd_exec_ns / srv_s.cmd_submits) / 1000 else 0;
+        const cli_wait_us = if (cli_s.cmd_submits > 0) (cli_s.cmd_submit_wait_ns / cli_s.cmd_submits) / 1000 else 0;
+        const cli_exec_us = if (cli_s.cmd_submits > 0) (cli_s.cmd_exec_ns / cli_s.cmd_submits) / 1000 else 0;
+        std.debug.print(
+            "  cmd_cost: srv(n={d}, wait_avg={d}us, exec_avg={d}us) cli(n={d}, wait_avg={d}us, exec_avg={d}us)\n",
+            .{ srv_s.cmd_submits, srv_wait_us, srv_exec_us, cli_s.cmd_submits, cli_wait_us, cli_exec_us },
+        );
+    }
 }
 
 fn percentileIdx(n: usize, num: usize, den: usize) usize {
@@ -290,8 +300,11 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         std.debug.print("  sync_cancel_wake_us={d}\n", .{@divTrunc(c1 - c0, std.time.ns_per_us)});
     }
 
-    // Window 3: Active Direct Echo (100 x 1 KiB)
-    try runActiveEchoWindow(io, "direct_active_echo_100x1KiB", &srv, &cli, &srv_st, &cli_st, 100);
+    // Window 3: Active Direct Echo — 3 back-to-back rounds (100 x 1 KiB each) with
+    // per-round latency and Reactor cmd queue/exec breakdown to avoid single-run variance bias.
+    try runActiveEchoWindow(io, "direct_active_echo_r1_100x1KiB", &srv, &cli, &srv_st, &cli_st, 100);
+    try runActiveEchoWindow(io, "direct_active_echo_r2_100x1KiB", &srv, &cli, &srv_st, &cli_st, 100);
+    try runActiveEchoWindow(io, "direct_active_echo_r3_100x1KiB", &srv, &cli, &srv_st, &cli_st, 100);
 
     // Window 4: Sustained Bulk Throughput (4 MiB verified byte-for-byte)
     {
@@ -396,6 +409,143 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
             hub_snap.reactor.turns,
             hub_snap.reactor.empty_turns,
         });
+    }
+
+    // Window 6: Direct Fairness with Per-Sample Server-Observed Bulk Progress.
+    // A dedicated bulk connection continuously transfers chunks while the interactive stream
+    // performs 40 x 1 KiB round-trip echoes. For EVERY echo sample we capture the server's
+    // live atomic bulk RX byte count before and after the sample so overlap is verified
+    // by real server-side byte progress rather than coarse window timestamps.
+    {
+        const sample_count: usize = 40;
+        var bulk_conn_cli = try cli.connectAddressWithOptions(srv_addr, alpn, io_opts);
+        defer bulk_conn_cli.close();
+        var bulk_conn_srv = try srv.acceptConnectionWithOptions(alpn, io_opts);
+        defer bulk_conn_srv.close();
+
+        var bulk_cli = try bulk_conn_cli.openStreamWithOptions(.{ .class = .bulk });
+        defer bulk_cli.close();
+        try bulk_cli.writeAllWithOptions("BK", io_opts);
+        var bulk_srv = try bulk_conn_srv.acceptStreamWithOptions(io_opts);
+        defer bulk_srv.close();
+        var bk_buf: [2]u8 = undefined;
+        try readExact(&bulk_srv, &bk_buf);
+
+        var stop_bulk = std.atomic.Value(bool).init(false);
+        var srv_bulk_rx = std.atomic.Value(u64).init(0);
+        var bulk_tx_err: ?anyerror = null;
+        var bulk_rx_err: ?anyerror = null;
+        var echo_srv_err: ?anyerror = null;
+
+        srv.resetScheduleStats();
+        cli.resetScheduleStats();
+        const p0 = try ProcSample.capture();
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+
+        var g: std.Io.Group = .init;
+        defer {
+            stop_bulk.store(true, .release);
+            g.cancel(io);
+        }
+        try g.concurrent(io, struct {
+            fn writeLoop(st: *net.Stream, stop: *std.atomic.Value(bool), out_err: *?anyerror) void {
+                var chunk: [16 * 1024]u8 = @splat(0x5A);
+                var sent: u64 = 0;
+                const cap_bytes: u64 = 64 * 1024 * 1024;
+                while (!stop.load(.acquire) and sent < cap_bytes) {
+                    st.writeAllWithOptions(&chunk, .{ .timeout_ms = 5000 }) catch |err| {
+                        out_err.* = err;
+                        return;
+                    };
+                    sent += chunk.len;
+                }
+                st.finishWrite() catch {};
+            }
+        }.writeLoop, .{ &bulk_cli, &stop_bulk, &bulk_tx_err });
+
+        try g.concurrent(io, struct {
+            fn readLoop(st: *net.Stream, rx_ctr: *std.atomic.Value(u64), out_err: *?anyerror) void {
+                var buf: [16 * 1024]u8 = undefined;
+                while (true) {
+                    const n = st.readWithOptions(&buf, .{ .timeout_ms = 5000 }) catch |err| {
+                        out_err.* = err;
+                        return;
+                    };
+                    if (n == 0) return;
+                    _ = rx_ctr.fetchAdd(n, .release);
+                }
+            }
+        }.readLoop, .{ &bulk_srv, &srv_bulk_rx, &bulk_rx_err });
+
+        try g.concurrent(io, runEchoServerTask, .{ &srv_st, sample_count, 1024, &echo_srv_err });
+
+        // Wait until server has confirmed live bulk reception before starting echo samples.
+        const ready_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (srv_bulk_rx.load(.acquire) < 32 * 1024) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= ready_dl) return error.BulkWarmupTimeout;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+
+        var tx: [1024]u8 = @splat(0x3C);
+        var rx: [1024]u8 = undefined;
+        var all_rtts: [sample_count]u64 = undefined;
+        var overlap_rtts: [sample_count]u64 = undefined;
+        var overlap_count: usize = 0;
+        var total_bulk_delta: u64 = 0;
+
+        for (0..sample_count) |si| {
+            const b0 = srv_bulk_rx.load(.acquire);
+            const s0 = std.Io.Clock.awake.now(io).nanoseconds;
+            try cli_st.writeAllWithOptions(&tx, io_opts);
+            try readExact(&cli_st, &rx);
+            const s1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const b1 = srv_bulk_rx.load(.acquire);
+            if (!std.mem.eql(u8, &tx, &rx)) return error.EchoMismatch;
+            const rtt_us: u64 = @intCast(@divTrunc(s1 - s0, std.time.ns_per_us));
+            all_rtts[si] = rtt_us;
+            if (b1 > b0) {
+                overlap_rtts[overlap_count] = rtt_us;
+                overlap_count += 1;
+                total_bulk_delta += (b1 - b0);
+            }
+        }
+
+        stop_bulk.store(true, .release);
+        try g.await(io);
+        if (echo_srv_err) |err| return err;
+        if (bulk_tx_err) |err| return err;
+        if (bulk_rx_err) |err| return err;
+        if (overlap_count == 0) return error.NoBulkProgressOverlap;
+
+        const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+        const p1 = try ProcSample.capture();
+        const wall_ms: u64 = @intCast(@max(@divTrunc(t1 - t0, std.time.ns_per_ms), 1));
+        printWindowReport("direct_fairness_per_sample_progress", wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+
+        std.mem.sort(u64, all_rtts[0..sample_count], {}, std.sort.asc(u64));
+        std.mem.sort(u64, overlap_rtts[0..overlap_count], {}, std.sort.asc(u64));
+        std.debug.print(
+            "  fairness: samples={d} progress_overlap={d}/{d} srv_bulk_rx_total={d}KiB overlap_bulk_delta={d}KiB\n",
+            .{
+                sample_count,
+                overlap_count,
+                sample_count,
+                srv_bulk_rx.load(.acquire) / 1024,
+                total_bulk_delta / 1024,
+            },
+        );
+        std.debug.print(
+            "  fairness_rtt_us(all): p50={d} p95={d} max={d} | (overlap_only n={d}): p50={d} p95={d} max={d}\n",
+            .{
+                all_rtts[percentileIdx(sample_count, 50, 100)],
+                all_rtts[percentileIdx(sample_count, 95, 100)],
+                all_rtts[sample_count - 1],
+                overlap_count,
+                overlap_rtts[percentileIdx(overlap_count, 50, 100)],
+                overlap_rtts[percentileIdx(overlap_count, 95, 100)],
+                overlap_rtts[overlap_count - 1],
+            },
+        );
     }
 }
 

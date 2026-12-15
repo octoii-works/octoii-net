@@ -11,6 +11,7 @@ const ephemeral = @import("../core/ephemeral.zig");
 const endpoint_state = @import("../core/endpoint_state.zig");
 const admission = @import("../core/admission.zig");
 const datapath = @import("../core/datapath.zig");
+const async_api = @import("../core/async_api.zig");
 const c = openssl.c;
 const Port = path.Port;
 const AtomicEngineWakeStats = sync.AtomicEngineWakeStats;
@@ -700,6 +701,9 @@ fn reactorLoop(ep: *EndpointState) void {
         }
         rr_turn +%= 1;
 
+        const async_step = async_api.stepOnReactor(ep, cmd.default_drain_batch_limit);
+        if (async_step.did_work) any_work = true;
+
         if (wait_out.timed_out) {
             if (any_work) {
                 _ = ep.reactor_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
@@ -726,7 +730,7 @@ fn reactorLoop(ep: *EndpointState) void {
         }
 
         const drained_post = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
-        next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0) 0 else merged_dl;
+        next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0 or async_step.has_more or async_step.did_work) 0 else merged_dl;
         ep.scheduleDrainIceOffReactor();
 
         // Dispatch authenticated inbound handshakes strictly to bounded worker tasks.

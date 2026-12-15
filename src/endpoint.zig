@@ -19,6 +19,7 @@ const dial = @import("core/dial.zig");
 const relay_session = @import("core/relay_session.zig");
 const connection_mod = @import("core/connection.zig");
 const stream_mod = @import("core/stream.zig");
+const async_api = @import("core/async_api.zig");
 
 pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
@@ -60,6 +61,13 @@ pub const StreamWriteError = types.StreamWriteError;
 
 pub const Connection = connection_mod.Connection;
 pub const Stream = stream_mod.Stream;
+pub const OpId = async_api.OpId;
+pub const HostWaker = async_api.HostWaker;
+pub const DrainResult = async_api.DrainResult;
+pub const EventBuffer = async_api.EventBuffer;
+pub const EndpointEvent = async_api.EndpointEvent;
+pub const OpResult = async_api.OpResult;
+pub const SubmitError = async_api.SubmitError;
 
 const EndpointState = endpoint_state.EndpointState;
 const OwnedRuntime = sync.OwnedRuntime;
@@ -166,6 +174,9 @@ pub const Endpoint = struct {
             .listener = st.listener_sched.snapshot(),
             .relay_link = st.relay_sched.snapshot(),
             .sync_wait_timeouts = st.sync_wait_timeouts.load(.monotonic),
+            .cmd_submits = st.cmd_queue.submit_count.load(.monotonic),
+            .cmd_submit_wait_ns = st.cmd_queue.submit_wait_ns_total.load(.monotonic),
+            .cmd_exec_ns = st.cmd_queue.exec_ns_total.load(.monotonic),
         };
     }
 
@@ -176,6 +187,9 @@ pub const Endpoint = struct {
         st.listener_sched.reset();
         st.relay_sched.reset();
         st.sync_wait_timeouts.store(0, .monotonic);
+        st.cmd_queue.submit_count.store(0, .monotonic);
+        st.cmd_queue.submit_wait_ns_total.store(0, .monotonic);
+        st.cmd_queue.exec_ns_total.store(0, .monotonic);
     }
 
     pub fn enrollPeer(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, OutOfMemory }!void {
@@ -271,5 +285,77 @@ pub const Endpoint = struct {
     pub fn updateDirectAddress(self: *Endpoint, peer: PeerId, role: @FieldType(RelayBinding, "role"), direct_addr: std.Io.net.IpAddress) !void {
         const st = self.state orelse return error.EndpointClosed;
         return relay_session.updateDirectAddress(st, peer, role, direct_addr);
+    }
+
+    // --- Non-blocking SDK-driven Event-Loop Host Integration (RFC-0006) ---
+
+    pub fn setHostWaker(self: *Endpoint, waker: ?HostWaker) error{ EndpointClosed, OutOfMemory, ResourceExhausted }!void {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.setHostWaker(st, waker);
+    }
+
+    pub fn drainEvents(self: *Endpoint, out: []EndpointEvent) DrainResult {
+        const st = self.state orelse return .{ .count = 0, .has_more = false };
+        return async_api.drainEvents(st, out);
+    }
+
+    pub fn rearmHostWaker(self: *Endpoint) bool {
+        const st = self.state orelse return true;
+        return async_api.rearmHostWaker(st);
+    }
+
+    pub fn releaseEventBuffer(self: *Endpoint, buf: EventBuffer) void {
+        const st = self.state orelse return;
+        async_api.releaseEventBuffer(st, buf);
+    }
+
+    pub fn submitOpenStream(self: *Endpoint, conn: *Connection, opts: StreamOptions) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitOpenStream(st, conn, false, opts);
+    }
+
+    pub fn submitOpenUniStream(self: *Endpoint, conn: *Connection, opts: StreamOptions) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitOpenStream(st, conn, true, opts);
+    }
+
+    pub fn submitRead(self: *Endpoint, stream: *Stream, max_bytes: usize) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitRead(st, stream, max_bytes);
+    }
+
+    pub fn submitWrite(self: *Endpoint, stream: *Stream, data: []const u8) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitWrite(st, stream, data);
+    }
+
+    pub fn submitFinishWrite(self: *Endpoint, stream: *Stream) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitFinishWrite(st, stream);
+    }
+
+    pub fn submitResetWrite(self: *Endpoint, stream: *Stream, app_error_code: u64) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitResetWrite(st, stream, app_error_code);
+    }
+
+    pub fn submitStopRead(self: *Endpoint, stream: *Stream, app_error_code: u64) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitStopRead(st, stream, app_error_code);
+    }
+
+    pub fn submitRevokePeer(self: *Endpoint, peer_id: PeerId) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitRevokePeer(st, peer_id);
+    }
+
+    pub fn submitShutdown(self: *Endpoint) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return lifecycle.submitShutdown(st);
+    }
+
+    pub fn cancelOp(self: *Endpoint, op_id: OpId) void {
+        const st = self.state orelse return;
+        async_api.cancelOp(st, op_id);
     }
 };

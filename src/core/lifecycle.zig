@@ -7,6 +7,7 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
+const async_api = @import("async_api.zig");
 const c = openssl.c;
 const InitError = types.InitError;
 const ListenerEngine = engines.ListenerEngine;
@@ -121,6 +122,7 @@ pub fn shutdownAll(self: *EndpointState) void {
 
     // Wait for all active API calls and user callbacks to exit cleanly before freeing SSL state.
     self.waitForActiveOps();
+    async_api.abortAllOnShutdown(self);
 
     // Close all live connections (sends rapid QUIC CONNECTION_CLOSE while sockets are still open).
     for (snapshot.items) |conn| {
@@ -235,8 +237,45 @@ pub fn shutdownAll(self: *EndpointState) void {
     self.mutex.unlock(self.io);
 }
 
+pub fn submitShutdown(ep: *EndpointState) async_api.SubmitError!async_api.OpId {
+    const as = ep.async_state_atomic.load(.acquire) orelse (try async_api.ensureAsyncState(ep));
+    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    errdefer as.slots.releaseSlot(ep.io, id);
+
+    as.shutdown_mu.lockUncancelable(ep.io);
+    defer as.shutdown_mu.unlock(ep.io);
+    if (as.shutdown_requested) {
+        as.slots.releaseSlot(ep.io, id);
+        _ = as.events.push(ep.io, .{
+            .op_completed = .{
+                .op_id = id,
+                .result = .shutdown_complete,
+            },
+        }, true);
+        return id;
+    }
+
+    const thread = std.Thread.spawn(.{}, struct {
+        fn run(e: *EndpointState, state: *async_api.AsyncState, op_id: async_api.OpId) void {
+            shutdownAll(e);
+            state.slots.releaseSlot(e.io, op_id);
+            _ = state.events.push(e.io, .{
+                .op_completed = .{
+                    .op_id = op_id,
+                    .result = .shutdown_complete,
+                },
+            }, true);
+        }
+    }.run, .{ ep, as, id }) catch return error.ConcurrencyUnavailable;
+
+    as.shutdown_thread = thread;
+    as.shutdown_requested = true;
+    return id;
+}
+
 pub fn destroy(self: *EndpointState) void {
     shutdownAll(self);
+    async_api.deinit(self);
 
     const alloc = self.allocator();
 
