@@ -99,32 +99,27 @@ jobs:
           go-version: ">=${{ steps.deps.outputs.go_min }}.0"
           cache-dependency-path: relay/go.sum
 
-      - name: Verify OpenSSL 3.5+ QUIC headers on runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-          test -f "$(brew --prefix openssl@3)/include/openssl/quic.h"
+      - uses: ./.github/actions/macos-openssl
 
       - name: Run SDK unit, acceptance, and impairment tests (Debug & ReleaseSafe)
         shell: bash
         run: |
           set -euo pipefail
-          zig build test --summary all
-          zig build test -Doptimize=ReleaseSafe --summary all
+          zig build test -Dopenssl-prefix="$OCTOII_SSL_PREFIX" --summary all
+          zig build test -Dopenssl-prefix="$OCTOII_SSL_PREFIX" -Doptimize=ReleaseSafe --summary all
 
       - name: Run external consumer minimal and public API contract suites (zero-ICE default)
         shell: bash
         run: |
           set -euo pipefail
-          bash experiments/consumer/run.sh --minimal --optimize ReleaseSafe
-          bash experiments/consumer/run.sh --contract --optimize Debug
+          bash experiments/consumer/run.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --minimal --optimize ReleaseSafe
+          bash experiments/consumer/run.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --contract --optimize Debug
 
       - name: Run local release rehearsal (SDK + Relay packaging, 2x repro, outside-repo verify, negatives)
         shell: bash
         run: |
           set -euo pipefail
-          bash experiments/release/rehearsal.sh
+          bash experiments/release/rehearsal.sh --openssl-prefix "$OCTOII_SSL_PREFIX"
           bash experiments/linux/run.sh --self-test
           bash experiments/linux/vz_arm64.sh --self-test
 
@@ -207,11 +202,7 @@ jobs:
           go-version: ">=${{ steps.deps.outputs.go_min }}.0"
           cache-dependency-path: relay/go.sum
 
-      - name: Ensure OpenSSL 3.5+ available
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+      - uses: ./.github/actions/macos-openssl
 
       - name: Build pinned libjuice outside checkout and run ICE + release verification
         shell: bash
@@ -223,9 +214,9 @@ jobs:
           juice_prefix="$juice_tmp/libjuice-${{ steps.deps.outputs.libjuice_version }}"
           mkdir -p "$juice_prefix/lib"
           ln -sf ../libjuice.a "$juice_prefix/lib/libjuice.a"
-          zig build test -Doptimize=ReleaseSafe -Dstatic-openssl=true -Dlibjuice-prefix="$juice_prefix" --summary all
-          bash experiments/consumer/run.sh --contract --optimize ReleaseSafe --static-openssl --ice --libjuice-prefix "$juice_prefix"
-          bash experiments/release/rehearsal.sh --libjuice-prefix "$juice_prefix"
+          zig build test -Dopenssl-prefix="$OCTOII_SSL_PREFIX" -Doptimize=ReleaseSafe -Dstatic-openssl=true -Dlibjuice-prefix="$juice_prefix" --summary all
+          bash experiments/consumer/run.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --contract --optimize ReleaseSafe --static-openssl --ice --libjuice-prefix "$juice_prefix"
+          bash experiments/release/rehearsal.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --libjuice-prefix "$juice_prefix"
 
   optional-short-soak:
     name: Optional Stage 5B Short Lifecycle Soak
@@ -252,18 +243,14 @@ jobs:
           go-version: ">=${{ steps.deps.outputs.go_min }}.0"
           cache-dependency-path: relay/go.sum
 
-      - name: Ensure OpenSSL 3.5+ available
-        shell: bash
-        run: |
-          set -euo pipefail
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+      - uses: ./.github/actions/macos-openssl
 
       - name: Run Stage 5B short lifecycle regression (Debug & ReleaseSafe)
         shell: bash
         run: |
           set -euo pipefail
-          bash experiments/soak/run.sh --mode short --optimize Debug
-          bash experiments/soak/run.sh --mode short --optimize ReleaseSafe
+          bash experiments/soak/run.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --mode short --optimize Debug
+          bash experiments/soak/run.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --mode short --optimize ReleaseSafe
 
   optional-linux-ice-and-soak:
     name: Optional Native Linux (${{ matrix.arch }}, ${{ matrix.libdir }}, ICE + Short Soak)

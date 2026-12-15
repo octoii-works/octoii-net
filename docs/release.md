@@ -4,8 +4,12 @@ This runbook defines the deliverable boundary, single-source toolchain/dependenc
 pins, reproducible local release rehearsal procedure, and least-privilege CI
 acceptance configuration for Octoii Net.
 
-> **Current status**: Rehearsal only (`version = "0.1.0"`). No git tags, remote
-> pushes, release uploads, or remote CI executions are performed by these tools.
+> **Scope**: The local rehearsal builds and verifies artifacts. It never pushes
+> commits, tags a release or uploads files. For published builds, use the
+> [GitHub Releases](https://github.com/octoii-works/octoii-net/releases) page.
+> Download the SDK tarball, Relay binary, `manifest.txt` and `SHA256SUMS` into
+> one empty directory. GitHub's automatic source archives are separate.
+>
 > **Trust boundary**: `SHA256SUMS` and `manifest.txt` verify artifact **integrity
 > and internal consistency only**; they do **not** establish cryptographic origin
 > or provenance (no GPG/Sigstore signing or notarization is configured yet).
@@ -104,7 +108,10 @@ Recorded locally on macOS 27.2 arm64 (`Darwin 27.2.0`), Zig `0.17.1`, Go
 
 - **Verified locally**:
   - `rehearsal.sh` (full + `--skip-relay` + `--verify-bundle --ref HEAD`), all 9 negative tests, `actionlint .github/workflows/ci.yml`, `zig build test` (Debug & ReleaseSafe + ICE), `run.sh --minimal` & `--contract`, and Stage 5B short soak (`experiments/soak/run.sh --mode short`).
-- **Not executed / out of scope for Stage 5D local rehearsal**:
-  - **Remote GitHub Actions execution**: `.github/workflows/ci.yml` has been validated locally with `actionlint` only; it has **not** been pushed or triggered on remote GitHub runners.
-  - **Tagging, publishing, signing & notarization**: no Git tag created, no release uploaded, no GPG/Sigstore/Apple notarization credentials configured (integrity checksums do not prove origin).
-  - **Non-macOS native runners & real-network release trials**: Linux `x86_64`, bare-metal Linux, remote GitHub Actions runners (`ubuntu-24.04` / `ubuntu-24.04-arm`), Windows/mobile native runners, and multi-host WAN/NAT deployments remain unexecuted locally (full-tooling ARM64 Linux VM evidence — including bit-for-bit identical cross-OS SDK tarball SHA-256 and `linux/arm64` Relay `go test -race` + 2x reproducibility — is recorded in [docs/linux.md](linux.md)); local Go Relay reproducibility is evidenced for `go1.27.3 darwin/arm64` and `go1.27.5 linux/arm64` (inside the isolated ARM64 Linux VM).
+- **Outside the local rehearsal**:
+  - See [GitHub Actions](https://github.com/octoii-works/octoii-net/actions/workflows/ci.yml)
+    for results on a specific commit. Skipped optional jobs provide no runtime evidence.
+  - The local bundle is unsigned. Checksums alone do not establish provenance.
+  - See [Linux verification](linux.md) for the ARM64 virtual machine results.
+    The local rehearsal does not test bare-metal Linux, Windows or mobile
+    deployments, or connectivity between physical hosts across WAN or NAT.

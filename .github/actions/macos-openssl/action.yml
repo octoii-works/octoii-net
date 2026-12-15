@@ -1,0 +1,44 @@
+name: Pinned macOS OpenSSL
+description: Build or reuse the exact QUIC library used for the release checks.
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        source experiments/release/deps.env
+        echo "prefix=$RUNNER_TEMP/octoii-openssl-$OPENSSL_VERSION" >> "$GITHUB_OUTPUT"
+        echo "digest=$OPENSSL_SHA256" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      id: cache
+      with:
+        path: ${{ steps.pin.outputs.prefix }}
+        key: macos-15-${{ runner.arch }}-openssl-${{ steps.pin.outputs.digest }}-v1
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PREFIX: ${{ steps.pin.outputs.prefix }}
+      run: |
+        set -euo pipefail
+        source experiments/release/deps.env
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+        cd "$work"
+        curl -fsSL --retry 3 --max-time 180 "$OPENSSL_URL" -o src.tgz
+        echo "$OPENSSL_SHA256  src.tgz" | shasum -a 256 -c -
+        tar -xzf src.tgz
+        cd "openssl-$OPENSSL_VERSION"
+        ./Configure --prefix="$PREFIX" --libdir=lib no-tests no-module
+        make -s -j4 build_sw
+        make -s install_sw
+    - shell: bash
+      env:
+        PREFIX: ${{ steps.pin.outputs.prefix }}
+      run: |
+        set -euo pipefail
+        source experiments/release/deps.env
+        test -f "$PREFIX/include/openssl/quic.h"
+        "$PREFIX/bin/openssl" version
+        test "$("$PREFIX/bin/openssl" version | awk '{print $2}')" = "$OPENSSL_VERSION"
+        echo "OCTOII_SSL_PREFIX=$PREFIX" >> "$GITHUB_ENV"
