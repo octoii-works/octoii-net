@@ -178,7 +178,16 @@ bash experiments/linux/run.sh \
   --with-ice \
   --with-soak
 
-# 5. Deterministic detector, cache-marker, scoped-orphan, and metrics.c checks (macOS or Linux):
+# 5. Multi-process shared device identity (Stage 5F) on native Linux (zero-ICE + ICE + impairment):
+bash experiments/linux/run.sh \
+  --mode fast \
+  --build-openssl \
+  --openssl-libdir lib64 \
+  --with-ice \
+  --with-multi-process \
+  --skip-relay
+
+# 6. Deterministic detector, cache-marker, scoped-orphan, and metrics.c checks (macOS or Linux):
 bash experiments/linux/run.sh --self-test
 ```
 
@@ -226,6 +235,8 @@ Result: **`OCTOII_VM_EXIT_CODE=0`**, clean PSCI power-off at `415.66s`, zero res
 | `[B] Stage 5D local release rehearsal (`rehearsal.sh --ref HEAD` + ICE)` | **PASS** | SDK `octoii-net-0.1.0-a325349-sdk.tar.gz` 2x `EXACT_MATCH` (`sha256=207ba7b21855b2352d7edc44ec3a38edd5ef0db2a9b7e4616bcdfd6ba54325cc`, **bit-for-bit identical cross-OS to macOS arm64**); Go Relay `octoii-relay-0.1.0-a325349-linux-arm64` passed `go mod verify`, `go vet`, **`go test -race -count=1 ./...` (1.468s)**, TLS 1.3 mTLS + IP SAN + wrong-hostname + missing-cert + 5s `SIGINT` smoke, 2x `EXACT_MATCH` (`sha256=2aee8e88c9340b557c4bcc2a1ad9881cad37880b8421f1bc414e12e6183652d3`); packaged tarball `minimal_default`/`contract_default`/`contract_ice` + all 9 negative integrity suites passed. |
 | `[C] Persistent OpenSSL cache reuse & overwrite negatives` | **PASS** | Verified cache hit (`Reusing verified OpenSSL cache at /tmp/octoii-ossl-lib64`, zero rebuild); rejected `--openssl-libdir lib` mismatch; rejected non-empty unmanaged directory without modifying files. |
 | `[D] Static-only OpenSSL prefix full run (`dyn=false, static=true`, `lib64/`)` | **PASS** | Full `experiments/linux/run.sh --mode full --openssl-prefix ... --with-soak` passed: Debug & ReleaseSafe `zig build test` (`100/103`), `minimal` (18026 syms) + default `contract` (22607 syms, `host_residual=0/0`), Stage 5B short soak with live Go Relay (`3650ms`, `relay_restarts=2`, `fds 5->5`, `threads 1->1`, `host_residual=0/0`), Stage 5D `rehearsal.sh --ref HEAD --static-openssl` (`go test -race` 1.468s, 2x repro, 9 negatives), and scoped `/proc` orphan check. |
+| `[E] Stage 5F multi-process baseline on committed `25b79e1` (`--mode multi-process --ref HEAD --overlay-file experiments/linux/run.sh`)` | **PASS** | `relay` `go vet` + `go test -race -count=1 ./...` (`1.707s`), `zig build test` (`111/115` zero-ICE / `115/115` ICE), consumers (`host_residual=0/0`), `exp-multi-process` zero-ICE `3/3` (`13.17s`) & ReleaseSafe+ICE `5/5` (`19.17s`, `srv/cliA/cliB ONLINE 2`, `SIGKILL` `2.04s` / `4.83s`, `FINAL_BUDGET` all `0`), scoped `/proc` orphan check `0` (`OCTOII_VM_EXIT_CODE=0`, `318.43s`). |
+| `[F] Stage 5F Batch 3 weak-network & concurrent stress (`--mode multi-process --ref HEAD` + 4 explicit `--overlay-file`s)` | **PASS** | Full `[E]` baseline plus `exp-multi-process-impair` ReleaseSafe+ICE `2/2` (`13.19s`): A-only W1–W5 impairment (`W2 p50=52.85ms/loss=7` vs `B p50=2.40ms/sw=1/1`, `W3 MTU=900` fallback `634ms`/recover `456ms`, `W4 blackhole` `0` proxy delivery fallback `684ms`/recover `304ms`, `W5 Relay DOWN + blackhole A` reap `5.808s` while B survives) + concurrent stress (`quota 4/4+reject`, `bulk_verified=463420B overlap=20/20 p50=2.40ms`, `stall primary_ok=10/10`, 3 churn rounds, live `revokePeer`, `FINAL_BUDGET` all `0`), scoped `/proc` orphan check `0` (`OCTOII_VM_EXIT_CODE=0`, `331.13s`). |
 
 ### B. Evaluation of Local `x86_64` Linux Execution Path (Honest Boundary)
 

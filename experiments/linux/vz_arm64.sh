@@ -36,7 +36,7 @@ REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 # shellcheck source=../release/deps.env
 source "$REPO_ROOT/experiments/release/deps.env"
 
-MODE="full" # smoke | full
+MODE="full" # smoke | multi-process | full
 GIT_REF="HEAD"
 OVERLAY_WORKTREE="false"
 OVERLAY_FILES=()
@@ -110,7 +110,9 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: experiments/linux/vz_arm64.sh [options]
-  --mode smoke|full       Verification scope inside ARM64 Linux VM (default: full)
+  --mode smoke|multi-process|full
+                          Verification scope inside ARM64 Linux VM (default: full;
+                          multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -137,8 +139,8 @@ USAGE
     esac
 done
 
-if [[ "$MODE" != "smoke" && "$MODE" != "full" ]]; then
-    echo "ERROR: --mode must be 'smoke' or 'full', got '$MODE'" >&2
+if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke', 'multi-process', or 'full', got '$MODE'" >&2
     exit 2
 fi
 
@@ -842,7 +844,8 @@ if [[ "$OVERLAY_COUNT" -gt 0 ]]; then
 fi
 
 # Populate a FRESH per-run GOMODCACHE strictly from the guest snapshot's relay/go.mod + go.sum
-# and run `go mod verify` (never copies or chmods the user's GOMODCACHE!).
+# and experiments/relay/go.mod + go.sum, running `go mod verify` on each (never copies or
+# chmods the user's GOMODCACHE!).
 FRESH_GOMODCACHE="$WORK_DIR_PHYS/gomodcache"
 mkdir -p "$FRESH_GOMODCACHE"
 HOST_GOMODCACHE="$(go env GOMODCACHE 2>/dev/null || true)"
@@ -855,9 +858,16 @@ fi
     GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="$LOCAL_GOPROXY" go mod download
     GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="off" go mod verify >/dev/null
 )
+if [[ -f "$ROOT_STAGE/work/repo/experiments/relay/go.mod" ]]; then
+    (
+        cd "$ROOT_STAGE/work/repo/experiments/relay"
+        GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="$LOCAL_GOPROXY" go mod download
+        GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="off" go mod verify >/dev/null
+    )
+fi
 cp -R "$FRESH_GOMODCACHE/"* "$ROOT_STAGE/work/gomodcache/"
 chmod -R u+rwX "$ROOT_STAGE/work/gomodcache" 2>/dev/null || true
-echo "[ok] Fresh per-run Go module cache populated and verified from guest snapshot relay/go.sum"
+echo "[ok] Fresh per-run Go module cache populated and verified from guest snapshot relay + experiments/relay go.sum"
 
 # 5. Write guest verification script
 cat > "$ROOT_STAGE/work/guest_verify.sh" <<GUESTEOF
@@ -929,6 +939,22 @@ bash experiments/linux/run.sh --self-test
 
 if [[ "${MODE}" == "smoke" ]]; then
     echo "ALL_LINUX_ARM64_VM_SMOKE_CHECKS_PASSED"
+    exit 0
+fi
+
+if [[ "${MODE}" == "multi-process" ]]; then
+    echo "=== [B-5F] Native Linux ARM64 VM Stage 5F multi-process verification (zero-ICE + ICE + Go race) ==="
+    (cd relay && go vet ./... && go test -race -count=1 ./...)
+    bash experiments/linux/run.sh \
+        --mode fast \
+        --build-openssl \
+        --openssl-libdir lib64 \
+        --with-ice \
+        --with-multi-process \
+        --skip-relay \
+        --source-cache /work/src-cache \
+        --jobs "${CPUS}"
+    echo "ALL_LINUX_ARM64_VM_MULTI_PROCESS_CHECKS_PASSED"
     exit 0
 fi
 

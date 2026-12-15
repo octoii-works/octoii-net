@@ -28,6 +28,7 @@ OPENSSL_OUT=""
 LIBJUICE_PREFIX=""
 WITH_ICE="false"
 WITH_SOAK=""
+WITH_MULTI_PROCESS="false"
 SKIP_RELAY="false"
 SELF_TEST="false"
 SOURCE_CACHE="${OCTOII_SOURCE_CACHE_DIR:-}"
@@ -44,6 +45,7 @@ while [[ $# -gt 0 ]]; do
         --with-ice) WITH_ICE="true"; shift ;;
         --with-soak) WITH_SOAK="true"; shift ;;
         --skip-soak) WITH_SOAK="false"; shift ;;
+        --with-multi-process) WITH_MULTI_PROCESS="true"; shift ;;
         --skip-relay) SKIP_RELAY="true"; shift ;;
         --source-cache) SOURCE_CACHE="$2"; shift 2 ;;
         --jobs) JOBS="$2"; shift 2 ;;
@@ -61,6 +63,7 @@ Usage: experiments/linux/run.sh [options]
   --with-ice                 Build pinned libjuice from deps.env outside checkout and run ICE checks
   --libjuice-prefix PATH     Prebuilt native libjuice prefix (implies --with-ice)
   --with-soak / --skip-soak  Explicitly enable or skip Stage 5B short lifecycle soak
+  --with-multi-process       Run Stage 5F true multi-process E2E suites (zero-ICE + ICE, plus weak-net/stress if present)
   --skip-relay               Skip Go Relay / Stage 5D rehearsal check
   --source-cache DIR         Offline cache directory containing verified upstream tarballs
                              (openssl-<ver>.tar.gz, libjuice-<ver>.tar.gz); SHA-256 still enforced
@@ -772,7 +775,7 @@ echo "git: head=${GIT_HEAD} uncommitted_entries=${GIT_WORKTREE_CHANGES} (rehears
 echo "zig=$(zig version) (min=${ZIG_MIN_VERSION}) go=$(go version | awk '{print $3}') (min=${GO_MIN_VERSION})"
 echo "openssl: prefix=${OPENSSL_PREFIX:-system} version=${SSL_VERSION} layout=${SSL_LAYOUT} dyn=${HAS_DYN_SSL} static=${HAS_STATIC_SSL}"
 echo "libjuice: enabled=${WITH_ICE} prefix=${LIBJUICE_PREFIX:-none}"
-echo "mode=${MODE} soak=${WITH_SOAK} relay=$([[ "$SKIP_RELAY" == "true" ]] && echo false || echo true)"
+echo "mode=${MODE} soak=${WITH_SOAK} multi_process=${WITH_MULTI_PROCESS} relay=$([[ "$SKIP_RELAY" == "true" ]] && echo false || echo true)"
 
 cd "$REPO_ROOT_PHYS"
 
@@ -868,6 +871,34 @@ if [[ "$SKIP_RELAY" != "true" ]]; then
     bash experiments/release/rehearsal.sh --ref HEAD "${REHEARSAL_SSL_ARGS[@]}" "${REHEARSAL_EXTRA[@]}"
 else
     echo ">>> [4/5] Go Relay & release rehearsal: SKIPPED (--skip-relay)"
+fi
+
+# ---------------------------------------------------------------------------
+# 4b. Stage 5F True Multi-Process Shared-Identity E2E (zero-ICE + ICE)
+# ---------------------------------------------------------------------------
+if [[ "$WITH_MULTI_PROCESS" == "true" ]]; then
+    echo ">>> [4b/5] Stage 5F true multi-process shared-identity E2E (zero-ICE Debug)"
+    if [[ "$STATIC_ONLY" == "true" ]]; then
+        zig build exp-multi-process -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+    else
+        zig build exp-multi-process "${ZIG_SSL_ARGS[@]}"
+    fi
+    if [[ "$WITH_ICE" == "true" ]]; then
+        echo ">>> [4c/5] Stage 5F true multi-process shared-identity E2E (ReleaseSafe + ICE)"
+        if [[ "$HAS_STATIC_SSL" == "true" ]]; then
+            zig build exp-multi-process -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}" "-Dlibjuice-prefix=$LIBJUICE_PREFIX"
+        else
+            zig build exp-multi-process -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}" "-Dlibjuice-prefix=$LIBJUICE_PREFIX"
+        fi
+        if grep -q '"exp-multi-process-impair"' build.zig; then
+            echo ">>> [4d/5] Stage 5F Batch 3 multi-process controlled weak-network & concurrent stress (ReleaseSafe + ICE)"
+            if [[ "$HAS_STATIC_SSL" == "true" ]]; then
+                zig build exp-multi-process-impair -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}" "-Dlibjuice-prefix=$LIBJUICE_PREFIX"
+            else
+                zig build exp-multi-process-impair -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}" "-Dlibjuice-prefix=$LIBJUICE_PREFIX"
+            fi
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------------------

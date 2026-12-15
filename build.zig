@@ -212,6 +212,30 @@ pub fn build(b: *std.Build) void {
         "exp-multi-process",
         "Run Stage 5F true multi-process shared-identity direct UDP + standalone draft2 Relay E2E suite",
     ).dependOn(&multi_proc_run.step);
+
+    const multi_proc_impair_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/multi_process_impair.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+            .{ .name = "impairment", .module = impairment_mod },
+        },
+    });
+    const multi_proc_impair_exe = b.addExecutable(.{
+        .name = "exp-multi-process-impair-peer",
+        .root_module = multi_proc_impair_mod,
+    });
+    const multi_proc_impair_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestMultiProcessImpairmentAndStress$", ".", "-args", "-impair-peer",
+    });
+    multi_proc_impair_run.setCwd(b.path("experiments/relay"));
+    multi_proc_impair_run.addArtifactArg(multi_proc_impair_exe);
+    b.step(
+        "exp-multi-process-impair",
+        "Run Stage 5F Batch 3 multi-process controlled weak-network impairment & concurrent stress suite (requires -Dlibjuice-prefix)",
+    ).dependOn(&multi_proc_impair_run.step);
 }
 
 fn configureOpenSslLink(
