@@ -1072,12 +1072,19 @@ const ShortLivedRepairEndpoint = struct {
     }
 
     fn stopAndDeinit(self: *ShortLivedRepairEndpoint, alloc: std.mem.Allocator) !void {
+        return self.stopAndDeinitWithNotify(alloc, null);
+    }
+
+    fn stopAndDeinitWithNotify(self: *ShortLivedRepairEndpoint, alloc: std.mem.Allocator, on_canceled: ?*std.Io.Event) !void {
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
             self.cancel_tok.cancel();
             self.invite.state = .closed;
         }
+        // Signal caller-owned stack event BEFORE teardown/destroy so callers never dereference `self`
+        // concurrently with `alloc.destroy(self)`.
+        if (on_canceled) |ev| ev.set(self.io);
         self.endpoint.shutdown();
         self.group.cancel(self.io);
         const snap = self.endpoint.budgetSnapshot();
@@ -2325,16 +2332,39 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         io: std.Io,
         target: net.PeerId,
         entered: std.Io.Event = .unset,
-        release: std.Io.Event = .unset,
+        release_ev: std.Io.Event = .unset,
+        released: std.atomic.Value(bool) = .init(false),
+
+        fn releaseNow(self: *@This()) void {
+            self.released.store(true, .release);
+            self.release_ev.set(self.io);
+        }
 
         fn hook(ctx_ptr: ?*anyopaque, peer: net.PeerId) void {
             const g: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
             if (peer.eql(g.target)) {
                 g.entered.set(g.io);
-                // Block uncancelably until the test explicitly releases the gate so
-                // concurrent `stopAndDeinit` cannot cancel the gate early and destroy `h`
-                // before the test observes `h.cancel_tok.isCanceled()` and releases `pg`.
-                g.release.waitUncancelable(g.io);
+                // Stay paused across concurrent task cancellation (e.g. `stopAndDeinit`
+                // calling `group.cancel`) until explicitly released, while enforcing a hard
+                // 5s monotonic upper bound so unexpected failure unwinds can never hang.
+                const safety_dl = std.Io.Clock.awake.now(g.io).nanoseconds + 5 * std.time.ns_per_s;
+                while (!g.released.load(.acquire)) {
+                    const now_ns = std.Io.Clock.awake.now(g.io).nanoseconds;
+                    if (now_ns >= safety_dl) break;
+                    const step_dl = @min(safety_dl, now_ns + 20 * std.time.ns_per_ms);
+                    g.release_ev.waitTimeout(g.io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = step_dl } } }) catch |err| switch (err) {
+                        error.Timeout => continue,
+                        error.Canceled => {
+                            if (@import("builtin").os.tag != .windows) {
+                                var ts: std.c.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+                                _ = std.c.nanosleep(&ts, null);
+                            } else {
+                                std.Thread.yield() catch {};
+                            }
+                            continue;
+                        },
+                    };
+                }
             }
         }
     };
@@ -2360,7 +2390,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2372,7 +2402,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         try waitEventBounded(&pg.entered, io, 3000);
         // Newer revocation arrives AFTER `approve_fn` returned `.approve`, BEFORE commit!
         try host.revokeDevice(dev_a_id.peerId());
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
 
         if (repair_ok.load(.acquire) or rp.handle.approvals.load(.acquire) != 0) {
@@ -2409,7 +2439,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2421,7 +2451,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         try waitEventBounded(&pg.entered, io, 3000);
         // Sleep past the 120ms TTL while waiting to commit on primary Host!
         try io.sleep(.fromMilliseconds(170), .awake);
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
 
         if (repair_ok.load(.acquire) or rp.handle.approvals.load(.acquire) != 0) {
@@ -2458,7 +2488,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2469,7 +2499,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
 
         try waitEventBounded(&pg.entered, io, 3000);
         rp.handle.cancel_tok.cancel();
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
 
         if (repair_ok.load(.acquire) or rp.handle.approvals.load(.acquire) != 0) {
@@ -2503,7 +2533,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var pair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2514,7 +2544,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
 
         try waitEventBounded(&pg.entered, io, 3000);
         try host.revokeDevice(dev_b_id.peerId());
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
         host.closeInvitation();
 
@@ -2549,7 +2579,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2560,7 +2590,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
 
         try waitEventBounded(&pg.entered, io, 3000);
         try io.sleep(.fromMilliseconds(170), .awake);
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
 
         if (repair_ok.load(.acquire) or rp.handle.approvals.load(.acquire) != 0) {
@@ -2600,7 +2630,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2610,28 +2640,26 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         }.run, .{ io, &dev_a, rp.issued.ticket(), rp.issued.token, &repair_ok });
 
         try waitEventBounded(&pg.entered, io, 3000);
-        // Invoke real `stopAndDeinit` concurrently while paused post-enroll!
+        // Invoke real `stopAndDeinitWithNotify` concurrently while paused post-enroll,
+        // waiting strictly on stack-local `stop_canceled` so `h` is NEVER dereferenced after handoff!
         const h = rp_handle.?;
         rp_handle = null;
+        var stop_canceled = std.Io.Event.unset;
         var stop_err: ?anyerror = null;
         var stop_g: std.Io.Group = .init;
         defer stop_g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try stop_g.concurrent(io, struct {
-            fn run(ep_h: *ShortLivedRepairEndpoint, a: std.mem.Allocator, out_err: *?anyerror) void {
-                ep_h.stopAndDeinit(a) catch |err| {
+            fn run(ep_h: *ShortLivedRepairEndpoint, a: std.mem.Allocator, canceled_ev: *std.Io.Event, out_err: *?anyerror) void {
+                ep_h.stopAndDeinitWithNotify(a, canceled_ev) catch |err| {
                     out_err.* = err;
                 };
             }
-        }.run, .{ h, alloc, &stop_err });
+        }.run, .{ h, alloc, &stop_canceled, &stop_err });
 
-        // Wait until `stopAndDeinit` has executed its state-lock cancel/close before releasing `pg`.
-        const wait_dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-        while (!h.cancel_tok.isCanceled()) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.StopDidNotCancel;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
-        pg.release.set(io);
+        // Wait on stack-local `stop_canceled` (zero reads of heap-owned `h`) before releasing `pg`.
+        waitEventBounded(&stop_canceled, io, 2000) catch return error.StopDidNotCancel;
+        pg.releaseNow();
         try stop_g.await(io);
         try g.await(io);
         if (stop_err) |err| return err;
@@ -2669,7 +2697,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
         var repair_ok = std.atomic.Value(bool).init(false);
         var g: std.Io.Group = .init;
         defer g.cancel(io);
-        defer pg.release.set(io);
+        defer pg.releaseNow();
         try g.concurrent(io, struct {
             fn run(cio: std.Io, ep: *net.Endpoint, ticket: []const u8, tok: [16]u8, ok: *std.atomic.Value(bool)) void {
                 if (runClientPairing(cio, ep, ticket, tok, null, false)) |_| {
@@ -2680,7 +2708,7 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
 
         try waitEventBounded(&pg.entered, io, 3000);
         try io.sleep(.fromMilliseconds(170), .awake);
-        pg.release.set(io);
+        pg.releaseNow();
         try g.await(io);
 
         if (repair_ok.load(.acquire) or rp.handle.approvals.load(.acquire) != 0) {
