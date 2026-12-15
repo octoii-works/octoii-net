@@ -3256,10 +3256,16 @@ test "stream setClass wakes pre-submission bulk writer on upgrade and preserves 
         // stream writes as peer MAX_STREAM_DATA opens) instead of stranding at 0.
         try std.testing.expect(active_written > limits.queueCeilingForClass(.bulk));
         try std.testing.expect(active_written <= payload.len);
-        try drainAndVerifyPattern(&rx, active_written, pre_written, 4000);
+        // If OpenSSL returned a partial QUIC write, complete the remaining tail from
+        // `payload[active_written..]` and verify the full 20 KiB sequence with zero
+        // duplicates and zero drops.
+        if (active_written < payload.len) {
+            try tx.writeAllWithOptions(payload[active_written..], .{ .timeout_ms = 2000 });
+        }
+        try drainAndVerifyPattern(&rx, payload.len, pre_written, 4000);
 
         // Subsequent single writeWithOptions call starts unpinned and observes the 18 KiB `.bulk` ceiling.
-        const next_pos = pre_written + active_written;
+        const next_pos = pre_written + payload.len;
         fillStreamPattern(&payload, next_pos);
         const bulk_n = try tx.writeWithOptions(&payload, .{ .timeout_ms = 2000 });
         try std.testing.expect(bulk_n > 0);
