@@ -382,9 +382,10 @@ pub fn setHostWaker(ep: *EndpointState, waker: ?HostWaker) error{ EndpointClosed
 }
 
 pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
-    const as = ep.async_state_atomic.load(.acquire) orelse return .{ .count = 0, .has_more = false };
+    const as = ep.async_state_atomic.load(.acquire) orelse return .{ .count = 0, .has_more = false, .contended = false };
     var total_drained: usize = 0;
     var has_more = false;
+    var contended = false;
     var wake_reactor = false;
     var tmp: [32]QueuedEvent = undefined;
 
@@ -437,10 +438,11 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
             as.slots.releaseSlot(ev.op_completed.op_id);
         }
         has_more = dr.has_more;
+        contended = dr.contended;
         if (dr.count == 0 or !has_more) break;
     }
     if (total_drained > 0 or wake_reactor) ep.reactor_wake.signal();
-    return .{ .count = total_drained, .has_more = has_more };
+    return .{ .count = total_drained, .has_more = has_more, .contended = contended };
 }
 
 /// Single-pass Reactor-thread scrub of still-undrained `QueuedEvent` entries matching

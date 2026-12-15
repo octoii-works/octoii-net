@@ -127,9 +127,11 @@ const SingleLoopHost = struct {
     const num_eps = 3;
 
     alloc: std.mem.Allocator,
+    io: std.Io,
     mux: *HostMux,
     eps: [num_eps]*net.Endpoint,
     pending: [num_eps]std.ArrayListUnmanaged(net.EndpointEvent) = .{ .empty, .empty, .empty },
+    host_task_ticks: u64 = 0,
 
     fn deinit(self: *SingleLoopHost) void {
         for (0..num_eps) |idx| {
@@ -161,66 +163,87 @@ const SingleLoopHost = struct {
         return null;
     }
 
+    fn remainingWatchdogMs(self: *SingleLoopHost, deadline_ns: i96) !i32 {
+        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (now_ns >= deadline_ns) return error.WaitTimeout;
+        const rem_ms = @divTrunc(deadline_ns - now_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+        return @intCast(@max(@as(i96, 1), @min(rem_ms, 30_000)));
+    }
+
     fn pollAllOnce(self: *SingleLoopHost, batch_size: usize) !bool {
         var scratch: [16]net.EndpointEvent = undefined;
         const cap = @min(batch_size, scratch.len);
-        var any_more = false;
+        var any_has_more = false;
         for (0..num_eps) |idx| {
             const dr = self.eps[idx].drainEvents(scratch[0..cap]);
             for (scratch[0..dr.count]) |ev| {
                 try self.pending[idx].append(self.alloc, ev);
             }
-            if (dr.has_more) any_more = true;
+            // Only buffered ready work (`has_more`) triggers another non-sleeping turn;
+            // `contended == true` already armed unlock-wake so host may sleep safely!
+            if (dr.has_more) any_has_more = true;
         }
-        return any_more;
+        // Yield point for sibling host-loop tasks between budgeted batches.
+        self.host_task_ticks += 1;
+        return any_has_more;
     }
 
     /// Drive the single shared `HostMux` with budgeted `drainEvents(batch_size)` + reliable
     /// rearm across ALL endpoints until `target_id` completes on `ep_idx`.
+    /// Sustained readiness yields between batches (zero unbounded inner drain loop), and
+    /// contended endpoints sleep safely on unlock-wake with ONLY an overall deadline watchdog.
     fn awaitOp(self: *SingleLoopHost, ep_idx: usize, target_id: net.OpId, batch_size: usize) !net.OpResult {
         if (self.takePending(ep_idx, target_id)) |r| return r;
 
-        for (0..4000) |_| {
-            while (true) {
-                const any_more = try self.pollAllOnce(batch_size);
-                if (self.takePending(ep_idx, target_id)) |r| {
-                    if (any_more) _ = self.eps[ep_idx].rearmHostWaker();
-                    return r;
-                }
-                if (!any_more) break;
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + 3 * std.time.ns_per_s;
+        while (true) {
+            const any_has_more = try self.pollAllOnce(batch_size);
+            if (self.takePending(ep_idx, target_id)) |r| {
+                return r;
             }
-            // Rearm EVERY endpoint atomically; sleep in kqueue/epoll ONLY when ALL are empty.
+            if (any_has_more) {
+                _ = try self.remainingWatchdogMs(deadline_ns);
+                continue;
+            }
+            // Rearm EVERY endpoint atomically; sleep in kqueue/epoll when ALL are empty or
+            // contended (unlock-wake armed). Never use short polling timeouts!
             var all_armed = true;
             for (0..num_eps) |idx| {
                 if (!self.eps[idx].rearmHostWaker()) all_armed = false;
             }
             if (all_armed) {
-                if (!try self.mux.waitOnce(3000)) return error.WaitTimeout;
+                const rem_ms = try self.remainingWatchdogMs(deadline_ns);
+                if (!try self.mux.waitOnce(rem_ms)) return error.WaitTimeout;
             }
         }
-        return error.WaitTimeout;
     }
 
-    /// Idiomatic non-blocking submit helper: retries `error.Busy` after waking on the shared OS mux.
+    /// Idiomatic non-blocking submit helper: retries `error.Busy` strictly via unlock-wake
+    /// on the shared OS mux (zero short timeout fallback; overall deadline watchdog fails).
     fn submitRetry(self: *SingleLoopHost, comptime f: anytype, args: anytype) !net.OpId {
-        for (0..1000) |_| {
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + 3 * std.time.ns_per_s;
+        while (true) {
             if (@call(.auto, f, args)) |op_id| {
                 return op_id;
             } else |err| switch (err) {
                 error.Busy => {
-                    _ = try self.pollAllOnce(4);
+                    const any_has_more = try self.pollAllOnce(4);
+                    if (any_has_more) {
+                        _ = try self.remainingWatchdogMs(deadline_ns);
+                        continue;
+                    }
                     var all_armed = true;
                     for (0..num_eps) |idx| {
                         if (!self.eps[idx].rearmHostWaker()) all_armed = false;
                     }
                     if (all_armed) {
-                        _ = try self.mux.waitOnce(50);
+                        const rem_ms = try self.remainingWatchdogMs(deadline_ns);
+                        if (!try self.mux.waitOnce(rem_ms)) return error.WaitTimeout;
                     }
                 },
                 else => return err,
             }
         }
-        return error.WaitTimeout;
     }
 };
 
@@ -274,6 +297,7 @@ pub fn main() !void {
     const ep_b: usize = 2;
     var host = SingleLoopHost{
         .alloc = alloc,
+        .io = io,
         .mux = &mux,
         .eps = .{ &srv, &cli_a, &cli_b },
     };

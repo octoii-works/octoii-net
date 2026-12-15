@@ -66,13 +66,16 @@ pub const HostWaker = struct {
 };
 
 /// Result of a budgeted `drainEvents` call.
-/// - If `has_more == false`, the HostWaker is atomically rearmed before returning
-///   so any subsequent SDK event is guaranteed to trigger a host wake.
-/// - If `has_more == true`, the caller hit its per-turn drain budget and may
-///   continue draining on the next tick or explicitly call `rearmHostWaker()`.
+/// - `count`: number of events copied into caller's slice.
+/// - `has_more`: `true` ONLY when additional buffered events remain ready to drain right now
+///   (caller hit its per-turn batch budget and should yield/continue without sleeping).
+/// - `contended`: `true` when the internal event ring lock was held by another thread; an
+///   unlock wakeup is already armed on `HostWaker`, so the host MUST NOT busy-spin and may
+///   proceed to other endpoints/tasks and sleep safely in `kqueue`/`epoll` until woken.
 pub const DrainResult = struct {
     count: usize,
     has_more: bool,
+    contended: bool = false,
 };
 
 /// Handle to a pooled buffer owned by the SDK's bounded `BufferPool`.
@@ -485,6 +488,10 @@ pub fn EventRing(comptime EventType: type) type {
         waker_owner_tid: std.atomic.Value(u64) = .init(0),
         waker_barrier_cond: sync.NotifyCond = .{},
         waker_fires: std.atomic.Value(u64) = .init(0),
+        /// Test-only hook invoked while holding `self.mu.inner` inside `invokeWakerWithBarrier`
+        /// (after `w.trigger()` returns, right before `self.mu.inner.unlock(io)`).
+        test_barrier_inner_hook_fn: ?*const fn (ctx: ?*anyopaque) void = null,
+        test_barrier_inner_hook_ctx: ?*anyopaque = null,
 
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Self {
             std.debug.assert(capacity > reserved_lifecycle_events);
@@ -512,7 +519,7 @@ pub fn EventRing(comptime EventType: type) type {
             self.waker_armed = true;
         }
 
-        fn invokeWakerWithBarrier(self: *Self, io: std.Io, w: HostWaker) void {
+        fn invokeWakerWithBarrierRaw(self: *Self, io: std.Io, w: HostWaker) void {
             const prev_tid = self.waker_owner_tid.swap(currentThreadIdU64(), .acq_rel);
             w.trigger();
             self.waker_owner_tid.store(prev_tid, .release);
@@ -523,26 +530,44 @@ pub fn EventRing(comptime EventType: type) type {
             if (self.in_flight_wakes == 0) {
                 self.waker_barrier_cond.broadcast(io);
             }
+            if (@import("builtin").is_test) {
+                if (self.test_barrier_inner_hook_fn) |h| {
+                    self.test_barrier_inner_hook_fn = null;
+                    h(self.test_barrier_inner_hook_ctx);
+                }
+            }
             self.mu.inner.unlock(io);
+        }
+
+        fn invokeWakerWithBarrier(self: *Self, io: std.Io, w: HostWaker) void {
+            self.invokeWakerWithBarrierRaw(io, w);
+            // Dekker post-unlock check: if a host contender failed `tryLockOrArmWake()`
+            // while `invokeWakerWithBarrierRaw` held `self.mu.inner`, wake it now!
+            if (self.mu.wake_on_unlock.swap(false, .seq_cst)) {
+                self.triggerRetryWake(io);
+            }
         }
 
         /// Trigger the installed `HostWaker` (under the `in_flight_wakes` callback barrier)
         /// when a contended SDK lock releases after a host returned `error.Busy` / contended drain.
-        /// Uses `mu.inner` directly to guarantee zero unlock-callback recursion.
+        /// Loops iteratively on post-unlock `wake_on_unlock` (zero stack recursion, zero lost wakes).
         pub fn triggerRetryWake(self: *Self, io: std.Io) void {
-            var wake_now: ?HostWaker = null;
-            self.mu.inner.lockUncancelable(io);
-            self.retry_wake_pending = true;
-            if (self.waker) |w| {
-                self.waker_armed = false;
-                self.in_flight_wakes += 1;
-                wake_now = w;
-            }
-            self.mu.inner.unlock(io);
+            while (true) {
+                var wake_now: ?HostWaker = null;
+                self.mu.inner.lockUncancelable(io);
+                self.retry_wake_pending = true;
+                if (self.waker) |w| {
+                    self.waker_armed = false;
+                    self.in_flight_wakes += 1;
+                    wake_now = w;
+                }
+                self.mu.inner.unlock(io);
 
-            if (wake_now) |w| {
-                _ = self.waker_fires.fetchAdd(1, .monotonic);
-                self.invokeWakerWithBarrier(io, w);
+                if (wake_now) |w| {
+                    _ = self.waker_fires.fetchAdd(1, .monotonic);
+                    self.invokeWakerWithBarrierRaw(io, w);
+                }
+                if (!self.mu.wake_on_unlock.swap(false, .seq_cst)) break;
             }
         }
 
@@ -657,10 +682,11 @@ pub fn EventRing(comptime EventType: type) type {
         }
 
         /// Bounded, non-blocking host drain. If `events.mu` is contended, arms a wake-on-unlock
-        /// and returns `{ .count = 0, .has_more = true }` immediately without blocking.
+        /// and returns `{ .count = 0, .has_more = false, .contended = true }` immediately without
+        /// blocking so the host does not busy-spin and may sleep safely until woken on unlock.
         pub fn tryDrainOrArmWake(self: *Self, io: std.Io, out: []EventType) DrainResult {
             if (!self.mu.tryLockOrArmWake()) {
-                return .{ .count = 0, .has_more = true };
+                return .{ .count = 0, .has_more = false, .contended = true };
             }
             defer self.mu.unlock(io);
             return self.drainLocked(out);
@@ -678,13 +704,16 @@ pub fn EventRing(comptime EventType: type) type {
             if (!has_more) {
                 self.waker_armed = true;
             }
-            return .{ .count = n, .has_more = has_more };
+            return .{ .count = n, .has_more = has_more, .contended = false };
         }
 
-        /// Explicitly rearm `HostWaker` after a budgeted partial drain.
-        /// Returns `true` if the queue was empty and the waker is now armed (safe to sleep
-        /// in `kqueue`/`epoll`); returns `false` if events are pending, a retry wake fired,
-        /// or `events.mu` is contended (caller should retry rather than sleep).
+        /// Explicitly rearm `HostWaker` before sleeping in `kqueue`/`epoll`.
+        /// Returns `true` when it is safe to sleep: either the queue is empty with no pending
+        /// retry wake (`waker_armed` set), OR `events.mu` is contended and an unlock wake has
+        /// already been armed (`tryLockOrArmWake()`).
+        /// Returns `false` ONLY when buffered events are ready right now (`count > 0`) or a
+        /// retry wake already arrived (`retry_wake_pending`, cleared once), meaning the caller
+        /// should perform work / retry without sleeping.
         pub fn rearm(self: *Self, io: std.Io) bool {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
@@ -692,7 +721,7 @@ pub fn EventRing(comptime EventType: type) type {
         }
 
         pub fn tryRearmOrArmWake(self: *Self, io: std.Io) bool {
-            if (!self.mu.tryLockOrArmWake()) return false;
+            if (!self.mu.tryLockOrArmWake()) return true;
             defer self.mu.unlock(io);
             return self.rearmLocked();
         }
@@ -953,4 +982,48 @@ test "P0-1b: endpoint_tag rejects exhaustion without silent wraparound across ac
 
     // Past the maximum tag MUST return error.ResourceExhausted (zero silent wraparound!).
     try std.testing.expectError(error.ResourceExhausted, OpSlotTable.init(std.testing.allocator, 2));
+}
+
+test "M2-3b: EventRing inner.unlock in invokeWakerWithBarrier/triggerRetryWake does not lose armed contender wake" {
+    const io = std.testing.io;
+    var ring = try EventRing(u32).initExact(std.testing.allocator, 8);
+    defer ring.deinit(std.testing.allocator);
+
+    var wakes = std.atomic.Value(u32).init(0);
+    const Waker = struct {
+        fn wakeFn(raw: ?*anyopaque) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+    ring.setWaker(io, .{ .ctx = &wakes, .wake_fn = Waker.wakeFn });
+
+    const HookCtx = struct {
+        io: std.Io,
+        ring: *EventRing(u32),
+        armed_contender: bool = false,
+        fn contend(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            var out: [4]u32 = undefined;
+            const dr = self.ring.tryDrainOrArmWake(self.io, &out);
+            self.armed_contender = (dr.count == 0 and !dr.has_more and dr.contended);
+        }
+    };
+    var hctx = HookCtx{ .io = io, .ring = &ring };
+    ring.test_barrier_inner_hook_fn = HookCtx.contend;
+    ring.test_barrier_inner_hook_ctx = &hctx;
+
+    // 1. Contention during `push` -> `invokeWakerWithBarrier` holding `mu.inner`:
+    ring.pushGuaranteed(io, 42);
+    try std.testing.expect(hctx.armed_contender);
+    // Releasing `mu.inner` MUST detect `wake_on_unlock` and fire wake #2 (ZERO lost wakeup!).
+    try std.testing.expect(wakes.load(.acquire) >= 2);
+
+    // 2. Contention during `triggerRetryWake` -> `invokeWakerWithBarrierRaw` holding `mu.inner`:
+    const wakes_before_retry = wakes.load(.acquire);
+    hctx.armed_contender = false;
+    ring.test_barrier_inner_hook_fn = HookCtx.contend;
+    ring.triggerRetryWake(io);
+    try std.testing.expect(hctx.armed_contender);
+    try std.testing.expect(wakes.load(.acquire) >= wakes_before_retry + 2);
 }

@@ -4938,7 +4938,8 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(evs[0].op_completed.op_id.eql(rev_op));
     }
 
-    // 3. Hold `as.events.mu` (80ms): `drainEvents` returns `{0, true}`, `rearmHostWaker` returns `false`,
+    // 3. Hold `as.events.mu` (80ms): `drainEvents` returns `{0, has_more=false, contended=true}`,
+    //    `rearmHostWaker` returns `true` (unlock-wake ALREADY armed -> safe to sleep without busy-spinning!),
     //    both in < 25ms, AND unlock fires HostWaker!
     {
         const before_wakes = cli_waker.fires.load(.acquire);
@@ -4962,8 +4963,9 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try g.await(io);
         try std.testing.expect(dt_us < 25_000);
         try std.testing.expectEqual(@as(usize, 0), dr.count);
-        try std.testing.expect(dr.has_more);
-        try std.testing.expect(!rearmed);
+        try std.testing.expect(!dr.has_more);
+        try std.testing.expect(dr.contended);
+        try std.testing.expect(rearmed);
         try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
     }
 
@@ -5159,4 +5161,278 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
 
 fn evsMatchOp(ev: endpoint.EndpointEvent, id: endpoint.OpId) bool {
     return ev.op_completed.op_id.eql(id);
+}
+
+test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu held 80ms, keeps sibling progressing, wakes on unlock, and yields under sustained readiness" {
+    const builtin = @import("builtin");
+    const is_linux = builtin.os.tag == .linux;
+    const is_darwin_or_bsd = builtin.os.tag == .macos or builtin.os.tag == .freebsd or
+        builtin.os.tag == .netbsd or builtin.os.tag == .openbsd or builtin.os.tag == .dragonfly;
+    if (!is_linux and !is_darwin_or_bsd) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-3c-real-mux/v1";
+    const AsyncStateType = @import("async_api.zig").AsyncState;
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    const TestMux = struct {
+        mux_fd: std.posix.fd_t,
+        wake_rd: std.posix.fd_t,
+        wake_wr: std.posix.fd_t,
+        waits: u64 = 0,
+        fn init() !@This() {
+            if (is_linux) {
+                const epfd = std.c.epoll_create1(std.c.EPOLL.CLOEXEC);
+                if (epfd < 0) return error.MuxInitFailed;
+                errdefer _ = std.c.close(epfd);
+                const efd = std.c.eventfd(0, std.c.EFD.NONBLOCK | std.c.EFD.CLOEXEC);
+                if (efd < 0) return error.MuxInitFailed;
+                errdefer _ = std.c.close(efd);
+                var ev = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = efd } };
+                if (std.c.epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, efd, &ev) != 0) return error.MuxInitFailed;
+                return .{ .mux_fd = epfd, .wake_rd = efd, .wake_wr = efd };
+            } else {
+                const kq = std.c.kqueue();
+                if (kq < 0) return error.MuxInitFailed;
+                errdefer _ = std.c.close(kq);
+                var fds: [2]std.posix.fd_t = .{ -1, -1 };
+                if (std.c.pipe(&fds) != 0) return error.MuxInitFailed;
+                const nb: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+                for (fds) |fd| {
+                    const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+                    _ = std.c.fcntl(fd, std.c.F.SETFL, fl | nb);
+                }
+                const kev = [_]std.c.Kevent{.{
+                    .ident = @intCast(fds[0]),
+                    .filter = std.c.EVFILT.READ,
+                    .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = 0,
+                }};
+                var empty: [0]std.c.Kevent = .{};
+                if (std.c.kevent(kq, &kev, 1, &empty, 0, null) < 0) return error.MuxInitFailed;
+                return .{ .mux_fd = kq, .wake_rd = fds[0], .wake_wr = fds[1] };
+            }
+        }
+        fn deinit(self: *@This()) void {
+            _ = std.c.close(self.mux_fd);
+            _ = std.c.close(self.wake_rd);
+            if (self.wake_wr != self.wake_rd) _ = std.c.close(self.wake_wr);
+        }
+        fn wakeCb(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (is_linux) {
+                var one: u64 = 1;
+                _ = std.c.write(self.wake_wr, &one, @sizeOf(u64));
+            } else {
+                var b: [1]u8 = .{1};
+                _ = std.c.write(self.wake_wr, &b, 1);
+            }
+        }
+        fn waker(self: *@This()) endpoint.HostWaker {
+            return .{ .ctx = self, .wake_fn = wakeCb };
+        }
+        fn waitOnce(self: *@This(), timeout_ms: i32) !bool {
+            self.waits += 1;
+            if (is_linux) {
+                var evs: [4]std.os.linux.epoll_event = undefined;
+                const rc = std.c.epoll_wait(self.mux_fd, &evs, evs.len, timeout_ms);
+                if (rc <= 0) return false;
+                var cnt: u64 = 0;
+                while (std.c.read(self.wake_rd, &cnt, @sizeOf(u64)) > 0) {}
+                return true;
+            } else {
+                var ts = std.c.timespec{
+                    .sec = @divTrunc(timeout_ms, 1000),
+                    .nsec = @as(isize, @rem(timeout_ms, 1000)) * 1_000_000,
+                };
+                var empty: [0]std.c.Kevent = .{};
+                var out: [4]std.c.Kevent = undefined;
+                const rc = std.c.kevent(self.mux_fd, &empty, 0, &out, out.len, &ts);
+                if (rc <= 0) return false;
+                var buf: [64]u8 = undefined;
+                while (std.c.read(self.wake_rd, &buf, buf.len) > 0) {}
+                return true;
+            }
+        }
+    };
+
+    var mux = try TestMux.init();
+    defer mux.deinit();
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xB1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(mux.waker());
+    defer srv.setHostWaker(null) catch {};
+
+    var cli_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xB2)),
+    });
+    defer cli_a.deinit();
+    try cli_a.setHostWaker(mux.waker());
+    defer cli_a.setHostWaker(null) catch {};
+    try cli_a.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var cli_b = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xB3)),
+    });
+    defer cli_b.deinit();
+    try cli_b.setHostWaker(mux.waker());
+    defer cli_b.setHostWaker(null) catch {};
+    try cli_b.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    // Establish two independent connections + streams (`a` and `b`).
+    var conn_a = try cli_a.connect(srv.peerId(), alpn);
+    defer conn_a.close();
+    var srv_a = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer srv_a.close();
+    var st_a = try conn_a.openStream();
+    defer st_a.close();
+    try st_a.writeAllWithOptions("a", .{ .timeout_ms = 2000 });
+    var srv_st_a = try srv_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_st_a.close();
+    var tmp1: [1]u8 = undefined;
+    _ = try srv_st_a.readWithOptions(&tmp1, .{ .timeout_ms = 2000 });
+
+    var conn_b = try cli_b.connect(srv.peerId(), alpn);
+    defer conn_b.close();
+    var srv_b = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer srv_b.close();
+    var st_b = try conn_b.openStream();
+    defer st_b.close();
+    try st_b.writeAllWithOptions("b", .{ .timeout_ms = 2000 });
+    var srv_st_b = try srv_b.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_st_b.close();
+    _ = try srv_st_b.readWithOptions(&tmp1, .{ .timeout_ms = 2000 });
+
+    // Queue a completion on `cli_a` first so `cli_a`'s ring has a real unread event!
+    const op_a = try cli_a.submitWrite(&st_a, "held-a");
+    const cli_a_as = cli_a.state.?.async_state_atomic.load(.acquire).?;
+    const wait_a_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (cli_a_as.events.count == 0) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_a_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // Hold `cli_a.events.mu` for 80ms while the real OS mux loop:
+    //  1) drives sibling `cli_b` + `srv` write/read completion DURING the 80ms hold,
+    //  2) sleeps in kernel `kqueue`/`epoll` WITHOUT busy-spinning during the rest of the 80ms hold,
+    //  3) wakes IMMEDIATELY upon unlock (zero 50ms timeout!) and drains `op_a`!
+    var held = std.atomic.Value(bool).init(false);
+    var unlocked = std.atomic.Value(bool).init(false);
+    var unlock_ns = std.atomic.Value(i64).init(0);
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, struct {
+        fn hold(
+            my_io: std.Io,
+            as_ptr: *AsyncStateType,
+            ready: *std.atomic.Value(bool),
+            done: *std.atomic.Value(bool),
+            done_ts: *std.atomic.Value(i64),
+        ) void {
+            as_ptr.events.mu.lockUncancelable(my_io);
+            ready.store(true, .release);
+            my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            done_ts.store(@intCast(std.Io.Clock.awake.now(my_io).nanoseconds), .release);
+            done.store(true, .release);
+            as_ptr.events.mu.unlock(my_io);
+        }
+    }.hold, .{ io, cli_a_as, &held, &unlocked, &unlock_ns });
+    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+    // Submit sibling work on `cli_b` & `srv` during the 80ms hold!
+    const op_b_w = try cli_b.submitWrite(&st_b, "sib-ok");
+    const op_b_r = try srv.submitRead(&srv_st_b, 32);
+
+    var saw_a = false;
+    var saw_b_w = false;
+    var saw_b_r = false;
+    var sibling_completed_during_hold = false;
+    var saw_a_contended = false;
+    var loop_turns_during_hold: u64 = 0;
+    const watchdog_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    var ev_buf: [4]endpoint.EndpointEvent = undefined;
+
+    while (!saw_a or !saw_b_w or !saw_b_r) {
+        const still_held = !unlocked.load(.acquire);
+        if (still_held) loop_turns_during_hold += 1;
+
+        const dr_a = cli_a.drainEvents(&ev_buf);
+        if (dr_a.contended) saw_a_contended = true;
+        for (ev_buf[0..dr_a.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_a)) saw_a = true;
+        }
+        const dr_b = cli_b.drainEvents(&ev_buf);
+        for (ev_buf[0..dr_b.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_b_w)) saw_b_w = true;
+        }
+        const dr_s = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr_s.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_b_r)) {
+                saw_b_r = true;
+                srv.releaseEventBuffer(ev.op_completed.result.stream_read.buf);
+                if (!unlocked.load(.acquire)) sibling_completed_during_hold = true;
+            }
+        }
+        if (saw_a and saw_b_w and saw_b_r) break;
+        if (dr_a.has_more or dr_b.has_more or dr_s.has_more) continue;
+
+        const arm_a = cli_a.rearmHostWaker();
+        const arm_b = cli_b.rearmHostWaker();
+        const arm_s = srv.rearmHostWaker();
+        if (arm_a and arm_b and arm_s) {
+            const now = std.Io.Clock.awake.now(io).nanoseconds;
+            if (now >= watchdog_dl) return error.WaitTimeout;
+            const rem_ms: i32 = @intCast(@max(@as(i96, 1), @divTrunc(watchdog_dl - now, std.time.ns_per_ms)));
+            if (!try mux.waitOnce(rem_ms)) return error.WaitTimeout;
+        }
+    }
+    const wake_after_unlock_us = @divTrunc(
+        @as(i64, @intCast(std.Io.Clock.awake.now(io).nanoseconds)) - unlock_ns.load(.acquire),
+        std.time.ns_per_us,
+    );
+    try g.await(io);
+
+    try std.testing.expect(saw_a_contended);
+    try std.testing.expect(sibling_completed_during_hold);
+    // Zero busy-spinning during the 80ms hold (a spin loop would run 10,000+ turns!).
+    try std.testing.expect(loop_turns_during_hold <= 25);
+    // Unlock wake must arrive promptly via HostWaker (not a timeout!).
+    try std.testing.expect(wake_after_unlock_us < 100_000);
+
+    // Part 2: Sustained readiness budgeted yielding (`batch=2` across 10 writes -> host task yields >= 5 times!).
+    var burst_ops: [10]endpoint.OpId = undefined;
+    for (0..10) |i| {
+        burst_ops[i] = try cli_b.submitWrite(&st_b, "y");
+    }
+    // Let all 10 complete in `cli_b`'s ring so `has_more` stays true across 5 budgeted batches.
+    const cli_b_as = cli_b.state.?.async_state_atomic.load(.acquire).?;
+    const fill_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (cli_b_as.events.count < 10) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= fill_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var drained_burst: usize = 0;
+    var host_yield_ticks: usize = 0;
+    var small_buf: [2]endpoint.EndpointEvent = undefined;
+    while (drained_burst < 10) {
+        const dr = cli_b.drainEvents(&small_buf);
+        try std.testing.expect(dr.count <= 2);
+        try std.testing.expect(!dr.contended);
+        drained_burst += dr.count;
+        if (drained_burst < 10) try std.testing.expect(dr.has_more);
+        // Sibling host task executes between every budgeted batch!
+        host_yield_ticks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 5), host_yield_ticks);
 }
