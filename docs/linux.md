@@ -256,13 +256,17 @@ Result: **`OCTOII_VM_EXIT_CODE=0`**, clean PSCI power-off at `415.66s`, zero res
     (`linux-x86_64-fast` and `optional-linux-ice-and-soak` on `ubuntu-24.04`)
     without blocking independent work on other platforms.
 
-### C. Remaining Unverified / Unexecuted Boundaries
+### C. GitHub Actions and remaining verification
 
-- **Native Linux `x86_64` runtime execution** (SDK tests, consumers, `soak`
-  `/proc/self`, `go test -race`, `rehearsal.sh`, and `--build-openssl` on real
-  `x86_64` hardware/runner).
+The [Linux x86_64 job on ebe66fa](https://github.com/octoii-works/octoii-net/actions/runs/49496157448/job/152374622268)
+ran the default SDK suites with dynamic and static OpenSSL. The external
+consumer failed its registration-generation check in that run. Check the
+[CI history](https://github.com/octoii-works/octoii-net/actions/workflows/ci.yml)
+for the exact release commit and the outcome of each subsequent job.
+The guest results above cover separate ARM64 runs.
+
+
 - **Bare-metal Linux** (`arm64` or `x86_64`).
-- **Remote GitHub Actions execution** of `linux-x86_64-fast` and
-  `optional-linux-ice-and-soak` (no push or remote trigger performed).
+- **Optional Linux ICE and soak jobs** on hosted runners.
 - **Windows and mobile (`iOS`/`Android`)** native execution (deferred to
   subsequent Stage 5E batches).

@@ -361,29 +361,22 @@ fn checkProtocolIdentityRevokeAndRace(io: std.Io, rt: net.Runtime) !void {
     {
         var w_ent = std.atomic.Value(bool).init(false);
         var w_fin = std.atomic.Value(bool).init(false);
-        var w_err: ?anyerror = null;
-        var wg: std.Io.Group = .init;
-        defer wg.cancel(io);
-        try wg.concurrent(io, struct {
-            fn run(ep: *net.Endpoint, proto: []const u8, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool), out: *?anyerror) void {
+        var waiter = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, proto: []const u8, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool)) net.AcceptError!void {
+                defer fin.store(true, .release);
                 ent.store(true, .release);
-                if (ep.acceptConnectionWithOptions(proto, .{ .timeout_ms = 3000 })) |cval| {
-                    var c = cval;
-                    c.close();
-                    out.* = null;
-                } else |e| {
-                    out.* = e;
-                }
-                fin.store(true, .release);
+                var c = try ep.acceptConnectionWithOptions(proto, .{ .timeout_ms = 3000 });
+                c.close();
             }
-        }.run, .{ &srv, alpn, &w_ent, &w_fin, &w_err });
+        }.run, .{ &srv, alpn, &w_ent, &w_fin });
+        defer _ = waiter.cancel(io) catch {};
         while (!w_ent.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
         try io.sleep(.fromMilliseconds(15), .awake);
         try check(!w_fin.load(.acquire), "acceptConnection waiter exited early before generation bump");
         srv.unregisterProtocol(alpn);
         try srv.registerProtocol(alpn, .{ .admission_fn = denyAll });
-        try wg.await(io);
-        try check(w_err == @as(?anyerror, error.ProtocolNotRegistered), "old acceptConnection waiter did not get ProtocolNotRegistered");
+        try expectErr(error.ProtocolNotRegistered, waiter.await(io));
+        try check(w_fin.load(.acquire), "old acceptConnection waiter did not finish");
     }
 
     // Partial worker budget (max_workers = 2): candidate 0 fails fast with wrong identity,

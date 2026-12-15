@@ -699,6 +699,11 @@ overlapping echoes the receiver advanced by 281,453 bytes. During the
 blackhole with Relay offline, B completed six echoes before A observed
 closure at 623 ms. Server budget recovery is measured separately.
 
+The isolated ARM64 Linux VM ran the same updated impairment tests on top
+of `634dcef`. It measured 1,314 kbps with 395 paced packets and 281,453 bytes
+of receiver progress over 20 overlapping echoes. B completed four echoes
+before A observed closure at 450 ms. Both processes used loopback only.
+
 #### Earlier baseline: macOS arm64 native vs isolated ARM64 Linux VM (ReleaseSafe + ICE)
 
 | Suite / Metric | macOS arm64 native (`Darwin 27.2.0`, OpenSSL `3.6.3`, `libjuice 1.7.6`) | Isolated macOS-VZ ARM64 Linux VM (`Ubuntu 24.04.5`, `Linux 6.8.0 aarch64`, `net_ifaces=lo`, **NOT bare-metal, NOT `x86_64`**) |
