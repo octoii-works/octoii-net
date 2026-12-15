@@ -5541,3 +5541,127 @@ test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (ow
         }
     }
 }
+
+test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses zero connections" {
+    const io = std.testing.io;
+    const alpn = "octoii-multi-accept-race/v1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const allowAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+            return .admit;
+        }
+    }.admit;
+    try srv.registerProtocol(alpn, .{ .admission_fn = allowAll });
+    const srv_addr = try srv.address();
+
+    var cli_a = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE2)),
+    });
+    defer {
+        cli_a.shutdown();
+        cli_a.deinit();
+    }
+    var cli_b = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE3)),
+    });
+    defer {
+        cli_b.shutdown();
+        cli_b.deinit();
+    }
+
+    // Run 6 rounds canceling waiter 0, 1, and 2 in rotation while two peers connect concurrently.
+    // Every connection MUST be delivered exact-once to some valid waiter, zero connections dropped.
+    for (0..6) |round| {
+        const cancel_idx = round % 3;
+        const acc_ops = [3]endpoint.OpId{
+            try srv.submitAcceptConnection(alpn),
+            try srv.submitAcceptConnection(alpn),
+            try srv.submitAcceptConnection(alpn),
+        };
+        const dial_a = try cli_a.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
+        const dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
+        srv.cancelOp(acc_ops[cancel_idx]);
+
+        var ca: ?endpoint.Connection = null;
+        var cb: ?endpoint.Connection = null;
+        var sa: ?endpoint.Connection = null;
+        var sb: ?endpoint.Connection = null;
+        defer {
+            if (ca) |*conn| conn.close();
+            if (cb) |*conn| conn.close();
+            if (sa) |*conn| conn.close();
+            if (sb) |*conn| conn.close();
+        }
+        var acc_done = [3]bool{ false, false, false };
+        var accepted_n: usize = 0;
+        var canceled_n: usize = 0;
+        var canceled_extra = false;
+
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 4 * std.time.ns_per_s;
+        var ev_buf: [8]endpoint.EndpointEvent = undefined;
+        while (ca == null or cb == null or accepted_n < 2 or (accepted_n + canceled_n) < 3) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+
+            const dra = cli_a.drainEvents(&ev_buf);
+            for (ev_buf[0..dra.count]) |ev| {
+                if (ev.op_completed.op_id.eql(dial_a)) ca = ev.op_completed.result.connected;
+            }
+            const drb = cli_b.drainEvents(&ev_buf);
+            for (ev_buf[0..drb.count]) |ev| {
+                if (ev.op_completed.op_id.eql(dial_b)) cb = ev.op_completed.result.connected;
+            }
+            const drs = srv.drainEvents(&ev_buf);
+            for (ev_buf[0..drs.count]) |ev| {
+                for (acc_ops, 0..) |aid, i| {
+                    if (ev.op_completed.op_id.eql(aid)) {
+                        try std.testing.expect(!acc_done[i]);
+                        acc_done[i] = true;
+                        switch (ev.op_completed.result) {
+                            .connection_accepted => |conn| {
+                                accepted_n += 1;
+                                if (conn.peerId().eql(cli_a.peerId())) {
+                                    try std.testing.expect(sa == null);
+                                    sa = conn;
+                                } else if (conn.peerId().eql(cli_b.peerId())) {
+                                    try std.testing.expect(sb == null);
+                                    sb = conn;
+                                } else {
+                                    return error.TestUnexpectedResult;
+                                }
+                            },
+                            .err => |e| {
+                                try std.testing.expectEqual(error.Canceled, e);
+                                canceled_n += 1;
+                            },
+                            else => return error.TestUnexpectedResult,
+                        }
+                    }
+                }
+            }
+            // If `acc_ops[cancel_idx]` already won a connection before `cancelOp` took effect,
+            // both connections are delivered and the single remaining idle waiter can be canceled.
+            if (accepted_n == 2 and canceled_n == 0 and !canceled_extra) {
+                for (0..3) |i| {
+                    if (!acc_done[i]) {
+                        srv.cancelOp(acc_ops[i]);
+                        canceled_extra = true;
+                        break;
+                    }
+                }
+            }
+            if (dra.count == 0 and drb.count == 0 and drs.count == 0) {
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), accepted_n);
+        try std.testing.expectEqual(@as(usize, 1), canceled_n);
+    }
+}

@@ -188,6 +188,41 @@ const SingleLoopHost = struct {
         return any_has_more;
     }
 
+    const AnyOpHit = struct { idx: usize, result: net.OpResult };
+
+    fn takeAnyPending(self: *SingleLoopHost, ep_idx: usize, targets: []const net.OpId, done: []const bool) ?AnyOpHit {
+        for (targets, 0..) |tid, ti| {
+            if (done[ti]) continue;
+            if (self.takePending(ep_idx, tid)) |r| {
+                return .{ .idx = ti, .result = r };
+            }
+        }
+        return null;
+    }
+
+    /// Drive the shared OS mux until ANY unresolved `OpId` in `targets` completes on `ep_idx`.
+    fn awaitAnyOp(self: *SingleLoopHost, ep_idx: usize, targets: []const net.OpId, done: []const bool, batch_size: usize) !AnyOpHit {
+        if (self.takeAnyPending(ep_idx, targets, done)) |hit| return hit;
+
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + 3 * std.time.ns_per_s;
+        while (true) {
+            const any_has_more = try self.pollAllOnce(batch_size);
+            if (self.takeAnyPending(ep_idx, targets, done)) |hit| return hit;
+            if (any_has_more) {
+                _ = try self.remainingWatchdogMs(deadline_ns);
+                continue;
+            }
+            var all_armed = true;
+            for (0..num_eps) |idx| {
+                if (!self.eps[idx].rearmHostWaker()) all_armed = false;
+            }
+            if (all_armed) {
+                const rem_ms = try self.remainingWatchdogMs(deadline_ns);
+                if (!try self.mux.waitOnce(rem_ms)) return error.WaitTimeout;
+            }
+        }
+    }
+
     /// Drive the single shared `HostMux` with budgeted `drainEvents(batch_size)` + reliable
     /// rearm across ALL endpoints until `target_id` completes on `ep_idx`.
     /// Sustained readiness yields between batches (zero unbounded inner drain loop), and
@@ -303,13 +338,18 @@ pub fn main() !void {
     };
     defer host.deinit();
 
-    // 1. Full non-blocking connect + connectAddress + acceptConnection + parked-accept cancel
-    //    driven concurrently on ONE single kqueue/epoll loop (zero sync connect/accept!).
+    // 1. Concurrent 3-waiter `submitAcceptConnection` + `cancelOp` race against two dials on
+    //    ONE single kqueue/epoll loop: allow ANY valid winner among the 3 accept waiters, verify
+    //    exact-once delivery of both connections (zero lost/duplicated) and 1 canceled waiter.
     const srv_addr = try srv.address();
-    const op_acc_1 = try srv.submitAcceptConnection(alpn);
-    const op_acc_2 = try srv.submitAcceptConnection(alpn);
+    const acc_ops = [3]net.OpId{
+        try srv.submitAcceptConnection(alpn),
+        try srv.submitAcceptConnection(alpn),
+        try srv.submitAcceptConnection(alpn),
+    };
     const op_dial_a = try cli_a.submitConnect(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
     const op_dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    srv.cancelOp(acc_ops[2]);
 
     var conn_a = switch (try host.awaitOp(ep_a, op_dial_a, 2)) {
         .connected => |c| c,
@@ -319,25 +359,54 @@ pub fn main() !void {
         .connected => |c| c,
         else => return error.ExpectedConnectB,
     };
-    const srv_c1 = switch (try host.awaitOp(ep_srv, op_acc_1, 2)) {
-        .connection_accepted => |c| c,
-        else => return error.ExpectedAccept1,
-    };
-    const srv_c2 = switch (try host.awaitOp(ep_srv, op_acc_2, 2)) {
-        .connection_accepted => |c| c,
-        else => return error.ExpectedAccept2,
-    };
-    var srv_a = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c1 else srv_c2;
-    var srv_b = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c2 else srv_c1;
 
-    // Park a 3rd acceptConnection with no pending peer and cancel it via O(1) lock-free `cancelOp`.
-    const op_acc_cancel = try srv.submitAcceptConnection(alpn);
-    srv.cancelOp(op_acc_cancel);
-    switch (try host.awaitOp(ep_srv, op_acc_cancel, 2)) {
-        .err => |e| if (e != error.Canceled) return error.ExpectedAcceptCanceled,
-        else => return error.ExpectedAcceptCanceled,
+    var acc_done = [3]bool{ false, false, false };
+    var accepted_a: ?net.Connection = null;
+    var accepted_b: ?net.Connection = null;
+    var accepted_count: usize = 0;
+    var canceled_count: usize = 0;
+    while (accepted_count < 2) {
+        const hit = try host.awaitAnyOp(ep_srv, &acc_ops, &acc_done, 2);
+        acc_done[hit.idx] = true;
+        switch (hit.result) {
+            .connection_accepted => |c| {
+                accepted_count += 1;
+                if (c.peerId().eql(cli_a.peerId())) {
+                    if (accepted_a != null) return error.DuplicateAcceptA;
+                    accepted_a = c;
+                } else if (c.peerId().eql(cli_b.peerId())) {
+                    if (accepted_b != null) return error.DuplicateAcceptB;
+                    accepted_b = c;
+                } else {
+                    return error.UnexpectedAcceptedPeer;
+                }
+            },
+            .err => |e| {
+                if (e != error.Canceled) return error.ExpectedAcceptCanceled;
+                canceled_count += 1;
+            },
+            else => return error.UnexpectedAcceptOutcome,
+        }
     }
-    std.debug.print("[ok] 1. non-blocking submitConnect/submitConnectAddress + submitAcceptConnection + cancelOp on single mux\n", .{});
+    // Resolve the single remaining waiter (either `acc_ops[2]` already canceled, or if `acc_ops[2]`
+    // won a connection before `cancelOp` ran, cancel the remaining unmatched waiter).
+    for (0..3) |i| {
+        if (!acc_done[i]) {
+            if (i != 2) srv.cancelOp(acc_ops[i]);
+            switch (try host.awaitOp(ep_srv, acc_ops[i], 2)) {
+                .err => |e| {
+                    if (e != error.Canceled) return error.ExpectedAcceptCanceled;
+                    canceled_count += 1;
+                },
+                else => return error.ExpectedAcceptCanceled,
+            }
+            acc_done[i] = true;
+        }
+    }
+    if (accepted_count != 2 or canceled_count != 1) return error.UnexpectedMultiAcceptCounts;
+    var srv_a = accepted_a orelse return error.MissingAcceptedA;
+    var srv_b = accepted_b orelse return error.MissingAcceptedB;
+    std.debug.print("[ok] 1. concurrent 3-waiter submitAcceptConnection + cancelOp race: exact-once 2/2 delivered, 1 canceled\n", .{});
 
     // 2. Local active stream-open quota (`max_streams_per_connection = 2`) + non-blocking `submitCloseStream` recovery!
     const op_s1 = try cli_a.submitOpenStream(&conn_a, .{ .class = .control });
