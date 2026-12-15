@@ -764,7 +764,10 @@ const DemoHost = struct {
 
     fn pairAcceptLoop(self: *DemoHost, invite_id: u64) void {
         var workers: std.Io.Group = .init;
-        defer workers.cancel(self.io);
+        // Wait for already-accepted `handlePairConn` workers to finish sending `PAIR_APPROVED`
+        // and draining any delayed `PAIR_ACK` instead of cancelling them abruptly when the
+        // accept loop exits (explicit `closeInvitation` still cancels via per-slot `CancelToken`).
+        defer workers.await(self.io) catch workers.cancel(self.io);
         while (true) {
             const conn = self.endpoint.acceptConnectionWithOptions(pair_alpn, .{ .timeout_ms = 50 }) catch |err| switch (err) {
                 error.DeadlineExceeded => {
@@ -940,9 +943,9 @@ const DemoHost = struct {
         }
 
         if (approved_ok) {
-            _ = self.pair_approvals.fetchAdd(1, .acq_rel);
             st.writeAllWithOptions("PAIR_APPROVED\n", pair_io) catch {};
             st.finishWrite() catch {};
+            _ = self.pair_approvals.fetchAdd(1, .acq_rel);
             var ack_buf: [32]u8 = undefined;
             _ = readLineCancelable(self.io, &st, &ack_buf, std.Io.Clock.awake.now(self.io).nanoseconds + 500 * std.time.ns_per_ms, cancel_tok) catch {};
             // Retire `pair_alpn` ONLY if this invitation generation is still active (never clobber
@@ -2328,7 +2331,10 @@ fn runScenario7RepairFailureAndCommitRaces(alloc: std.mem.Allocator, io: std.Io)
             const g: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
             if (peer.eql(g.target)) {
                 g.entered.set(g.io);
-                waitEventBounded(&g.release, g.io, 10_000) catch {};
+                // Block uncancelably until the test explicitly releases the gate so
+                // concurrent `stopAndDeinit` cannot cancel the gate early and destroy `h`
+                // before the test observes `h.cancel_tok.isCanceled()` and releases `pg`.
+                g.release.waitUncancelable(g.io);
             }
         }
     };
