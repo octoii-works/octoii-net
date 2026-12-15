@@ -46,7 +46,7 @@ pub const Channel = struct {
     stream: *net.Stream,
     io: std.Io,
     deadline: i96,
-    cancel: ?*const net.CancelToken,
+    cancel: ?*net.CancelToken,
     busy: *std.atomic.Value(bool),
     next: enum { send_request, read_request, send_offer, read_offer, send_answer, read_answer, done },
 

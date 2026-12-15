@@ -256,7 +256,7 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
             g.cancel(io);
         }
         try g.concurrent(io, struct {
-            fn run(ep: *net.Endpoint, tok: *const net.CancelToken, done: *std.atomic.Value(bool)) void {
+            fn run(ep: *net.Endpoint, tok: *net.CancelToken, done: *std.atomic.Value(bool)) void {
                 defer done.store(true, .release);
                 if (ep.acceptConnectionWithOptions(alpn, .{ .cancel = tok })) |c| {
                     var cc = c;
@@ -265,7 +265,7 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
             }
         }.run, .{ &srv, &cancel_tok, &accept_done });
         try g.concurrent(io, struct {
-            fn run(st: *net.Stream, tok: *const net.CancelToken, done: *std.atomic.Value(bool)) void {
+            fn run(st: *net.Stream, tok: *net.CancelToken, done: *std.atomic.Value(bool)) void {
                 defer done.store(true, .release);
                 var b: [64]u8 = undefined;
                 _ = st.readWithOptions(&b, .{ .cancel = tok }) catch {};

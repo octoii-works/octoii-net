@@ -648,7 +648,7 @@ test "RFC 0001 & 0004: stalled reader bounds queue, writer cancel releases, inte
     var writer_err: ?net.StreamWriteError = null;
     var writer_group: std.Io.Group = .init;
     try writer_group.concurrent(std.testing.io, struct {
-        fn pump(s: *net.Stream, tok: *const net.CancelToken, err_out: *?net.StreamWriteError) void {
+        fn pump(s: *net.Stream, tok: *net.CancelToken, err_out: *?net.StreamWriteError) void {
             const chunk: [4096]u8 = @splat(0xAA);
             var i: usize = 0;
             while (i < 512) : (i += 1) {
@@ -1253,7 +1253,7 @@ test "Shared outbound: concurrent dials isolate per-connection peer pins, cert e
             ep: *net.Endpoint,
             pid: net.PeerId,
             addr: std.Io.net.IpAddress,
-            tok: ?*const net.CancelToken,
+            tok: ?*net.CancelToken,
             conn_out: ?*?net.Connection,
             err_out: *?net.ConnectError,
         ) void {
@@ -2228,7 +2228,7 @@ test "blocked stream read and write wake promptly on cancel, half-close, close, 
             defer group.cancel(io);
             const start = std.Io.Clock.awake.now(io).nanoseconds;
             try group.concurrent(io, struct {
-                fn run(s: *net.Stream, ct: *const net.CancelToken, out: *?anyerror) void {
+                fn run(s: *net.Stream, ct: *net.CancelToken, out: *?anyerror) void {
                     var b: [16]u8 = undefined;
                     _ = s.readWithOptions(&b, .{ .cancel = ct, .timeout_ms = 5000 }) catch |err| {
                         out.* = err;
@@ -2325,7 +2325,7 @@ test "blocked stream read and write wake promptly on cancel, half-close, close, 
             defer group.cancel(io);
             const start = std.Io.Clock.awake.now(io).nanoseconds;
             try group.concurrent(io, struct {
-                fn run(s: *net.Stream, payload: []const u8, ct: ?*const net.CancelToken, out: *?anyerror) void {
+                fn run(s: *net.Stream, payload: []const u8, ct: ?*net.CancelToken, out: *?anyerror) void {
                     _ = s.writeWithOptions(payload, .{ .cancel = ct, .timeout_ms = 5000 }) catch |err| {
                         out.* = err;
                     };
@@ -5182,7 +5182,7 @@ test "Stage 5C closure regression: empty-slice write returns immediately while a
         fn run(
             st: *net.Stream,
             buf: []const u8,
-            tok: *const net.CancelToken,
+            tok: *net.CancelToken,
             ent: *std.atomic.Value(bool),
             fin: *std.atomic.Value(bool),
             out: *?anyerror,
@@ -5482,7 +5482,7 @@ test "Stage 6A: PeerAddress dialing, candidate replacement, overrides preserving
     var g: std.Io.Group = .init;
     defer g.cancel(io);
     try g.concurrent(io, struct {
-        fn run(ep: *net.Endpoint, pa: net.PeerAddress, proto: []const u8, ct: *const net.CancelToken, out: *?anyerror) void {
+        fn run(ep: *net.Endpoint, pa: net.PeerAddress, proto: []const u8, ct: *net.CancelToken, out: *?anyerror) void {
             if (ep.connectAddressWithOptions(pa, proto, .{ .timeout_ms = 4000, .cancel = ct })) |c| {
                 var conn = c;
                 conn.close();
@@ -5700,7 +5700,7 @@ test "RFC-0006 M1: slow AdmissionFn and exhausted worker quota fail closed witho
     var cancel_tok = net.CancelToken{};
     var cancel_res: ?net.StreamReadError = null;
     try g.concurrent(io, struct {
-        fn waitRead(st: *net.Stream, tok: *const net.CancelToken, out: *?net.StreamReadError) void {
+        fn waitRead(st: *net.Stream, tok: *net.CancelToken, out: *?net.StreamReadError) void {
             var b: [16]u8 = undefined;
             _ = st.readWithOptions(&b, .{ .cancel = tok }) catch |err| {
                 out.* = err;

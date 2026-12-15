@@ -602,7 +602,7 @@ fn checkStreamLifecycleCancelPartialAndLimits(io: std.Io, rt: net.Runtime) !void
         var bpg: std.Io.Group = .init;
         defer bpg.cancel(io);
         try bpg.concurrent(io, struct {
-            fn run(st: *net.Stream, slice: []const u8, tok: *const net.CancelToken, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool), out: *?anyerror) void {
+            fn run(st: *net.Stream, slice: []const u8, tok: *net.CancelToken, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool), out: *?anyerror) void {
                 ent.store(true, .release);
                 if (st.writeWithOptions(slice, .{ .timeout_ms = 3000, .cancel = tok })) |_| {
                     out.* = null;

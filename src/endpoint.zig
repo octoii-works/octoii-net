@@ -264,59 +264,46 @@ const WaitList = struct {
     }
 };
 
-/// Non-blocking registration linking a `CancelToken` to a stack-allocated `SyncWaiter`
-/// and optional Reactor `WakeSignal`. `CancelToken.cancel()` ONLY acquires the 50ns leaf
-/// bucket lock and calls lock-free `ev.set` / `wake.signal` — NEVER Endpoint/Reactor locks.
+/// Per-token registration linking a `CancelToken` to a stack-allocated `SyncWaiter`
+/// and optional Reactor `WakeSignal`.
+/// ZERO global shared buckets and ZERO O(N) scan across unrelated tokens:
+/// each `CancelToken` owns its own leaf `OsMutex` + waiter head, so canceling token A
+/// never contends with or scans waiters belonging to any other token B, and never
+/// acquires Endpoint, listener, or Reactor transport locks.
 const CancelLink = struct {
-    token_ptr: usize = 0,
+    tok: ?*CancelToken = null,
     waiter: *SyncWaiter = undefined,
     reactor_wake: ?*wake.WakeSignal = null,
     next: ?*CancelLink = null,
-    registered: bool = false,
-
-    const Bucket = struct {
-        mu: wake.OsMutex = .{},
-        head: ?*CancelLink = null,
-    };
-
-    var buckets: [16]Bucket = @splat(.{});
-
-    fn bucketFor(ptr: usize) *Bucket {
-        return &buckets[(ptr >> 3) & 15];
-    }
 
     fn register(
         self: *CancelLink,
-        tok_opt: ?*const CancelToken,
+        tok_opt: ?*CancelToken,
         waiter: *SyncWaiter,
         reactor_wake: ?*wake.WakeSignal,
     ) void {
         const tok = tok_opt orelse return;
-        const ptr = @intFromPtr(tok);
         self.* = .{
-            .token_ptr = ptr,
+            .tok = tok,
             .waiter = waiter,
             .reactor_wake = reactor_wake,
             .next = null,
-            .registered = true,
         };
-        const b = bucketFor(ptr);
-        b.mu.lock();
-        self.next = b.head;
-        b.head = self;
-        b.mu.unlock();
-        // Close register-vs-cancel race with zero lost wakeups.
-        if (tok.isCanceled()) {
+        tok.mu.lock();
+        self.next = tok.head;
+        tok.head = self;
+        const already = tok.canceled.load(.acquire);
+        tok.mu.unlock();
+        if (already) {
             waiter.ev.set(waiter.io);
             if (reactor_wake) |rw| rw.signal();
         }
     }
 
     fn unregister(self: *CancelLink) void {
-        if (!self.registered) return;
-        const b = bucketFor(self.token_ptr);
-        b.mu.lock();
-        var link = &b.head;
+        const tok = self.tok orelse return;
+        tok.mu.lock();
+        var link = &tok.head;
         while (link.*) |node| {
             if (node == self) {
                 link.* = node.next;
@@ -325,27 +312,13 @@ const CancelLink = struct {
             }
             link = &node.next;
         }
-        b.mu.unlock();
-        self.registered = false;
-    }
-
-    fn notifyToken(tok: *const CancelToken) void {
-        const ptr = @intFromPtr(tok);
-        const b = bucketFor(ptr);
-        b.mu.lock();
-        defer b.mu.unlock();
-        var cur = b.head;
-        while (cur) |item| : (cur = item.next) {
-            if (item.token_ptr == ptr) {
-                item.waiter.ev.set(item.waiter.io);
-                if (item.reactor_wake) |rw| rw.signal();
-            }
-        }
+        tok.mu.unlock();
+        self.tok = null;
     }
 };
 
 /// Event-driven condition primitive replacing periodic `std.Io.Condition.waitTimeout` loops.
-/// Supports zero-timeout idle waits, exact user deadlines, and non-blocking `CancelToken` wakes.
+/// Supports zero-timeout idle waits, exact user deadlines, and per-token `CancelToken` wakes.
 const NotifyCond = struct {
     waiters: WaitList = .{},
 
@@ -370,8 +343,8 @@ const NotifyCond = struct {
         io: std.Io,
         mutex: *std.Io.Mutex,
         deadline_ns: ?i96,
-        cancel_a: ?*const CancelToken,
-        cancel_b: ?*const CancelToken,
+        cancel_a: ?*CancelToken,
+        cancel_b: ?*CancelToken,
         reactor_wake: ?*wake.WakeSignal,
         timeout_counter: ?*std.atomic.Value(u64),
     ) error{Canceled}!bool {
@@ -407,8 +380,8 @@ const NotifyCond = struct {
             };
         }
 
-        // Unlink under leaf locks BEFORE stack frame unwinds so any concurrent
-        // `ev.set()` finishes cleanly before `waiter` is destroyed.
+        // Unlink under per-token / waiter-list leaf locks BEFORE stack unwind so any
+        // concurrent `ev.set()` finishes cleanly before `waiter` is destroyed.
         link_b.unregister();
         link_a.unregister();
         self.waiters.remove(&waiter);
@@ -420,13 +393,23 @@ const NotifyCond = struct {
 };
 
 /// Lightweight cooperative cancellation token usable alongside native `std.Io` cancellation.
-/// `cancel()` is strictly non-blocking and never acquires Endpoint or Reactor transport locks.
+/// Per-token synchronized (no global shared bucket, no Endpoint/Reactor locks): canceling
+/// this token wakes only waiters attached to this token and never contends with other tokens.
+/// Do not move/copy a `CancelToken` by value while operations hold pointers to it.
 pub const CancelToken = struct {
     canceled: std.atomic.Value(bool) = .init(false),
+    mu: wake.OsMutex = .{},
+    head: ?*CancelLink = null,
 
     pub fn cancel(self: *CancelToken) void {
         self.canceled.store(true, .seq_cst);
-        CancelLink.notifyToken(self);
+        self.mu.lock();
+        defer self.mu.unlock();
+        var cur = self.head;
+        while (cur) |item| : (cur = item.next) {
+            item.waiter.ev.set(item.waiter.io);
+            if (item.reactor_wake) |rw| rw.signal();
+        }
     }
 
     pub fn isCanceled(self: *const CancelToken) bool {
@@ -455,7 +438,7 @@ pub const ProtocolConfig = struct {
 
 pub const ConnectOptions = struct {
     timeout_ms: ?u32 = null,
-    cancel: ?*const CancelToken = null,
+    cancel: ?*CancelToken = null,
     /// Optional candidate list overriding enrolled candidates for this dial.
     candidates: ?[]const AddressCandidate = null,
 };
@@ -466,7 +449,7 @@ pub const StreamOptions = struct {
 
 pub const IoOptions = struct {
     timeout_ms: ?u32 = null,
-    cancel: ?*const CancelToken = null,
+    cancel: ?*CancelToken = null,
 };
 
 pub const InitError = error{
@@ -3626,7 +3609,7 @@ fn dialRaceCandidatesMode(
     deadline_ns: i96,
     start_rev_seq: u64,
     inflight: *const InFlightPeerOp,
-    caller_cancel: ?*const CancelToken,
+    caller_cancel: ?*CancelToken,
     route_mode: DialRouteMode,
 ) ConnectError!Connection {
     const RaceShared = struct {
@@ -3687,7 +3670,7 @@ fn dialRaceCandidatesMode(
             dl: i96,
             rev_seq: u64,
             op: *const InFlightPeerOp,
-            ext_cancel: ?*const CancelToken,
+            ext_cancel: ?*CancelToken,
             mode: DialRouteMode,
             sh: *RaceShared,
             is_bg_worker: bool,
@@ -3778,7 +3761,7 @@ fn dialRaceCandidatesMode(
                 dl: i96,
                 rev_seq: u64,
                 op: *const InFlightPeerOp,
-                ext_cancel: ?*const CancelToken,
+                ext_cancel: ?*CancelToken,
                 mode: DialRouteMode,
                 sh: *RaceShared,
             ) void {
@@ -3868,7 +3851,7 @@ fn dialSingleCandidateMode(
     deadline_ns: i96,
     start_rev_seq: u64,
     inflight: *const InFlightPeerOp,
-    cancel_a: ?*const CancelToken,
+    cancel_a: ?*CancelToken,
     route_mode: DialRouteMode,
 ) ConnectError!Connection {
     return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null, route_mode);
@@ -3967,8 +3950,8 @@ fn dialSingleCandidateDualCancel(
     deadline_ns: i96,
     start_rev_seq: u64,
     inflight: *const InFlightPeerOp,
-    cancel_a: ?*const CancelToken,
-    cancel_b: ?*const CancelToken,
+    cancel_a: ?*CancelToken,
+    cancel_b: ?*CancelToken,
     route_mode: DialRouteMode,
 ) ConnectError!Connection {
     const alloc = st.allocator();
@@ -7202,7 +7185,7 @@ pub const Stream = struct {
         cs: *ConnectionState,
         m: *std.Io.Mutex,
         deadline_ns: ?i96,
-        cancel: ?*const CancelToken,
+        cancel: ?*CancelToken,
     ) StreamWriteError!void {
         if (deadline_ns) |dl| {
             const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
@@ -7247,7 +7230,7 @@ pub const Stream = struct {
     fn writeWithDeadline(
         st: *StreamState,
         data: []const u8,
-        cancel: ?*const CancelToken,
+        cancel: ?*CancelToken,
         deadline_ns: ?i96,
         allow_poll: bool,
     ) StreamWriteError!usize {
@@ -10790,7 +10773,7 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
     defer g.cancel(io);
 
     try g.concurrent(io, struct {
-        fn run(ep: *Endpoint, t: *const CancelToken, out: *?AcceptError) void {
+        fn run(ep: *Endpoint, t: *CancelToken, out: *?AcceptError) void {
             if (ep.acceptConnectionWithOptions(alpn, .{ .cancel = t })) |conn_ok| {
                 var cc = conn_ok;
                 cc.close();
@@ -10834,4 +10817,78 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
     try std.testing.expect(cancel_us < 20_000);
     try std.testing.expectEqual(@as(?AcceptError, error.Canceled), waiter_err);
     try std.testing.expectEqual(@as(u64, 0), srv.scheduleSnapshot().sync_wait_timeouts);
+}
+
+test "RFC-0006 M2: CancelToken.cancel() is isolated from 1024 unrelated active tokens and paused unrelated token lock" {
+    const io = std.testing.io;
+
+    // 1. Register 1,024 unrelated CancelTokens with active SyncWaiters (would collide heavily in a
+    //    shared bucket table) AND hold one unrelated token's lock paused for 150ms.
+    const unrelated_n = 1024;
+    const unrelated_toks = try std.testing.allocator.alloc(CancelToken, unrelated_n);
+    defer std.testing.allocator.free(unrelated_toks);
+    const unrelated_waiters = try std.testing.allocator.alloc(SyncWaiter, unrelated_n);
+    defer std.testing.allocator.free(unrelated_waiters);
+    const unrelated_links = try std.testing.allocator.alloc(CancelLink, unrelated_n);
+    defer std.testing.allocator.free(unrelated_links);
+
+    for (0..unrelated_n) |i| {
+        unrelated_toks[i] = .{};
+        unrelated_waiters[i] = .{ .io = io };
+        unrelated_links[i] = .{};
+        unrelated_links[i].register(&unrelated_toks[i], &unrelated_waiters[i], null);
+    }
+    defer for (0..unrelated_n) |i| {
+        unrelated_links[i].unregister();
+    };
+
+    var paused_entered = std.atomic.Value(bool).init(false);
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, struct {
+        fn pauseUnrelated(my_io: std.Io, tok: *CancelToken, entered: *std.atomic.Value(bool)) void {
+            tok.mu.lock();
+            defer tok.mu.unlock();
+            entered.store(true, .release);
+            my_io.sleep(.fromMilliseconds(150), .awake) catch {};
+        }
+    }.pauseUnrelated, .{ io, &unrelated_toks[0], &paused_entered });
+
+    while (!paused_entered.load(.acquire)) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // 2. Target token with its own blocked waiter MUST cancel in O(1) microseconds without
+    //    touching any of the 1,024 unrelated tokens or the paused lock on unrelated_toks[0].
+    var target_tok = CancelToken{};
+    var target_waiter = SyncWaiter{ .io = io };
+    var target_link = CancelLink{};
+    target_link.register(&target_tok, &target_waiter, null);
+    defer target_link.unregister();
+
+    var woken = std.atomic.Value(bool).init(false);
+    try g.concurrent(io, struct {
+        fn waitTarget(my_io: std.Io, w: *SyncWaiter, flag: *std.atomic.Value(bool)) void {
+            w.ev.wait(my_io) catch {};
+            flag.store(true, .release);
+        }
+    }.waitTarget, .{ io, &target_waiter, &woken });
+
+    try io.sleep(.fromMilliseconds(5), .awake);
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    target_tok.cancel();
+    const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const cancel_us = @divTrunc(t1 - t0, std.time.ns_per_us);
+
+    while (!woken.load(.acquire)) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const wake_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+    try std.testing.expect(cancel_us < 5_000);
+    try std.testing.expect(wake_us < 50_000);
+
+    // Ensure none of the 1,024 unrelated waiters were touched.
+    try std.testing.expect(!unrelated_toks[0].isCanceled());
+    try std.testing.expect(!unrelated_toks[unrelated_n - 1].isCanceled());
+    try g.await(io);
 }

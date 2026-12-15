@@ -1294,7 +1294,7 @@ fn readLineDeadline(io: std.Io, stream: *net.Stream, buf: []u8, deadline_ns: i96
     return readLineCancelable(io, stream, buf, deadline_ns, null);
 }
 
-fn readLineCancelable(io: std.Io, stream: *net.Stream, buf: []u8, deadline_ns: i96, cancel: ?*const net.CancelToken) !?[]const u8 {
+fn readLineCancelable(io: std.Io, stream: *net.Stream, buf: []u8, deadline_ns: i96, cancel: ?*net.CancelToken) !?[]const u8 {
     var len: usize = 0;
     while (len < buf.len) {
         const now = std.Io.Clock.awake.now(io).nanoseconds;
