@@ -1,10 +1,10 @@
 # Octoii Net
 
-**Peer identity, pairing, and encrypted application networking.**
+**An SDK for connecting applications across devices.**
 
-An application can enroll a device once and reach it as its address changes.
-Octoii Net is designed to authenticate the peer, find a usable path, and
-carry application data without a virtual network interface or system route changes.
+Pair a device once, then connect to its authenticated identity as addresses
+change. Applications can use the Zig SDK directly without an account, a local
+daemon, a virtual network interface, or changes to system routes.
 
 ## Components
 
@@ -18,9 +18,23 @@ carry application data without a virtual network interface or system route chang
   Operators can self-host it. The relay can observe routing metadata and traffic
   patterns, but endpoint traffic keys stay on the devices.
 
-This repository targets two deliverables, an embeddable SDK and a standalone
-relay. Applications decide what a connected peer can do. They also own storage
-formats, group membership, key rotation, and synchronization.
+## Choosing an integration
+
+The Zig SDK and standalone Go Relay are available today. A local Agent,
+CLI forwarding and integration with Octoii Control Plane are planned.
+
+| Goal | Integration | Status |
+| --- | --- | --- |
+| Own identity, connections and streams in your process | [Zig SDK](docs/api.md) | Available |
+| Carry encrypted traffic over a self-hosted intermediary | [Standalone Relay](relay/README.md) with preconfigured peers | Available |
+| Use the SDK from another process or language | Optional local Agent over IPC | Planned |
+| Connect an existing TCP service without modifying it | CLI forwarding through an explicitly authorized service | Planned |
+| Find a service by name, such as `studio/ark` | Optional Control Plane directory client | Planned |
+
+An application can keep local names and approvals even when it uses a Relay.
+The receiving application decides what a connected peer may do. See
+[ADR 0004](docs/adr/0004-sdk-agent-control-plane.md) for the integration
+boundaries and how these options fit together.
 
 ## Embedding the SDK
 
