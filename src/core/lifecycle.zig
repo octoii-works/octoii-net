@@ -252,9 +252,11 @@ pub fn submitShutdown(ep: *EndpointState) async_api.SubmitError!async_api.OpId {
             shutdownAll(e);
             state.slots.markCompleted(op_id);
             state.events.pushGuaranteed(e.io, .{
-                .op_completed = .{
-                    .op_id = op_id,
-                    .result = .shutdown_complete,
+                .event = .{
+                    .op_completed = .{
+                        .op_id = op_id,
+                        .result = .shutdown_complete,
+                    },
                 },
             });
         }

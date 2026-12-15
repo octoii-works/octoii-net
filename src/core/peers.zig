@@ -143,6 +143,141 @@ pub fn updatePeerCandidates(st: *EndpointState, peer_id: PeerId, candidates: []c
     entry.candidates = new_candidates;
 }
 
+pub const RevokeFenceResult = struct {
+    target_seq: u64 = 0,
+    persist_err: ?error{OutOfMemory} = null,
+    closing: bool = false,
+};
+
+/// Phase 1 (synchronous logical fencing): advances `revocation_seq`, persists tombstone
+/// (or records OOM revocation watermark), invalidates all in-flight admissions/dials,
+/// removes pre-revocation queued connections from accept queues, and wakes waiters.
+/// Never blocks on Reactor or worker tasks.
+pub fn fencePeerRevocationSync(st: *EndpointState, peer_id: PeerId) RevokeFenceResult {
+    st.mutex.lockUncancelable(st.io);
+    defer st.mutex.unlock(st.io);
+    if (st.isClosing()) return .{ .closing = true };
+
+    const target_seq = st.revocation_seq.fetchAdd(1, .acq_rel) + 1;
+    var persist_err: ?error{OutOfMemory} = null;
+    if (st.peers.getPtr(peer_id.bytes)) |entry| {
+        entry.revoked = true;
+        entry.last_revoke_seq = target_seq;
+    } else {
+        st.peers.put(st.allocator(), peer_id.bytes, .{
+            .revoked = true,
+            .last_revoke_seq = target_seq,
+        }) catch {
+            persist_err = error.OutOfMemory;
+            st.recordOomRevokeLocked(peer_id, target_seq);
+        };
+    }
+
+    // Invalidate every in-flight inbound admission and outbound dial for this peer.
+    var op_node = st.inflight_peer_ops;
+    while (op_node) |node| {
+        if (node.peer_id.eql(peer_id)) {
+            node.revoked = true;
+        }
+        op_node = node.next;
+    }
+
+    // Remove any queued-but-unpublished pre-revocation connections from accept queues.
+    // Each queued connection also holds a ref in `st.all_connections`, so dropping the
+    // queue ref here cannot drop refs to zero while holding `st.mutex`.
+    var proto_it = st.protocols.valueIterator();
+    while (proto_it.next()) |pptr| {
+        const p = pptr.*;
+        var i: usize = 0;
+        while (i < p.accept_queue.items.len) {
+            const queued = p.accept_queue.items[i];
+            if (queued.peer_id.eql(peer_id) and queued.started_rev_seq < target_seq) {
+                const dropped = p.accept_queue.orderedRemove(i);
+                dropped.release();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    st.cond.broadcast(st.io);
+    return .{
+        .target_seq = target_seq,
+        .persist_err = persist_err,
+        .closing = false,
+    };
+}
+
+/// Phase 2 (single-writer Reactor teardown): closes all pre-revocation live connections
+/// with zero heap allocation, revokes relay/ephemeral routes atomically without polluting
+/// newer re-enrolled generations, schedules off-Reactor ICE drain, and wakes engines.
+pub fn teardownRevokedPeerOnWriter(st: *EndpointState, peer_id: PeerId, target_seq: u64, persist_failed: bool) void {
+    st.assertReactorWriter();
+
+    const BatchItem = struct {
+        conn: *ConnectionState,
+        published: bool,
+    };
+    while (true) {
+        var batch: [16]BatchItem = undefined;
+        var batch_len: usize = 0;
+
+        st.mutex.lockUncancelable(st.io);
+        for (st.all_connections.items) |conn| {
+            if (conn.peer_id.eql(peer_id) and
+                conn.started_rev_seq < target_seq and
+                !conn.closed_atomic.load(.acquire))
+            {
+                conn.retain();
+                batch[batch_len] = .{
+                    .conn = conn,
+                    .published = conn.published,
+                };
+                batch_len += 1;
+                if (batch_len == batch.len) break;
+            }
+        }
+        st.mutex.unlock(st.io);
+
+        if (batch_len == 0) break;
+
+        for (batch[0..batch_len]) |item| {
+            const conn = item.conn;
+            const m = conn.owner.mutex();
+            m.lockUncancelable(st.io);
+            conn.closeLocked(error.PeerRevoked, true);
+            if (!item.published) {
+                conn.detachStreamsLocked();
+            }
+            m.unlock(st.io);
+        }
+
+        for (batch[0..batch_len]) |item| {
+            const conn = item.conn;
+            if (!item.published) {
+                if (st.unregisterConnection(conn)) conn.release();
+            }
+            conn.release();
+        }
+    }
+
+    revokeRelayRoutesOnWriter(st, peer_id, persist_failed);
+    st.scheduleDrainIceOffReactor();
+
+    for (st.clientEngines()) |maybe_cl| {
+        if (maybe_cl) |cl| {
+            cl.mutex.lockUncancelable(st.io);
+            cl.cond.broadcast(st.io);
+            cl.mutex.unlock(st.io);
+        }
+    }
+    if (st.listener) |l| {
+        l.mutex.lockUncancelable(st.io);
+        l.cond.broadcast(st.io);
+        l.mutex.unlock(st.io);
+    }
+}
+
 /// RFC 0001 §4 & RFC 0003 §2.5: Revoke a peer. Invalidates in-flight admissions/dials,
 /// clears queued connections and relay routes, terminates all matching live connections
 /// with zero heap allocation, and wakes waiters.
@@ -155,60 +290,17 @@ pub fn updatePeerCandidates(st: *EndpointState, peer_id: PeerId, candidates: []c
 ///   down and waiters are woken, and `error.OutOfMemory` is returned to indicate future
 ///   reconnections are not guaranteed to be blocked.
 pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
-    if (!st.beginOp()) return;
+    _ = try revokePeerReturningSeq(st, peer_id);
+}
+
+pub fn revokePeerReturningSeq(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!u64 {
+    if (!st.beginOp()) return 0;
     defer st.endOp();
 
-    var persist_err: ?error{OutOfMemory} = null;
-    var target_seq: u64 = 0;
-
-    {
-        st.mutex.lockUncancelable(st.io);
-        defer st.mutex.unlock(st.io);
-        if (st.isClosing()) return;
-
-        target_seq = st.revocation_seq.fetchAdd(1, .acq_rel) + 1;
-        if (st.peers.getPtr(peer_id.bytes)) |entry| {
-            entry.revoked = true;
-            entry.last_revoke_seq = target_seq;
-        } else {
-            st.peers.put(st.allocator(), peer_id.bytes, .{
-                .revoked = true,
-                .last_revoke_seq = target_seq,
-            }) catch {
-                persist_err = error.OutOfMemory;
-                st.recordOomRevokeLocked(peer_id, target_seq);
-            };
-        }
-
-        // Invalidate every in-flight inbound admission and outbound dial for this peer.
-        var op_node = st.inflight_peer_ops;
-        while (op_node) |node| {
-            if (node.peer_id.eql(peer_id)) {
-                node.revoked = true;
-            }
-            op_node = node.next;
-        }
-
-        // Remove any queued-but-unpublished pre-revocation connections from accept queues.
-        // Each queued connection also holds a ref in `st.all_connections`, so dropping the
-        // queue ref here cannot drop refs to zero while holding `st.mutex`.
-        var proto_it = st.protocols.valueIterator();
-        while (proto_it.next()) |pptr| {
-            const p = pptr.*;
-            var i: usize = 0;
-            while (i < p.accept_queue.items.len) {
-                const queued = p.accept_queue.items[i];
-                if (queued.peer_id.eql(peer_id) and queued.started_rev_seq < target_seq) {
-                    const dropped = p.accept_queue.orderedRemove(i);
-                    dropped.release();
-                } else {
-                    i += 1;
-                }
-            }
-        }
-
-        st.cond.broadcast(st.io);
-    }
+    const fence = fencePeerRevocationSync(st, peer_id);
+    if (fence.closing) return 0;
+    const persist_err = fence.persist_err;
+    const target_seq = fence.target_seq;
 
     // Close all matching pre-revocation live connections with zero heap allocation using
     // a fixed stack batch loop, strictly unlocking `st.mutex` before `conn.owner.mutex()`.
@@ -332,6 +424,7 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
     }
 
     if (persist_err) |err| return err;
+    return target_seq;
 }
 
 fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed: bool) void {

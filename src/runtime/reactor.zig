@@ -52,6 +52,7 @@ pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnav
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
     };
     ep.reactor_started = true;
+    ep.reactor_started_atomic.store(true, .release);
     ep.reactor_worker_reserved = true;
     ep.reactor_wake.signal();
 }
@@ -65,6 +66,7 @@ pub fn onGroupStopped(ep: *EndpointState) void {
         ep.reactor_worker_reserved = false;
     }
     ep.reactor_started = false;
+    ep.reactor_started_atomic.store(false, .release);
 }
 
 /// Close the Reactor wake primitive after all engines and connections are destroyed.

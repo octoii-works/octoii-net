@@ -121,6 +121,7 @@ pub const EndpointState = struct {
     client_v6_atomic: std.atomic.Value(?*ClientEngine) = .init(null),
     reactor_wake: wake.WakeSignal = .{},
     reactor_started: bool = false,
+    reactor_started_atomic: std.atomic.Value(bool) = .init(false),
     reactor_worker_reserved: bool = false,
     cmd_queue: cmd.Queue = .{},
     writer_guard: cmd.WriterGuard = .{},

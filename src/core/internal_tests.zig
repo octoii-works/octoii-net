@@ -3724,23 +3724,19 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     _ = try s_st.readWithOptions(&seed_buf, .{ .timeout_ms = 2000 });
 
     // Part A: Zero-drain multi-wave normal ops + 20 (>16) lifecycle revokes + shutdown.
-    // Fill ALL 256 normal slots across waves WITHOUT draining any completions.
+    // Submit 4 waves of 64 writes (= 256 normal slots) WITHOUT draining any completions,
+    // letting each wave complete on the Reactor (releasing its pooled write buffers while
+    // retaining its pre-reserved completion slot until host drain!).
     var normal_ids: std.ArrayListUnmanaged(u64) = .empty;
     defer normal_ids.deinit(alloc);
-    for (0..300) |_| {
-        const res = cli.submitWrite(&c_st, "w");
-        if (res) |oid| {
+    for (0..4) |_| {
+        for (0..64) |_| {
+            const oid = try cli.submitWrite(&c_st, "w");
             try normal_ids.append(alloc, oid.toInt());
-        } else |err| {
-            try std.testing.expectEqual(error.ResourceExhausted, err);
-            break;
         }
-        // Pause midway so earlier ops finish on Reactor while host has NOT drained them.
-        if (normal_ids.items.len == 128) {
-            try io.sleep(.fromMilliseconds(30), .awake);
-        }
+        try io.sleep(.fromMilliseconds(30), .awake);
     }
-    // Completed-but-undrained ops MUST hold their completion capacity so Wave 2 cannot
+    // Completed-but-undrained ops MUST hold their completion capacity so Wave 5 cannot
     // exceed the 256-slot normal cap and cause drops!
     try std.testing.expectEqual(@as(usize, 256), normal_ids.items.len);
     try std.testing.expectError(error.ResourceExhausted, cli.submitWrite(&c_st, "overflow"));
@@ -3837,4 +3833,181 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     try io.sleep(.fromMilliseconds(60), .awake);
     _ = try cli2.submitShutdown();
     try io.sleep(.fromMilliseconds(60), .awake);
+}
+
+test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, scrubs queued reads/handles, survives re-enroll, and reports OOM reliably" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "p03-revoke-sync/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x94)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 4, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x95)),
+        .limits = .{ .max_workers = 4, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("secret-before-revoke", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+
+    // Queue a completed `.stream_read` (with pooled EventBuffer) AND a completed `.stream_opened`
+    // in `srv`'s EventRing without draining them!
+    const op_read_queued = try srv.submitRead(&s_st, 1024);
+    const op_open_queued = try srv.submitOpenStream(&s_conn, .{});
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    // Exhaust ALL remaining worker budget on `srv` (so `reserveWorker()` returns ResourceExhausted)
+    // AND exhaust ALL remaining normal op slots (254 more writes -> 256/256 full)!
+    const srv_st = srv.state.?;
+    var held_workers: usize = 0;
+    while (srv_st.tracker.reserveWorker()) |_| {
+        held_workers += 1;
+    } else |_| {}
+    defer for (0..held_workers) |_| srv_st.tracker.releaseWorker();
+
+    var filler_ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer filler_ids.deinit(alloc);
+    while (srv.submitWrite(&s_st, "")) |fid| {
+        try filler_ids.append(alloc, fid.toInt());
+    } else |err| {
+        try std.testing.expectEqual(error.ResourceExhausted, err);
+    }
+    try std.testing.expectEqual(@as(usize, 254), filler_ids.items.len);
+
+    // 1. `submitRevokePeer` MUST succeed even when ALL workers AND ALL normal op slots are exhausted!
+    const op_rev = try srv.submitRevokePeer(cli.peerId());
+
+    // 2. BEFORE any drain or Reactor turn: logical fencing MUST ALREADY BE ACTIVE!
+    try std.testing.expect(srv_st.isPeerRevoked(cli.peerId()));
+    try std.testing.expectError(error.PeerRevoked, srv.submitOpenStream(&s_conn, .{}));
+    try std.testing.expectError(error.PeerRevoked, srv.submitRead(&s_st, 64));
+    try std.testing.expectError(error.PeerRevoked, srv.submitWrite(&s_st, "x"));
+
+    // 3. Re-enroll `cli` IMMEDIATELY (before draining or waiting for teardown):
+    //    pre-revocation `s_conn` MUST stay fenced (`PeerRevoked`), never revived!
+    try srv.enrollPeer(cli.peerId(), &.{});
+    try std.testing.expectError(error.PeerRevoked, srv.submitOpenStream(&s_conn, .{}));
+    try std.testing.expectError(error.PeerRevoked, srv.submitRead(&s_st, 64));
+    try std.testing.expectError(error.PeerRevoked, srv.submitWrite(&s_st, "x"));
+
+    // Release held workers so new connection admission works later, then drain all events.
+    for (0..held_workers) |_| srv_st.tracker.releaseWorker();
+    held_workers = 0;
+
+    var saw_read_scrubbed = false;
+    var saw_open_scrubbed = false;
+    var saw_revoked_ok = false;
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    var ev_buf: [16]endpoint.EndpointEvent = undefined;
+    while (!saw_read_scrubbed or !saw_open_scrubbed or !saw_revoked_ok) {
+        const dr = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            const oid = ev.op_completed.op_id.toInt();
+            if (oid == op_read_queued.toInt()) {
+                saw_read_scrubbed = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.PeerRevoked, e),
+                    else => return error.StaleReadDeliveredAfterRevoke,
+                }
+            } else if (oid == op_open_queued.toInt()) {
+                saw_open_scrubbed = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.PeerRevoked, e),
+                    .stream_opened => |s_val| {
+                        var s = s_val;
+                        s.close();
+                        return error.StaleStreamHandleDeliveredAfterRevoke;
+                    },
+                    else => return error.StaleStreamHandleDeliveredAfterRevoke,
+                }
+            } else if (oid == op_rev.toInt()) {
+                saw_revoked_ok = true;
+                switch (ev.op_completed.result) {
+                    .peer_revoked => |r| try r,
+                    else => return error.ExpectedPeerRevoked,
+                }
+            } else {
+                // Cleanup any unexpected stream/buffer from filler ops if needed.
+                switch (ev.op_completed.result) {
+                    .stream_opened => |s_val| {
+                        var s = s_val;
+                        s.close();
+                    },
+                    .stream_read => |rd| srv.releaseEventBuffer(rd.buf),
+                    else => {},
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+    try std.testing.expect(s_conn.isClosed());
+
+    // Brand-new connection AFTER re-enroll succeeds cleanly!
+    var c_new = try cli.connect(srv.peerId(), alpn);
+    defer c_new.close();
+    var s_new = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_new.close();
+
+    // 4. Reliable OOM persistence failure result: fill `st.peers` to its current hashmap
+    //    capacity so the next insert MUST allocate, then fill `tracked_memory_bytes` to
+    //    ceiling and verify `submitRevokePeer` still delivers `.peer_revoked = error.OutOfMemory`!
+    {
+        var pad_i: u8 = 0;
+        while (true) : (pad_i += 1) {
+            srv_st.mutex.lockUncancelable(io);
+            const full = srv_st.peers.count() > 0 and srv_st.peers.count() >= (srv_st.peers.capacity() * 4) / 5;
+            srv_st.mutex.unlock(io);
+            if (full) break;
+            try srv.enrollPeer(.{ .bytes = @splat(0xB0 +% pad_i) }, &.{});
+        }
+    }
+    const snap_before = srv_st.tracker.snapshot();
+    const fill_bytes = srv_st.limits.max_tracked_memory - snap_before.tracked_memory_bytes;
+    const hog = try srv_st.allocator().alloc(u8, fill_bytes);
+    defer srv_st.allocator().free(hog);
+
+    const unknown_peer = PeerId{ .bytes = @splat(0xEE) };
+    const op_rev_oom = try srv.submitRevokePeer(unknown_peer);
+    var saw_oom = false;
+    const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!saw_oom) {
+        const dr = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.toInt() == op_rev_oom.toInt()) {
+                saw_oom = true;
+                switch (ev.op_completed.result) {
+                    .peer_revoked => |r| try std.testing.expectError(error.OutOfMemory, r),
+                    else => return error.ExpectedPeerRevokedOom,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
 }
