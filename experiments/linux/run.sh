@@ -846,6 +846,20 @@ if [[ "$WITH_ICE" == "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# 2b. Single-loop Linux epoll Host Consumer (Debug & ReleaseSafe)
+# ---------------------------------------------------------------------------
+if grep -q '"exp-host-loop"' build.zig; then
+    echo ">>> [2b/5] Single-loop Linux epoll host consumer (Debug & ReleaseSafe)"
+    if [[ "$STATIC_ONLY" == "true" ]]; then
+        zig build exp-host-loop -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+        zig build exp-host-loop -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+    else
+        zig build exp-host-loop "${ZIG_SSL_ARGS[@]}"
+        zig build exp-host-loop -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # 3. Stage 5B Short Lifecycle Soak (exercises Linux /proc/self in metrics.c)
 # ---------------------------------------------------------------------------
 if [[ "$WITH_SOAK" == "true" ]]; then
