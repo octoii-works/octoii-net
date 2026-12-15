@@ -116,7 +116,7 @@ const WirePacketKind = enum {
     other,
 };
 
-/// Classify wire UDP payloads per RFC 7983 / `src/ice_packets.zig` demux rules so
+/// Classify wire UDP payloads per RFC 7983 / `src/ice/packets.zig` demux rules so
 /// actual QUIC datagrams are counted strictly separately from STUN checks and 1200 B probes.
 fn classifyWirePacket(data: []const u8) WirePacketKind {
     if (data.len == 0) return .other;

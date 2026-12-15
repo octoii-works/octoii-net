@@ -1,6 +1,6 @@
 // Controlled-experiment-only wildcard dual-stack (`[::]:P`, `IPV6_V6ONLY=0`) ICE probe.
 // NEVER exposed by default or in the public SDK (public SDK binds strictly `127.0.0.1` or `::1`).
-// Uses unmodified pinned libjuice 1.7.6 and reuses `src/ice.zig`'s sanitizer and selected-pair verifier.
+// Uses unmodified pinned libjuice 1.7.6 and reuses `src/ice/agent.zig`'s sanitizer and selected-pair verifier.
 const std = @import("std");
 const c = @import("c_openssl");
 const ice = @import("src/ice/agent.zig");

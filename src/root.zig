@@ -64,6 +64,7 @@ pub const endpoint = @import("endpoint.zig");
 
 test {
     _ = @import("runtime/wake.zig");
+    _ = @import("runtime/sync.zig");
     _ = @import("runtime/budget.zig");
     _ = @import("transport/openssl.zig");
     _ = @import("transport/ws.zig");
