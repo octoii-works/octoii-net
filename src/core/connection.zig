@@ -1,0 +1,772 @@
+// QUIC connection state and public `Connection` handle: streams, lifecycle, path status, and opt-in ICE.
+const std = @import("std");
+const identity = @import("../identity.zig");
+const path = @import("../routing/path.zig");
+const adaptive = @import("../routing/adaptive.zig");
+const budget = @import("../runtime/budget.zig");
+const ice = @import("../ice/agent.zig");
+const control = @import("../ice/control.zig");
+const openssl = @import("../transport/openssl.zig");
+const types = @import("types.zig");
+const engines = @import("engines.zig");
+const ephemeral = @import("ephemeral.zig");
+const endpoint_state = @import("endpoint_state.zig");
+const stream_mod = @import("stream.zig");
+const datapath = @import("datapath.zig");
+const c = openssl.c;
+const PeerId = identity.PeerId;
+const StreamClass = budget.StreamClass;
+const IoOptions = types.IoOptions;
+const StreamOptions = types.StreamOptions;
+const StreamOpenError = types.StreamOpenError;
+const StreamAcceptError = types.StreamAcceptError;
+const mapConnectionTerminalError = types.mapConnectionTerminalError;
+const mapAcceptTerminalError = types.mapAcceptTerminalError;
+const TransportOwner = engines.TransportOwner;
+const ProbeKeys = engines.ProbeKeys;
+const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
+const detachEphemeralIceLocked = ephemeral.detachEphemeralIceLocked;
+const detachRouteIceLocked = datapath.detachRouteIceLocked;
+const keysFor = datapath.keysFor;
+const EndpointState = endpoint_state.EndpointState;
+const StreamState = stream_mod.StreamState;
+const Stream = stream_mod.Stream;
+
+pub const ConnectionState = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    endpoint: *EndpointState,
+    owner: TransportOwner,
+    ssl: ?*c.SSL,
+    peer_id: PeerId,
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8,
+    closed: bool = false,
+    terminal_err: ?anyerror = null,
+    active_streams: u32 = 0,
+    budget_held: bool = true,
+    streams: std.ArrayListUnmanaged(*StreamState) = .empty,
+    incoming_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
+    published: bool = false,
+    started_rev_seq: u64 = 0,
+    closed_atomic: std.atomic.Value(bool) = .init(false),
+    /// Client-side QUIC local SCID captured on the Initial packet for direction
+    /// demultiplexing over a shared dual-role WSS relay.
+    local_cid: path.Cid = .{},
+    /// Bound `draft2` ephemeral relay route on `ListenerEngine` (`null` for direct/static/client).
+    ephemeral_route: ?*EphemeralRelayRoute = null,
+    ephemeral_active_counted: bool = false,
+
+    // The accept queue and the packet pump use different locks.
+    lost: std.atomic.Value(bool) = .init(false),
+    probe_keys: ?ProbeKeys = null,
+    ice_busy: std.atomic.Value(bool) = .init(false),
+
+    pub fn retain(self: *ConnectionState) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *ConnectionState) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            self.endpoint.unregisterOwnedConnection(self);
+            self.freeResources();
+        }
+    }
+
+    pub fn alpnSlice(self: *const ConnectionState) []const u8 {
+        return self.alpn_buf[0..self.alpn_len];
+    }
+
+    pub fn closeLocked(self: *ConnectionState, terminal_err: ?anyerror, rapid_quic_close: bool) void {
+        if (self.closed) {
+            if (self.terminal_err == null and terminal_err != null) {
+                self.terminal_err = terminal_err;
+            }
+            self.closed_atomic.store(true, .release);
+            return;
+        }
+        self.closed = true;
+        if (terminal_err) |err| if (err == error.ConnectionLost) self.lost.store(true, .release);
+        if (self.probe_keys) |*keys| {
+            std.crypto.secureZero(u8, std.mem.asBytes(keys));
+            self.probe_keys = null;
+        }
+        if (terminal_err) |e| self.terminal_err = e;
+
+        // Invalidate all child streams and release their stream & queue budgets.
+        for (self.streams.items) |st| {
+            if (st.tracked_queued_bytes > 0) {
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+            }
+            if (st.ssl) |s| {
+                c.SSL_free(s);
+                st.ssl = null;
+            }
+            if (st.budget_held) {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                st.budget_held = false;
+            }
+            st.closed_local = true;
+        }
+
+        // Drop incoming_streams queue references (unaccepted streams).
+        for (self.incoming_streams.items) |st| {
+            st.release();
+        }
+        self.incoming_streams.clearRetainingCapacity();
+
+        if (self.ssl) |s| {
+            if (rapid_quic_close) {
+                const args = c.SSL_SHUTDOWN_EX_ARGS{
+                    .quic_error_code = 0,
+                    .quic_reason = null,
+                };
+                _ = c.SSL_shutdown_ex(
+                    s,
+                    c.SSL_SHUTDOWN_FLAG_RAPID | c.SSL_SHUTDOWN_FLAG_NO_BLOCK | c.SSL_SHUTDOWN_FLAG_NO_STREAM_FLUSH,
+                    &args,
+                    @sizeOf(c.SSL_SHUTDOWN_EX_ARGS),
+                );
+                _ = c.SSL_handle_events(s);
+                self.owner.flushAndWakeLocked(self.endpoint.io);
+            }
+            c.SSL_free(s);
+            self.ssl = null;
+        }
+
+        if (self.ephemeral_route) |r| {
+            if (self.ephemeral_active_counted) {
+                if (r.active_refs > 0) r.active_refs -= 1;
+                self.ephemeral_active_counted = false;
+            }
+            // Only reset in-flight liveness if this closing connection signed the challenge
+            // or was the last active ref on `r`; surviving sibling connections keep their
+            // own liveness checks or smoothly take over on the next tick.
+            if (r.liveness_conn == self or r.active_refs == 0) {
+                r.resetLivenessLocked();
+            }
+            if (self.owner == .listener) {
+                const connections = self.owner.listener.connections.items;
+                var surviving: usize = 0;
+                var surviving_with_keys: usize = 0;
+                for (connections) |other| {
+                    if (other == self or other.closed or other.ephemeral_route != r) continue;
+                    surviving += 1;
+                    if (keysFor(other) != null) surviving_with_keys += 1;
+                }
+                if (surviving == 0) {
+                    if (r.ice_checks != null) {
+                        r.ice_epoch +%= 1;
+                        detachEphemeralIceLocked(self.endpoint, r, .address_changed);
+                        r.active = .relay;
+                        r.reason = .initial;
+                    }
+                    if (r.relay_failed) {
+                        r.failed = true;
+                    }
+                } else if (r.ice_checks != null and r.ice_agent != null) {
+                    if (surviving_with_keys == 0) {
+                        r.ice_epoch +%= 1;
+                        detachEphemeralIceLocked(self.endpoint, r, .address_changed);
+                        if (r.relay_failed) {
+                            r.failed = true;
+                            for (connections) |other| {
+                                if (other != self and !other.closed and other.ephemeral_route == r) {
+                                    other.closeLocked(error.ConnectionLost, false);
+                                }
+                            }
+                        }
+                    } else if (r.auto) |*state| {
+                        state.cancel(&self.endpoint.tracker);
+                        state.next = std.Io.Clock.awake.now(self.endpoint.io).nanoseconds;
+                    }
+                }
+            }
+        }
+
+        if (self.budget_held) {
+            self.endpoint.tracker.releaseConnection(self.peer_id);
+            self.budget_held = false;
+        }
+
+        if (self.ephemeral_route == null) {
+            if (self.owner.port().findRouteByPeer(self.peer_id)) |route| {
+                const connections = switch (self.owner) {
+                    inline else => |eng| eng.connections.items,
+                };
+                var surviving: usize = 0;
+                var surviving_with_keys: usize = 0;
+                for (connections) |other| {
+                    if (other == self or other.closed or other.ephemeral_route != null or !other.peer_id.eql(self.peer_id)) continue;
+                    surviving += 1;
+                    if (keysFor(other) != null) surviving_with_keys += 1;
+                }
+                if (surviving == 0) {
+                    // Last-owner cleanup: no live connections remain on this route.
+                    route.direct_relay_lost = false;
+                    if (route.ice_checks != null) {
+                        route.ice_epoch +%= 1;
+                        detachRouteIceLocked(self.endpoint, route, .address_changed);
+                        route.active = .relay;
+                        route.reason = .initial;
+                    } else if (route.auto) |*state| {
+                        state.cancel(route.tracker);
+                        state.* = .{ .config = state.config };
+                        route.clear();
+                        route.active = .relay;
+                        route.reason = .initial;
+                    }
+                } else if (route.ice_checks != null and route.ice_agent != null) {
+                    if (surviving_with_keys == 0) {
+                        // Cannot safely authenticate probes with any surviving connection:
+                        // detach ICE and fall back to authenticated Relay for renegotiation.
+                        route.ice_epoch +%= 1;
+                        detachRouteIceLocked(self.endpoint, route, .address_changed);
+                        if (route.failed or route.direct_relay_lost) {
+                            route.direct_relay_lost = false;
+                            for (connections) |other| {
+                                if (other != self and !other.closed and other.ephemeral_route == null and other.peer_id.eql(self.peer_id)) {
+                                    other.closeLocked(error.ConnectionLost, false);
+                                }
+                            }
+                        }
+                    } else if (route.auto) |*state| {
+                        // Cancel any in-flight probe challenge from the closing connection and
+                        // immediately re-verify using a surviving connection's own TLS keys.
+                        state.cancel(route.tracker);
+                        state.next = std.Io.Clock.awake.now(self.endpoint.io).nanoseconds;
+                    }
+                }
+            }
+        }
+        self.closed_atomic.store(true, .release);
+        self.owner.cond().broadcast(self.endpoint.io);
+    }
+
+    pub fn detachStreamsLocked(self: *ConnectionState) void {
+        // Release the connection's own stream list refs; callers holding Stream handles
+        // keep their StreamState alive until `stream.close()`.
+        while (self.streams.items.len > 0) {
+            const st = self.streams.pop().?;
+            st.release();
+        }
+    }
+
+    pub fn syncStreamWriteUsageLocked(self: *ConnectionState, st: *StreamState) void {
+        const s = st.ssl orelse {
+            if (st.tracked_queued_bytes > 0) {
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+            }
+            return;
+        };
+        var used: u64 = 0;
+        if (c.SSL_get_value_uint(s, c.SSL_VALUE_CLASS_GENERIC, c.SSL_VALUE_STREAM_WRITE_BUF_USED, &used) == 1) {
+            const used_usize: usize = @intCast(used);
+            if (used_usize < st.tracked_queued_bytes) {
+                const delta = st.tracked_queued_bytes - used_usize;
+                self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, delta);
+            }
+        }
+    }
+
+    pub fn pollIncomingStreamsLocked(self: *ConnectionState) void {
+        if (self.closed) return;
+        const conn_ssl = self.ssl orelse return;
+        const alloc = self.endpoint.allocator();
+
+        while (c.SSL_accept_stream(conn_ssl, c.SSL_ACCEPT_STREAM_NO_BLOCK)) |stream_ssl| {
+            _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+            self.endpoint.tracker.reserveStream(&self.active_streams) catch {
+                // Stream limit exhausted: reset incoming stream without leaking.
+                const rargs = c.SSL_STREAM_RESET_ARGS{ .quic_error_code = 1 };
+                _ = c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS));
+                c.SSL_free(stream_ssl);
+                continue;
+            };
+            const st = alloc.create(StreamState) catch {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                continue;
+            };
+            const stype = c.SSL_get_stream_type(stream_ssl);
+            // 1 ref for `self.streams`, 1 ref for `self.incoming_streams` (transferred to caller on accept).
+            st.* = .{
+                .refs = .init(2),
+                .conn = self,
+                .ssl = stream_ssl,
+                .stream_id = c.SSL_get_stream_id(stream_ssl),
+                .unidirectional = (stype != c.SSL_STREAM_TYPE_BIDI),
+                .can_read = (stype & c.SSL_STREAM_TYPE_READ) != 0,
+                .can_write = (stype & c.SSL_STREAM_TYPE_WRITE) != 0,
+            };
+            self.retain(); // held by StreamState until StreamState is destroyed
+            self.streams.append(alloc, st) catch {
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.incoming_streams.append(alloc, st) catch {
+                _ = self.streams.pop();
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.endpoint.registerOwnedStream(st) catch {
+                _ = self.incoming_streams.pop();
+                _ = self.streams.pop();
+                self.endpoint.tracker.releaseStream(&self.active_streams);
+                c.SSL_free(stream_ssl);
+                alloc.destroy(st);
+                self.release();
+                continue;
+            };
+            self.owner.cond().broadcast(self.endpoint.io);
+        }
+        openssl.drainOpenSslErrors();
+    }
+
+    pub fn checkRemoteCloseLocked(self: *ConnectionState) void {
+        if (self.closed) return;
+        const conn_ssl = self.ssl orelse return;
+        var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+        if (c.SSL_get_conn_close_info(conn_ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+            self.closeLocked(error.ConnectionLost, false);
+        }
+    }
+
+    pub fn freeResources(self: *ConnectionState) void {
+        const ep = self.endpoint;
+        const alloc = ep.allocator();
+
+        const m = self.owner.mutex();
+        m.lockUncancelable(ep.io);
+        self.closeLocked(error.ConnectionClosed, true);
+        // Remove from owning engine's connection list (listener or shared client engine).
+        switch (self.owner) {
+            .listener => |l| {
+                for (l.connections.items, 0..) |item, idx| {
+                    if (item == self) {
+                        _ = l.connections.swapRemove(idx);
+                        break;
+                    }
+                }
+            },
+            .client => |cl| {
+                for (cl.connections.items, 0..) |item, idx| {
+                    if (item == self) {
+                        _ = cl.connections.swapRemove(idx);
+                        break;
+                    }
+                }
+            },
+        }
+        const eph = self.ephemeral_route;
+        self.ephemeral_route = null;
+        self.streams.deinit(alloc);
+        self.incoming_streams.deinit(alloc);
+        m.unlock(ep.io);
+        if (eph) |r| r.release();
+        ep.drainIce();
+
+        alloc.destroy(self);
+    }
+};
+
+pub const Connection = struct {
+    state: ?*ConnectionState,
+
+    pub fn peerId(self: *const Connection) PeerId {
+        return self.state.?.peer_id;
+    }
+
+    pub fn alpn(self: *const Connection) []const u8 {
+        return self.state.?.alpnSlice();
+    }
+
+    const IceRouteHandle = union(enum) {
+        static: *path.Route,
+        ephemeral: *EphemeralRelayRoute,
+
+        fn iceAgent(self: IceRouteHandle) ?*anyopaque {
+            return switch (self) {
+                .static => |r| r.ice_agent,
+                .ephemeral => |r| r.ice_agent,
+            };
+        }
+
+        fn isTimedOutFallback(self: IceRouteHandle) bool {
+            return switch (self) {
+                .static => |r| r.ice_agent != null and r.active == .relay and r.reason == .direct_timeout,
+                .ephemeral => |r| r.ice_agent != null and r.active == .relay and r.reason == .direct_timeout,
+            };
+        }
+
+        fn isNegotiating(self: IceRouteHandle) bool {
+            return switch (self) {
+                .static => |r| r.ice_negotiating,
+                .ephemeral => |r| r.ice_negotiating,
+            };
+        }
+
+        fn setNegotiating(self: IceRouteHandle, val: bool) void {
+            switch (self) {
+                .static => |r| r.ice_negotiating = val,
+                .ephemeral => |r| r.ice_negotiating = val,
+            }
+        }
+
+        fn iceEpoch(self: IceRouteHandle) u64 {
+            return switch (self) {
+                .static => |r| r.ice_epoch,
+                .ephemeral => |r| r.ice_epoch,
+            };
+        }
+
+        fn icePolicy(self: IceRouteHandle) path.IcePolicy {
+            return switch (self) {
+                .static => |r| r.ice_policy,
+                .ephemeral => |r| r.ice_policy,
+            };
+        }
+
+        fn detachTimedOutLocked(self: IceRouteHandle, ep: *EndpointState) void {
+            switch (self) {
+                .static => |r| {
+                    r.ice_epoch +%= 1;
+                    detachRouteIceLocked(ep, r, .address_changed);
+                },
+                .ephemeral => |r| {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .address_changed);
+                },
+            }
+        }
+
+        fn installIce(self: IceRouteHandle, agent: *ice.Agent) void {
+            switch (self) {
+                .static => |r| {
+                    r.ice_agent = agent;
+                    r.carrier = agent.binding();
+                    r.auto = .{ .config = r.ice_checks.? };
+                },
+                .ephemeral => |r| {
+                    r.ice_agent = agent;
+                    r.carrier = agent.binding();
+                    r.auto = .{ .config = r.ice_checks.? };
+                },
+            }
+        }
+    };
+
+    /// Exchange experimental ICE on an explicitly designated stream.
+    /// Works on both dedicated/static relay routes and per-instance `draft2` ephemeral routes.
+    /// The caller owns both handles and closes the stream after this returns.
+    /// Successful negotiation still requires authenticated path validation before promotion.
+    pub fn negotiateIce(self: *Connection, stream: *Stream, opts: IoOptions) !void {
+        if (!ice.enabled) return error.IceUnavailable;
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+        if (cs.ephemeral_route) |r| r.retain();
+        defer if (cs.ephemeral_route) |r| r.release();
+        var ch = try control.Channel.init(self, stream, opts);
+        defer ch.deinit();
+        const mutex = cs.owner.mutex();
+        var replaced_timed_out = false;
+        const route_info = blk: {
+            mutex.lockUncancelable(ep.io);
+            defer mutex.unlock(ep.io);
+            const route = try iceRouteLocked(cs);
+            if (route.isNegotiating()) return error.AttemptInProgress;
+            if (!ep.isProtocolDirectIceAllowed(cs.alpnSlice())) return error.InvalidRoute;
+            if (route.iceAgent() != null) {
+                if (route.isTimedOutFallback()) {
+                    // Direct probes already timed out and fell back to Relay (e.g. after
+                    // single-side peer `networkChanged`); retire the dead agent in place
+                    // so this instance can renegotiate without disturbing sibling routes.
+                    route.detachTimedOutLocked(ep);
+                    replaced_timed_out = true;
+                } else {
+                    return error.AlreadyNegotiated;
+                }
+            }
+            route.setNegotiating(true);
+            stream.state.?.ice_epoch = route.iceEpoch();
+            break :blk .{ .epoch = route.iceEpoch(), .policy = route.icePolicy() };
+        };
+        if (replaced_timed_out) ep.drainIce();
+        defer {
+            mutex.lockUncancelable(ep.io);
+            stream.state.?.ice_epoch = null;
+            if (cs.ephemeral_route) |r| {
+                r.ice_negotiating = false;
+            } else if (cs.owner.port().findRouteByPeer(cs.peer_id)) |r| {
+                r.ice_negotiating = false;
+            }
+            mutex.unlock(ep.io);
+        }
+        negotiateAttempt(cs, &ch, route_info.epoch, route_info.policy) catch |err| {
+            if (err == error.Canceled) {
+                mutex.lockUncancelable(ep.io);
+                defer mutex.unlock(ep.io);
+                if (stream.state.?.staleIceLocked()) return error.NetworkChanged;
+            }
+            return err;
+        };
+    }
+
+    pub fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64, policy: path.IcePolicy) !void {
+        const ep = cs.endpoint;
+        const mutex = cs.owner.mutex();
+        _ = try ch.remaining();
+        try ep.tracker.reserveTimer();
+        defer ep.tracker.releaseTimer();
+        // Reject local exhaustion before inviting the peer to gather.
+        const agent = try ice.Agent.createWithPolicy(&ep.budget_alloc, policy);
+        errdefer agent.destroy(ep.allocator());
+        try ch.request();
+
+        const GatherAbort = struct {
+            cs: *ConnectionState,
+            epoch: u64,
+
+            fn check(raw: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const e = self.cs.endpoint;
+                if (e.isClosing()) return error.EndpointClosed;
+                const m = self.cs.owner.mutex();
+                m.lockUncancelable(e.io);
+                defer m.unlock(e.io);
+                if ((try iceRouteLocked(self.cs)).iceEpoch() != self.epoch) return error.NetworkChanged;
+            }
+        };
+        var gather_abort = GatherAbort{ .cs = cs, .epoch = epoch };
+        const gather_hook = ice.GatherPollHook{ .ctx = &gather_abort, .check = GatherAbort.check };
+        try agent.exchange(ep.io, ch, cs.owner == .client, gather_hook);
+        while (!try agent.complete()) {
+            _ = try ch.remaining();
+            if (ep.isClosing()) return error.EndpointClosed;
+            {
+                mutex.lockUncancelable(ep.io);
+                defer mutex.unlock(ep.io);
+                if ((try iceRouteLocked(cs)).iceEpoch() != epoch) return error.NetworkChanged;
+            }
+            try ep.io.sleep(.fromMilliseconds(2), .awake);
+        }
+        mutex.lockUncancelable(ep.io);
+        defer mutex.unlock(ep.io);
+        const route = try iceRouteLocked(cs);
+        if (epoch != route.iceEpoch()) return error.NetworkChanged;
+        if (route.iceAgent() != null) return error.AlreadyNegotiated;
+        _ = try ch.remaining();
+        try agent.verifySelected();
+
+        // Atomically verify closing, revocation, and latest protocol policy under one
+        // `ep.mutex` hold (strict order `owner.mutex() -> ep.mutex`) while installing
+        // the ICE carrier so a concurrent `registerProtocol` cannot slip between check
+        // and install.
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq)) return error.PeerRevoked;
+        if (!ep.isProtocolDirectIceAllowedLocked(cs.alpnSlice())) return error.InvalidRoute;
+        route.installIce(agent);
+    }
+
+    pub fn iceRouteLocked(cs: *ConnectionState) !IceRouteHandle {
+        if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
+        if (cs.ephemeral_route) |r| {
+            if (r.ice_checks == null) return error.InvalidRoute;
+            if (r.revoked) return error.PeerRevoked;
+            if (r.failed or r.detached or r.relay_failed) return error.ConnectionLost;
+            if (cs.owner != .listener or cs.owner.listener.active_relay_gen == 0 or r.wss_gen != cs.owner.listener.active_relay_gen) return error.ConnectionLost;
+            return .{ .ephemeral = r };
+        }
+        const route = cs.owner.port().findRouteByPeer(cs.peer_id) orelse return error.InvalidRoute;
+        if (route.ice_checks == null) return error.InvalidRoute;
+        if (route.revoked) return error.PeerRevoked;
+        if (route.direct_relay_lost) return error.ConnectionLost;
+        return .{ .static = route };
+    }
+
+    /// Last path decision for this connection's direction. Direct-only
+    /// endpoints have no background probes or implicit relay fallback.
+    pub fn pathStatus(self: *const Connection) ?path.Status {
+        const cs = self.state orelse return null;
+        const mutex = cs.owner.mutex();
+        mutex.lockUncancelable(cs.endpoint.io);
+        defer mutex.unlock(cs.endpoint.io);
+        if (cs.closed) return null;
+        if (cs.ephemeral_route) |r| {
+            return r.status();
+        }
+        if (cs.owner.port().findRouteByPeer(cs.peer_id)) |route| return route.status();
+        return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
+    }
+
+    pub fn isClosed(self: *const Connection) bool {
+        const st = self.state orelse return true;
+        const m = st.owner.mutex();
+        m.lockUncancelable(st.endpoint.io);
+        defer m.unlock(st.endpoint.io);
+        return st.closed;
+    }
+
+    /// ADR 0001: Open a bidirectional QUIC stream on this connection.
+    pub fn openStream(self: *Connection) StreamOpenError!Stream {
+        return self.openStreamInternal(false, .interactive);
+    }
+
+    /// Open a bidirectional QUIC stream with explicit service-class hint.
+    pub fn openStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
+        return self.openStreamInternal(false, opts.class);
+    }
+
+    /// RFC 0001 §5: Open a unidirectional QUIC stream on this connection.
+    pub fn openUniStream(self: *Connection) StreamOpenError!Stream {
+        return self.openStreamInternal(true, .interactive);
+    }
+
+    /// Open a unidirectional QUIC stream with explicit service-class hint.
+    pub fn openUniStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
+        return self.openStreamInternal(true, opts.class);
+    }
+
+    pub fn openStreamInternal(self: *Connection, unidirectional: bool, class: StreamClass) StreamOpenError!Stream {
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
+        const conn_ssl = cs.ssl orelse return error.ConnectionClosed;
+
+        // Reserve stream budget BEFORE opening QUIC stream.
+        ep.tracker.reserveStream(&cs.active_streams) catch return error.ResourceExhausted;
+        errdefer ep.tracker.releaseStream(&cs.active_streams);
+
+        var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
+        if (unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
+
+        const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse return error.ResourceExhausted;
+        errdefer c.SSL_free(stream_ssl);
+        _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+        const alloc = ep.allocator();
+        const st = alloc.create(StreamState) catch return error.OutOfMemory;
+        errdefer alloc.destroy(st);
+
+        // 1 ref for `cs.streams`, 1 ref for the returned `Stream` handle.
+        st.* = .{
+            .refs = .init(2),
+            .conn = cs,
+            .ssl = stream_ssl,
+            .stream_id = c.SSL_get_stream_id(stream_ssl),
+            .unidirectional = unidirectional,
+            .can_read = !unidirectional,
+            .can_write = true,
+            .service_class = class,
+        };
+        cs.retain(); // held by StreamState until StreamState is destroyed
+        cs.streams.append(alloc, st) catch {
+            cs.release();
+            return error.OutOfMemory;
+        };
+        ep.registerOwnedStream(st) catch {
+            _ = cs.streams.pop();
+            cs.release();
+            return error.OutOfMemory;
+        };
+        _ = c.SSL_handle_events(conn_ssl);
+        cs.owner.flushAndWakeLocked(ep.io);
+
+        return .{ .state = st };
+    }
+
+    pub fn acceptStream(self: *Connection) StreamAcceptError!Stream {
+        return self.acceptStreamWithOptions(.{});
+    }
+
+    pub fn acceptStreamWithOptions(self: *Connection, opts: IoOptions) StreamAcceptError!Stream {
+        const cs = self.state orelse return error.ConnectionClosed;
+        const ep = cs.endpoint;
+        if (!ep.beginOp()) return error.EndpointClosed;
+        defer ep.endOp();
+
+        const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
+            std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
+
+        while (true) {
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
+
+            if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
+            if (cs.incoming_streams.items.len > 0) {
+                const st = cs.incoming_streams.orderedRemove(0);
+                return .{ .state = st };
+            }
+
+            cs.pollIncomingStreamsLocked();
+            if (cs.incoming_streams.items.len > 0) {
+                const st = cs.incoming_streams.orderedRemove(0);
+                return .{ .state = st };
+            }
+
+            if (deadline_ns) |dl| {
+                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                if (now >= dl) return error.DeadlineExceeded;
+            }
+            _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, opts.cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
+        }
+    }
+
+    pub fn close(self: *Connection) void {
+        const cs = self.state orelse return;
+        self.state = null;
+        const ep = cs.endpoint;
+
+        // Close QUIC connection and detach child streams immediately.
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        cs.closeLocked(error.ConnectionClosed, true);
+        cs.detachStreamsLocked();
+        m.unlock(ep.io);
+
+        ep.drainIce();
+        // Remove from endpoint registry and drop endpoint's ref if still registered.
+        ep.mutex.lockUncancelable(ep.io);
+        var removed_from_ep = false;
+        for (ep.all_connections.items, 0..) |item, idx| {
+            if (item == cs) {
+                _ = ep.all_connections.swapRemove(idx);
+                removed_from_ep = true;
+                break;
+            }
+        }
+        ep.mutex.unlock(ep.io);
+
+        if (removed_from_ep) {
+            cs.release();
+        }
+        // Release caller handle's ref.
+        cs.release();
+    }
+};

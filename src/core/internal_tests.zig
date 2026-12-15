@@ -1,0 +1,3152 @@
+// White-box unit tests covering revocation OOM rings, ephemeral draft2 routes, liveness, ICE, and cancellation.
+const std = @import("std");
+const endpoint = @import("../endpoint.zig");
+const identity = @import("../identity.zig");
+const peer_address = @import("../peer_address.zig");
+const budget = @import("../runtime/budget.zig");
+const path = @import("../routing/path.zig");
+const probe = @import("../routing/probe.zig");
+const adaptive = @import("../routing/adaptive.zig");
+const ice = @import("../ice/agent.zig");
+const openssl = @import("../transport/openssl.zig");
+const engines = @import("engines.zig");
+const ephemeral = @import("ephemeral.zig");
+const endpoint_state = @import("endpoint_state.zig");
+const connection_mod = @import("connection.zig");
+const dial = @import("dial.zig");
+const relay_session = @import("relay_session.zig");
+const datapath = @import("datapath.zig");
+const c = openssl.c;
+const Endpoint = endpoint.Endpoint;
+const Connection = endpoint.Connection;
+const ConnectionState = connection_mod.ConnectionState;
+const Stream = endpoint.Stream;
+const CancelToken = endpoint.CancelToken;
+const AdmissionDecision = endpoint.AdmissionDecision;
+const AcceptError = endpoint.AcceptError;
+const PeerId = identity.PeerId;
+const Identity = identity.Identity;
+const PeerAddress = peer_address.PeerAddress;
+const Limits = budget.Limits;
+const EndpointState = endpoint_state.EndpointState;
+const ListenerEngine = engines.ListenerEngine;
+const ClientEngine = engines.ClientEngine;
+const InFlightPeerOp = endpoint_state.InFlightPeerOp;
+const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
+const default_ephemeral_liveness_quiet_ms = ephemeral.default_ephemeral_liveness_quiet_ms;
+const default_ephemeral_liveness_timeout_ms = ephemeral.default_ephemeral_liveness_timeout_ms;
+const findExistingEphemeralRouteLocked = ephemeral.findExistingEphemeralRouteLocked;
+const findOrCreateEphemeralRouteLocked = ephemeral.findOrCreateEphemeralRouteLocked;
+const handleEphemeralProbeLocked = ephemeral.handleEphemeralProbeLocked;
+const handleClientRelayProbeLocked = relay_session.handleClientRelayProbeLocked;
+const handlePeerUnavailable = relay_session.handlePeerUnavailable;
+const activateRelay = relay_session.activateRelay;
+const markRelayLost = relay_session.markRelayLost;
+const RelaySession = relay_session.RelaySession;
+const RelayPeerSlot = relay_session.RelayPeerSlot;
+const ensureClientEngine = dial.ensureClientEngine;
+const dialSingleCandidateMode = dial.dialSingleCandidateMode;
+const keysFor = datapath.keysFor;
+const detachRouteIceLocked = datapath.detachRouteIceLocked;
+const tickPaths = datapath.tickPaths;
+
+test "ICE binding rejects unavailable or conflicting policies before registration" {
+    var ep = try Endpoint.init(.{ .identity = try Identity.fromSeed(@splat(3)) });
+    defer ep.deinit();
+    const ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+    try std.testing.expectError(if (ice.enabled) error.InvalidRoute else error.IceUnavailable, ep.attachRelay(.{ .address = ip, .server_name = "localhost" }, .{
+        .remote = (try Identity.fromSeed(@splat(4))).peerId(),
+        .logical = ip,
+        .role = .dialer,
+        .automatic = if (ice.enabled) .{} else null,
+        .ice = .{},
+    }));
+    try std.testing.expect(ep.relayStatus() == null);
+}
+
+test "pre-link eviction watermark fails closed for old unknown-identity handshake without harming linked ops or newer handshakes" {
+    const srv_id = try Identity.fromSeed(@splat(0xA1));
+    const target_id = try Identity.fromSeed(@splat(0xA2));
+    const unrelated_id = try Identity.fromSeed(@splat(0xA3));
+
+    const Failing = struct {
+        backing: std.mem.Allocator,
+        fail: std.atomic.Value(bool) = .init(false),
+        fn alloc(ctx: *anyopaque, len: usize, align_val: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire)) return null;
+            return self.backing.rawAlloc(len, align_val, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire) and new_len > memory.len) return false;
+            return self.backing.rawResize(memory, align_val, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail.load(.acquire) and new_len > memory.len) return null;
+            return self.backing.rawRemap(memory, align_val, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, align_val, ret_addr);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+
+    var fa = Failing{ .backing = std.testing.allocator };
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        fa.fail.store(false, .release);
+        ep.deinit();
+    }
+    const st = ep.state.?;
+    const l = st.listener.?;
+    const started_before = st.revocation_seq.load(.acquire);
+
+    // Link two stable InboundAdmissionSlots (one for target, one for unrelated) before OOM revokes.
+    st.mutex.lockUncancelable(st.io);
+    const target_slot = st.acquireInboundSlotLocked(l, target_id.peerId()).?;
+    const unrelated_slot = st.acquireInboundSlotLocked(l, unrelated_id.peerId()).?;
+    st.mutex.unlock(st.io);
+    defer {
+        st.mutex.lockUncancelable(st.io);
+        st.releaseInboundSlotLocked(target_slot);
+        st.releaseInboundSlotLocked(unrelated_slot);
+        st.mutex.unlock(st.io);
+    }
+
+    // Target peer (missing in st.peers) revoked under OOM, followed by 16 unrelated OOM revokes
+    // that completely wrap and evict target_id from the 16-slot `oom_revoked` ring.
+    fa.fail.store(true, .release);
+    try std.testing.expectError(error.OutOfMemory, ep.revokePeer(target_id.peerId()));
+    for (0..16) |i| {
+        var seed: [32]u8 = @splat(0xB0);
+        seed[0] = @intCast(i + 1);
+        const other = try Identity.fromSeed(seed);
+        try std.testing.expectError(error.OutOfMemory, ep.revokePeer(other.peerId()));
+    }
+    fa.fail.store(false, .release);
+    const started_after = st.revocation_seq.load(.acquire);
+
+    // First enrollment after unrelated evictions must not revoke a linked admission.
+    try ep.enrollPeer(unrelated_id.peerId(), &.{});
+
+    st.mutex.lockUncancelable(st.io);
+    defer st.mutex.unlock(st.io);
+    // 1. Old unknown-identity PendingInbound (unlinked before eviction) MUST fail closed.
+    try std.testing.expect(st.isPreLinkInboundRevokedLocked(target_id.peerId(), started_before));
+    // 2. Stable linked slot for target MUST stay revoked even after 16 evictions.
+    try std.testing.expect(target_slot.op.revoked);
+    // 3. Stable linked slot for unrelated peer MUST NOT be revoked or harmed by eviction.
+    try std.testing.expect(!unrelated_slot.op.revoked);
+    try std.testing.expect(!st.isPeerOpRevokedLocked(unrelated_id.peerId(), started_before));
+    // 4. Newer handshakes started after the OOM revokes MUST NOT be falsely rejected.
+    try std.testing.expect(!st.isPreLinkInboundRevokedLocked(unrelated_id.peerId(), started_after));
+}
+
+test "stale revokePeer after second revoke and explicit enrollPeer does not pollute route" {
+    const srv_id = try Identity.fromSeed(@splat(0xA4));
+    const peer_id = (try Identity.fromSeed(@splat(0xA5))).peerId();
+    const unreg_id = (try Identity.fromSeed(@splat(0xA6))).peerId();
+
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+
+    // Sequence: enroll -> revoke #1 (delayed) -> revoke #2 -> explicit enrollPeer.
+    try ep.enrollPeer(peer_id, &.{});
+    try ep.revokePeer(peer_id);
+    try ep.revokePeer(peer_id);
+    try ep.enrollPeer(peer_id, &.{});
+
+    st.mutex.lockUncancelable(st.io);
+    // Authoritative route predicate MUST be false for both normal and delayed-OOM revokes
+    // once explicit re-enrollment has cleared `entry.revoked`.
+    try std.testing.expect(!st.shouldRevokeRouteLocked(peer_id, false));
+    try std.testing.expect(!st.shouldRevokeRouteLocked(peer_id, true));
+    // Unregistered peer whose tombstone OOM-failed (still absent from st.peers) MUST still revoke route.
+    try std.testing.expect(st.shouldRevokeRouteLocked(unreg_id, true));
+    try std.testing.expect(!st.shouldRevokeRouteLocked(unreg_id, false));
+    st.mutex.unlock(st.io);
+
+    // Explicit enrollPeer for previously unregistered peer prevents delayed OOM revoke from polluting route.
+    try ep.enrollPeer(unreg_id, &.{});
+    st.mutex.lockUncancelable(st.io);
+    try std.testing.expect(!st.shouldRevokeRouteLocked(unreg_id, true));
+    st.mutex.unlock(st.io);
+}
+
+test "protocol allow_direct_ice policy enforcement and unregister isolation" {
+    const srv_id = try Identity.fromSeed(@splat(0xA7));
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+
+    const dummyAdmit = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.admit;
+
+    // Unregistered ALPN (e.g. outbound-only dialer) defaults to allowed.
+    try std.testing.expect(st.isProtocolDirectIceAllowed("dialer-only/v1"));
+
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit });
+    try ep.registerProtocol("relay-only/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+
+    try std.testing.expect(st.isProtocolDirectIceAllowed("ice-ok/v1"));
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("relay-only/v1"));
+
+    // Updating policy to disallow direct ICE takes effect immediately.
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("ice-ok/v1"));
+
+    // Unregistering a protocol also forbids direct ICE negotiation for it.
+    try ep.registerProtocol("ice-ok/v1", .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+    try std.testing.expect(st.isProtocolDirectIceAllowed("ice-ok/v1"));
+    ep.unregisterProtocol("ice-ok/v1");
+    try std.testing.expect(!st.isProtocolDirectIceAllowed("ice-ok/v1"));
+}
+
+test "ICE route detaches cleanly when surviving connection lacks valid probe keys and on policy drift" {
+    if (!ice.enabled) return error.SkipZigTest;
+    const srv_id = try Identity.fromSeed(@splat(0xA8));
+    const peer_id = (try Identity.fromSeed(@splat(0xA9))).peerId();
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = std.testing.io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep.deinit();
+    const st = ep.state.?;
+    const l = st.listener.?;
+
+    // Pre-size `l.connections` so `baseline_mem` isolates ICE agent tracked memory to the byte.
+    l.mutex.lockUncancelable(st.io);
+    try l.connections.ensureTotalCapacity(st.allocator(), 2);
+    l.mutex.unlock(st.io);
+    const baseline_mem = st.tracker.snapshot().tracked_memory_bytes;
+    var route = path.Route{
+        .logical = .{ .ip4 = .loopback(43210) },
+        .peer = peer_id,
+        .active = .direct,
+        .opening = false,
+        .failed = false,
+        .tracker = &st.tracker,
+        .ice_checks = .{},
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .auto = .{ .config = .{} },
+    };
+    var routes = [_]*path.Route{&route};
+
+    // Case 1: Negotiator `c1` closes while sibling `c2` has `ssl == null` (cannot safely derive
+    // independent probe keys -> `surviving_with_keys == 0`). Route MUST detach ICE, bump epoch,
+    // fall back to authenticated `.relay`, and refund the retired ICE agent's tracked memory.
+    {
+        const agent = try ice.Agent.create(&st.budget_alloc, .ip4);
+        var c1 = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = 3,
+            .budget_held = false,
+        };
+        @memcpy(c1.alpn_buf[0..3], "p/1");
+        var c2 = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = 3,
+            .budget_held = false,
+        };
+        @memcpy(c2.alpn_buf[0..3], "p/1");
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        try l.connections.append(st.allocator(), &c1);
+        try l.connections.append(st.allocator(), &c2);
+        route.ice_agent = agent;
+        route.carrier = agent.binding();
+        route.active = .direct;
+        const epoch_before = route.ice_epoch;
+
+        c1.closeLocked(error.ConnectionClosed, false);
+
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch_before);
+        try std.testing.expect(!c2.closed);
+
+        // Clean up test stack connections from listener before unlock.
+        _ = l.connections.pop();
+        _ = l.connections.pop();
+        l.port.routes = &.{};
+        l.mutex.unlock(st.io);
+
+        st.drainIce();
+        try std.testing.expectEqual(baseline_mem, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+    }
+
+    // Case 2: Runtime policy drift (`agent.invalidate()` -> `!agent.isPolicyValid()`) on a shared
+    // ICE route detaches the agent once, bumps `ice_epoch`, falls back to `.relay`, and refunds budget.
+    {
+        const agent = try ice.Agent.create(&st.budget_alloc, .ip4);
+        agent.invalidate();
+        var dummy_buf: [64]u8 = undefined;
+        try std.testing.expect(agent.binding().receive(agent, &dummy_buf) == null);
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        route.ice_agent = agent;
+        route.carrier = agent.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch_before = route.ice_epoch;
+
+        tickPaths(st, l);
+
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch_before);
+        l.port.routes = &.{};
+        l.mutex.unlock(st.io);
+
+        st.drainIce();
+        try std.testing.expectEqual(baseline_mem, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+    }
+
+    // Case 3: Dynamic `registerProtocol(alpn, .allow_direct_ice = false)` and `unregisterProtocol(alpn)`
+    // detach an active ICE carrier serving that ALPN back to authenticated `.relay` without closing
+    // the established connection, bump `ice_epoch`, and refund the retired agent's tracked memory.
+    {
+        const dummyAdmit = struct {
+            fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .admit;
+            }
+        }.admit;
+        const alpn = "pol-toggle/v1";
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+
+        var session = RelaySession{
+            .listener = l,
+            .listener_routes = &routes,
+        };
+        var conn = ConnectionState{
+            .endpoint = st,
+            .owner = .{ .listener = l },
+            .ssl = null,
+            .peer_id = peer_id,
+            .alpn_len = alpn.len,
+            .budget_held = false,
+        };
+        @memcpy(conn.alpn_buf[0..alpn.len], alpn);
+
+        l.mutex.lockUncancelable(st.io);
+        l.port.routes = &routes;
+        try l.connections.append(st.allocator(), &conn);
+        l.mutex.unlock(st.io);
+        st.client_init_mutex.lockUncancelable(st.io);
+        st.relay_session = &session;
+        st.client_init_mutex.unlock(st.io);
+        defer {
+            st.client_init_mutex.lockUncancelable(st.io);
+            st.relay_session = null;
+            st.client_init_mutex.unlock(st.io);
+            l.mutex.lockUncancelable(st.io);
+            _ = l.connections.pop();
+            l.port.routes = &.{};
+            l.mutex.unlock(st.io);
+        }
+
+        const mem_before = st.tracker.snapshot().tracked_memory_bytes;
+
+        // 3a. Downgrade `allow_direct_ice: true -> false`: detaches active ICE to `.relay`, conn stays live.
+        const agent1 = try ice.Agent.create(&st.budget_alloc, .ip4);
+        l.mutex.lockUncancelable(st.io);
+        route.ice_agent = agent1;
+        route.carrier = agent1.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch1 = route.ice_epoch;
+        l.mutex.unlock(st.io);
+
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = false });
+
+        l.mutex.lockUncancelable(st.io);
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch1);
+        try std.testing.expect(!conn.closed);
+        l.mutex.unlock(st.io);
+        try std.testing.expectEqual(mem_before, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expect(!st.isProtocolDirectIceAllowed(alpn));
+
+        // 3b. Re-enable `allow_direct_ice: false -> true`, then `unregisterProtocol`: also detaches cleanly.
+        try ep.registerProtocol(alpn, .{ .admission_fn = dummyAdmit, .allow_direct_ice = true });
+        try std.testing.expect(st.isProtocolDirectIceAllowed(alpn));
+
+        const agent2 = try ice.Agent.create(&st.budget_alloc, .ip4);
+        l.mutex.lockUncancelable(st.io);
+        route.ice_agent = agent2;
+        route.carrier = agent2.binding();
+        route.active = .direct;
+        route.auto = .{ .config = .{} };
+        const epoch2 = route.ice_epoch;
+        l.mutex.unlock(st.io);
+
+        ep.unregisterProtocol(alpn);
+
+        l.mutex.lockUncancelable(st.io);
+        try std.testing.expect(route.ice_agent == null);
+        try std.testing.expect(route.carrier == null);
+        try std.testing.expectEqual(path.Kind.relay, route.active);
+        try std.testing.expect(route.ice_epoch != epoch2);
+        try std.testing.expect(!conn.closed);
+        l.mutex.unlock(st.io);
+        try std.testing.expectEqual(mem_before, st.tracker.snapshot().tracked_memory_bytes);
+        try std.testing.expect(!st.isProtocolDirectIceAllowed(alpn));
+    }
+}
+
+test "draft2 config rejects incompatible role and static automatic path probing on ephemeral dialers" {
+    const id_a = try Identity.fromSeed(@splat(0xD1));
+    const id_b = (try Identity.fromSeed(@splat(0xD2))).peerId();
+    var ep = try Endpoint.init(.{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep.deinit();
+
+    const ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+
+    // draft1 must reject explicit role.
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft1, .role = .dialer },
+        .{ .remote = id_b, .logical = ip, .role = .dialer },
+    ));
+    // draft2 with mismatched role must fail closed.
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+        .{ .remote = id_b, .logical = ip, .role = .dialer },
+    ));
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .remote = id_b, .logical = ip, .role = .listener },
+    ));
+    // draft2 ephemeral dialer rejects static automatic path probing (no static direct UDP tuple).
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .remote = id_b, .logical = ip, .role = .dialer, .automatic = .{} },
+    ));
+    // draft2 ephemeral dialer ICE opt-in: IceUnavailable without ICE backend, and rejects
+    // initial=.direct or automatic!=null when ICE backend is enabled.
+    if (!ice.enabled) {
+        try std.testing.expectError(error.IceUnavailable, ep.attachRelay(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = null },
+            .{ .remote = id_b, .logical = ip, .role = .dialer, .ice = .{} },
+        ));
+        try std.testing.expectError(error.IceUnavailable, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .ice = .{} }},
+        ));
+    } else {
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+            .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct, .ice = .{} },
+        ));
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .initial = .direct, .ice = .{} }},
+        ));
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .automatic = .{}, .ice = .{} }},
+        ));
+    }
+    // attachRelayPeers binds a stable listener; explicit dialer role is rejected.
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayPeers(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip }},
+    ));
+    try std.testing.expect(ep.relayStatus() == null);
+
+    // Truly insufficient max_queued_bytes (< probe.size = 1200) fails draft2 dialer attach
+    // with ResourceExhausted and zero leaked budget (without bypassing Limits.max_queued_bytes).
+    var tiny_ep = try Endpoint.init(.{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_queued_bytes = 512, .max_queued_bytes_per_stream = 512 },
+    });
+    defer tiny_ep.deinit();
+    try std.testing.expectError(error.ResourceExhausted, tiny_ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .remote = id_b, .logical = ip, .role = .dialer },
+    ));
+    try std.testing.expectEqual(@as(usize, 0), tiny_ep.budgetSnapshot().queued_bytes);
+    try std.testing.expect(tiny_ep.relayStatus() == null);
+
+    // Server-side ephemeral route creation also fails closed with ResourceExhausted when
+    // total queue budget cannot cover its pre-reserved control slot.
+    const tiny_st = tiny_ep.state.?;
+    const tiny_l = tiny_st.listener.?;
+    tiny_l.mutex.lockUncancelable(tiny_st.io);
+    defer tiny_l.mutex.unlock(tiny_st.io);
+    tiny_l.active_relay_gen = 1;
+    try std.testing.expectError(
+        error.ResourceExhausted,
+        findOrCreateEphemeralRouteLocked(tiny_st, tiny_l, id_b, 9, 1, ip, std.Io.Clock.awake.now(tiny_st.io).nanoseconds),
+    );
+    try std.testing.expectEqual(@as(usize, 0), tiny_ep.budgetSnapshot().queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), tiny_l.ephemeral_routes.items.len);
+}
+
+test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-outer identity, prevent UDP leakage, and clear on WSS gen loss" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const srv_id = try Identity.fromSeed(@splat(0xE1));
+    const dev_id = try Identity.fromSeed(@splat(0xE2));
+    const rogue_id = try Identity.fromSeed(@splat(0xE3));
+    const alpn = "eph-iso/v1";
+
+    // Bind a real loopback UDP canary socket at `logical_canary`: no packet from
+    // any EphemeralRelayRoute may EVER be emitted on `l.port.socket` to this address!
+    const canary_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer canary_sock.close(io);
+    const logical_canary = canary_sock.address;
+
+    const Gate = struct {
+        io: std.Io,
+        calls: std.atomic.Value(u32) = .init(0),
+        first_entered: std.Io.Event = .unset,
+        release_first: std.Io.Event = .unset,
+
+        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = self.calls.fetchAdd(1, .acq_rel);
+            if (n == 0) {
+                self.first_entered.set(self.io);
+                self.release_first.waitUncancelable(self.io);
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .dial_timeout_ms = 3000 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+    });
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const srv_peer = srv_id.peerId();
+    const dev_peer = dev_id.peerId();
+
+    // Helper: create a standalone client QUIC SSL + DgramPair for driving handshakes directly
+    // into a chosen `EphemeralRelayRoute` on `srv_ep` (simulating Relay frames with route_id=1, 2, 7).
+    const ClientSim = struct {
+        bundle: openssl.CertBundle,
+        ctx: *c.SSL_CTX,
+        pair: openssl.DgramPair,
+        domain: *c.SSL,
+        ssl: *c.SSL,
+        peer_addr: std.Io.net.IpAddress,
+
+        fn init(id: Identity, target: PeerId, proto: []const u8, addr: std.Io.net.IpAddress) !@This() {
+            var bundle = try openssl.createSelfSignedCert(id, .{});
+            errdefer bundle.deinit();
+            const ctx = try openssl.createSharedClientCtx(&bundle, .{});
+            errdefer c.SSL_CTX_free(ctx);
+            var pair = try openssl.DgramPair.init(64 * 1024);
+            errdefer pair.deinit();
+            const domain = c.SSL_new_listener(ctx, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(domain);
+            pair.attachToSsl(domain);
+            if (c.SSL_set_blocking_mode(domain, 0) != 1) return error.OpenSslError;
+            const ssl = c.SSL_new_from_listener(domain, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(ssl);
+            if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+            if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+            try openssl.setClientAlpn(ssl, proto);
+            try openssl.setClientExpectedPeer(ssl, target);
+            const bio_addr = try openssl.ipAddressToBioAddr(addr);
+            defer c.BIO_ADDR_free(bio_addr);
+            if (c.SSL_set1_initial_peer_addr(ssl, bio_addr) != 1) return error.OpenSslError;
+            return .{ .bundle = bundle, .ctx = ctx, .pair = pair, .domain = domain, .ssl = ssl, .peer_addr = addr };
+        }
+
+        fn deinit(self: *@This()) void {
+            c.SSL_free(self.ssl);
+            c.SSL_free(self.domain);
+            self.pair.deinit();
+            c.SSL_CTX_free(self.ctx);
+            self.bundle.deinit();
+        }
+
+        fn pumpToRoute(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io) bool {
+            const rc = c.SSL_connect(self.ssl);
+            _ = c.SSL_handle_events(self.domain);
+            var buf: [2048]u8 = undefined;
+            while (self.pair.drainDatagram(&buf)) |pkt| {
+                eng.mutex.lockUncancelable(my_io);
+                if (!route.detached and !route.failed and !route.revoked) {
+                    route.last_activity_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                    eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
+                }
+                eng.mutex.unlock(my_io);
+            }
+            while (true) {
+                eng.mutex.lockUncancelable(my_io);
+                const maybe_p = route.popPacket();
+                eng.mutex.unlock(my_io);
+                const p = maybe_p orelse break;
+                _ = self.pair.injectDatagram(p.bytes[0..p.len], self.peer_addr) catch {};
+            }
+            return rc == 1;
+        }
+    };
+
+    // Activate WSS generation 1 on listener.
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r1 = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 1, 1, logical_canary, now0);
+    const r2 = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 2, 1, logical_canary, now0);
+    // Route 7 is owned by `dev_peer`, but `rogue_id` will attempt a handshake on it -> MUST fail closed!
+    const r_mismatch = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 7, 1, logical_canary, now0);
+    r1.retain();
+    r2.retain();
+    r_mismatch.retain();
+    l.mutex.unlock(io);
+    defer {
+        r1.release();
+        r2.release();
+        r_mismatch.release();
+    }
+
+    var cli_a = try ClientSim.init(dev_id, srv_peer, alpn, logical_canary);
+    defer cli_a.deinit();
+    var cli_b = try ClientSim.init(dev_id, srv_peer, alpn, logical_canary);
+    defer cli_b.deinit();
+    var cli_rogue = try ClientSim.init(rogue_id, srv_peer, alpn, logical_canary);
+    defer cli_rogue.deinit();
+
+    // 1. Start A on route 1 FIRST so A enters the blocking admission gate; interleave B on route 2
+    //    and Rogue on route 7 while A is paused in admission!
+    var a_done = false;
+    var b_done = false;
+    var rogue_rejected = false;
+    for (0..400) |_| {
+        if (!a_done) a_done = cli_a.pumpToRoute(l, r1, io);
+        if (gate.calls.load(.acquire) >= 1) {
+            if (!b_done) b_done = cli_b.pumpToRoute(l, r2, io);
+            if (!rogue_rejected) {
+                _ = cli_rogue.pumpToRoute(l, r_mismatch, io);
+                var ci: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+                if (c.SSL_get_conn_close_info(cli_rogue.ssl, &ci, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+                    rogue_rejected = true;
+                }
+            }
+        }
+        if (a_done and b_done and rogue_rejected) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expect(a_done);
+    try std.testing.expect(b_done);
+    try std.testing.expect(rogue_rejected);
+
+    // B (route 2) MUST be accepted while A (route 1) is STILL blocked in admission!
+    var conn_b = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer conn_b.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r2), conn_b.state.?.ephemeral_route);
+    // Ruling 3: ephemeral route forbids ICE and reports `.relay`.
+    try std.testing.expectEqual(path.Kind.relay, conn_b.pathStatus().?.active);
+
+    // Release A's admission gate; A MUST arrive bound strictly to `r1` (never swapped with `r2`)!
+    gate.release_first.set(io);
+    var conn_a = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer conn_a.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r1), conn_a.state.?.ephemeral_route);
+
+    // Rogue was rejected before admission -> only 2 admission calls ever occurred (A and B).
+    try std.testing.expectEqual(@as(u32, 2), gate.calls.load(.acquire));
+
+    // Verify per-instance return routing: writing on `conn_a` drains ONLY into `r1.packets`,
+    // writing on `conn_b` drains ONLY into `r2.packets`, and ZERO packets leak to UDP `canary_sock`!
+    var sa = try conn_a.openStream();
+    defer sa.close();
+    try sa.writeAllWithOptions("from-server-to-A", .{ .timeout_ms = 1000 });
+
+    var sb = try conn_b.openStream();
+    defer sb.close();
+    try sb.writeAllWithOptions("from-server-to-B", .{ .timeout_ms = 1000 });
+
+    var r1_out_pkts: usize = 0;
+    var r2_out_pkts: usize = 0;
+    l.mutex.lockUncancelable(io);
+    while (r1.popPacket() != null) r1_out_pkts += 1;
+    while (r2.popPacket() != null) r2_out_pkts += 1;
+    l.mutex.unlock(io);
+    try std.testing.expect(r1_out_pkts > 0);
+    try std.testing.expect(r2_out_pkts > 0);
+
+    // Trigger WSS generation loss (`markRelayLost`): MUST detach all ephemeral routes,
+    // close `conn_a` and `conn_b` with `ConnectionLost`, and emit ZERO UDP packets to `canary_sock`.
+    var dummy_session = RelaySession{
+        .protocol = .draft2,
+        .role = .listener,
+        .listener = l,
+    };
+    markRelayLost(st, &dummy_session, error.ConnectionLost, false);
+
+    l.mutex.lockUncancelable(io);
+    try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    try std.testing.expectEqual(@as(u64, 0), l.active_relay_gen);
+    l.mutex.unlock(io);
+    try std.testing.expect(conn_a.isClosed());
+    try std.testing.expect(conn_b.isClosed());
+
+    // Zero UDP leakage check (both during active traffic and after route detachment/close).
+    var udp_buf: [2048]u8 = undefined;
+    const leaked = canary_sock.receiveTimeout(io, &udp_buf, .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(30) },
+    });
+    try std.testing.expectError(error.Timeout, leaked);
+}
+
+test "ephemeral routes reclaim garbage and uncompleted handshakes without receiving 0x04" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const srv_id = try Identity.fromSeed(@splat(0xE4));
+    const dev_id = try Identity.fromSeed(@splat(0xE5));
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .dial_timeout_ms = 120 },
+    });
+    defer srv_ep.deinit();
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(54321) };
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+
+    // 1. Garbage-only ephemeral route (no valid QUIC handshake ever starts).
+    // 2. Uncompleted Initial ephemeral route (client sends Initial, then disappears silently without 0x04).
+    l.mutex.lockUncancelable(io);
+    l.ephemeral_idle_ttl_ms = 120;
+    l.active_relay_gen = 1;
+    const r_garbage = try findOrCreateEphemeralRouteLocked(st, l, dev_id.peerId(), 10, 1, logical, now0);
+    _ = r_garbage.dgram_pair.injectDatagram("not-a-quic-packet", logical) catch {};
+    const r_quiet = try findOrCreateEphemeralRouteLocked(st, l, dev_id.peerId(), 11, 1, logical, now0);
+    l.mutex.unlock(io);
+
+    // Inject a single ClientHello Initial into `r_quiet` and never respond again.
+    {
+        var cli_bundle = try openssl.createSelfSignedCert(dev_id, .{});
+        defer cli_bundle.deinit();
+        const cli_ctx = try openssl.createSharedClientCtx(&cli_bundle, .{});
+        defer c.SSL_CTX_free(cli_ctx);
+        var cli_pair = try openssl.DgramPair.init(64 * 1024);
+        defer cli_pair.deinit();
+        const dom = c.SSL_new_listener(cli_ctx, 0).?;
+        defer c.SSL_free(dom);
+        cli_pair.attachToSsl(dom);
+        _ = c.SSL_set_blocking_mode(dom, 0);
+        const ssl = c.SSL_new_from_listener(dom, 0).?;
+        defer c.SSL_free(ssl);
+        _ = c.SSL_set_blocking_mode(ssl, 0);
+        try openssl.setClientAlpn(ssl, "quiet/v1");
+        try openssl.setClientExpectedPeer(ssl, srv_id.peerId());
+        const bio_addr = try openssl.ipAddressToBioAddr(logical);
+        defer c.BIO_ADDR_free(bio_addr);
+        _ = c.SSL_set1_initial_peer_addr(ssl, bio_addr);
+        _ = c.SSL_connect(ssl);
+        _ = c.SSL_handle_events(dom);
+
+        var buf: [2048]u8 = undefined;
+        l.mutex.lockUncancelable(io);
+        while (cli_pair.drainDatagram(&buf)) |pkt| {
+            _ = r_quiet.dgram_pair.injectDatagram(buf[0..pkt.len], logical) catch {};
+        }
+        l.cond.broadcast(io);
+        l.mutex.unlock(io);
+    }
+
+    // Without ever sending `0x04`, both routes MUST be reclaimed within bounded time!
+    var reclaimed = false;
+    for (0..80) |_| {
+        l.mutex.lockUncancelable(io);
+        const remaining = l.ephemeral_routes.items.len;
+        const pending_n = l.pending.items.len;
+        l.mutex.unlock(io);
+        if (remaining == 0 and pending_n == 0) {
+            reclaimed = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(15), .awake);
+    }
+    try std.testing.expect(reclaimed);
+    const snap = srv_ep.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+test "findOrCreateEphemeralRouteLocked unwinds append OOM with zero leak and preserves subsequent route creation" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0xE6));
+    const dev_id = (try Identity.fromSeed(@splat(0xE7))).peerId();
+
+    const CountingFailAlloc = struct {
+        backing: std.mem.Allocator,
+        fail_on_call: std.atomic.Value(usize) = .init(0), // 0 = disabled; 1 = fail 1st alloc; 2 = fail 2nd alloc
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn shouldFail(self: *@This()) bool {
+            const target = self.fail_on_call.load(.acquire);
+            if (target == 0) return false;
+            const n = self.calls.fetchAdd(1, .acq_rel) + 1;
+            return n == target;
+        }
+        fn alloc(ctx: *anyopaque, len: usize, align_val: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.shouldFail()) return null;
+            return self.backing.rawAlloc(len, align_val, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.shouldFail()) return false;
+            return self.backing.rawResize(memory, align_val, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.shouldFail()) return null;
+            return self.backing.rawRemap(memory, align_val, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, align_val: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, align_val, ret_addr);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+
+    var fa = CountingFailAlloc{ .backing = std.testing.allocator };
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = fa.allocator(), .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        fa.fail_on_call.store(0, .release);
+        ep.deinit();
+    }
+
+    const st = ep.state.?;
+    const l = st.listener.?;
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(55555) };
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const base_mem = st.tracker.snapshot().tracked_memory_bytes;
+
+    // 1. Fail on allocation #1 (`alloc.create(EphemeralRelayRoute)`): exact zero leak (memory + queued_bytes).
+    fa.calls.store(0, .release);
+    fa.fail_on_call.store(1, .release);
+    try std.testing.expectError(error.OutOfMemory, findOrCreateEphemeralRouteLocked(st, l, dev_id, 1, 1, logical, now0));
+    try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    try std.testing.expectEqual(base_mem, st.tracker.snapshot().tracked_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 0), st.tracker.snapshot().queued_bytes);
+
+    // 2. Fail on allocation #2 (`l.ephemeral_routes.append` AFTER `r`, `DgramPair`, and `SSL_new_listener`
+    //    all succeeded and `attachToSsl` transferred `ssl_bio`!): LIFO errdefer MUST free lssl, dgram_pair, r, and queued_bytes.
+    fa.calls.store(0, .release);
+    fa.fail_on_call.store(2, .release);
+    try std.testing.expectError(error.OutOfMemory, findOrCreateEphemeralRouteLocked(st, l, dev_id, 2, 1, logical, now0));
+    try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    try std.testing.expectEqual(base_mem, st.tracker.snapshot().tracked_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 0), st.tracker.snapshot().queued_bytes);
+
+    // 3. Lift fault: subsequent route creation MUST succeed cleanly, account control budget, and release cleanly on deinit.
+    fa.fail_on_call.store(0, .release);
+    const created = try findOrCreateEphemeralRouteLocked(st, l, dev_id, 42, 1, logical, now0);
+    try std.testing.expectEqual(@as(u64, 42), created.route_id);
+    try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+    try std.testing.expectEqual(probe.size, st.tracker.snapshot().queued_bytes);
+    l.mutex.unlock(io);
+}
+
+test "ephemeral liveness reclaims silently vanished established client without FIN or 0x04 while keeping healthy idle stream alive" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const srv_id = try Identity.fromSeed(@splat(0xE8));
+    const dev_id = try Identity.fromSeed(@splat(0xE9));
+    const alpn = "eph-live/v1";
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(56789) };
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .dial_timeout_ms = 120 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    // Shortening `Limits.dial_timeout_ms` MUST NOT arbitrarily shorten established ephemeral liveness!
+    try std.testing.expectEqual(default_ephemeral_liveness_quiet_ms, l.ephemeral_liveness_quiet_ms);
+    try std.testing.expectEqual(default_ephemeral_liveness_timeout_ms, l.ephemeral_liveness_timeout_ms);
+    const srv_peer = srv_id.peerId();
+    const dev_peer = dev_id.peerId();
+
+    const LiveClientSim = struct {
+        bundle: openssl.CertBundle,
+        ctx: *c.SSL_CTX,
+        pair: openssl.DgramPair,
+        domain: *c.SSL,
+        ssl: *c.SSL,
+        peer_addr: std.Io.net.IpAddress,
+        send_key: ?probe.Key = null,
+        recv_key: ?probe.Key = null,
+        probe_replies: usize = 0,
+
+        fn init(id: Identity, target: PeerId, proto: []const u8, addr: std.Io.net.IpAddress) !@This() {
+            var bundle = try openssl.createSelfSignedCert(id, .{});
+            errdefer bundle.deinit();
+            const ctx = try openssl.createSharedClientCtx(&bundle, .{});
+            errdefer c.SSL_CTX_free(ctx);
+            var pair = try openssl.DgramPair.init(64 * 1024);
+            errdefer pair.deinit();
+            const domain = c.SSL_new_listener(ctx, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(domain);
+            pair.attachToSsl(domain);
+            if (c.SSL_set_blocking_mode(domain, 0) != 1) return error.OpenSslError;
+            const ssl = c.SSL_new_from_listener(domain, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(ssl);
+            if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+            if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+            try openssl.setClientAlpn(ssl, proto);
+            try openssl.setClientExpectedPeer(ssl, target);
+            const bio_addr = try openssl.ipAddressToBioAddr(addr);
+            defer c.BIO_ADDR_free(bio_addr);
+            if (c.SSL_set1_initial_peer_addr(ssl, bio_addr) != 1) return error.OpenSslError;
+            return .{ .bundle = bundle, .ctx = ctx, .pair = pair, .domain = domain, .ssl = ssl, .peer_addr = addr };
+        }
+
+        fn deinit(self: *@This()) void {
+            c.SSL_free(self.ssl);
+            c.SSL_free(self.domain);
+            self.pair.deinit();
+            c.SSL_CTX_free(self.ctx);
+            self.bundle.deinit();
+        }
+
+        fn ensureKeys(self: *@This()) void {
+            if (self.send_key != null) return;
+            const label = "EXPORTER-octoii-net-direct-check-v1";
+            var mat: [64]u8 = undefined;
+            if (c.SSL_export_keying_material(self.ssl, &mat, mat.len, label, label.len, null, 0, 1) == 1) {
+                self.send_key = mat[0..32].*;
+                self.recv_key = mat[32..64].*;
+            }
+        }
+
+        fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, respond_probes: bool) bool {
+            const rc = c.SSL_connect(self.ssl);
+            if (rc == 1) self.ensureKeys();
+            _ = c.SSL_handle_events(self.domain);
+            var buf: [2048]u8 = undefined;
+            while (self.pair.drainDatagram(&buf)) |pkt| {
+                const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                eng.mutex.lockUncancelable(my_io);
+                if (!route.detached and !route.failed and !route.revoked) {
+                    if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                    _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                    eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
+                }
+                eng.mutex.unlock(my_io);
+            }
+            while (true) {
+                var is_ctrl = false;
+                var ctrl_tx: probe.Tx = @splat(0);
+                var timeout_ns: i96 = 0;
+                eng.mutex.lockUncancelable(my_io);
+                const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
+                    is_ctrl = true;
+                    ctrl_tx = route.liveness_tx;
+                    timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                    break :blk cp;
+                } else route.popPacket();
+                eng.mutex.unlock(my_io);
+                const p = maybe_p orelse break;
+                const now_send = std.Io.Clock.awake.now(my_io).nanoseconds;
+                if (is_ctrl) {
+                    eng.mutex.lockUncancelable(my_io);
+                    if (now_send >= p.expires) {
+                        route.cancelQueuedLivenessLocked(ctrl_tx);
+                    } else {
+                        route.confirmLivenessSentLocked(ctrl_tx, now_send, timeout_ns);
+                    }
+                    eng.reactor_wake.signal();
+                    eng.mutex.unlock(my_io);
+                    if (now_send >= p.expires) continue;
+                }
+                const data = p.bytes[0..p.len];
+                if (probe.isProbe(data)) {
+                    if (respond_probes) {
+                        if (self.recv_key) |rk| {
+                            if (probe.verify(data, rk)) |msg| {
+                                if (msg.kind == .request) {
+                                    var reply: [probe.size]u8 = undefined;
+                                    probe.success(&reply, msg.tx, self.send_key.?, self.peer_addr);
+                                    const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                                    eng.mutex.lockUncancelable(my_io);
+                                    handleEphemeralProbeLocked(eng, route, &reply, now_ns);
+                                    eng.reactor_wake.signal();
+                                    eng.mutex.unlock(my_io);
+                                    self.probe_replies += 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = self.pair.injectDatagram(data, self.peer_addr) catch {};
+            }
+            return rc == 1;
+        }
+    };
+
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r_idle = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 101, 1, logical, now0);
+    const r_dead = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 102, 1, logical, now0);
+    r_idle.retain();
+    r_dead.retain();
+    l.mutex.unlock(io);
+    defer {
+        r_idle.release();
+        r_dead.release();
+    }
+
+    var cli_idle = try LiveClientSim.init(dev_id, srv_peer, alpn, logical);
+    defer cli_idle.deinit();
+    var cli_dead = try LiveClientSim.init(dev_id, srv_peer, alpn, logical);
+    defer cli_dead.deinit();
+
+    // Handshake both clients on route 101 (healthy idle) and route 102 (will silently vanish).
+    var idle_ok = false;
+    var dead_ok = false;
+    for (0..300) |_| {
+        if (!idle_ok) idle_ok = cli_idle.pump(l, r_idle, io, true);
+        if (!dead_ok) dead_ok = cli_dead.pump(l, r_dead, io, true);
+        if (idle_ok and dead_ok) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expect(idle_ok and dead_ok);
+
+    var c1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c1.close();
+    var c2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c2.close();
+    const conn_idle = if (c1.state.?.ephemeral_route == r_idle) &c1 else &c2;
+    const conn_dead = if (c1.state.?.ephemeral_route == r_dead) &c1 else &c2;
+
+    // Open a stream on the healthy idle client (no application traffic during the idle window!).
+    const cli_idle_stream = c.SSL_new_stream(cli_idle.ssl, c.SSL_STREAM_FLAG_NO_BLOCK).?;
+    defer c.SSL_free(cli_idle_stream);
+    var wrote: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 1), c.SSL_write_ex(cli_idle_stream, "hi", 2, &wrote));
+    for (0..50) |_| {
+        _ = cli_idle.pump(l, r_idle, io, true);
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    var srv_idle_stream = try conn_idle.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_idle_stream.close();
+    var init_buf: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try srv_idle_stream.readWithOptions(&init_buf, .{ .timeout_ms = 1000 }));
+    try std.testing.expectEqualStrings("hi", &init_buf);
+
+    // Configure short test liveness cadence on ListenerEngine (independent of dial_timeout_ms).
+    l.mutex.lockUncancelable(io);
+    l.ephemeral_liveness_quiet_ms = 120;
+    l.ephemeral_liveness_timeout_ms = 140;
+    l.mutex.unlock(io);
+
+    // Phase A (Saturated data budget regression):
+    // Both `r_idle` and `r_dead` hold pre-reserved `probe.size` (1200B) control slots accounted in
+    // `st.tracker.queued_bytes`. Saturating 100% of ALL remaining `max_queued_bytes` for 90 rounds * 5ms
+    // (450ms >> quiet + timeout) MUST NOT block `r_idle`'s pre-reserved control probes or falsely kill `conn_idle`!
+    try std.testing.expect(st.tracker.snapshot().queued_bytes >= 2 * probe.size);
+    const room = st.limits.max_queued_bytes - st.tracker.snapshot().queued_bytes;
+    try std.testing.expect(st.tracker.tryReservePacket(room));
+    var room_held = true;
+    defer if (room_held) st.tracker.releasePacket(room);
+
+    for (0..90) |_| {
+        _ = cli_idle.pump(l, r_idle, io, true);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!conn_idle.isClosed());
+    // Pre-reserved control slot enabled live probing even while data budget was 100% saturated!
+    try std.testing.expect(cli_idle.probe_replies >= 2);
+
+    // Release saturated data budget.
+    st.tracker.releasePacket(room);
+    room_held = false;
+
+    // Phase B (Queued-in-memory expiry BEFORE WSS write):
+    // Wait until a control probe is queued, force it expired before draining to WSS, and verify
+    // it cleanly returns to `.idle` without closing `conn_idle`.
+    var saw_queued = false;
+    for (0..60) |_| {
+        l.mutex.lockUncancelable(io);
+        if (r_idle.liveness_state == .queued and r_idle.liveness_pending_pkt != null) {
+            r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
+            l.reactor_wake.signal();
+            saw_queued = true;
+            l.mutex.unlock(io);
+            break;
+        }
+        l.mutex.unlock(io);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(saw_queued);
+    // Let listenerLoop tick and expire the unsent control packet.
+    try io.sleep(.fromMilliseconds(20), .awake);
+    try std.testing.expect(!conn_idle.isClosed());
+
+    // Phase C (Actual WSS transmission):
+    // - `cli_dead` silently vanishes (NO FIN, NO CONNECTION_CLOSE, ZERO 0x04); its control probes
+    //   are drained to WSS (`confirmLivenessSentLocked`), dropped at the dead peer, and a forged
+    //   wrong-key probe reply is injected -> `r_dead` MUST be reclaimed in bounded time and refund its 1200B slot!
+    // - `cli_idle` sends ZERO application bytes while answering probes -> stays 100% alive!
+    const replies_before_c = cli_idle.probe_replies;
+    var dead_reclaimed = false;
+    var injected_forged = false;
+    const wait_start = std.Io.Clock.awake.now(io).nanoseconds;
+    while (std.Io.Clock.awake.now(io).nanoseconds - wait_start < 700 * std.time.ns_per_ms) {
+        _ = cli_idle.pump(l, r_idle, io, true);
+
+        // Simulate `runRelayLink` writing `r_dead`'s control probe to WSS (without any reply or 0x04).
+        l.mutex.lockUncancelable(io);
+        if (r_dead.popControlPacket()) |cp| {
+            const now_s = std.Io.Clock.awake.now(io).nanoseconds;
+            if (now_s < cp.expires) {
+                r_dead.confirmLivenessSentLocked(r_dead.liveness_tx, now_s, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
+                l.reactor_wake.signal();
+            }
+        }
+        if (!injected_forged and r_dead.liveness_state == .sent) {
+            var forged: [probe.size]u8 = undefined;
+            const wrong_key: probe.Key = @splat(0xFF);
+            probe.success(&forged, r_dead.liveness_tx, wrong_key, logical);
+            handleEphemeralProbeLocked(l, r_dead, &forged, std.Io.Clock.awake.now(io).nanoseconds);
+            injected_forged = true;
+        }
+        const eph_count = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+
+        if (eph_count == 1 and conn_dead.isClosed()) {
+            dead_reclaimed = true;
+        }
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    try std.testing.expect(injected_forged);
+    try std.testing.expect(dead_reclaimed);
+    try std.testing.expect(cli_idle.probe_replies >= replies_before_c + 2);
+    try std.testing.expect(conn_dead.isClosed());
+    try std.testing.expect(!conn_idle.isClosed());
+    // Reclaiming `r_dead` immediately refunded its 1200B pre-reserved control slot, leaving only `r_idle`'s 1200B.
+    try std.testing.expectEqual(@as(usize, 0), r_dead.control_reserved_bytes);
+    try std.testing.expectEqual(probe.size, st.tracker.snapshot().queued_bytes);
+
+    // Prove the healthy idle stream still delivers application bytes cleanly after saturation,
+    // queue expiry, and > 700ms of silence!
+    try srv_idle_stream.writeAllWithOptions("still-alive", .{ .timeout_ms = 1000 });
+    var got_buf: [11]u8 = undefined;
+    var got_len: usize = 0;
+    for (0..100) |_| {
+        _ = cli_idle.pump(l, r_idle, io, true);
+        var rbytes: usize = 0;
+        if (c.SSL_read_ex(cli_idle_stream, got_buf[got_len..].ptr, got_buf.len - got_len, &rbytes) == 1) {
+            got_len += rbytes;
+            if (got_len == got_buf.len) break;
+        }
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expectEqualStrings("still-alive", got_buf[0..got_len]);
+}
+
+test "ephemeral route with multiple connections keeps survivor alive on close and refunds queued control slot on gen loss" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const srv_id = try Identity.fromSeed(@splat(0xEA));
+    const dev_id = try Identity.fromSeed(@splat(0xEB));
+    const alpn = "eph-multi/v1";
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(57890) };
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    l.ephemeral_liveness_quiet_ms = 100;
+    l.ephemeral_liveness_timeout_ms = 150;
+    const r = try findOrCreateEphemeralRouteLocked(st, l, dev_id.peerId(), 201, 1, logical, now0);
+    r.retain();
+    l.mutex.unlock(io);
+    defer r.release();
+
+    // Two distinct QUIC connections from the same ephemeral dialer sharing route `r`.
+    var bundle = try openssl.createSelfSignedCert(dev_id, .{});
+    defer bundle.deinit();
+    const ctx = try openssl.createSharedClientCtx(&bundle, .{});
+    defer c.SSL_CTX_free(ctx);
+    var pair = try openssl.DgramPair.init(128 * 1024);
+    defer pair.deinit();
+    const dom = c.SSL_new_listener(ctx, 0).?;
+    defer c.SSL_free(dom);
+    pair.attachToSsl(dom);
+    _ = c.SSL_set_blocking_mode(dom, 0);
+
+    var ssls: [2]*c.SSL = undefined;
+    const bio_addr = try openssl.ipAddressToBioAddr(logical);
+    defer c.BIO_ADDR_free(bio_addr);
+    for (0..2) |idx| {
+        ssls[idx] = c.SSL_new_from_listener(dom, 0).?;
+        _ = c.SSL_set_blocking_mode(ssls[idx], 0);
+        _ = c.SSL_set_default_stream_mode(ssls[idx], c.SSL_DEFAULT_STREAM_MODE_NONE);
+        try openssl.setClientAlpn(ssls[idx], alpn);
+        try openssl.setClientExpectedPeer(ssls[idx], srv_id.peerId());
+        _ = c.SSL_set1_initial_peer_addr(ssls[idx], bio_addr);
+    }
+    defer {
+        c.SSL_free(ssls[0]);
+        c.SSL_free(ssls[1]);
+    }
+
+    var done = [2]bool{ false, false };
+    var keys_s: [2]?probe.Key = .{ null, null };
+    var keys_r: [2]?probe.Key = .{ null, null };
+    const pumpBoth = struct {
+        fn run(
+            my_io: std.Io,
+            eng: *ListenerEngine,
+            route: *EphemeralRelayRoute,
+            d_ssl: *c.SSL,
+            p: *openssl.DgramPair,
+            c_ssls: [2]*c.SSL,
+            d_done: *[2]bool,
+            ks: *[2]?probe.Key,
+            kr: *[2]?probe.Key,
+            addr: std.Io.net.IpAddress,
+            answer_probes: bool,
+        ) usize {
+            var replies: usize = 0;
+            for (0..2) |i| {
+                if (!d_done[i]) {
+                    if (c.SSL_connect(c_ssls[i]) == 1) {
+                        d_done[i] = true;
+                        const label = "EXPORTER-octoii-net-direct-check-v1";
+                        var mat: [64]u8 = undefined;
+                        if (c.SSL_export_keying_material(c_ssls[i], &mat, mat.len, label, label.len, null, 0, 1) == 1) {
+                            ks[i] = mat[0..32].*;
+                            kr[i] = mat[32..64].*;
+                        }
+                    }
+                }
+            }
+            _ = c.SSL_handle_events(d_ssl);
+            var buf: [2048]u8 = undefined;
+            while (p.drainDatagram(&buf)) |pkt| {
+                const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                eng.mutex.lockUncancelable(my_io);
+                if (!route.detached and !route.failed and !route.revoked) {
+                    if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                    _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                    eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
+                }
+                eng.mutex.unlock(my_io);
+            }
+            while (true) {
+                var is_ctrl = false;
+                var ctrl_tx: probe.Tx = @splat(0);
+                var timeout_ns: i96 = 0;
+                eng.mutex.lockUncancelable(my_io);
+                const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
+                    is_ctrl = true;
+                    ctrl_tx = route.liveness_tx;
+                    timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                    break :blk cp;
+                } else route.popPacket();
+                eng.mutex.unlock(my_io);
+                const pkt = maybe_p orelse break;
+                const data = pkt.bytes[0..pkt.len];
+                if (is_ctrl) {
+                    const now_s = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    eng.mutex.lockUncancelable(my_io);
+                    route.confirmLivenessSentLocked(ctrl_tx, now_s, timeout_ns);
+                    eng.mutex.unlock(my_io);
+                    if (answer_probes) {
+                        for (0..2) |ai| {
+                            if (kr[ai]) |rk| {
+                                if (probe.verify(data, rk)) |msg| {
+                                    if (msg.kind == .request) {
+                                        var reply: [probe.size]u8 = undefined;
+                                        probe.success(&reply, msg.tx, ks[ai].?, addr);
+                                        eng.mutex.lockUncancelable(my_io);
+                                        handleEphemeralProbeLocked(eng, route, &reply, std.Io.Clock.awake.now(my_io).nanoseconds);
+                                        eng.mutex.unlock(my_io);
+                                        replies += 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = p.injectDatagram(data, addr) catch {};
+            }
+            return replies;
+        }
+    }.run;
+
+    for (0..300) |_| {
+        _ = pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, false);
+        if (done[0] and done[1]) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expect(done[0] and done[1]);
+
+    var conn1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer conn1.close();
+    var conn2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer conn2.close();
+
+    // Wait until a liveness probe is queued on `r`, record which connection signed it, and close THAT connection!
+    var closing_first = true;
+    var queued = false;
+    for (0..80) |_| {
+        l.mutex.lockUncancelable(io);
+        if (r.liveness_state == .queued and r.liveness_pending_pkt != null) {
+            closing_first = (r.liveness_conn == conn1.state.?);
+            queued = true;
+            l.mutex.unlock(io);
+            break;
+        }
+        l.mutex.unlock(io);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(queued);
+    try std.testing.expect(st.tracker.snapshot().queued_bytes >= probe.size);
+
+    const closed_ptr = if (closing_first) conn1.state.? else conn2.state.?;
+    const survivor = if (closing_first) &conn2 else &conn1;
+    if (closing_first) conn1.close() else conn2.close();
+
+    // Closing the signing connection must reset & refund its control slot while keeping survivor alive!
+    // (`listenerLoop` may immediately re-queue a fresh probe signed by `survivor`.)
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expect(r.liveness_conn != closed_ptr);
+        if (r.liveness_state != .idle) {
+            try std.testing.expectEqual(survivor.state.?, r.liveness_conn.?);
+        } else {
+            try std.testing.expect(r.liveness_pending_pkt == null);
+        }
+    }
+    try std.testing.expect(!survivor.isClosed());
+
+    // Survivor takes over liveness probes using its OWN TLS keys across multiple intervals!
+    var survivor_replies: usize = 0;
+    const surv_start = std.Io.Clock.awake.now(io).nanoseconds;
+    while (std.Io.Clock.awake.now(io).nanoseconds - surv_start < 400 * std.time.ns_per_ms) {
+        survivor_replies += pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, true);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(survivor_replies >= 1);
+    try std.testing.expect(!survivor.isClosed());
+
+    // Finally, wait for a queued control slot and trigger WSS generation loss -> queued_bytes MUST return to 0!
+    for (0..80) |_| {
+        l.mutex.lockUncancelable(io);
+        const has_ctrl = (r.liveness_pending_pkt != null);
+        l.mutex.unlock(io);
+        if (has_ctrl) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    var dummy_session = RelaySession{
+        .protocol = .draft2,
+        .role = .listener,
+        .listener = l,
+    };
+    markRelayLost(st, &dummy_session, error.ConnectionLost, false);
+
+    try std.testing.expect(survivor.isClosed());
+    try std.testing.expectEqual(@as(usize, 0), st.tracker.snapshot().queued_bytes);
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    }
+}
+
+test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key rejection, probe separation, WSS loss survival without gen-2 reattach, and direct-failure ConnectionLost" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xE1));
+    const dev_id = try Identity.fromSeed(@splat(0xE2));
+    const alpn = "/octoii/eph-ice-iso/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const dev_peer = dev_id.peerId();
+    const srv_peer = srv_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47111) };
+
+    const MemPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Queue = struct {
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            total_pushed: usize = 0,
+
+            fn push(self: *@This(), data: []const u8) void {
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+                self.total_pushed += 1;
+            }
+
+            fn pop(self: *@This(), out: []u8) ?usize {
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+
+        srv_to_cli: Queue = .{},
+        cli_to_srv: Queue = .{},
+        blackhole: std.atomic.Value(bool) = .init(false),
+
+        fn sendFromServer(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.srv_to_cli.push(data);
+        }
+        fn recvAtServer(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.cli_to_srv.pop(out);
+        }
+        fn serverCarrier(self: *@This()) path.Carrier {
+            return .{ .context = self, .send = sendFromServer, .receive = recvAtServer };
+        }
+    };
+
+    const SimCli = struct {
+        bundle: openssl.CertBundle,
+        ctx: *c.SSL_CTX,
+        pair: openssl.DgramPair,
+        domain: *c.SSL,
+        ssl: *c.SSL,
+        addr: std.Io.net.IpAddress,
+        send_key: ?probe.Key = null,
+        recv_key: ?probe.Key = null,
+        use_direct: bool = false,
+        pipe: ?*MemPipe = null,
+        direct_probes_rx: usize = 0,
+        relay_probes_rx: usize = 0,
+
+        fn init(id: Identity, target: PeerId, proto: []const u8, addr: std.Io.net.IpAddress) !@This() {
+            var bundle = try openssl.createSelfSignedCert(id, .{});
+            errdefer bundle.deinit();
+            const ctx = try openssl.createSharedClientCtx(&bundle, .{});
+            errdefer c.SSL_CTX_free(ctx);
+            var pair = try openssl.DgramPair.init(64 * 1024);
+            errdefer pair.deinit();
+            const domain = c.SSL_new_listener(ctx, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(domain);
+            pair.attachToSsl(domain);
+            if (c.SSL_set_blocking_mode(domain, 0) != 1) return error.OpenSslError;
+            const ssl = c.SSL_new_from_listener(domain, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(ssl);
+            if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+            if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+            try openssl.setClientAlpn(ssl, proto);
+            try openssl.setClientExpectedPeer(ssl, target);
+            const bio_addr = try openssl.ipAddressToBioAddr(addr);
+            defer c.BIO_ADDR_free(bio_addr);
+            if (c.SSL_set1_initial_peer_addr(ssl, bio_addr) != 1) return error.OpenSslError;
+            return .{ .bundle = bundle, .ctx = ctx, .pair = pair, .domain = domain, .ssl = ssl, .addr = addr };
+        }
+
+        fn deinit(self: *@This()) void {
+            c.SSL_free(self.ssl);
+            c.SSL_free(self.domain);
+            self.pair.deinit();
+            c.SSL_CTX_free(self.ctx);
+            self.bundle.deinit();
+        }
+
+        fn ensureKeys(self: *@This()) void {
+            if (self.send_key != null) return;
+            const label = "EXPORTER-octoii-net-direct-check-v1";
+            var mat: [64]u8 = undefined;
+            if (c.SSL_export_keying_material(self.ssl, &mat, mat.len, label, label.len, null, 0, 1) == 1) {
+                self.send_key = mat[0..32].*;
+                self.recv_key = mat[32..64].*;
+            }
+        }
+
+        fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, relay_up: bool) bool {
+            const rc = c.SSL_connect(self.ssl);
+            if (rc == 1) self.ensureKeys();
+            _ = c.SSL_handle_events(self.domain);
+
+            // Outgoing client -> server
+            var buf: [2048]u8 = undefined;
+            while (self.pair.drainDatagram(&buf)) |pkt| {
+                if (self.use_direct) {
+                    if (self.pipe) |p| {
+                        if (!p.blackhole.load(.acquire)) p.cli_to_srv.push(buf[0..pkt.len]);
+                    }
+                } else if (relay_up) {
+                    const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    eng.mutex.lockUncancelable(my_io);
+                    if (route.receiveRelay()) {
+                        if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                        _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                        eng.cond.broadcast(my_io);
+                        eng.reactor_wake.signal();
+                    }
+                    eng.mutex.unlock(my_io);
+                }
+            }
+
+            // Incoming server -> client via direct pipe
+            if (self.pipe) |p| {
+                while (p.srv_to_cli.pop(&buf)) |n| {
+                    const data = buf[0..n];
+                    if (probe.isProbe(data)) {
+                        self.direct_probes_rx += 1;
+                        if (self.recv_key) |rk| {
+                            if (probe.verify(data, rk)) |msg| {
+                                if (msg.kind == .request and !p.blackhole.load(.acquire)) {
+                                    var rep: [probe.size]u8 = undefined;
+                                    probe.success(&rep, msg.tx, self.send_key.?, self.addr);
+                                    p.cli_to_srv.push(&rep);
+                                }
+                            }
+                        }
+                    } else {
+                        _ = self.pair.injectDatagram(data, self.addr) catch {};
+                    }
+                }
+            }
+
+            // Incoming server -> client via Relay
+            if (relay_up) {
+                while (true) {
+                    var is_ctrl = false;
+                    var ctrl_tx: probe.Tx = @splat(0);
+                    var timeout_ns: i96 = 0;
+                    eng.mutex.lockUncancelable(my_io);
+                    const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
+                        is_ctrl = true;
+                        ctrl_tx = route.liveness_tx;
+                        timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                        break :blk cp;
+                    } else route.popPacket();
+                    eng.mutex.unlock(my_io);
+                    const pkt = maybe_p orelse break;
+                    if (is_ctrl) {
+                        eng.mutex.lockUncancelable(my_io);
+                        route.confirmLivenessSentLocked(ctrl_tx, std.Io.Clock.awake.now(my_io).nanoseconds, timeout_ns);
+                        eng.mutex.unlock(my_io);
+                    }
+                    const data = pkt.bytes[0..pkt.len];
+                    if (probe.isProbe(data)) {
+                        self.relay_probes_rx += 1;
+                        if (self.recv_key) |rk| {
+                            if (probe.verify(data, rk)) |msg| {
+                                if (msg.kind == .request) {
+                                    var rep: [probe.size]u8 = undefined;
+                                    probe.success(&rep, msg.tx, self.send_key.?, self.addr);
+                                    eng.mutex.lockUncancelable(my_io);
+                                    handleEphemeralProbeLocked(eng, route, &rep, std.Io.Clock.awake.now(my_io).nanoseconds);
+                                    eng.mutex.unlock(my_io);
+                                }
+                            }
+                        }
+                    } else {
+                        _ = self.pair.injectDatagram(data, self.addr) catch {};
+                    }
+                }
+            }
+            return rc == 1;
+        }
+    };
+
+    // Create two isolated ephemeral routes for the SAME PeerId (`dev_peer`) on wss_gen = 1.
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    l.ephemeral_liveness_quiet_ms = 80;
+    l.ephemeral_liveness_timeout_ms = 300;
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const r_a = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 10, 1, logical, now0);
+    r_a.ice_checks = checks;
+    const r_b = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 20, 1, logical, now0);
+    r_b.ice_checks = checks;
+    l.mutex.unlock(io);
+
+    var cli_a = try SimCli.init(dev_id, srv_peer, alpn, logical);
+    defer cli_a.deinit();
+    var cli_b = try SimCli.init(dev_id, srv_peer, alpn, logical);
+    defer cli_b.deinit();
+
+    var a_done = false;
+    var b_done = false;
+    for (0..300) |_| {
+        if (cli_a.pump(l, r_a, io, true)) a_done = true;
+        if (cli_b.pump(l, r_b, io, true)) b_done = true;
+        if (a_done and b_done) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expect(a_done and b_done);
+
+    var c1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c1.close();
+    var c2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c2.close();
+    const conn_a = if (c1.state.?.ephemeral_route == r_a) &c1 else &c2;
+    const conn_b = if (c1.state.?.ephemeral_route == r_b) &c1 else &c2;
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), conn_a.state.?.ephemeral_route);
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_b), conn_b.state.?.ephemeral_route);
+
+    // 1. Cross-key rejection test: install direct pipe ONLY on `r_a`, inject a probe signed by `cli_b`'s keys
+    //    into `r_a`'s direct carrier -> `r_a` MUST ignore it (zero replies, stays `.relay`)!
+    var pipe_a = MemPipe{};
+    cli_a.pipe = &pipe_a;
+    l.mutex.lockUncancelable(io);
+    r_a.carrier = pipe_a.serverCarrier();
+    r_a.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    {
+        const forged_tx: probe.Tx = @splat(0x77);
+        var forged_req: [probe.size]u8 = undefined;
+        probe.request(&forged_req, forged_tx, cli_b.send_key.?);
+        pipe_a.cli_to_srv.push(&forged_req);
+        try io.sleep(.fromMilliseconds(15), .awake);
+        // `r_a` MUST NOT reply to `cli_b`'s probe (zero cross-instance key reuse).
+        var tmp: [2048]u8 = undefined;
+        while (pipe_a.srv_to_cli.pop(&tmp)) |n| {
+            if (probe.isProbe(tmp[0..n])) {
+                if (probe.verify(tmp[0..n], cli_b.recv_key.?)) |m| {
+                    try std.testing.expect(!std.crypto.timing_safe.eql(probe.Tx, m.tx, forged_tx));
+                }
+            }
+        }
+    }
+
+    // 2. Drive `r_a` direct probes to promotion while `r_b` stays on `.relay`!
+    for (0..120) |_| {
+        _ = cli_a.pump(l, r_a, io, true);
+        _ = cli_b.pump(l, r_b, io, true);
+        if (conn_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const st_a = conn_a.pathStatus().?;
+    const st_b = conn_b.pathStatus().?;
+    try std.testing.expectEqual(path.Kind.direct, st_a.active);
+    try std.testing.expectEqual(adaptive.Reason.direct_validated, st_a.reason);
+    try std.testing.expectEqual(@as(u64, 1), st_a.switches);
+    try std.testing.expectEqual(path.Kind.relay, st_b.active);
+    try std.testing.expectEqual(@as(u64, 0), st_b.switches);
+    try std.testing.expect(cli_a.direct_probes_rx >= 2);
+
+    // 3. Switch `cli_a` outgoing to direct and verify Relay liveness probes ONLY run on `r_b`,
+    //    NEVER on `r_a` while `r_a` is `.direct`!
+    cli_a.use_direct = true;
+    const a_relay_probes_before = cli_a.relay_probes_rx;
+    const b_relay_probes_before = cli_b.relay_probes_rx;
+    for (0..40) |_| {
+        _ = cli_a.pump(l, r_a, io, true);
+        _ = cli_b.pump(l, r_b, io, true);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(a_relay_probes_before, cli_a.relay_probes_rx);
+    try std.testing.expect(cli_b.relay_probes_rx > b_relay_probes_before);
+
+    // 4. Relay WSS disconnect (`markRelayLost`):
+    //    - `r_b` (`.relay`) MUST close immediately with ConnectionLost and be removed.
+    //    - `r_a` (validated `.direct`) MUST SURVIVE with `relay_failed = true`, `wss_gen = 0`,
+    //      `control_reserved_bytes = 0`, and continue exchanging QUIC stream data over `pipe_a`!
+    var dummy_session = RelaySession{
+        .protocol = .draft2,
+        .role = .listener,
+        .listener = l,
+    };
+    markRelayLost(st, &dummy_session, error.ConnectionLost, false);
+
+    try std.testing.expect(conn_b.isClosed());
+    try std.testing.expect(!conn_a.isClosed());
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        try std.testing.expectEqual(r_a, l.ephemeral_routes.items[0]);
+        try std.testing.expect(r_a.relay_failed);
+        try std.testing.expectEqual(@as(u64, 0), r_a.wss_gen);
+        try std.testing.expectEqual(@as(usize, 0), r_a.control_reserved_bytes);
+    }
+
+    // Simulate Relay restart (`active_relay_gen = 2`): old `r_a` MUST NOT match gen 2,
+    // and creating `(dev_peer, route_id = 10, wss_gen = 2)` creates a brand-new distinct route!
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        l.active_relay_gen = 2;
+        try std.testing.expect(findExistingEphemeralRouteLocked(l, dev_peer, 10, 2) == null);
+        const r_a_gen2 = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 10, 2, logical, std.Io.Clock.awake.now(io).nanoseconds);
+        try std.testing.expect(r_a_gen2 != r_a);
+        // Clean up `r_a_gen2` before checking final budget later.
+        r_a_gen2.failed = true;
+    }
+
+    // Exchange real QUIC stream data on surviving direct `conn_a` while Relay is down / restarted!
+    const cli_stream = c.SSL_new_stream(cli_a.ssl, c.SSL_STREAM_FLAG_NO_BLOCK) orelse return error.OpenSslError;
+    defer c.SSL_free(cli_stream);
+    const payload = "direct-survives-wss-loss!";
+    var wrote_cli: usize = 0;
+    for (0..80) |_| {
+        if (wrote_cli == 0) {
+            var w: usize = 0;
+            if (c.SSL_write_ex(cli_stream, payload.ptr, payload.len, &w) == 1) wrote_cli = w;
+        }
+        _ = cli_a.pump(l, r_a, io, false);
+        if (wrote_cli == payload.len) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expectEqual(payload.len, wrote_cli);
+    var srv_stream = try conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_stream.close();
+    var rbuf: [64]u8 = undefined;
+    var got: usize = 0;
+    for (0..80) |_| {
+        _ = cli_a.pump(l, r_a, io, false);
+        const n = srv_stream.readWithOptions(rbuf[got..], .{ .timeout_ms = 20 }) catch |err| switch (err) {
+            error.DeadlineExceeded => 0,
+            else => return err,
+        };
+        got += n;
+        if (got == payload.len) break;
+    }
+    try std.testing.expectEqualStrings(payload, rbuf[0..got]);
+
+    // 5. Break direct carrier (`pipe_a.blackhole = true`) while `r_a.relay_failed == true`:
+    //    `r_a` MUST hit `.fallback`, terminate `conn_a` with `error.ConnectionLost` (NO replay
+    //    onto gen-2 Relay!), reap `r_a`, and refund all timers & queue budget to 0!
+    pipe_a.blackhole.store(true, .release);
+    for (0..120) |_| {
+        if (conn_a.isClosed()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(conn_a.isClosed());
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), conn_a.state.?.terminal_err);
+
+    // Wait briefly for `tickEphemeralRoutesLocked` to reap both `r_a` and `r_a_gen2`.
+    for (0..40) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), st.tracker.snapshot().queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+}
+
+test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerProtocol detach, single-side networkChanged renegotiation, and revokePeer isolation" {
+    if (!ice.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xF1));
+    const dev_id = try Identity.fromSeed(@splat(0xF2));
+    const other_id = try Identity.fromSeed(@splat(0xF3));
+    const alpn_main = "/octoii/eph-ice-main/1";
+    const alpn_alt = "/octoii/eph-ice-alt/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 12, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+    try srv_ep.registerProtocol(alpn_alt, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+
+    var cli_a_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = dev_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_a_ep.deinit();
+    var cli_b_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = dev_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_b_ep.deinit();
+    var cli_u_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = other_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_u_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const dev_peer = dev_id.peerId();
+    const u_peer = other_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47222) };
+    const checks = adaptive.Config{
+        .interval_ms = 60,
+        .timeout_ms = 60,
+        .min_dwell_ms = 60,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    // Wire synthetic in-memory Relay routes on client endpoints + server ephemeral routes (no external relay needed).
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const cl_a = try ensureClientEngine(cli_a_ep.state.?, .ip4);
+    const cl_b = try ensureClientEngine(cli_b_ep.state.?, .ip4);
+    const cl_u = try ensureClientEngine(cli_u_ep.state.?, .ip4);
+
+    var route_a = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_a_ep.state.?.tracker,
+    };
+    var route_b = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_b_ep.state.?.tracker,
+    };
+    var route_u = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_u_ep.state.?.tracker,
+    };
+    var ptrs_a = [_]*path.Route{&route_a};
+    var ptrs_b = [_]*path.Route{&route_b};
+    var ptrs_u = [_]*path.Route{&route_u};
+
+    var sess_a = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_a, .client_routes = &ptrs_a };
+    var sess_b = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_b, .client_routes = &ptrs_b };
+    var sess_u = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_u, .client_routes = &ptrs_u };
+    var sess_srv = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+
+    cl_a.mutex.lockUncancelable(io);
+    cl_a.port.routes = &ptrs_a;
+    cl_a.port.strict_routes = true;
+    cl_a.mutex.unlock(io);
+    cl_b.mutex.lockUncancelable(io);
+    cl_b.port.routes = &ptrs_b;
+    cl_b.port.strict_routes = true;
+    cl_b.mutex.unlock(io);
+    cl_u.mutex.lockUncancelable(io);
+    cl_u.port.routes = &ptrs_u;
+    cl_u.port.strict_routes = true;
+    cl_u.mutex.unlock(io);
+
+    cli_a_ep.state.?.relay_session = &sess_a;
+    cli_b_ep.state.?.relay_session = &sess_b;
+    cli_u_ep.state.?.relay_session = &sess_u;
+    st_srv.relay_session = &sess_srv;
+    defer {
+        // Detach stack-local mock sessions before Endpoint.deinit frees heap RelaySessions!
+        inline for (.{
+            .{ cli_a_ep.state.?, cl_a, &route_a },
+            .{ cli_b_ep.state.?, cl_b, &route_b },
+            .{ cli_u_ep.state.?, cl_u, &route_u },
+        }) |tup| {
+            tup[0].relay_session = null;
+            tup[1].mutex.lockUncancelable(io);
+            detachRouteIceLocked(tup[0], tup[2], .address_changed);
+            tup[2].stopProbing();
+            tup[2].clear();
+            tup[1].port.routes = &.{};
+            tup[1].port.strict_routes = false;
+            tup[1].mutex.unlock(io);
+            tup[0].drainIce();
+        }
+        st_srv.relay_session = null;
+    }
+
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r_a = try findOrCreateEphemeralRouteLocked(st_srv, l, dev_peer, 1, 1, logical, now0);
+    r_a.ice_checks = checks;
+    r_a.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_a.retain();
+    const r_b = try findOrCreateEphemeralRouteLocked(st_srv, l, dev_peer, 2, 1, logical, now0);
+    r_b.ice_checks = checks;
+    r_b.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_b.retain();
+    const r_u = try findOrCreateEphemeralRouteLocked(st_srv, l, u_peer, 3, 1, logical, now0);
+    r_u.ice_checks = checks;
+    r_u.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_u.retain();
+    l.mutex.unlock(io);
+    defer {
+        r_a.release();
+        r_b.release();
+        r_u.release();
+    }
+
+    try cli_a_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+    try cli_b_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+    try cli_u_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    // Background in-memory relay bridge forwarding packets between (cl_a <-> r_a), (cl_b <-> r_b), (cl_u <-> r_u).
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        l: *ListenerEngine,
+        links: [3]struct { cl: *ClientEngine, cr: *path.Route, r: *EphemeralRelayRoute },
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                for (self.links) |link| {
+                    // Client -> Server
+                    while (true) {
+                        link.cl.mutex.lockUncancelable(self.io);
+                        const mp = link.cr.popControl() orelse link.cr.pop();
+                        link.cl.mutex.unlock(self.io);
+                        const pkt = mp orelse break;
+                        moved = true;
+                        self.l.mutex.lockUncancelable(self.io);
+                        if (link.r.receiveRelay()) {
+                            _ = link.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.r.logical) catch {};
+                            self.l.cond.broadcast(self.io);
+                            self.l.reactor_wake.signal();
+                        }
+                        self.l.mutex.unlock(self.io);
+                    }
+                    // Server -> Client
+                    while (true) {
+                        self.l.mutex.lockUncancelable(self.io);
+                        const mp = link.r.popPacket();
+                        self.l.mutex.unlock(self.io);
+                        const pkt = mp orelse break;
+                        moved = true;
+                        link.cl.mutex.lockUncancelable(self.io);
+                        if (link.cr.receiveRelay()) {
+                            _ = link.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.cr.logical) catch {};
+                            link.cl.cond.broadcast(self.io);
+                            link.cl.reactor_wake.signal();
+                        }
+                        link.cl.mutex.unlock(self.io);
+                    }
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{
+        .io = io,
+        .stop = &stop_bridge,
+        .l = l,
+        .links = .{
+            .{ .cl = cl_a, .cr = &route_a, .r = r_a },
+            .{ .cl = cl_b, .cr = &route_b, .r = r_b },
+            .{ .cl = cl_u, .cr = &route_u, .r = r_u },
+        },
+    };
+    var bg_group: std.Io.Group = .init;
+    try bg_group.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg_group.await(io) catch {};
+    }
+
+    // Connect A (`alpn_main`), B (`alpn_alt` — proves sibling ephemeral routes can use different ALPNs!), and U (`alpn_main`).
+    var c_a = try cli_a_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_a.close();
+    var s_a = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_a.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), s_a.state.?.ephemeral_route);
+
+    var c_b = try cli_b_ep.connectWithOptions(srv_peer, alpn_alt, .{ .timeout_ms = 4000 });
+    defer c_b.close();
+    var s_b = try srv_ep.acceptConnectionWithOptions(alpn_alt, .{ .timeout_ms = 4000 });
+    defer s_b.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_b), s_b.state.?.ephemeral_route);
+
+    var c_u = try cli_u_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_u.close();
+    var s_u = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_u.close();
+
+    // Stage 4B rule on SAME ephemeral route `r_a`:
+    // - Mismatched ALPN (`alpn_alt`) on `cli_a_ep` is rejected with `ProtocolMismatch`!
+    try std.testing.expectError(error.ProtocolMismatch, cli_a_ep.connectWithOptions(srv_peer, alpn_alt, .{ .timeout_ms = 1000 }));
+    // - Same ALPN (`alpn_main`) bulk connection on `cli_a_ep` shares `r_a`!
+    var c_a_bulk = try cli_a_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_a_bulk.close();
+    var s_a_bulk = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_a_bulk.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), s_a_bulk.state.?.ephemeral_route);
+
+    // Helper to run real `negotiateIce` concurrently on both sides.
+    const negPair = struct {
+        fn run(my_io: std.Io, client_c: *Connection, server_c: *Connection) !void {
+            var cs = try client_c.openStream();
+            defer cs.close();
+            var srv_err: ?anyerror = null;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(my_io, struct {
+                fn go(sc: *Connection, out: *?anyerror) void {
+                    var ss = sc.acceptStreamWithOptions(.{ .timeout_ms = 4000 }) catch |e| {
+                        out.* = e;
+                        return;
+                    };
+                    defer ss.close();
+                    sc.negotiateIce(&ss, .{ .timeout_ms = 4000 }) catch |e| {
+                        out.* = e;
+                    };
+                }
+            }.go, .{ server_c, &srv_err });
+            const cli_res = client_c.negotiateIce(&cs, .{ .timeout_ms = 4000 });
+            grp.await(my_io) catch {};
+            try cli_res;
+            if (srv_err) |e| return e;
+        }
+    }.run;
+
+    // 1. Real libjuice ICE negotiation on A (both sides promote to `.direct`), while B stays `.relay`!
+    try negPair(io, &c_a, &s_a);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a_bulk.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.relay, s_b.pathStatus().?.active);
+
+    // 2. Dynamic `registerProtocol(alpn_main, .{ .allow_direct_ice = false })` atomically detaches
+    //    `r_a`'s ICE back to `.relay` without closing `s_a` or `s_a_bulk`!
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = false });
+    try std.testing.expectEqual(path.Kind.relay, s_a.pathStatus().?.active);
+    try std.testing.expect(!s_a.isClosed());
+    try std.testing.expect(!s_a_bulk.isClosed());
+
+    // Wait for client A to also observe direct timeout fallback to `.relay`.
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .relay) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
+
+    // Re-enable `allow_direct_ice = true`, negotiate ICE on BOTH A and B simultaneously!
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+    try negPair(io, &c_a, &s_a);
+    try negPair(io, &c_b, &s_b);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct and
+            c_b.pathStatus().?.active == .direct and s_b.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+
+    // 3. Single-side `cli_a_ep.networkChanged()` ONLY:
+    //    - A falls back to `.relay` on BOTH ends (`s_a` via `.direct_timeout`) while B stays `.direct`!
+    //    - Fresh stream `negotiateIce` on A replaces timed-out agent on `r_a` and promotes back to `.direct`!
+    cli_a_ep.networkChanged();
+    try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
+    for (0..150) |_| {
+        if (s_a.pathStatus().?.active == .relay) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.relay, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(adaptive.Reason.direct_timeout, s_a.pathStatus().?.reason);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, c_b.pathStatus().?.active);
+
+    try negPair(io, &c_a, &s_a);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+
+    // 4. `srv_ep.revokePeer(dev_peer)` tears down ALL `dev_peer` ephemeral routes (A primary, A bulk, B)
+    //    and detaches their ICE agents, while unrelated `u_peer` stays alive and unaffected!
+    try srv_ep.revokePeer(dev_peer);
+    try std.testing.expect(s_a.isClosed());
+    try std.testing.expect(s_a_bulk.isClosed());
+    try std.testing.expect(s_b.isClosed());
+    try std.testing.expect(!s_u.isClosed());
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        try std.testing.expectEqual(r_u, l.ephemeral_routes.items[0]);
+    }
+
+    // Close U and verify clean zero-timer / zero-queue teardown.
+    c_u.close();
+    s_u.close();
+    {
+        l.mutex.lockUncancelable(io);
+        r_u.failed = true;
+        l.mutex.unlock(io);
+    }
+    for (0..40) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 0), st_srv.tracker.snapshot().active_timers);
+    try std.testing.expectEqual(@as(usize, 0), st_srv.tracker.snapshot().queued_bytes);
+}
+
+test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, terminates with ConnectionLost on direct failure without gen-2 replay, and ignores stale-gen 0x04" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xB1));
+    const cli_id = try Identity.fromSeed(@splat(0xB2));
+    const alpn = "/octoii/dialer-04/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const cli_peer = cli_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47333) };
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const st_cli = cli_ep.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const BiPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Q = struct {
+            mu: std.Io.Mutex = .init,
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            fn push(self: *@This(), my_io: std.Io, data: []const u8) void {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+            }
+            fn pop(self: *@This(), my_io: std.Io, out: []u8) ?usize {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+        io: std.Io,
+        c2s: Q = .{},
+        s2c: Q = .{},
+        blackhole: std.atomic.Value(bool) = .init(false),
+        fn cliSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.c2s.push(self.io, data);
+        }
+        fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.s2c.pop(self.io, out);
+        }
+        fn srvSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.s2c.push(self.io, data);
+        }
+        fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.c2s.pop(self.io, out);
+        }
+    };
+    var pipe = BiPipe{ .io = io };
+
+    var cr = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .ice_checks = checks,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr};
+    var cli_slots = [_]RelayPeerSlot{.{
+        .peer = srv_peer,
+        .initial = .relay,
+        .client_route = &cr,
+    }};
+    var cli_sess = RelaySession{
+        .protocol = .draft2,
+        .role = .dialer,
+        .client = cl,
+        .client_routes = &cr_ptrs,
+        .peers = &cli_slots,
+    };
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &cr_ptrs;
+    cl.port.strict_routes = true;
+    cl.mutex.unlock(io);
+    st_cli.relay_session = &cli_sess;
+    defer {
+        st_cli.relay_session = null;
+        cl.mutex.lockUncancelable(io);
+        cr.stopProbing();
+        cr.clear();
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        cl.mutex.unlock(io);
+    }
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 77, 1, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r.ice_checks = checks;
+    r.retain();
+    l.mutex.unlock(io);
+    defer r.release();
+
+    try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    var active_r = std.atomic.Value(*EphemeralRelayRoute).init(r);
+    var relay_c2s_sent = std.atomic.Value(usize).init(0);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        cl: *ClientEngine,
+        cr: *path.Route,
+        l: *ListenerEngine,
+        active_r: *std.atomic.Value(*EphemeralRelayRoute),
+        c2s_count: *std.atomic.Value(usize),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                const cur_r = self.active_r.load(.acquire);
+                while (true) {
+                    self.cl.mutex.lockUncancelable(self.io);
+                    const mp = self.cr.popControl() orelse self.cr.pop();
+                    self.cl.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    _ = self.c2s_count.fetchAdd(1, .acq_rel);
+                    self.l.mutex.lockUncancelable(self.io);
+                    if (cur_r.receiveRelay()) {
+                        _ = cur_r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], cur_r.logical) catch {};
+                        self.l.cond.broadcast(self.io);
+                        self.l.reactor_wake.signal();
+                    }
+                    self.l.mutex.unlock(self.io);
+                }
+                while (true) {
+                    self.l.mutex.lockUncancelable(self.io);
+                    const mp = cur_r.popPacket();
+                    self.l.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.cl.mutex.lockUncancelable(self.io);
+                    if (self.cr.receiveRelay()) {
+                        _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
+                        self.cl.cond.broadcast(self.io);
+                        self.cl.reactor_wake.signal();
+                    }
+                    self.cl.mutex.unlock(self.io);
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .active_r = &active_r, .c2s_count = &relay_c2s_sent };
+    var bg: std.Io.Group = .init;
+    try bg.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg.await(io) catch {};
+    }
+
+    var cli_conn = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer cli_conn.close();
+    var srv_conn = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer srv_conn.close();
+
+    // Install direct carrier on both ends and wait for validated `.direct` on wss_gen = 1.
+    cl.mutex.lockUncancelable(io);
+    cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
+    cr.auto = .{ .config = checks };
+    cl.mutex.unlock(io);
+    l.mutex.lockUncancelable(io);
+    r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
+    r.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    for (0..150) |_| {
+        if (cli_conn.pathStatus().?.active == .direct and srv_conn.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, cli_conn.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, srv_conn.pathStatus().?.active);
+
+    // 1. Deliver `0x04(srv_peer, route_id = 0)` on wss_gen = 1 while `cr.active == .direct`!
+    handlePeerUnavailable(st_cli, &cli_sess, srv_peer, 0, 1);
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(cr.direct_relay_lost);
+        try std.testing.expectEqual(path.Kind.direct, cr.active);
+    }
+    try std.testing.expect(!cli_conn.isClosed());
+
+    // While old direct connection is fenced (`direct_relay_lost = true`), a new dial on this
+    // same Endpoint is explicitly rejected with `error.NoRoute`, while old direct stream stays live!
+    try std.testing.expectError(error.NoRoute, cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 1000 }));
+    var cs = try cli_conn.openStream();
+    defer cs.close();
+    try cs.writeAllWithOptions("direct-after-04", .{ .timeout_ms = 2000 });
+    var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ss.close();
+    var rbuf: [32]u8 = undefined;
+    const rn = try ss.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("direct-after-04", rbuf[0..rn]);
+
+    // 2. Simulate dialer Endpoint reconnecting to WSS generation 2 (`cr.failed = false, cr.wss_gen = 2`)
+    //    while old gen-1 direct is STILL active, then break direct carrier (`blackhole = true`).
+    //    Old connection MUST close with `ConnectionLost` and send ZERO packets onto gen-2 Relay!
+    activateRelay(st_cli, &cli_sess, false, 2);
+    const c2s_before_fail = relay_c2s_sent.load(.acquire);
+    pipe.blackhole.store(true, .release);
+    for (0..150) |_| {
+        if (cli_conn.isClosed()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(cli_conn.isClosed());
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), cli_conn.state.?.terminal_err);
+    try std.testing.expectEqual(c2s_before_fail, relay_c2s_sent.load(.acquire));
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(!cr.direct_relay_lost);
+        try std.testing.expectEqual(@as(u64, 2), cr.wss_gen);
+    }
+
+    // 3. Clean up old handles, establish fresh gen-2 connection on SAME Endpoint, and verify a
+    //    stale/late `0x04(srv_peer, 0)` from gen 1 is completely ignored and cannot pollute gen 2!
+    cs.close();
+    cli_conn.close();
+    ss.close();
+    srv_conn.close();
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 2;
+    const r2 = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 88, 2, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r2.retain();
+    l.mutex.unlock(io);
+    defer r2.release();
+    active_r.store(r2, .release);
+
+    var cli_conn2 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer cli_conn2.close();
+    var srv_conn2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer srv_conn2.close();
+
+    // Inject stale gen-1 `0x04(srv_peer, 0)` onto gen-2 client route -> MUST be ignored!
+    handlePeerUnavailable(st_cli, &cli_sess, srv_peer, 0, 1);
+    try std.testing.expect(!cli_conn2.isClosed());
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(!cr.direct_relay_lost);
+        try std.testing.expectEqual(@as(u64, 2), cr.wss_gen);
+    }
+    var cs2 = try cli_conn2.openStream();
+    defer cs2.close();
+    try cs2.writeAllWithOptions("gen2-ok", .{ .timeout_ms = 2000 });
+    var ss2 = try srv_conn2.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ss2.close();
+    const rn2 = try ss2.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("gen2-ok", rbuf[0..rn2]);
+}
+
+test "delayed inbound admission and unaccepted queued connection from lost WSS gen are fenced while already-delivered direct connection survives" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xC1));
+    const cli_id = try Identity.fromSeed(@splat(0xC2));
+    const alpn = "/octoii/gen-fence/1";
+
+    const Gate = struct {
+        io: std.Io,
+        call_num: std.atomic.Value(u32) = .init(0),
+        entered_delayed: std.Io.Event = .unset,
+        release_delayed: std.Io.Event = .unset,
+
+        fn admit(raw: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const n = self.call_num.fetchAdd(1, .acq_rel) + 1;
+            if (n == 3) {
+                // 3rd inbound connection blocks in admission_fn across WSS gen loss + restart!
+                self.entered_delayed.set(self.io);
+                self.release_delayed.waitUncancelable(self.io);
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_timers = 32, .admission_timeout_ms = 5000 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = Gate.admit, .admission_ctx = &gate });
+
+    var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const cli_peer = cli_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47444) };
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const st_cli = cli_ep.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const BiPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Q = struct {
+            mu: std.Io.Mutex = .init,
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            fn push(self: *@This(), my_io: std.Io, data: []const u8) void {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+            }
+            fn pop(self: *@This(), my_io: std.Io, out: []u8) ?usize {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+        io: std.Io,
+        c2s: Q = .{},
+        s2c: Q = .{},
+        fn cliSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.c2s.push(self.io, data);
+        }
+        fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.s2c.pop(self.io, out);
+        }
+        fn srvSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.s2c.push(self.io, data);
+        }
+        fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.c2s.pop(self.io, out);
+        }
+    };
+    var pipe = BiPipe{ .io = io };
+
+    var cr = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .ice_checks = checks,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr};
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &cr_ptrs;
+    cl.port.strict_routes = true;
+    cl.mutex.unlock(io);
+    defer {
+        cl.mutex.lockUncancelable(io);
+        cr.stopProbing();
+        cr.clear();
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        cl.mutex.unlock(io);
+    }
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 99, 1, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r.ice_checks = checks;
+    r.retain();
+    l.mutex.unlock(io);
+    defer r.release();
+
+    try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        cl: *ClientEngine,
+        cr: *path.Route,
+        l: *ListenerEngine,
+        r: *EphemeralRelayRoute,
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                while (true) {
+                    self.cl.mutex.lockUncancelable(self.io);
+                    const mp = self.cr.popControl() orelse self.cr.pop();
+                    self.cl.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.l.mutex.lockUncancelable(self.io);
+                    if (self.r.receiveRelay()) {
+                        _ = self.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.r.logical) catch {};
+                        self.l.cond.broadcast(self.io);
+                        self.l.reactor_wake.signal();
+                    }
+                    self.l.mutex.unlock(self.io);
+                }
+                while (true) {
+                    self.l.mutex.lockUncancelable(self.io);
+                    const mp = self.r.popPacket();
+                    self.l.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.cl.mutex.lockUncancelable(self.io);
+                    if (self.cr.receiveRelay()) {
+                        _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
+                        self.cl.cond.broadcast(self.io);
+                        self.cl.reactor_wake.signal();
+                    }
+                    self.cl.mutex.unlock(self.io);
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .r = r };
+    var bg: std.Io.Group = .init;
+    try bg.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg.await(io) catch {};
+    }
+
+    // 1. Connection 1 is accepted (`published == true`) and promotes `r` to validated `.direct`.
+    var c1 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c1.close();
+    var s1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer s1.close();
+    try std.testing.expect(s1.state.?.published);
+
+    cl.mutex.lockUncancelable(io);
+    cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
+    cr.auto = .{ .config = checks };
+    cl.mutex.unlock(io);
+    l.mutex.lockUncancelable(io);
+    r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
+    r.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    for (0..150) |_| {
+        if (c1.pathStatus().?.active == .direct and s1.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, s1.pathStatus().?.active);
+
+    // 2. Connection 2 completes admission and sits UNACCEPTED (`published == false`) in `accept_queue`.
+    var c2 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c2.close();
+    for (0..100) |_| {
+        st_srv.mutex.lockUncancelable(io);
+        const qlen = st_srv.protocols.get(alpn).?.accept_queue.items.len;
+        st_srv.mutex.unlock(io);
+        if (qlen == 1) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    {
+        st_srv.mutex.lockUncancelable(io);
+        defer st_srv.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), st_srv.protocols.get(alpn).?.accept_queue.items.len);
+    }
+
+    // 3. Connection 3 enters `admission_fn` and blocks on `gate` (delayed in-flight admission!).
+    var c3 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c3.close();
+    gate.entered_delayed.waitUncancelable(io);
+
+    // 4. Trigger `markRelayLost` while `r.active == .direct`, then advance Server S to gen 2!
+    var srv_sess = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+    markRelayLost(st_srv, &srv_sess, error.ConnectionLost, true);
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 2;
+    l.mutex.unlock(io);
+
+    // Release delayed admission for Connection 3 AFTER gen 1 died and gen 2 started!
+    gate.release_delayed.set(io);
+    try io.sleep(.fromMilliseconds(40), .awake);
+
+    // NEITHER unaccepted queued `c2` NOR delayed-admission `c3` may be published on gen 2!
+    try std.testing.expectError(error.DeadlineExceeded, srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 120 }));
+
+    // Already-delivered direct Connection 1 (`s1`) MUST survive and keep transferring bytes over `pipe`!
+    try std.testing.expect(!s1.isClosed());
+    var st_c1 = try c1.openStream();
+    defer st_c1.close();
+    try st_c1.writeAllWithOptions("delivered-direct-survives", .{ .timeout_ms = 2000 });
+    var st_s1 = try s1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer st_s1.close();
+    var rbuf: [32]u8 = undefined;
+    const got = try st_s1.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("delivered-direct-survives", rbuf[0..got]);
+
+    // Clean teardown verifies zero leaked handshakes, connections, timers, or queued bytes.
+    st_c1.close();
+    st_s1.close();
+    c1.close();
+    c2.close();
+    c3.close();
+    s1.close();
+    for (0..60) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const snap = st_srv.tracker.snapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+fn checkUdpTrapEmpty(io: std.Io, trap: *const std.Io.net.Socket) !bool {
+    var msg_buf: [64]u8 = undefined;
+    const res = trap.receiveTimeout(io, &msg_buf, .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) },
+    }) catch |err| switch (err) {
+        error.Timeout => return true,
+        else => return err,
+    };
+    _ = res;
+    return false;
+}
+
+test "Stage 6A: single-candidate mid-dial expiry under max_workers=1 still dials live second candidate" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x61));
+    const cli_id = try Identity.fromSeed(@splat(0x62));
+    const alpn = "addr6a-race/v1";
+
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    // Single worker + single in-flight handshake per peer forces serial candidate attempts.
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_workers = 1,
+            .max_handshakes_per_peer = 1,
+        },
+    });
+    defer cli.deinit();
+
+    // Silent UDP sink for candidate 0 (absorbs Initial without replying).
+    const sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer sink.close(io);
+
+    // Deterministic UTC clock: now_utc = 1_800_000_000.880s so exp = 1_800_000_001s gives
+    // exact 120 ms lifetime for candidate 0 while candidate 1 has no expiry and global dial
+    // timeout is 3000 ms.
+    const exp_s: u64 = 1_800_000_001;
+    const fake_now_utc_ns: i96 = @as(i96, exp_s) * std.time.ns_per_s - 120 * std.time.ns_per_ms;
+
+    var pa = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa.addDirect(sink.address, exp_s);
+    try pa.addDirect(srv.listenAddress().?, null);
+
+    var conn = try dial.connectAddressAt(cli.state.?, pa, alpn, .{ .timeout_ms = 3000 }, fake_now_utc_ns);
+    defer conn.close();
+    var sconn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer sconn.close();
+    try std.testing.expect(conn.peerId().eql(srv_id.peerId()));
+}
+
+test "Stage 6A: candidate expiring while waiting for dial slot is skipped with zero UDP packets" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x63));
+    const cli_id = try Identity.fromSeed(@splat(0x64));
+    const alpn = "addr6a-skip/v1";
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_workers = 1,
+            .max_handshakes_per_peer = 1,
+        },
+    });
+    defer cli.deinit();
+
+    const sink0 = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer sink0.close(io);
+    const trap1 = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap1.close(io);
+
+    // Deterministic UTC timestamps:
+    //   now_utc = 1_800_000_000.960s
+    //   cand 0 expires at 1_800_000_002s (1040 ms remaining? too long) -> use 1_800_000_002 vs 1_800_000_001:
+    //   now_utc = 1_800_000_000.950s => cand 1 (exp = +1s => 50 ms) expires while cand 0 (exp = +2s => 1050 ms? No, put cand 0 = 200ms? Can't sub-second in u64!)
+    //   Better: cand 0 has exp = T+2 with 200ms global? Wait: u64 expiry is 1-second resolution:
+    //   Set now_utc_ns = T*1e9 + 940ms:
+    //     cand 1 exp = T+1 => 60 ms remaining!
+    //     cand 0 exp = T+2 => 1060 ms remaining (wait 1060ms? Too slow? No, 1.06s is fine? Even faster:
+    //     set cand 0 to a CLOSED port or fast-fail? No, we want cand 0 to HOLD the slot for > 60ms!)
+    //     Wait: cand 0 with exp = T+1 => 60 ms? No, cand 0 must hold slot LONGER than cand 1's lifetime!
+    //     With 1s resolution: now_utc_ns = T*1e9 + 950ms => cand 1 exp = T+1 (50ms), cand 0 exp = T+2 (1050ms? Or global dial timeout = 250ms, cand 0 = 150ms? No, cand 0 needs to finish before global timeout so worker moves to cand 1!).
+    //     Wait: if now_utc_ns = T*1e9 + 960ms:
+    //       cand 1 exp = T+1 -> 40ms remaining
+    //       cand 0 exp = T+2 -> 1040ms remaining
+    //       global timeout_ms = 1500ms -> cand 0 holds slot for 1040ms, then expires; at t=1040ms cand 1 (exp=40ms) is ALREADY expired and skipped with 0 UDP packets!
+    const base_s: u64 = 1_800_000_000;
+    const fake_now_utc_ns: i96 = @as(i96, base_s) * std.time.ns_per_s + 960 * std.time.ns_per_ms;
+
+    var pa = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa.addDirect(sink0.address, base_s + 2); // 1040 ms remaining
+    try pa.addDirect(trap1.address, base_s + 1); // 40 ms remaining -> expires while cand 0 holds sole slot!
+
+    const res = dial.connectAddressAt(cli.state.?, pa, alpn, .{ .timeout_ms = 1600 }, fake_now_utc_ns);
+    try std.testing.expectError(error.DeadlineExceeded, res);
+    // Candidate 1 expired while waiting for the dial slot and MUST receive zero UDP packets!
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap1));
+}
+
+test "Stage 6A: synthetic relay listener privacy, service-swap rejection, and detached-route logical UDP trap" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x65));
+    const cli_id = try Identity.fromSeed(@splat(0x66));
+    const alpn = "addr6a-trap/v1";
+
+    // 1. Dedicated synthetic Relay listener (`strict_routes = true`) exports identity-only PeerAddress.
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    const st_srv = srv.state.?;
+    const l = st_srv.listener.?;
+    l.mutex.lockUncancelable(io);
+    l.port.strict_routes = true;
+    l.mutex.unlock(io);
+    const srv_exported = try srv.address();
+    try std.testing.expect(srv_exported.peer_id.eql(srv_id.peerId()));
+    try std.testing.expect(srv_exported.isIdentityOnly());
+    l.mutex.lockUncancelable(io);
+    l.port.strict_routes = false;
+    l.mutex.unlock(io);
+
+    // 2. Client with a bound RelaySession on logical UDP trap port:
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer cli.deinit();
+    const st_cli = cli.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const trap_logical = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_logical.close(io);
+    const trap_direct = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_direct.close(io);
+
+    const svc_a = std.Io.net.IpAddress{ .ip4 = .loopback(14443) };
+    const svc_b = std.Io.net.IpAddress{ .ip4 = .loopback(14444) };
+
+    var route = path.Route{
+        .logical = trap_logical.address,
+        .peer = srv_id.peerId(),
+        .active = .relay,
+        .failed = false,
+        .opening = false,
+        .tracker = &st_cli.tracker,
+    };
+    var ptrs = [_]*path.Route{&route};
+    var slots = [_]RelayPeerSlot{.{
+        .peer = srv_id.peerId(),
+        .initial = .relay,
+        .client_route = &route,
+    }};
+    var sess = RelaySession{
+        .service_address = svc_a,
+        .protocol = .draft1,
+        .client = cl,
+        .strict_routes = true,
+        .client_routes = &ptrs,
+        .peers = &slots,
+    };
+
+    st_cli.client_init_mutex.lockUncancelable(io);
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &ptrs;
+    cl.port.strict_routes = true;
+    st_cli.relay_session = &sess;
+    cl.mutex.unlock(io);
+    st_cli.client_init_mutex.unlock(io);
+    defer {
+        st_cli.client_init_mutex.lockUncancelable(io);
+        cl.mutex.lockUncancelable(io);
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        st_cli.relay_session = null;
+        cl.mutex.unlock(io);
+        st_cli.client_init_mutex.unlock(io);
+    }
+
+    // 2a. Mismatched relay service hint -> NoRoute, 0 UDP datagrams.
+    var pa_wrong_svc = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_wrong_svc.setRelayHint(.{ .address = svc_b });
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_wrong_svc, alpn, .{ .timeout_ms = 200 }));
+
+    // 2b. Direct-only ticket containing synthetic logical address -> NoRoute, 0 UDP datagrams.
+    var pa_logical_trap = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_logical_trap.addDirect(trap_logical.address, null);
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_logical_trap, alpn, .{ .timeout_ms = 200 }));
+
+    // 2c. Direct + mismatched relay hint -> fails closed NoRoute (no bypass to trap_direct!).
+    var pa_mixed_bad = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_mixed_bad.addDirect(trap_direct.address, null);
+    try pa_mixed_bad.setRelayHint(.{ .address = svc_b });
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_mixed_bad, alpn, .{ .timeout_ms = 200 }));
+
+    // 2d. Disallowed IPv6 family -> NoRoute, never creates client_v6.
+    var pa_v6 = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_v6.addDirect(.{ .ip6 = .loopback(4433) }, null);
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_v6, alpn, .{ .timeout_ms = 200 }));
+    try std.testing.expect(st_cli.client_v6 == null);
+
+    // 2e. Service-swap window: if RelaySession on same logical address was replaced by `svc_b`
+    //     while a dial expected `svc_a`, `dialSingleCandidateMode` MUST reject under `client_init_mutex -> eng.mutex`
+    //     without sending any packet!
+    sess.service_address = svc_b;
+    var inflight = InFlightPeerOp{ .peer_id = srv_id.peerId() };
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(
+        error.NoRoute,
+        dialSingleCandidateMode(
+            st_cli,
+            srv_id.peerId(),
+            alpn,
+            trap_logical.address,
+            now_ns + 500 * std.time.ns_per_ms,
+            st_cli.revocation_seq.load(.acquire),
+            &inflight,
+            null,
+            .{ .relay_route = .{ .expected_service = svc_a } },
+        ),
+    );
+
+    // 2f. Detached / failed-registration window: routes cleared -> `.relay_route` MUST fail closed
+    //     with `error.NoRoute` and NEVER send synthetic `trap_logical` to the unconstrained UDP socket!
+    st_cli.client_init_mutex.lockUncancelable(io);
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &.{};
+    cl.port.strict_routes = false;
+    st_cli.relay_session = null;
+    cl.mutex.unlock(io);
+    st_cli.client_init_mutex.unlock(io);
+
+    try std.testing.expectError(
+        error.NoRoute,
+        dialSingleCandidateMode(
+            st_cli,
+            srv_id.peerId(),
+            alpn,
+            trap_logical.address,
+            now_ns + 500 * std.time.ns_per_ms,
+            st_cli.revocation_seq.load(.acquire),
+            &inflight,
+            null,
+            .{ .relay_route = .{ .expected_service = svc_a } },
+        ),
+    );
+
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_logical));
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_direct));
+    const csnap = st_cli.tracker.snapshot();
+    try std.testing.expectEqual(@as(u32, 0), csnap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), csnap.active_handshakes);
+    try std.testing.expectEqual(@as(usize, 0), csnap.queued_bytes);
+}
+
+test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint and Listener locks are held" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x71));
+    const alpn = "m1-cancel-noblock/v1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    try srv.registerProtocol(alpn, .{ .admission_fn = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f });
+
+    var tok = CancelToken{};
+    var waiter_err: ?AcceptError = null;
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+
+    try g.concurrent(io, struct {
+        fn run(ep: *Endpoint, t: *CancelToken, out: *?AcceptError) void {
+            if (ep.acceptConnectionWithOptions(alpn, .{ .cancel = t })) |conn_ok| {
+                var cc = conn_ok;
+                cc.close();
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.run, .{ &srv, &tok, &waiter_err });
+
+    // Let acceptConnection enter its event-driven wait.
+    try io.sleep(.fromMilliseconds(25), .awake);
+
+    // Hold BOTH `l.mutex` and `st.mutex` on another task for 150ms (strict lock order `l.mutex -> st.mutex`).
+    // Under the old `CancelWaiter.broadcastToken` path that acquired `w.mutex`, `tok.cancel()` would block 150ms!
+    const st = srv.state.?;
+    const l = st.listener.?;
+    var lock_acquired = std.atomic.Value(bool).init(false);
+    try g.concurrent(io, struct {
+        fn hold(my_io: std.Io, listener: *ListenerEngine, ep_st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            listener.mutex.lockUncancelable(my_io);
+            defer listener.mutex.unlock(my_io);
+            ep_st.mutex.lockUncancelable(my_io);
+            defer ep_st.mutex.unlock(my_io);
+            ready.store(true, .release);
+            my_io.sleep(.fromMilliseconds(150), .awake) catch {};
+        }
+    }.hold, .{ io, l, st, &lock_acquired });
+
+    while (!lock_acquired.load(.acquire)) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    const c0 = std.Io.Clock.awake.now(io).nanoseconds;
+    tok.cancel();
+    const c1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const cancel_us = @divTrunc(c1 - c0, std.time.ns_per_us);
+
+    try g.await(io);
+
+    // Cancel call MUST return immediately without waiting on the 150ms held mutexes.
+    try std.testing.expect(cancel_us < 20_000);
+    try std.testing.expectEqual(@as(?AcceptError, error.Canceled), waiter_err);
+    try std.testing.expectEqual(@as(u64, 0), srv.scheduleSnapshot().sync_wait_timeouts);
+}

@@ -1,0 +1,662 @@
+// Per-instance `octoii-relay.draft2` ephemeral route state, liveness probing, and ICE isolation.
+const std = @import("std");
+const path = @import("../routing/path.zig");
+const probe = @import("../routing/probe.zig");
+const adaptive = @import("../routing/adaptive.zig");
+const ice = @import("../ice/agent.zig");
+const openssl = @import("../transport/openssl.zig");
+const identity = @import("../identity.zig");
+const engines = @import("engines.zig");
+const endpoint_state = @import("endpoint_state.zig");
+const connection_mod = @import("connection.zig");
+const datapath = @import("datapath.zig");
+const c = openssl.c;
+const PeerId = identity.PeerId;
+const ListenerEngine = engines.ListenerEngine;
+const TransportOwner = engines.TransportOwner;
+const ProbeKeys = engines.ProbeKeys;
+const closeAndFreeQuicSsl = engines.closeAndFreeQuicSsl;
+const EndpointState = endpoint_state.EndpointState;
+const ConnectionState = connection_mod.ConnectionState;
+const keysFor = datapath.keysFor;
+
+pub const max_ephemeral_routes_cap: usize = 64;
+pub const default_ephemeral_liveness_quiet_ms: u32 = 5_000;
+pub const default_ephemeral_liveness_timeout_ms: u32 = 2_500;
+pub const default_ephemeral_idle_ttl_ms: u32 = 2_000;
+
+pub const LivenessState = enum {
+    /// Quiet period not reached yet (or last probe succeeded / could not enqueue locally).
+    idle,
+    /// Probe packet is queued in `liveness_pending_pkt` awaiting actual WSS write;
+    /// peer reply deadline has NOT started yet.
+    queued,
+    /// Probe packet was written to WSS by `runRelayLink`; awaiting authenticated
+    /// `probe.success` before `liveness_deadline_ns`.
+    sent,
+};
+
+/// Isolated per-instance server-side QUIC receive/send context for one `octoii-relay.draft2`
+/// ephemeral dialer `(peer, route_id != 0)` bound to a specific WSS session generation.
+/// Each ephemeral route owns its own `DgramPair` and `SSL_new_listener` (sharing `l.server_ctx`),
+/// giving provably exact QUIC attribution without heuristics and zero UDP socket leakage.
+pub const EphemeralRelayRoute = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    endpoint: *EndpointState,
+    peer: PeerId,
+    route_id: u64,
+    wss_gen: u64,
+    dgram_pair: openssl.DgramPair,
+    listener_ssl: ?*c.SSL,
+    logical: std.Io.net.IpAddress,
+    created_ns: i96,
+    last_activity_ns: i96,
+    ever_connected: bool = false,
+    revoked: bool = false,
+    failed: bool = false,
+    detached: bool = false,
+    /// Number of active PendingInbound, in-flight admissions, and non-closed ConnectionState
+    /// instances bound to this ephemeral route (protected by `l.mutex`).
+    active_refs: u32 = 0,
+    /// Per-instance ICE configuration & carrier state (protected by `l.mutex`).
+    /// Strictly owned by this `(peer, route_id, wss_gen)` instance — never shared
+    /// across sibling ephemeral routes or the stable `route_id = 0` listener route.
+    carrier: ?path.Carrier = null,
+    ice_agent: ?*anyopaque = null,
+    ice_checks: ?adaptive.Config = null,
+    ice_policy: path.IcePolicy = path.IcePolicy.loopback(.ip4),
+    ice_epoch: u64 = 0,
+    ice_negotiating: bool = false,
+    active: path.Kind = .relay,
+    auto: ?adaptive.State = null,
+    reason: adaptive.Reason = .initial,
+    switches: u64 = 0,
+    probe_cursor: usize = 0,
+    /// True once this route's underlying Relay WSS generation or return-route (`0x04`)
+    /// was lost while a validated `.direct` ICE carrier was active. Prevents any Relay
+    /// traffic or silent re-attachment to a new WSS generation while letting the already
+    /// validated `.direct` connection continue until direct fails or closes.
+    relay_failed: bool = false,
+    /// Authenticated liveness probe state (protected by `l.mutex`) used to reclaim
+    /// silently vanished peers even without FIN or Relay `0x04`, while keeping healthy
+    /// idle streams alive. Strictly separates local enqueue, queued-in-memory, and
+    /// WSS-sent states so local budget pressure never causes false disconnects.
+    liveness_state: LivenessState = .idle,
+    liveness_tx: probe.Tx = @splat(0),
+    liveness_conn: ?*ConnectionState = null,
+    /// Pre-reserved `probe.size` bytes accounted inside `endpoint.tracker.queued_bytes`
+    /// while this ephemeral route is attached so normal data saturation cannot starve
+    /// liveness probes. Released immediately on detach / release.
+    control_reserved_bytes: usize = 0,
+    liveness_pending_pkt: ?path.Packet = null,
+    liveness_next_ns: i96 = 0,
+    liveness_deadline_ns: i96 = 0,
+    liveness_attempts: u8 = 0,
+    packets: [32]path.Packet = undefined,
+    head: usize = 0,
+    count: usize = 0,
+
+    pub fn retain(self: *EphemeralRelayRoute) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *EphemeralRelayRoute) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            if (self.ice_agent != null) {
+                detachEphemeralIceLocked(self.endpoint, self, .address_changed);
+            }
+            self.stopProbing();
+            self.clearPackets();
+            self.releaseControlBudget();
+            if (self.listener_ssl) |lssl| {
+                c.SSL_free(lssl);
+                self.listener_ssl = null;
+            }
+            self.dgram_pair.deinit();
+            self.endpoint.allocator().destroy(self);
+        }
+    }
+
+    pub fn status(self: *const EphemeralRelayRoute) path.Status {
+        return .{
+            .active = self.active,
+            .automatic = self.auto != null,
+            .reason = self.reason,
+            .last_direct_rtt_ns = if (self.auto) |a| a.rtt_ns else null,
+            .switches = self.switches,
+        };
+    }
+
+    pub fn choose(self: *EphemeralRelayRoute, kind: path.Kind, reason: adaptive.Reason) void {
+        if (kind != self.active) {
+            self.clearPackets();
+            self.switches +|= 1;
+        }
+        self.active = kind;
+        self.reason = reason;
+    }
+
+    pub fn stopProbing(self: *EphemeralRelayRoute) void {
+        if (self.auto) |*a| a.cancel(&self.endpoint.tracker);
+        self.auto = null;
+    }
+
+    pub fn isDirectSurviving(self: *const EphemeralRelayRoute) bool {
+        return self.relay_failed and self.active == .direct and self.carrier != null and !self.revoked and !self.failed and !self.detached;
+    }
+
+    pub fn isAliveForGen(self: *const EphemeralRelayRoute, active_relay_gen: u64) bool {
+        if (self.revoked or self.failed or self.detached) return false;
+        if (self.isDirectSurviving()) return true;
+        return !self.relay_failed and active_relay_gen != 0 and self.wss_gen == active_relay_gen;
+    }
+
+    pub fn receiveRelay(self: *const EphemeralRelayRoute) bool {
+        return !self.revoked and !self.failed and !self.detached and !self.relay_failed and (self.active == .relay or self.auto != null);
+    }
+
+    pub fn receiveDirect(self: *const EphemeralRelayRoute, now_ns: i96) bool {
+        if (self.revoked or self.failed or self.detached or self.carrier == null) return false;
+        if (self.active == .direct) return true;
+        if (self.auto) |state| return now_ns < state.peer_check_until;
+        return false;
+    }
+
+    pub fn releaseControlBudget(self: *EphemeralRelayRoute) void {
+        self.clearControlPacket();
+        if (self.control_reserved_bytes > 0) {
+            self.endpoint.tracker.releasePacket(self.control_reserved_bytes);
+            self.control_reserved_bytes = 0;
+        }
+    }
+
+    pub fn enqueueControlPacket(self: *EphemeralRelayRoute, io: std.Io, bytes: []const u8) bool {
+        if (self.failed or self.relay_failed or self.revoked or self.detached or bytes.len == 0 or bytes.len > 2048) return false;
+        if (self.control_reserved_bytes >= bytes.len) {
+            var p = path.Packet{
+                .len = bytes.len,
+                .expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s,
+            };
+            @memcpy(p.bytes[0..bytes.len], bytes);
+            self.liveness_pending_pkt = p;
+            self.endpoint.signalRelayWake();
+            return true;
+        }
+        self.clearControlPacket();
+        if (!self.endpoint.tracker.tryReservePacket(bytes.len)) return false;
+        var p = path.Packet{
+            .len = bytes.len,
+            .expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s,
+        };
+        @memcpy(p.bytes[0..bytes.len], bytes);
+        self.liveness_pending_pkt = p;
+        self.endpoint.signalRelayWake();
+        return true;
+    }
+
+    pub fn popControlPacket(self: *EphemeralRelayRoute) ?path.Packet {
+        const p = self.liveness_pending_pkt orelse return null;
+        self.liveness_pending_pkt = null;
+        if (self.control_reserved_bytes < p.len) {
+            self.endpoint.tracker.releasePacket(p.len);
+        }
+        return p;
+    }
+
+    pub fn clearControlPacket(self: *EphemeralRelayRoute) void {
+        if (self.popControlPacket()) |_| {}
+    }
+
+    pub fn confirmLivenessSentLocked(self: *EphemeralRelayRoute, tx: probe.Tx, sent_ns: i96, timeout_ns: i96) void {
+        if (self.failed or self.relay_failed or self.revoked or self.detached or self.active != .relay) return;
+        if (!std.crypto.timing_safe.eql(probe.Tx, self.liveness_tx, tx)) return;
+        if (self.liveness_state == .queued) {
+            self.liveness_state = .sent;
+            self.liveness_attempts = 1;
+            self.liveness_next_ns = sent_ns + @divTrunc(timeout_ns, 2);
+            self.liveness_deadline_ns = sent_ns + timeout_ns;
+        }
+    }
+
+    pub fn cancelQueuedLivenessLocked(self: *EphemeralRelayRoute, tx: probe.Tx) void {
+        if (self.liveness_state == .queued and std.crypto.timing_safe.eql(probe.Tx, self.liveness_tx, tx)) {
+            self.clearControlPacket();
+            self.liveness_state = .idle;
+            self.liveness_conn = null;
+            self.liveness_attempts = 0;
+            self.liveness_deadline_ns = 0;
+            self.liveness_next_ns = 0;
+        }
+    }
+
+    pub fn resetLivenessLocked(self: *EphemeralRelayRoute) void {
+        self.clearControlPacket();
+        self.liveness_state = .idle;
+        self.liveness_conn = null;
+        self.liveness_attempts = 0;
+        self.liveness_deadline_ns = 0;
+        self.liveness_next_ns = 0;
+    }
+
+    pub fn enqueuePacket(self: *EphemeralRelayRoute, io: std.Io, bytes: []const u8) void {
+        if (self.failed or self.relay_failed or self.revoked or self.detached or self.count == self.packets.len) return;
+        if (!self.endpoint.tracker.tryReservePacket(bytes.len)) return;
+        const p = &self.packets[(self.head + self.count) % self.packets.len];
+        @memcpy(p.bytes[0..bytes.len], bytes);
+        p.len = bytes.len;
+        p.expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
+        self.count += 1;
+        self.endpoint.signalRelayWake();
+    }
+
+    pub fn popPacket(self: *EphemeralRelayRoute) ?path.Packet {
+        if (self.count == 0) return null;
+        const p = self.packets[self.head];
+        self.head = (self.head + 1) % self.packets.len;
+        self.count -= 1;
+        self.endpoint.tracker.releasePacket(p.len);
+        return p;
+    }
+
+    pub fn clearPackets(self: *EphemeralRelayRoute) void {
+        self.clearControlPacket();
+        while (self.popPacket()) |_| {}
+    }
+
+    pub fn flushOutgoingLocked(self: *EphemeralRelayRoute, io: std.Io) usize {
+        var buf: [2048]u8 = undefined;
+        var count: usize = 0;
+        while (self.dgram_pair.drainDatagram(&buf)) |pkt| {
+            count += 1;
+            // Ephemeral routes NEVER send on `l.port.socket` (zero UDP leakage).
+            if (self.failed or self.revoked or self.detached) continue;
+            if (self.active == .direct) {
+                if (self.carrier) |car| {
+                    car.send(car.context, buf[0..pkt.len]);
+                }
+                continue;
+            }
+            if (self.relay_failed) continue;
+            self.enqueuePacket(io, buf[0..pkt.len]);
+        }
+        return count;
+    }
+};
+
+pub fn closePendingForEphemeralLocked(ep: *EndpointState, l: *ListenerEngine, target: *EphemeralRelayRoute) void {
+    var pi: usize = 0;
+    while (pi < l.pending.items.len) {
+        const p = l.pending.items[pi];
+        if (p.ephemeral_route == target) {
+            _ = l.pending.swapRemove(pi);
+            ep.tracker.releaseHandshake(null);
+            c.SSL_free(p.ssl);
+            if (target.active_refs > 0) target.active_refs -= 1;
+            target.release();
+        } else {
+            pi += 1;
+        }
+    }
+}
+
+pub fn findExistingEphemeralRouteLocked(
+    l: *ListenerEngine,
+    peer: PeerId,
+    route_id: u64,
+    wss_gen: u64,
+) ?*EphemeralRelayRoute {
+    if (wss_gen == 0) return null;
+    for (l.ephemeral_routes.items) |r| {
+        if (r.route_id == route_id and r.peer.eql(peer) and r.wss_gen == wss_gen and !r.relay_failed and !r.revoked and !r.failed and !r.detached) {
+            return r;
+        }
+    }
+    return null;
+}
+
+pub fn findOrCreateEphemeralRouteLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    peer: PeerId,
+    route_id: u64,
+    wss_gen: u64,
+    logical: std.Io.net.IpAddress,
+    now_ns: i96,
+) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute {
+    if (findExistingEphemeralRouteLocked(l, peer, route_id, wss_gen)) |existing| {
+        return existing;
+    }
+
+    const max_eph = @min(
+        @as(usize, ep.limits.max_connections) + @as(usize, ep.limits.max_handshakes),
+        max_ephemeral_routes_cap,
+    );
+    if (l.ephemeral_routes.items.len >= max_eph) {
+        // Reclaim the oldest idle route (`active_refs == 0`) before rejecting new dialers.
+        var oldest_idx: ?usize = null;
+        var oldest_ns: i96 = std.math.maxInt(i96);
+        for (l.ephemeral_routes.items, 0..) |cand, idx| {
+            if (cand.active_refs == 0 and !cand.ice_negotiating and cand.last_activity_ns < oldest_ns) {
+                oldest_ns = cand.last_activity_ns;
+                oldest_idx = idx;
+            }
+        }
+        if (oldest_idx) |idx| {
+            const victim = l.ephemeral_routes.swapRemove(idx);
+            if (victim.ice_checks != null) detachEphemeralIceLocked(ep, victim, .address_changed);
+            victim.stopProbing();
+            victim.detached = true;
+            victim.clearPackets();
+            victim.releaseControlBudget();
+            victim.release();
+        } else {
+            return error.CapacityReached;
+        }
+    }
+
+    // Pre-reserve bounded 1-slot liveness control budget inside BudgetTracker so normal
+    // data saturation cannot prevent probing this route; fails cleanly if total budget is insufficient.
+    if (!ep.tracker.tryReservePacket(probe.size)) return error.ResourceExhausted;
+    errdefer ep.tracker.releasePacket(probe.size);
+
+    const alloc = ep.allocator();
+    const r = try alloc.create(EphemeralRelayRoute);
+    errdefer alloc.destroy(r);
+
+    var dgram_pair = try openssl.DgramPair.init(64 * 1024);
+    errdefer dgram_pair.deinit();
+
+    const lssl = c.SSL_new_listener(l.server_ctx, 0) orelse return error.OpenSslError;
+    errdefer c.SSL_free(lssl);
+
+    // Ownership of `dgram_pair.ssl_bio` transfers to `lssl` (`dgram_pair.ssl_bio = null`).
+    // On any error below (including `l.ephemeral_routes.append` OOM), LIFO `errdefer` runs in
+    // exact reverse ownership order: `SSL_free(lssl)` -> `dgram_pair.deinit()` -> `alloc.destroy(r)` -> `releasePacket`.
+    dgram_pair.attachToSsl(lssl);
+    if (c.SSL_set_blocking_mode(lssl, 0) != 1) return error.OpenSslError;
+    if (c.SSL_listen(lssl) != 1) return error.OpenSslError;
+
+    const inherited_route = l.port.findRouteByPeer(peer);
+    r.* = .{
+        .refs = .init(1),
+        .endpoint = ep,
+        .peer = peer,
+        .route_id = route_id,
+        .wss_gen = wss_gen,
+        .dgram_pair = dgram_pair,
+        .listener_ssl = lssl,
+        .logical = logical,
+        .created_ns = now_ns,
+        .last_activity_ns = now_ns,
+        .ice_checks = if (inherited_route) |lr| lr.ice_checks else null,
+        .ice_policy = if (inherited_route) |lr| lr.ice_policy else path.IcePolicy.loopback(.ip4),
+        .control_reserved_bytes = probe.size,
+    };
+
+    try l.ephemeral_routes.append(alloc, r);
+    return r;
+}
+
+pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
+    if (r.liveness_state == .idle) return;
+    const expected_tx = r.liveness_tx;
+    for (l.connections.items) |conn| {
+        if (conn.closed or conn.ephemeral_route != r) continue;
+        const keys = keysFor(conn) orelse continue;
+        const msg = probe.verify(data, keys.receive) orelse continue;
+        if (msg.kind == .success and std.crypto.timing_safe.eql(probe.Tx, expected_tx, msg.tx)) {
+            r.resetLivenessLocked();
+            r.last_activity_ns = now_ns;
+            return;
+        }
+    }
+}
+
+///   and `ephemeral_liveness_timeout_ms` (decoupled from `dial_timeout_ms`), starting the
+///   reply timeout ONLY after `runRelayLink` confirms actual WSS transmission so local
+///   budget pressure or queue expiry never causes false disconnects of healthy idle streams.
+pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) bool {
+    const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
+    const max_unconnected_ns: i96 = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
+    const quiet_before_probe_ns: i96 = @as(i96, l.ephemeral_liveness_quiet_ms) * std.time.ns_per_ms;
+    var did_work = false;
+
+    var i: usize = 0;
+    while (i < l.ephemeral_routes.items.len) {
+        const r = l.ephemeral_routes.items[i];
+        var stale_or_bad = !r.isAliveForGen(l.active_relay_gen);
+        const idle_expired = r.active_refs == 0 and !r.ice_negotiating and (now_ns - r.last_activity_ns) >= idle_ttl_ns;
+        const unconnected_expired = r.active_refs == 0 and !r.ice_negotiating and !r.ever_connected and (now_ns - r.created_ns) >= max_unconnected_ns;
+
+        // Relay liveness probes ONLY run while this ephemeral route's active path is `.relay`
+        // and Relay is healthy. When `.direct` is active, direct ICE path probes monitor liveness
+        // exclusively over the ICE carrier without cross-talking with Relay.
+        if (!stale_or_bad and r.active == .relay and !r.relay_failed and r.active_refs > 0) {
+            // Find a live connection on `r` with valid TLS exporter keys to drive liveness.
+            var live_conn: ?*ConnectionState = null;
+            var live_keys: ?*const ProbeKeys = null;
+            if (r.liveness_conn) |preferred| {
+                if (!preferred.closed and preferred.ephemeral_route == r) {
+                    if (keysFor(preferred)) |k| {
+                        live_conn = preferred;
+                        live_keys = k;
+                    }
+                }
+            }
+            if (live_keys == null) {
+                for (l.connections.items) |conn| {
+                    if (conn.closed or conn.ephemeral_route != r) continue;
+                    if (keysFor(conn)) |k| {
+                        live_conn = conn;
+                        live_keys = k;
+                        break;
+                    }
+                }
+            }
+            if (live_keys) |keys| {
+                switch (r.liveness_state) {
+                    .idle => {
+                        if ((now_ns - r.last_activity_ns) >= quiet_before_probe_ns) {
+                            var tx: probe.Tx = undefined;
+                            ep.io.random(&tx);
+                            var pkt: [probe.size]u8 = undefined;
+                            probe.request(&pkt, tx, keys.send);
+                            // Only transition to `.queued` if BudgetTracker admits the control packet.
+                            // Under local queue saturation we stay `.idle` and retry later (zero false close).
+                            if (r.enqueueControlPacket(ep.io, &pkt)) {
+                                r.liveness_state = .queued;
+                                r.liveness_tx = tx;
+                                r.liveness_conn = live_conn;
+                                r.liveness_attempts = 0;
+                                r.liveness_deadline_ns = 0;
+                                r.liveness_next_ns = 0;
+                                did_work = true;
+                            }
+                        }
+                    },
+                    .queued => {
+                        // Waiting for `runRelayLink` to transmit on WSS; peer timeout has NOT started.
+                        // If the queued probe expired before WSS write, refund budget and return to `.idle`.
+                        if (r.liveness_pending_pkt) |p| {
+                            if (now_ns >= p.expires) {
+                                r.resetLivenessLocked();
+                                did_work = true;
+                            }
+                        } else {
+                            // Control packet was popped by `runRelayLink` and is currently in-flight to WSS;
+                            // `runRelayLink` will call `confirmLivenessSentLocked` or `cancelQueuedLivenessLocked`.
+                        }
+                    },
+                    .sent => {
+                        if (now_ns >= r.liveness_deadline_ns) {
+                            r.failed = true;
+                            stale_or_bad = true;
+                            did_work = true;
+                        } else if (r.liveness_attempts < 2 and now_ns >= r.liveness_next_ns and r.liveness_pending_pkt == null) {
+                            var pkt: [probe.size]u8 = undefined;
+                            probe.request(&pkt, r.liveness_tx, keys.send);
+                            if (r.enqueueControlPacket(ep.io, &pkt)) {
+                                r.liveness_attempts += 1;
+                                r.liveness_next_ns = r.liveness_deadline_ns;
+                                did_work = true;
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        if (stale_or_bad or idle_expired or unconnected_expired) {
+            did_work = true;
+            _ = l.ephemeral_routes.swapRemove(i);
+            if (r.ice_checks != null) {
+                r.ice_epoch +%= 1;
+                detachEphemeralIceLocked(ep, r, .address_changed);
+            }
+            r.stopProbing();
+            r.detached = true;
+            if (stale_or_bad) {
+                r.failed = true;
+                r.clearPackets();
+                r.releaseControlBudget();
+                closePendingForEphemeralLocked(ep, l, r);
+                const err_code: anyerror = if (r.revoked) error.PeerRevoked else error.ConnectionLost;
+                for (l.connections.items) |conn| {
+                    if (conn.ephemeral_route == r) conn.closeLocked(err_code, false);
+                }
+            } else {
+                r.clearPackets();
+                r.releaseControlBudget();
+            }
+            r.release();
+        } else {
+            i += 1;
+        }
+    }
+    return did_work;
+}
+
+pub fn ephemeralIceAgent(r: *const EphemeralRelayRoute) ?*ice.Agent {
+    if (!ice.enabled) return null;
+    const raw = r.ice_agent orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+pub fn detachEphemeralIceLocked(ep: *EndpointState, r: *EphemeralRelayRoute, reason: adaptive.Reason) void {
+    if (!ice.enabled) return;
+    const agent = ephemeralIceAgent(r) orelse return;
+    agent.invalidate();
+    r.ice_agent = null;
+    r.carrier = null;
+    r.stopProbing();
+    r.choose(.relay, reason);
+    r.last_activity_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    const retired = &ep.ice_retired;
+    agent.next = retired.load(.acquire);
+    while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
+}
+
+pub fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
+    if (!probe.isProbe(data)) {
+        if (r.receiveDirect(now_ns)) {
+            r.last_activity_ns = now_ns;
+            _ = r.dgram_pair.injectDatagram(data, r.logical) catch {};
+        }
+        return;
+    }
+    if (r.revoked or r.failed or r.detached) return;
+    const state = if (r.auto) |*a| a else return;
+    for (l.connections.items) |conn| {
+        if (conn.closed or conn.ephemeral_route != r) continue;
+        const keys = keysFor(conn) orelse continue;
+        const message = probe.verify(data, keys.receive) orelse continue;
+        switch (message.kind) {
+            .request => {
+                if (now_ns < state.respond_at) return;
+                state.respond_at = now_ns + 50 * std.time.ns_per_ms;
+                state.peer_check_until = now_ns + @as(i96, state.config.interval_ms) * 3 * std.time.ns_per_ms;
+                var buf: [probe.size]u8 = undefined;
+                probe.success(&buf, message.tx, keys.send, r.logical);
+                if (r.carrier) |car| car.send(car.context, &buf);
+            },
+            .success => {
+                if (state.reply(now_ns, message.tx, &ep.tracker) and r.active == .relay) {
+                    r.resetLivenessLocked();
+                    r.choose(.direct, .direct_validated);
+                }
+            },
+        }
+        return;
+    }
+}
+
+pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) void {
+    if (l.ephemeral_routes.items.len == 0 or ep.isClosing()) return;
+    for (l.ephemeral_routes.items) |r| {
+        if (r.revoked or r.failed or r.detached) continue;
+        if (ice.enabled and r.ice_checks != null and r.carrier != null) {
+            if (ephemeralIceAgent(r)) |agent| {
+                if (!agent.isPolicyValid()) {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .address_changed);
+                    if (r.relay_failed) {
+                        r.failed = true;
+                        for (l.connections.items) |conn| {
+                            if (!conn.closed and conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if (r.carrier) |carrier| {
+            var buffer: [2048]u8 = undefined;
+            for (0..32) |_| {
+                const len = carrier.receive(carrier.context, &buffer) orelse break;
+                if (len == 0 or len > buffer.len) continue;
+                receiveEphemeralDirectLocked(ep, l, r, buffer[0..len], now_ns);
+            }
+        }
+        const state = if (r.auto) |*a| a else continue;
+        if (state.challenge == null and now_ns < state.next) continue;
+        const action = state.tick(now_ns, r.active == .direct, &ep.tracker);
+        switch (action) {
+            .wait => continue,
+            .fallback => {
+                r.choose(.relay, .direct_timeout);
+                r.last_activity_ns = now_ns;
+                if (r.relay_failed) {
+                    r.failed = true;
+                    for (l.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
+            },
+            .send => {
+                const conns = l.connections.items;
+                var sent = false;
+                if (conns.len > 0) {
+                    const start_idx = r.probe_cursor % conns.len;
+                    for (0..conns.len) |offset| {
+                        const idx = (start_idx + offset) % conns.len;
+                        const conn = conns[idx];
+                        if (conn.closed or conn.ephemeral_route != r) continue;
+                        const keys = keysFor(conn) orelse continue;
+                        var tx: probe.Tx = undefined;
+                        ep.io.random(&tx);
+                        if (!state.start(now_ns, tx, &ep.tracker)) break;
+                        var packet: [probe.size]u8 = undefined;
+                        probe.request(&packet, tx, keys.send);
+                        if (r.carrier) |car| car.send(car.context, &packet);
+                        r.probe_cursor = idx + 1;
+                        sent = true;
+                        break;
+                    }
+                }
+                if (!sent) {
+                    state.next = now_ns + 100 * std.time.ns_per_ms;
+                }
+            },
+        }
+    }
+}
