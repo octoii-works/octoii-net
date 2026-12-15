@@ -789,7 +789,7 @@ pub fn dialSingleCandidateDualCancel(
         if (!st.submitReactorCmd(&op.node)) {
             eng.mutex.lockUncancelable(st.io);
             if (dial_registered) removePendingDialLocked(eng, &dial);
-            if (!st.writer_guard.active.load(.acquire)) {
+            if (!st.writer_guard.isActive()) {
                 if (dial.ssl) |s| {
                     closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
                     dial.ssl = null;
@@ -1149,7 +1149,7 @@ pub fn dialSingleCandidateDualCancel(
             .ssl = ssl,
         };
         if (!st.submitReactorCmd(&op.node)) {
-            if (!st.writer_guard.active.load(.acquire)) {
+            if (!st.writer_guard.isActive()) {
                 eng.mutex.lockUncancelable(st.io);
                 closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
                 eng.mutex.unlock(st.io);

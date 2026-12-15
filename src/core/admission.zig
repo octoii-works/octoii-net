@@ -80,7 +80,7 @@ fn closeConnViaReactor(ep: *EndpointState, conn: *ConnectionState, term_err: any
         .detach_streams = detach_streams,
     };
     if (!ep.submitReactorCmd(&op.node)) {
-        if (!ep.writer_guard.active.load(.acquire)) {
+        if (!ep.writer_guard.isActive()) {
             const m = conn.owner.mutex();
             m.lockUncancelable(ep.io);
             conn.closeLocked(term_err, rapid);
@@ -104,7 +104,6 @@ fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) 
             const op: *@This() = @fieldParentPtr("node", node);
             op.ep.assertReactorWriter();
             detachActiveIceForDisallowedProtocolOnWriter(op.ep, op.alpn);
-            op.ep.drainIce();
         }
     };
     var op = DetachIceOp{
@@ -113,7 +112,7 @@ fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) 
         .alpn = alpn,
     };
     if (!self.submitReactorCmd(&op.node)) {
-        if (!self.writer_guard.active.load(.acquire)) {
+        if (!self.writer_guard.isActive()) {
             detachActiveIceForDisallowedProtocolOnWriter(self, alpn);
         }
     }

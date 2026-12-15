@@ -125,8 +125,11 @@ pub const EndpointState = struct {
     writer_guard: cmd.WriterGuard = .{},
     group: std.Io.Group = .init,
 
-    // Detach under the route's engine lock. Join callbacks only outside it.
+    // Detach under the route's engine lock (`agent.invalidate()` callback barrier).
+    // Join/destroy libjuice threads strictly off-Reactor under `ice_drain_mutex`.
     ice_retired: std.atomic.Value(?*ice.Agent) = .init(null),
+    ice_drain_mutex: std.Io.Mutex = .init,
+    ice_drain_scheduled: std.atomic.Value(bool) = .init(false),
     relay_wake_sig: std.atomic.Value(?*wake.WakeSignal) = .init(null),
 
     // Zero-allocation per-engine scheduling diagnostics counters.
@@ -172,12 +175,48 @@ pub const EndpointState = struct {
         while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
     }
 
+    /// Synchronously destroy all retired libjuice agents (`juice_destroy` joins
+    /// libjuice's internal worker thread). Serialized under `ice_drain_mutex` so a
+    /// caller thread never races past an in-progress off-Reactor destroy and always
+    /// observes refunded `tracked_memory_bytes` on return.
+    /// NEVER called inline on the active Reactor thread.
     pub fn drainIce(self: *EndpointState) void {
+        if (!ice.enabled) return;
+        if (std.debug.runtime_safety) {
+            std.debug.assert(!self.writer_guard.isCurrentThread());
+        }
+        // Fast path when idle and no off-Reactor drain is in progress.
+        if (self.ice_retired.load(.acquire) == null and !self.ice_drain_scheduled.load(.acquire)) return;
+        self.ice_drain_mutex.lockUncancelable(self.io);
+        defer self.ice_drain_mutex.unlock(self.io);
+        while (self.ice_retired.swap(null, .acq_rel)) |head| {
+            var next: ?*ice.Agent = head;
+            while (next) |agent| {
+                next = agent.next;
+                agent.destroy(self.allocator());
+            }
+        }
+    }
+
+    /// Schedule off-Reactor destruction of retired libjuice agents so `juice_destroy`
+    /// (`pthread_join`) never stalls the single per-Endpoint Reactor thread.
+    pub fn scheduleDrainIceOffReactor(self: *EndpointState) void {
         if (!ice.enabled or self.ice_retired.load(.acquire) == null) return;
-        var next = self.ice_retired.swap(null, .acq_rel);
-        while (next) |agent| {
-            next = agent.next;
-            agent.destroy(self.allocator());
+        if (self.isClosing()) return;
+        if (self.ice_drain_scheduled.swap(true, .acq_rel)) return;
+        if (self.tracker.reserveWorker()) |_| {
+            self.group.concurrent(self.io, struct {
+                fn run(ep: *EndpointState) void {
+                    defer ep.tracker.releaseWorker();
+                    defer ep.ice_drain_scheduled.store(false, .release);
+                    ep.drainIce();
+                }
+            }.run, .{self}) catch {
+                self.tracker.releaseWorker();
+                self.ice_drain_scheduled.store(false, .release);
+            };
+        } else |_| {
+            self.ice_drain_scheduled.store(false, .release);
         }
     }
 

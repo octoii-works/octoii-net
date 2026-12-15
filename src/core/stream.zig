@@ -57,7 +57,7 @@ pub const StreamState = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const cs = self.conn;
             const ep = cs.endpoint;
-            if (ep.writer_guard.active.load(.acquire)) {
+            if (ep.writer_guard.isActive()) {
                 std.debug.assert(self.ssl == null);
             }
             ep.unregisterOwnedStream(self);
@@ -1072,7 +1072,7 @@ pub const Stream = struct {
             m.lockUncancelable(ep.io);
             defer m.unlock(ep.io);
             st.closed_local = true;
-            if (!ep.writer_guard.active.load(.acquire)) {
+            if (!ep.writer_guard.isActive()) {
                 if (st.tracked_queued_bytes > 0) {
                     ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
                 }

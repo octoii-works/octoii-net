@@ -2,6 +2,7 @@
 const std = @import("std");
 const wake = @import("wake.zig");
 const sync = @import("sync.zig");
+const cmd = @import("cmd.zig");
 const path = @import("../routing/path.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const openssl = @import("../transport/openssl.zig");
@@ -641,10 +642,9 @@ fn reactorLoop(ep: *EndpointState) void {
             _ = ep.reactor_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         }
 
-        // Drain single-writer Reactor command queue BEFORE stepping engines so caller
-        // mutations (`openStream`, `write`, `read`, `close`, `dial`, `revoke`) execute
-        // exclusively on this thread and any installed OpenSSL timers are merged below.
-        const drained_pre = ep.cmd_queue.drain(ep.io);
+        // Drain bounded per-turn batch of single-writer Reactor commands BEFORE stepping
+        // engines so command bursts never starve sockets, timers, or sibling streams.
+        const drained_pre = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
         if (ep.isClosing()) break;
 
         const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
@@ -663,7 +663,7 @@ fn reactorLoop(ep: *EndpointState) void {
         if (l_readable) _ = ep.listener_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         if (cv4_readable or cv6_readable) _ = ep.client_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
 
-        var any_work = drained_pre > 0;
+        var any_work = drained_pre.drained > 0;
         var l_work = false;
         var c_work = false;
         var merged_dl: ?i96 = null;
@@ -725,9 +725,9 @@ fn reactorLoop(ep: *EndpointState) void {
             }
         }
 
-        const drained_post = ep.cmd_queue.drain(ep.io);
-        next_deadline_ns = if (drained_post > 0) 0 else merged_dl;
-        ep.drainIce();
+        const drained_post = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
+        next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0) 0 else merged_dl;
+        ep.scheduleDrainIceOffReactor();
 
         // Dispatch authenticated inbound handshakes strictly to bounded worker tasks.
         // RFC-0006 §4.1: NEVER fall back to inline execution inside the Reactor on worker

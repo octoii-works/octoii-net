@@ -264,7 +264,7 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
             .items = batch[0..batch_len],
         };
         if (!st.submitReactorCmd(&batch_op.node)) {
-            if (!st.writer_guard.active.load(.acquire)) {
+            if (!st.writer_guard.isActive()) {
                 for (batch[0..batch_len]) |item| {
                     const conn = item.conn;
                     const m = conn.owner.mutex();
@@ -302,7 +302,6 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
                 const op: *@This() = @fieldParentPtr("node", node);
                 op.st.assertReactorWriter();
                 revokeRelayRoutesOnWriter(op.st, op.peer_id, op.persist_failed);
-                op.st.drainIce();
             }
         };
         var routes_op = RevokeRoutesOp{
@@ -312,7 +311,7 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
             .persist_failed = (persist_err != null),
         };
         if (!st.submitReactorCmd(&routes_op.node)) {
-            if (!st.writer_guard.active.load(.acquire)) {
+            if (!st.writer_guard.isActive()) {
                 revokeRelayRoutesOnWriter(st, peer_id, persist_err != null);
             }
         }

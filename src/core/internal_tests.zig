@@ -132,7 +132,6 @@ fn tickPaths(ep: *EndpointState, engine: *ListenerEngine) void {
             op.engine.mutex.lockUncancelable(op.ep.io);
             datapath.tickPaths(op.ep, op.engine);
             op.engine.mutex.unlock(op.ep.io);
-            op.ep.drainIce();
         }
     };
     var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .engine = engine };
@@ -387,7 +386,6 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
                     op.l.mutex.lockUncancelable(op.st.io);
                     op.conn.closeLocked(error.ConnectionClosed, false);
                     op.l.mutex.unlock(op.st.io);
-                    op.st.drainIce();
                 }
             };
             var op = CloseOp{ .node = .{ .exec = CloseOp.exec }, .st = st, .l = l, .conn = &c1 };
@@ -3439,4 +3437,123 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
     try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+}
+
+test "sustained Reactor command burst does not starve sibling stream or real deadline" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m22-burst-fairness/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x81)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x82)),
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_stream = try c_conn.openStream();
+    defer c_stream.close();
+    try c_stream.writeAllWithOptions("init", .{ .timeout_ms = 2000 });
+    var s_stream = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_stream.close();
+    var ibuf: [8]u8 = undefined;
+    _ = try s_stream.readWithOptions(&ibuf, .{ .timeout_ms = 2000 });
+
+    // Flood `srv`'s command queue continuously across 4 concurrent submitters (exceeding
+    // the 32-cmd per-turn `drainBatch` cap) while a sibling stream echoes 20 times AND a
+    // real 40ms read deadline runs concurrently.
+    var stop_flood = std.atomic.Value(bool).init(false);
+    var flood_cmds = std.atomic.Value(u64).init(0);
+    var g: std.Io.Group = .init;
+    const srv_st = srv.state.?;
+    for (0..4) |_| {
+        try g.concurrent(io, struct {
+            fn flood(ep_st: *EndpointState, stop: *std.atomic.Value(bool), ctr: *std.atomic.Value(u64)) void {
+                const Noop = struct {
+                    node: cmd.CmdNode,
+                    fn exec(_: *cmd.CmdNode) void {}
+                };
+                while (!stop.load(.acquire)) {
+                    var op = Noop{ .node = .{ .exec = Noop.exec } };
+                    if (!ep_st.submitReactorCmd(&op.node)) break;
+                    _ = ctr.fetchAdd(1, .monotonic);
+                }
+            }
+        }.flood, .{ srv_st, &stop_flood, &flood_cmds });
+    }
+
+    // Echo server task for sibling stream.
+    var echo_err: ?anyerror = null;
+    try g.concurrent(io, struct {
+        fn serve(st: *Stream, out_err: *?anyerror) void {
+            var buf: [64]u8 = undefined;
+            for (0..20) |_| {
+                const n = st.readWithOptions(&buf, .{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+                if (n == 0) {
+                    out_err.* = error.UnexpectedEof;
+                    return;
+                }
+                st.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+            }
+        }
+    }.serve, .{ &s_stream, &echo_err });
+
+    // Real 40ms deadline waiter on a second idle stream while flood is active.
+    var c_idle = try c_conn.openStream();
+    defer c_idle.close();
+    try c_idle.writeAllWithOptions("x", .{ .timeout_ms = 2000 });
+    var s_idle = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_idle.close();
+    var one: [1]u8 = undefined;
+    _ = try s_idle.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+    const dl0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.DeadlineExceeded, s_idle.readWithOptions(&one, .{ .timeout_ms = 40 }));
+    const dl_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - dl0, std.time.ns_per_ms);
+
+    // Sibling stream completes all 20 round-trips under sustained command flood.
+    var msg: [16]u8 = undefined;
+    var rep: [16]u8 = undefined;
+    for (0..20) |i| {
+        const s = std.fmt.bufPrint(&msg, "ping-{d:0>4}", .{i}) catch unreachable;
+        try c_stream.writeAllWithOptions(s, .{ .timeout_ms = 2000 });
+        var got: usize = 0;
+        while (got < s.len) {
+            const n = try c_stream.readWithOptions(rep[got..s.len], .{ .timeout_ms = 2000 });
+            try std.testing.expect(n > 0);
+            got += n;
+        }
+        try std.testing.expectEqualStrings(s, rep[0..s.len]);
+    }
+
+    stop_flood.store(true, .release);
+    try g.await(io);
+    try std.testing.expect(echo_err == null);
+    try std.testing.expect(flood_cmds.load(.acquire) >= 100);
+    // 40ms deadline fired promptly (well under 500ms even under heavy command flood).
+    try std.testing.expect(dl_ms >= 30 and dl_ms < 500);
 }

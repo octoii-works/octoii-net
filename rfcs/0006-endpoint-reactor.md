@@ -44,11 +44,11 @@ Under the single-Reactor model, the executor performs one deterministic cycle:
 
 Both synchronous callers (`Endpoint.connect`, `acceptConnection`, `openStream`, `read`, `write`, `finishWrite`, `resetWrite`, `stopRead`) and single-loop asynchronous hosts operate on the **same underlying Reactor state machine**:
 
-| Operation Class | Reactor Execution | Sync Host Behavior | Single-Loop Host Behavior |
+| Operation Class | Reactor Execution | Sync Host Behavior | Event-Loop Host Behavior |
 | --- | --- | --- | --- |
-| Connection/stream I/O (`openStream`, `write`, `read`, half-close) | Executed/advanced by the single Reactor writer under finite `Limits`. | Submits command or awaits completion on a per-operation waiter woken directly by the Reactor (zero periodic polling). | Submits non-blocking operation and receives bounded readiness/completion notifications on host loop turns. |
-| Lifecycle (`enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `shutdown`) | Control state updated atomically and signaled to Reactor via lock-free coalescing wake. | Returns synchronously with deterministic result (`revokePeer` remains `error{OutOfMemory}!void`). | Non-blocking command submission with reliable terminal result and bounded notification delivery. |
-| Wakeup integration | Single coalescing control wake descriptor per Endpoint. | Endpoint-owned Reactor task blocks in OS multiplexer. | Host polls the Endpoint's readiness / next deadline and calls Reactor step without spawning a hidden polling loop. |
+| Connection/stream I/O (`openStream`, `write`, `read`, half-close) | Executed and advanced exclusively by the single Reactor writer under finite `Limits` and bounded per-turn command batching. | Submits a stack-allocated synchronous command to the Reactor or awaits completion on a per-operation waiter woken directly by the Reactor (zero periodic polling). | Submits a non-blocking operation onto a bounded slot table (never blocking on synchronous command waits) and drains batched completions after `HostWaker` notification. |
+| Lifecycle (`enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `shutdown`) | Control state updated atomically; QUIC teardown executes on the Reactor thread, while blocking third-party cleanup (such as joining ICE background threads) runs strictly off-Reactor. | Returns synchronously with deterministic result (`revokePeer` remains `error{OutOfMemory}!void`). | Non-blocking command submission with reserved lifecycle event slots so terminal results (`revokePeer`, `shutdown`) are never dropped by data backpressure. |
+| Wakeup integration | Single SDK-driven Reactor per `Endpoint` with one coalescing control wake descriptor. | Endpoint-owned Reactor task blocks in the OS multiplexer. | Host registers a non-blocking `HostWaker` callback, sleeps in its own OS loop (`kqueue`/`epoll`), drains up to a caller-chosen batch budget via `drainEvents`, and relies on atomic coalesced rearm (no host polling and no host-driven OpenSSL timer loop). |
 
 ### 3.1 Cross-Thread Ownership Rules
 
@@ -66,11 +66,17 @@ Both synchronous callers (`Endpoint.connect`, `acceptConnection`, `openStream`, 
 - **No inline fallback**: When the worker budget (`Limits.max_workers`) is exhausted, the Reactor **must never** execute `AdmissionFn` or `ConnectionHandlerFn` inline on the Reactor thread. Instead, the Reactor fails closed immediately (rejecting/closing the incoming connection cleanly and releasing handshake accounting) so already-established streams, timers, and cancellations continue unimpeded.
 - **Generational reclamation of late results**: Every offloaded admission or handler task captures the monotonic protocol registration generation, revocation generation, and endpoint closing state. If a callback finishes after `unregisterProtocol`, `revokePeer`, `admission_timeout_ms`, or `shutdown`, its result is discarded safely and all reserved slots and QUIC objects are reclaimed without reviving stale trust or corrupting newer generations.
 
-### 4.2 Non-Blocking Host Cancellation
+### 4.2 Cancellation Semantics: Synchronous `CancelToken` vs. Asynchronous `cancelOp`
 
-- Calling `CancelToken.cancel()` **must never** acquire Endpoint, listener, or Reactor transport locks (eliminating lock-and-wait contention and lock-order inversion).
-- Cancellation sets an atomic flag (`seq_cst`), triggers lock-free/non-blocking wakeups on registered lightweight waiter signals and the Reactor's coalescing control wake, and returns immediately in bounded time—even while the Reactor is busy servicing bulk traffic or holding internal state.
-- Canceled operations observe `error.Canceled` deterministically on the next wake without waiting for any periodic timer tick.
+The SDK distinguishes synchronous and asynchronous cancellation honestly:
+
+- **Synchronous `CancelToken.cancel()` (per-token isolated, not lock-free on the same token)**:
+  - Calling `CancelToken.cancel()` **never** acquires Endpoint, listener, client-engine, or Reactor transport locks, and distinct `CancelToken` instances share no global bucket lock.
+  - However, `CancelToken.cancel()` does acquire that specific token's own mutex and iterates waiters registered on that same token. Callers sharing one `CancelToken` across many synchronous blocked operations therefore incur O(waiters-on-token) work on that token.
+- **Asynchronous `cancelOp` (strictly O(1) and lock-free)**:
+  - Asynchronous operations are assigned generation-tagged slots (`OpId`) in a bounded per-Endpoint table.
+  - Calling `cancelOp` performs only a generation check, an atomic flag store (`seq_cst`), and a coalescing Reactor wake—acquiring zero mutexes and scanning zero waiter lists. The Reactor drains canceled slots in bounded per-turn batches and emits terminal canceled completions through the event ring.
+- In both paths, canceled operations observe `error.Canceled` deterministically on the next wake without waiting for any periodic timer tick.
 
 ### 4.3 Linearization of Revocation, Cancellation, and Protocol Unregistration
 
@@ -83,13 +89,15 @@ All trust and control mutations linearize against monotonic counters:
 
 ---
 
-## 5. Migration Plan and API Impact
+## 5. Migration Plan, Current Shipped Boundary, and API Impact
 
 The refactor proceeds incrementally without retaining a parallel legacy polling engine:
 
-1. **Phase 1 — Unified Direct Reactor**: Consolidate direct inbound listener and outbound IPv4/IPv6 client loops into one per-Endpoint Reactor driven by a multi-socket + control + nearest-deadline OS wait; enforce strict non-fallback worker isolation for callbacks; replace lock-holding cancellation broadcast with non-blocking wakeups.
-2. **Phase 2 — Public Single-Loop Host Integration**: Expose direct single-loop driving and non-blocking lifecycle/readiness contracts (including active stream-open quotas, half-close semantics, and reliable bounded notifications) alongside the synchronous wrapper, migrating in-repo consumers directly where public signatures change.
-3. **Phase 3 — Relay and ICE Unification**: Integrate `octoii-relay` (`draft1`/`draft2`, including dynamic ephemeral listeners) and optional `libjuice` ICE into the same per-Endpoint Reactor and nearest-deadline calculation.
+1. **Phase 1 — Unified Direct Reactor (Shipped)**: Direct inbound listener and outbound IPv4/IPv6 client domains run in one per-Endpoint Reactor with multi-socket + control + exact nearest-deadline OS waits, strict non-fallback worker isolation for callbacks, and per-token synchronous `CancelToken` isolation.
+2. **Phase 2 — Single-Writer QUIC Ownership & SDK-Driven Event-Loop Host API (In Progress)**:
+   - **Shipped**: All Direct QUIC and TLS state mutations execute exclusively on the per-Endpoint Reactor thread via a bounded per-turn command drain, enforced in `Debug` and `ReleaseSafe` builds by a phase-aware writer guard distinguishing pre-init, active Reactor ownership, and post-stop teardown. Blocking third-party ICE teardown (`juice_destroy`) is scheduled strictly off-Reactor after an atomic callback barrier. Bounded shared buffer pooling, O(1) lock-free async cancellation slots, and coalesced `HostWaker` event-ring primitives are implemented.
+   - **In progress**: Exposing the public non-blocking host submission and `HostWaker` + budgeted `drainEvents` API on `Endpoint` and validating it with independent `kqueue`/`epoll` external consumers. A host-driven dual execution mode is intentionally deferred so hosts never drive OpenSSL timers directly.
+3. **Phase 3 — Relay and ICE Unification (Planned)**: Integrate `octoii-relay` (`draft1`/`draft2`, including dynamic ephemeral listeners) and optional `libjuice` ICE into the same per-Endpoint Reactor and nearest-deadline calculation. Until Phase 3 completes, Relay link I/O and optional ICE agents still run on their own bounded background tasks while routing QUIC/SSL state mutations through the single-writer Reactor.
 
 Where public Zig SDK signatures evolve during Phase 2, [RFC-0003](0003-zig-sdk-contract.md) and [README.md](../README.md) are updated in lockstep and in-repo consumers are migrated directly.
 

@@ -716,10 +716,11 @@ pub fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: P
         .wss_gen = wss_gen,
     };
     if (!ep.submitReactorCmd(&op.node)) {
-        if (!ep.writer_guard.active.load(.acquire)) {
+        if (!ep.writer_guard.isActive()) {
             handlePeerUnavailableOnWriter(ep, session, peer, route_id, wss_gen);
         }
     }
+    ep.drainIce();
 }
 
 fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, peer: PeerId, route_id: u64, wss_gen: u64) void {
@@ -778,7 +779,6 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
         }
         l.mutex.unlock(io);
         if (detached) |r| r.release();
-        ep.drainIce();
         return;
     }
 
@@ -816,7 +816,6 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
             }
         }
         cl.mutex.unlock(io);
-        ep.drainIce();
     }
     if (slot.listener_route) |lr| {
         const l = session.listener.?;
@@ -1019,10 +1018,11 @@ pub fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerr
         .retry = retry,
     };
     if (!ep.submitReactorCmd(&op.node)) {
-        if (!ep.writer_guard.active.load(.acquire)) {
+        if (!ep.writer_guard.isActive()) {
             markRelayLostOnWriter(ep, session, failure, retry);
         }
     }
+    ep.drainIce();
 }
 
 fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: anyerror, retry: bool) void {
@@ -1113,7 +1113,6 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
         l.mutex.unlock(io);
 
         for (detached_eph[0..detached_len]) |r| r.release();
-        ep.drainIce();
     }
     if (session.client) |cl| {
         cl.mutex.lockUncancelable(io);
@@ -1145,7 +1144,6 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
         }
         cl.cond.broadcast(io);
         cl.mutex.unlock(io);
-        ep.drainIce();
     }
 }
 

@@ -421,10 +421,14 @@ pub const ConnectionState = struct {
             const m = self.owner.mutex();
             m.lockUncancelable(ep.io);
             defer m.unlock(ep.io);
-            break :blk self.detachFromOwnerLocked(ep, !ep.writer_guard.active.load(.acquire));
+            break :blk self.detachFromOwnerLocked(ep, !ep.writer_guard.isActive());
         };
         if (eph) |r| r.release();
-        ep.drainIce();
+        if (ep.writer_guard.isCurrentThread()) {
+            ep.scheduleDrainIceOffReactor();
+        } else {
+            ep.drainIce();
+        }
 
         alloc.destroy(self);
     }
@@ -928,7 +932,6 @@ pub const Connection = struct {
                 op.cs.closeLocked(error.ConnectionClosed, true);
                 op.cs.detachStreamsLocked();
                 m.unlock(op.ep.io);
-                op.ep.drainIce();
             }
         };
         var op = CloseConnOp{
@@ -937,7 +940,7 @@ pub const Connection = struct {
             .cs = cs,
         };
         if (!ep.submitReactorCmd(&op.node)) {
-            if (!ep.writer_guard.active.load(.acquire)) {
+            if (!ep.writer_guard.isActive()) {
                 const m = cs.owner.mutex();
                 m.lockUncancelable(ep.io);
                 cs.closeLocked(error.ConnectionClosed, true);
