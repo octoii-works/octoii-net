@@ -3,11 +3,40 @@ const identity = @import("identity.zig");
 const PeerId = identity.PeerId;
 
 pub const subprotocol = "octoii-relay.draft1";
+pub const subprotocol_v2 = "octoii-relay.draft2";
+pub const role_header = "X-Octoii-Relay-Role";
 pub const max_frame_bytes: usize = 65536;
 pub const peer_key_bytes: usize = 32;
+pub const route_id_bytes: usize = 8;
 pub const min_send_frame_bytes: usize = 1 + peer_key_bytes + 1;
+pub const min_send_frame_bytes_v2: usize = 1 + peer_key_bytes + route_id_bytes + 1;
 pub const max_payload_bytes: usize = max_frame_bytes - 1 - peer_key_bytes; // 65503
+pub const max_payload_bytes_v2: usize = max_frame_bytes - 1 - peer_key_bytes - route_id_bytes; // 65495
 pub const max_tx_ws_frame_bytes: usize = 14 + max_frame_bytes;
+
+pub const Protocol = enum {
+    draft1,
+    draft2,
+
+    pub fn subprotocolName(self: Protocol) []const u8 {
+        return switch (self) {
+            .draft1 => subprotocol,
+            .draft2 => subprotocol_v2,
+        };
+    }
+};
+
+pub const Role = enum {
+    listener,
+    dialer,
+
+    pub fn headerValue(self: Role) []const u8 {
+        return switch (self) {
+            .listener => "listener",
+            .dialer => "dialer",
+        };
+    }
+};
 
 pub const frame_registered: u8 = 0x01;
 pub const frame_send: u8 = 0x02;
@@ -75,8 +104,24 @@ pub fn formatUpgradeRequest(
     port: u16,
     ws_key: []const u8,
 ) WsError![]const u8 {
+    return formatUpgradeRequestWithProtocol(buf, path, host, port, ws_key, .draft1, null);
+}
+
+pub fn formatUpgradeRequestWithProtocol(
+    buf: []u8,
+    path: []const u8,
+    host: []const u8,
+    port: u16,
+    ws_key: []const u8,
+    protocol: Protocol,
+    role: ?Role,
+) WsError![]const u8 {
     try validatePath(path);
     try validateHost(host);
+    switch (protocol) {
+        .draft1 => if (role != null) return error.InvalidConfig,
+        .draft2 => if (role == null) return error.InvalidConfig,
+    }
     const is_ipv6_literal = std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[';
     var w: std.Io.Writer = .fixed(buf);
     w.print("GET {s} HTTP/1.1\r\nHost: ", .{path}) catch return error.BufferTooSmall;
@@ -94,15 +139,29 @@ pub fn formatUpgradeRequest(
             "Connection: Upgrade\r\n" ++
             "Sec-WebSocket-Key: {s}\r\n" ++
             "Sec-WebSocket-Version: 13\r\n" ++
-            "Sec-WebSocket-Protocol: " ++ subprotocol ++ "\r\n" ++
-            "\r\n",
-        .{ws_key},
+            "Sec-WebSocket-Protocol: {s}\r\n",
+        .{ ws_key, protocol.subprotocolName() },
     ) catch return error.BufferTooSmall;
+    if (protocol == .draft2) {
+        w.print(role_header ++ ": {s}\r\n", .{role.?.headerValue()}) catch return error.BufferTooSmall;
+    }
+    w.writeAll("\r\n") catch return error.BufferTooSmall;
     return w.buffered();
 }
 
 /// Validate HTTP/1.1 101 WebSocket upgrade response headers (excluding trailing `\r\n\r\n`).
 pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []const u8) WsError!void {
+    return validateUpgradeResponseForProtocol(header_block, expected_accept, .draft1);
+}
+
+/// Validate HTTP/1.1 101 WebSocket upgrade response headers for an explicit relay protocol
+/// (`draft1` or `draft2`). Rejects missing, duplicate, or downgraded subprotocols.
+pub fn validateUpgradeResponseForProtocol(
+    header_block: []const u8,
+    expected_accept: []const u8,
+    protocol: Protocol,
+) WsError!void {
+    const expected_proto = protocol.subprotocolName();
     var lines = std.mem.splitSequence(u8, header_block, "\r\n");
     const status_line = lines.next() orelse return error.UpgradeRejected;
 
@@ -146,7 +205,7 @@ pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []cons
             got_accept = true;
         } else if (std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Protocol")) {
             if (got_proto) return error.UpgradeRejected;
-            if (!std.mem.eql(u8, val, subprotocol)) return error.UpgradeRejected;
+            if (!std.mem.eql(u8, val, expected_proto)) return error.UpgradeRejected;
             got_proto = true;
         } else if (std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Extensions")) {
             // RFC 0002 §4: Disable message compression / extensions.
@@ -187,6 +246,32 @@ pub fn encodeSendFrame(out: []u8, dst: PeerId, data: []const u8, mask: [4]u8) Ws
     return out[0 .. hdr_len + total_len];
 }
 
+/// Encode an `octoii-relay.draft2` `0x02 || dst(32) || dst_route_id(8 BE) || data` frame
+/// directly into a masked Binary WebSocket frame.
+pub fn encodeSendFrameV2(out: []u8, dst: PeerId, dst_route_id: u64, data: []const u8, mask: [4]u8) WsError![]const u8 {
+    if (data.len == 0 or data.len > max_payload_bytes_v2) return error.InvalidPayloadSize;
+    const total_len: usize = 1 + peer_key_bytes + route_id_bytes + data.len;
+    const hdr_len = writeMaskedHeader(out, opcode_binary, total_len, mask) catch return error.BufferTooSmall;
+    if (out.len < hdr_len + total_len) return error.BufferTooSmall;
+
+    var rid_bytes: [route_id_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &rid_bytes, dst_route_id, .big);
+
+    out[hdr_len] = frame_send ^ mask[0];
+    for (dst.bytes, 0..) |b, i| {
+        out[hdr_len + 1 + i] = b ^ mask[(1 + i) & 3];
+    }
+    for (rid_bytes, 0..) |b, i| {
+        const off = 1 + peer_key_bytes + i;
+        out[hdr_len + off] = b ^ mask[off & 3];
+    }
+    for (data, 0..) |b, i| {
+        const off = 1 + peer_key_bytes + route_id_bytes + i;
+        out[hdr_len + off] = b ^ mask[off & 3];
+    }
+    return out[0 .. hdr_len + total_len];
+}
+
 fn writeMaskedHeader(out: []u8, opcode: u4, payload_len: usize, mask: [4]u8) error{BufferTooSmall}!usize {
     var pos: usize = 0;
     if (out.len < 6) return error.BufferTooSmall;
@@ -218,6 +303,19 @@ pub const RelayFrame = union(enum) {
     unavailable: PeerId,
 };
 
+pub const RelayFrameV2 = union(enum) {
+    registered: u64,
+    packet: struct {
+        peer: PeerId,
+        route_id: u64,
+        data: []const u8,
+    },
+    unavailable: struct {
+        peer: PeerId,
+        route_id: u64,
+    },
+};
+
 pub fn decodeRelayMessage(msg: []const u8) WsError!RelayFrame {
     if (msg.len == 0 or msg.len > max_frame_bytes) return error.ProtocolError;
     switch (msg[0]) {
@@ -241,6 +339,48 @@ pub fn decodeRelayMessage(msg: []const u8) WsError!RelayFrame {
             return .{ .unavailable = peer };
         },
         else => return error.ProtocolError,
+    }
+}
+
+pub fn decodeRelayMessageForProtocol(protocol: Protocol, msg: []const u8) WsError!RelayFrameV2 {
+    switch (protocol) {
+        .draft1 => {
+            const rf = try decodeRelayMessage(msg);
+            return switch (rf) {
+                .registered => .{ .registered = 0 },
+                .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = 0, .data = pkt.data } },
+                .unavailable => |peer| .{ .unavailable = .{ .peer = peer, .route_id = 0 } },
+            };
+        },
+        .draft2 => {
+            if (msg.len == 0 or msg.len > max_frame_bytes) return error.ProtocolError;
+            switch (msg[0]) {
+                frame_registered => {
+                    if (msg.len != 1 + route_id_bytes) return error.ProtocolError;
+                    const rid = std.mem.readInt(u64, msg[1 .. 1 + route_id_bytes], .big);
+                    return .{ .registered = rid };
+                },
+                frame_deliver => {
+                    if (msg.len < min_send_frame_bytes_v2) return error.ProtocolError;
+                    var peer: PeerId = undefined;
+                    @memcpy(&peer.bytes, msg[1 .. 1 + peer_key_bytes]);
+                    const rid = std.mem.readInt(u64, msg[1 + peer_key_bytes .. 1 + peer_key_bytes + route_id_bytes], .big);
+                    return .{ .packet = .{
+                        .peer = peer,
+                        .route_id = rid,
+                        .data = msg[1 + peer_key_bytes + route_id_bytes ..],
+                    } };
+                },
+                frame_unavailable => {
+                    if (msg.len != 1 + peer_key_bytes + route_id_bytes) return error.ProtocolError;
+                    var peer: PeerId = undefined;
+                    @memcpy(&peer.bytes, msg[1 .. 1 + peer_key_bytes]);
+                    const rid = std.mem.readInt(u64, msg[1 + peer_key_bytes .. 1 + peer_key_bytes + route_id_bytes], .big);
+                    return .{ .unavailable = .{ .peer = peer, .route_id = rid } };
+                },
+                else => return error.ProtocolError,
+            }
+        },
     }
 }
 
@@ -606,4 +746,98 @@ test "reject nonminimal WebSocket lengths and truncated close codes" {
         try parser.feed(frame);
         try std.testing.expectError(error.ProtocolError, parser.nextItem());
     }
+}
+
+test "octoii-relay.draft2 upgrade headers, framing, and strict validation" {
+    const accept = computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");
+    var req_buf: [512]u8 = undefined;
+
+    // draft1 rejects explicit role; draft2 requires explicit role.
+    try std.testing.expectError(error.InvalidConfig, formatUpgradeRequestWithProtocol(&req_buf, "/relay", "localhost", 8443, "dGhlIHNhbXBsZSBub25jZQ==", .draft1, .listener));
+    try std.testing.expectError(error.InvalidConfig, formatUpgradeRequestWithProtocol(&req_buf, "/relay", "localhost", 8443, "dGhlIHNhbXBsZSBub25jZQ==", .draft2, null));
+
+    const req_l = try formatUpgradeRequestWithProtocol(&req_buf, "/relay", "localhost", 8443, "dGhlIHNhbXBsZSBub25jZQ==", .draft2, .listener);
+    try std.testing.expect(std.mem.indexOf(u8, req_l, "Sec-WebSocket-Protocol: octoii-relay.draft2\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_l, "X-Octoii-Relay-Role: listener\r\n") != null);
+
+    const req_d = try formatUpgradeRequestWithProtocol(&req_buf, "/relay", "localhost", 8443, "dGhlIHNhbXBsZSBub25jZQ==", .draft2, .dialer);
+    try std.testing.expect(std.mem.indexOf(u8, req_d, "X-Octoii-Relay-Role: dialer\r\n") != null);
+
+    // Upgrade response must match draft2 without silent downgrade to draft1.
+    const valid_v2 =
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+        "Sec-WebSocket-Protocol: octoii-relay.draft2";
+    try validateUpgradeResponseForProtocol(valid_v2, &accept, .draft2);
+    try std.testing.expectError(error.UpgradeRejected, validateUpgradeResponseForProtocol(valid_v2, &accept, .draft1));
+    const downgraded =
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+        "Sec-WebSocket-Protocol: octoii-relay.draft1";
+    try std.testing.expectError(error.UpgradeRejected, validateUpgradeResponseForProtocol(downgraded, &accept, .draft2));
+
+    // Encode/decode draft2 frames + exact 65495-byte payload boundary.
+    var tx_buf: [max_tx_ws_frame_bytes]u8 = undefined;
+    const dst = PeerId{ .bytes = @splat(0x22) };
+    const mask: [4]u8 = .{ 0x12, 0x34, 0x56, 0x78 };
+    const max_pl: [max_payload_bytes_v2]u8 = @splat(0xCC);
+    const enc_max = try encodeSendFrameV2(&tx_buf, dst, 0x0102030405060708, &max_pl, mask);
+    try std.testing.expectEqual(@as(usize, 14 + max_frame_bytes), enc_max.len);
+
+    var over_pl: [max_payload_bytes_v2 + 1]u8 = @splat(0xCC);
+    try std.testing.expectError(error.InvalidPayloadSize, encodeSendFrameV2(&tx_buf, dst, 1, &over_pl, mask));
+    try std.testing.expectError(error.InvalidPayloadSize, encodeSendFrameV2(&tx_buf, dst, 1, &.{}, mask));
+
+    // Verify unmasking of small v2 send frame.
+    const enc_small = try encodeSendFrameV2(&tx_buf, dst, 42, "abc", mask);
+    const hdr_len: usize = 6; // payload_len = 1+32+8+3 = 44 < 126
+    try std.testing.expectEqual(@as(usize, hdr_len + 44), enc_small.len);
+    var unmasked: [44]u8 = undefined;
+    for (0..44) |i| unmasked[i] = enc_small[hdr_len + i] ^ mask[i & 3];
+    try std.testing.expectEqual(frame_send, unmasked[0]);
+    try std.testing.expectEqualSlices(u8, &dst.bytes, unmasked[1..33]);
+    try std.testing.expectEqual(@as(u64, 42), std.mem.readInt(u64, unmasked[33..41], .big));
+    try std.testing.expectEqualStrings("abc", unmasked[41..44]);
+
+    // Decode draft2 0x01 / 0x03 / 0x04 and reject malformed lengths.
+    var reg_msg: [9]u8 = undefined;
+    reg_msg[0] = frame_registered;
+    std.mem.writeInt(u64, reg_msg[1..9], 99, .big);
+    switch (try decodeRelayMessageForProtocol(.draft2, &reg_msg)) {
+        .registered => |rid| try std.testing.expectEqual(@as(u64, 99), rid),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.ProtocolError, decodeRelayMessageForProtocol(.draft2, &.{frame_registered}));
+
+    var deliv: [41 + 4]u8 = undefined;
+    deliv[0] = frame_deliver;
+    @memcpy(deliv[1..33], &dst.bytes);
+    std.mem.writeInt(u64, deliv[33..41], 777, .big);
+    @memcpy(deliv[41..45], "quic");
+    switch (try decodeRelayMessageForProtocol(.draft2, &deliv)) {
+        .packet => |pkt| {
+            try std.testing.expect(pkt.peer.eql(dst));
+            try std.testing.expectEqual(@as(u64, 777), pkt.route_id);
+            try std.testing.expectEqualStrings("quic", pkt.data);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.ProtocolError, decodeRelayMessageForProtocol(.draft2, deliv[0..41]));
+
+    var unav: [41]u8 = undefined;
+    unav[0] = frame_unavailable;
+    @memcpy(unav[1..33], &dst.bytes);
+    std.mem.writeInt(u64, unav[33..41], 777, .big);
+    switch (try decodeRelayMessageForProtocol(.draft2, &unav)) {
+        .unavailable => |u| {
+            try std.testing.expect(u.peer.eql(dst));
+            try std.testing.expectEqual(@as(u64, 777), u.route_id);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.ProtocolError, decodeRelayMessageForProtocol(.draft2, unav[0..33]));
 }

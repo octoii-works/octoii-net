@@ -194,6 +194,24 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, experiment.name, "exp-relay-mesh")) relay.addArg("-check-links");
         b.step(experiment.name, experiment.description).dependOn(&relay.step);
     }
+
+    const multi_proc_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/multi_process.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const multi_proc_exe = b.addExecutable(.{ .name = "exp-multi-process-peer", .root_module = multi_proc_mod });
+    const multi_proc_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestMultiProcessSharedIdentity$", ".", "-args", "-peer",
+    });
+    multi_proc_run.setCwd(b.path("experiments/relay"));
+    multi_proc_run.addArtifactArg(multi_proc_exe);
+    b.step(
+        "exp-multi-process",
+        "Run Stage 5F true multi-process shared-identity direct UDP + standalone draft2 Relay E2E suite",
+    ).dependOn(&multi_proc_run.step);
 }
 
 fn configureOpenSslLink(

@@ -115,9 +115,12 @@ for verified `native-run` vs `cross-link` vs `missing-target-deps` coverage and
 limitations, and the [resource probe](experiments/idle/README.md) for macOS measurements.
 
 The SDK includes a native Zig WSS client for the [standalone Go
-relay](relay/README.md). Both use the experimental `octoii-relay.draft1`
-profile. Run `zig build exp-relay-switch` with Go 1.26+ to test both
-transports and relay failure against a separate relay process.
+relay](relay/README.md). Both support the experimental `octoii-relay.draft1`
+profile (default) and opt-in `octoii-relay.draft2` multi-instance shared-identity
+routing (one stable listener + multiple concurrent ephemeral dialers per `PeerId`).
+Run `zig build exp-relay-switch` with Go 1.26+ to test both transports and relay
+failure against a separate relay process, or `zig build exp-multi-process` to run
+the Stage 5F true multi-process direct UDP + standalone `draft2` Relay E2E suite.
 
 ## Sharing one relay registration
 

@@ -174,6 +174,13 @@ pub const Route = struct {
     auto: ?adaptive.State = null,
     reason: adaptive.Reason = .initial,
     switches: u64 = 0,
+    /// Dedicated bounded 1-slot control packet (e.g. `draft2` liveness reply),
+    /// strictly accounted in `tracker` and drained ahead of `packets` so full
+    /// data queues never starve control responses. When `control_reserved_bytes > 0`
+    /// (pre-reserved at `draft2` dialer attach), normal data traffic cannot exhaust
+    /// this slot; released on route teardown via `releaseControlBudget()`.
+    control_reserved_bytes: usize = 0,
+    control_packet: ?Packet = null,
     packets: [32]Packet = undefined,
     head: usize = 0,
     count: usize = 0,
@@ -224,7 +231,63 @@ pub const Route = struct {
         return self.peer.eql(peer) and (self.active != .relay or !self.failed);
     }
 
-    fn enqueue(self: *Route, io: std.Io, bytes: []const u8) void {
+    pub fn reserveControlBudget(self: *Route, bytes: usize) bool {
+        if (bytes == 0 or bytes > 2048) return false;
+        if (self.control_reserved_bytes >= bytes) return true;
+        const delta = bytes - self.control_reserved_bytes;
+        if (!self.tracker.tryReservePacket(delta)) return false;
+        self.control_reserved_bytes = bytes;
+        return true;
+    }
+
+    pub fn releaseControlBudget(self: *Route) void {
+        if (self.control_packet) |p| {
+            self.control_packet = null;
+            if (self.control_reserved_bytes < p.len) {
+                self.tracker.releasePacket(p.len);
+            }
+        }
+        if (self.control_reserved_bytes > 0) {
+            self.tracker.releasePacket(self.control_reserved_bytes);
+            self.control_reserved_bytes = 0;
+        }
+    }
+
+    pub fn enqueueControl(self: *Route, io: std.Io, bytes: []const u8) bool {
+        if (self.failed or self.revoked or bytes.len == 0 or bytes.len > 2048) return false;
+        if (self.control_reserved_bytes >= bytes.len) {
+            var p = Packet{
+                .len = bytes.len,
+                .expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s,
+            };
+            @memcpy(p.bytes[0..bytes.len], bytes);
+            self.control_packet = p;
+            return true;
+        }
+        if (self.control_packet) |old| {
+            self.tracker.releasePacket(old.len);
+            self.control_packet = null;
+        }
+        if (!self.tracker.tryReservePacket(bytes.len)) return false;
+        var p = Packet{
+            .len = bytes.len,
+            .expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s,
+        };
+        @memcpy(p.bytes[0..bytes.len], bytes);
+        self.control_packet = p;
+        return true;
+    }
+
+    pub fn popControl(self: *Route) ?Packet {
+        const p = self.control_packet orelse return null;
+        self.control_packet = null;
+        if (self.control_reserved_bytes < p.len) {
+            self.tracker.releasePacket(p.len);
+        }
+        return p;
+    }
+
+    pub fn enqueue(self: *Route, io: std.Io, bytes: []const u8) void {
         if (self.failed or self.revoked or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
         const p = &self.packets[(self.head + self.count) % self.packets.len];
         @memcpy(p.bytes[0..bytes.len], bytes);
@@ -243,6 +306,7 @@ pub const Route = struct {
     }
 
     pub fn clear(self: *Route) void {
+        if (self.popControl()) |_| {}
         while (self.pop()) |_| {}
     }
 };
@@ -498,4 +562,62 @@ test "flushCaptureCid skips non-Initial Long Headers and already-owned SCIDs" {
     try std.testing.expectEqualSlices(u8, &.{ 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22 }, captured.slice());
     // All three packets must still be forwarded to the relay queue in order.
     try std.testing.expectEqual(@as(usize, 3), route.count);
+}
+
+test "Route pre-reserved control slot stays available under 100% data budget saturation and refunds cleanly" {
+    const io = std.testing.io;
+    var tracker = Tracker.init(.{ .max_queued_bytes = 2048, .max_queued_bytes_per_stream = 2048 }, io);
+    defer tracker.deinit(std.testing.allocator);
+
+    var r = Route{
+        .logical = .{ .ip4 = .loopback(4242) },
+        .peer = .{ .bytes = @splat(3) },
+        .tracker = &tracker,
+        .active = .relay,
+        .opening = false,
+    };
+
+    // Pre-reserve 1200 bytes for control slot; accounted immediately in BudgetTracker.
+    try std.testing.expect(r.reserveControlBudget(1200));
+    try std.testing.expectEqual(@as(usize, 1200), tracker.snapshot().queued_bytes);
+
+    // Saturate 100% of remaining budget (848 bytes) with normal data packets.
+    const rem = 2048 - tracker.snapshot().queued_bytes;
+    try std.testing.expectEqual(@as(usize, 848), rem);
+    try std.testing.expect(tracker.tryReservePacket(rem));
+    try std.testing.expectEqual(@as(usize, 2048), tracker.snapshot().queued_bytes);
+
+    // Normal data enqueue fails while saturated, but control slot STILL succeeds twice in a row!
+    r.enqueue(io, "blocked-data");
+    try std.testing.expectEqual(@as(usize, 0), r.count);
+
+    var ctrl_msg: [1200]u8 = @splat(0x5A);
+    try std.testing.expect(r.enqueueControl(io, &ctrl_msg));
+    const popped1 = r.popControl().?;
+    try std.testing.expectEqual(@as(usize, 1200), popped1.len);
+    // Reservation stays pinned until releaseControlBudget().
+    try std.testing.expectEqual(@as(usize, 2048), tracker.snapshot().queued_bytes);
+
+    ctrl_msg[0] = 0xA5;
+    try std.testing.expect(r.enqueueControl(io, &ctrl_msg));
+    const popped2 = r.popControl().?;
+    try std.testing.expectEqual(@as(u8, 0xA5), popped2.bytes[0]);
+
+    // Release saturated data and control budget -> exact 0 residual.
+    tracker.releasePacket(rem);
+    r.releaseControlBudget();
+    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().queued_bytes);
+
+    // Truly insufficient budget (< 1200) fails closed cleanly.
+    var tiny_tracker = Tracker.init(.{ .max_queued_bytes = 512, .max_queued_bytes_per_stream = 512 }, io);
+    defer tiny_tracker.deinit(std.testing.allocator);
+    var tiny_r = Route{
+        .logical = .{ .ip4 = .loopback(4243) },
+        .peer = .{ .bytes = @splat(4) },
+        .tracker = &tiny_tracker,
+        .active = .relay,
+        .opening = false,
+    };
+    try std.testing.expect(!tiny_r.reserveControlBudget(1200));
+    try std.testing.expectEqual(@as(usize, 0), tiny_tracker.snapshot().queued_bytes);
 }

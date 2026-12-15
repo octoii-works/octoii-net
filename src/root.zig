@@ -38,6 +38,8 @@ pub const StreamWriteError = endpoint.StreamWriteError;
 // --- Experimental public APIs (RFC 0002 / ADR 0002: Relay, path switching, opt-in ICE) ---
 pub const RelayStatus = @import("recovery.zig").Status;
 pub const ReconnectPolicy = @import("recovery.zig").Policy;
+pub const RelayProtocol = relay_client.Protocol;
+pub const RelayRole = relay_client.Role;
 pub const RelayConfig = relay_client.Config;
 pub const RelayBinding = endpoint.RelayBinding;
 pub const RelayPeer = endpoint.RelayPeer;

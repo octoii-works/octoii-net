@@ -61,6 +61,37 @@ Cap pending upgrades, live peers, concurrent probes, queued bytes, message rates
 
 The draft subprotocol is experimental. A change to its framing or authentication requires a new identifier. Do not claim relay or traversal support based on a direct-only demo.
 
+### 4.1 Multi-instance relay extension (`octoii-relay.draft2`)
+
+To support multiple independent processes on the same device sharing one long-term Ed25519 device identity (e.g., an optional local listener alongside CLI and GUI dialers, with single-device pairing), the relay and SDK optionally negotiate the explicit subprotocol `octoii-relay.draft2` alongside the unchanged `octoii-relay.draft1`:
+
+- **Explicit upgrade negotiation**: Clients requesting `octoii-relay.draft2` MUST send `Sec-WebSocket-Protocol: octoii-relay.draft2` (never combined ambiguously with `octoii-relay.draft1`) and MUST send `X-Octoii-Relay-Role: listener` or `X-Octoii-Relay-Role: dialer`. Missing/duplicate/invalid roles or ambiguous subprotocols are rejected with HTTP `400`; silent downgrade is forbidden.
+- **Session model**:
+  - **Stable listener (`role = listener`, `route_id = 0`)**: At most one active stable listener per `PeerId` across both `draft1` and `draft2` (a duplicate listener is rejected with HTTP `409 Conflict` without evicting ephemeral dialers). A `draft2` stable listener may also initiate outbound sends to `dst_route_id = 0` (acting as both listener and dialer on one WSS link).
+  - **Ephemeral dialer (`role = dialer`, `route_id != 0`)**: Multiple concurrent ephemeral dialers may share the same `PeerId` without evicting the stable listener or each other. Each receives a per-relay-process monotonic non-zero `uint64` `route_id` in `0x01`. `route_id` is **not** globally unique across relay restarts; endpoints clear all ephemeral route state, queues, and callbacks per WSS session generation on disconnect/restart.
+- **Framing** (65,536-byte cap, compression disabled, big-endian 8-byte `route_id`):
+
+| Direction | First byte | Remaining bytes |
+|---|---|---|
+| Relay to client | `01` | Assigned `route_id` (8 bytes BE; `0` for `listener`, non-zero for `dialer`). |
+| Client to relay | `02` | Destination peer key (32 bytes), `dst_route_id` (8 bytes BE), opaque payload (1–65,495 bytes). |
+| Relay to client | `03` | Authenticated sender key (32 bytes), `src_route_id` (8 bytes BE), unmodified payload. |
+| Relay to client | `04` | Destination peer key (32 bytes), `dst_route_id` (8 bytes BE). Route unavailable. |
+
+- **`route_id` is location, NOT authorization**:
+  - `dst_route_id == 0` addresses a peer's stable listener (`draft1` or `draft2`) subject to `AllowRoute`.
+  - Non-zero `dst_route_id` is accepted **only** from an active `draft2` `listener` whose exact `(listener_peer_id, listener_lease_id)` was previously contacted by that ephemeral dialer (`dst_route_id == 0`), AND still passes `AllowRoute`, active ready session checks, and matching authenticated `PeerId`. Unrelated allowed peers, other dialers guessing `route_id`, old listeners, and replacement listeners (new lease ID) are rejected with rate-limited `0x04` and never inherit prior return permissions. The per-dialer return-route authorization set is bounded (`MaxReturnRoutesPerDialer`) and cleared on session close.
+- **Per-`PeerId` aggregate quotas**: `MaxSessionsPerPeer`, aggregate `MaxQueuedBytesPerPeer`, and inbound/unavailable rate limiters are enforced across all sessions of a `PeerId`.
+- **Compatibility matrix**:
+  - `draft1` <-> `draft1`: unchanged (`route_id = 0`, payload up to `65,503` bytes).
+  - `draft2 listener` (`route_id = 0`) <-> `draft1 listener` (`route_id = 0`): interoperates transparently, subject to the **destination** protocol's 65,536-byte frame cap (`draft1 -> draft2` supports payloads up to `65,495` bytes; `65,496–65,503`-byte payloads from `draft1` to `draft2` are rejected cleanly with `0x04` to the sender without truncating or disconnecting either session).
+  - `draft2 dialer` (`route_id != 0`) -> `draft1 listener`: fails closed with `0x04` (`draft1` cannot carry non-zero return `route_id`).
+- **SDK server isolation & scope boundaries**:
+  - On the server SDK, each active `(PeerId, route_id != 0)` owns an isolated QUIC receive context (`DgramPair` + `SSL_new_listener`), verifying inner authenticated QUIC `PeerId == outer Relay PeerId` and active WSS generation, never leaking outgoing datagrams onto the UDP socket.
+  - **Route lifetime.** Incomplete handshakes use `Limits.dial_timeout_ms`. The listener retires unused temporary routes after 2 seconds of inactivity. On an established route, it probes after 5 seconds of silence. The 2.5-second reply deadline includes one retry and starts when the first authenticated challenge has been written to WSS. Local queueing does not start this deadline. Relay probes do not extend the underlying QUIC idle timeout (about 30 seconds in the tested OpenSSL configuration).
+  - **Control budget.** Each temporary dialer binding and each server-side temporary route reserves 1,200 bytes within `Limits.max_queued_bytes` for one control packet. Allow additional space for QUIC traffic. The dialer returns `error.ResourceExhausted` from `attachRelay` if it cannot reserve the slot. It discards pending packets on link loss but keeps the reservation across WSS reconnects until the binding is torn down. The listener drops an incoming packet if it cannot allocate a new route and refunds the slot when the route is removed, including on WSS generation loss. `BudgetSnapshot.queued_bytes` includes these reservations even when idle. `draft1` uses no such reservation.
+  - Batch 1 ephemeral `draft2` dialer routes are Relay-only (explicitly rejecting `.ice` and `.automatic` with `error.InvalidRoute`); cross-instance ICE is deferred.
+
 ## 6. Optional ICE signaling proposal
 
 **Draft only.** This section describes a relay-first extension between

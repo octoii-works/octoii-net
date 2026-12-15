@@ -418,9 +418,9 @@ func TestRelayDuplicateLeaseAndStaleCallbackFencing(t *testing.T) {
 		t.Fatalf("expected 409 Conflict for duplicate lease, got resp=%v err=%v", resp, err)
 	}
 
-	// Record leaseID #1, close connA1, wait for release, then register replacement connA2.
+	// Record lease #1, close connA1, wait for release, then register replacement connA2.
 	srv.mu.RLock()
-	lease1 := srv.peers[peerA.key].leaseID
+	sess1 := srv.listeners[peerA.key]
 	srv.mu.RUnlock()
 
 	_ = connA1.Close(websocket.StatusNormalClosure, "bye")
@@ -435,8 +435,8 @@ func TestRelayDuplicateLeaseAndStaleCallbackFencing(t *testing.T) {
 	connA2 := dialAndRegister(t, wsURL, pool, peerA)
 	defer connA2.CloseNow()
 
-	// Stale callback attempting to release lease1 MUST NOT delete lease2!
-	srv.releaseLease(peerA.key, lease1)
+	// Stale callback attempting to release sess1 MUST NOT delete lease2 or corrupt quota!
+	srv.releaseLease(sess1)
 	if srv.LivePeers() != 1 {
 		t.Fatalf("stale releaseLease deleted replacement lease!")
 	}
@@ -471,14 +471,13 @@ func TestRelayNoForwardBeforeRegistered(t *testing.T) {
 	// Pre-reserve peerB lease with ready=false (simulating pre-0x01 registration state).
 	unreadyCtx, unreadyCancel := context.WithCancel(context.Background())
 	defer unreadyCancel()
-	unreadyB := newPeerSession(srv, peerB.key, unreadyCtx, unreadyCancel)
-	leaseB, err := srv.reserveLease(peerB.key, unreadyB)
-	if err != nil {
+	unreadyB := newPeerSession(srv, peerB.key, protoDraft1, roleListener, unreadyCtx, unreadyCancel)
+	if err := srv.reserveLease(unreadyB); err != nil {
 		t.Fatalf("reserveLease: %v", err)
 	}
 	defer func() {
 		unreadyB.closeLocal()
-		srv.releaseLease(peerB.key, leaseB)
+		srv.releaseLease(unreadyB)
 		srv.sessionWG.Done()
 	}()
 
@@ -666,7 +665,7 @@ func TestRelayLimitsQueueAgeAndGracefulShutdown(t *testing.T) {
 
 	// Verify queue age expiry drops stale frames cleanly on peer session.
 	srv.mu.RLock()
-	sessB := srv.peers[peerB.key]
+	sessB := srv.listeners[peerB.key]
 	srv.mu.RUnlock()
 	staleFrame := append([]byte{FrameDeliver}, append(peerA.key[:], []byte("stale")...)...)
 	sessB.enqueue(staleFrame, nowFn().Add(-200*time.Millisecond))
