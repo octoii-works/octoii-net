@@ -130,7 +130,7 @@ fn tickPaths(ep: *EndpointState, engine: *ListenerEngine) void {
         fn exec(node: *cmd.CmdNode) void {
             const op: *@This() = @fieldParentPtr("node", node);
             op.engine.mutex.lockUncancelable(op.ep.io);
-            datapath.tickPaths(op.ep, op.engine);
+            _ = datapath.tickPaths(op.ep, op.engine);
             op.engine.mutex.unlock(op.ep.io);
         }
     };
@@ -138,7 +138,7 @@ fn tickPaths(ep: *EndpointState, engine: *ListenerEngine) void {
     if (!ep.submitReactorCmd(&op.node)) {
         engine.mutex.lockUncancelable(ep.io);
         defer engine.mutex.unlock(ep.io);
-        datapath.tickPaths(ep, engine);
+        _ = datapath.tickPaths(ep, engine);
     }
 }
 

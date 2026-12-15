@@ -620,13 +620,20 @@ pub fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *
     }
 }
 
-pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) void {
-    if (l.ephemeral_routes.items.len == 0 or ep.isClosing()) return;
+pub const IceTickResult = struct {
+    did_work: bool = false,
+    hit_burst_cap: bool = false,
+};
+
+pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) IceTickResult {
+    var out: IceTickResult = .{};
+    if (l.ephemeral_routes.items.len == 0 or ep.isClosing()) return out;
     for (l.ephemeral_routes.items) |r| {
         if (r.revoked or r.failed or r.detached) continue;
         if (ice.enabled and r.ice_checks != null and r.carrier != null) {
             if (ephemeralIceAgent(r)) |agent| {
                 if (!agent.isPolicyValid()) {
+                    out.did_work = true;
                     r.ice_epoch +%= 1;
                     detachEphemeralIceLocked(ep, r, .address_changed);
                     if (r.relay_failed) {
@@ -641,11 +648,14 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
         }
         if (r.carrier) |carrier| {
             var buffer: [2048]u8 = undefined;
-            for (0..32) |_| {
+            var drained: usize = 0;
+            while (drained < 32) : (drained += 1) {
                 const len = carrier.receive(carrier.context, &buffer) orelse break;
+                out.did_work = true;
                 if (len == 0 or len > buffer.len) continue;
                 receiveEphemeralDirectLocked(ep, l, r, buffer[0..len], now_ns);
             }
+            if (drained == 32) out.hit_burst_cap = true;
         }
         const state = if (r.auto) |*a| a else continue;
         if (state.challenge == null and now_ns < state.next) continue;
@@ -653,6 +663,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
         switch (action) {
             .wait => continue,
             .fallback => {
+                out.did_work = true;
                 r.choose(.relay, .direct_timeout);
                 r.last_activity_ns = now_ns;
                 if (r.relay_failed) {
@@ -681,6 +692,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                         if (r.carrier) |car| car.send(car.context, &packet);
                         r.probe_cursor = idx;
                         sent = true;
+                        out.did_work = true;
                         break;
                     }
                 }
@@ -690,4 +702,5 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
             },
         }
     }
+    return out;
 }

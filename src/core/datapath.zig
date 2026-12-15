@@ -50,15 +50,22 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
     }
 }
 
-pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
+pub const TickResult = struct {
+    did_work: bool = false,
+    hit_burst_cap: bool = false,
+};
+
+pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
+    var out: TickResult = .{};
     const port = &engine.port;
-    if (port.routes.len == 0 or ep.isClosing()) return;
+    if (port.routes.len == 0 or ep.isClosing()) return out;
     const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
     for (port.routes) |route| {
         if (route.revoked or route.opening) continue;
         if (ice.enabled and route.ice_checks != null and route.carrier != null) {
             if (ep.routeIceAgent(route)) |agent| {
                 if (!agent.isPolicyValid()) {
+                    out.did_work = true;
                     route.ice_epoch +%= 1;
                     ep.detachRouteIceLocked(route, .address_changed);
                     if (route.failed or route.direct_relay_lost) {
@@ -72,14 +79,17 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
         }
         if (route.carrier) |carrier| {
             var buffer: [2048]u8 = undefined;
-            for (0..32) |_| {
+            var drained: usize = 0;
+            while (drained < 32) : (drained += 1) {
                 const len = carrier.receive(carrier.context, &buffer) orelse break;
+                out.did_work = true;
                 if (len == 0 or len > buffer.len) continue;
                 var msg: std.Io.net.IncomingMessage = .init;
                 msg.from = route.direct();
                 msg.data = buffer[0..len];
                 receiveDirect(ep, engine, msg, route);
             }
+            if (drained == 32) out.hit_burst_cap = true;
         }
         const state = if (route.auto) |*a| a else continue;
         if (state.challenge == null and now < state.next) continue;
@@ -87,6 +97,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
         switch (action) {
             .wait => continue,
             .fallback => {
+                out.did_work = true;
                 route.choose(.relay, .direct_timeout);
                 if (route.failed or route.direct_relay_lost) {
                     route.direct_relay_lost = false;
@@ -118,6 +129,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
                         route.sendDirect(&port.socket, ep.io, &packet);
                         route.probe_cursor = idx;
                         sent = true;
+                        out.did_work = true;
                         break;
                     }
                 }
@@ -128,4 +140,5 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
             },
         }
     }
+    return out;
 }

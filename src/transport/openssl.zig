@@ -494,6 +494,9 @@ pub const DgramPair = struct {
     /// Retained by the SDK driver to inject incoming UDP packets and drain outgoing QUIC packets.
     app_bio: *c.BIO,
     peer_addr_scratch: *c.BIO_ADDR,
+    /// Set whenever `injectDatagram` pushes a packet toward OpenSSL (`ssl_bio`), because
+    /// `attachToSsl` transfers ownership and clears `self.ssl_bio = null`.
+    pending_rx: bool = false,
 
     pub fn init(buf_size: usize) error{OpenSslError}!DgramPair {
         var b1: ?*c.BIO = null;
@@ -571,7 +574,25 @@ pub const DgramPair = struct {
             c.ERR_clear_error();
             return false;
         }
-        return processed == 1;
+        if (processed == 1) {
+            self.pending_rx = true;
+            return true;
+        }
+        return false;
+    }
+
+    /// Consume and report whether any incoming datagram was injected into the OpenSSL
+    /// side of the pair since the last check (or still remains unread in `SSL_get_rbio`).
+    pub fn consumePendingRx(self: *DgramPair, ssl: *c.SSL) bool {
+        const had = self.pending_rx;
+        self.pending_rx = false;
+        const rbio = c.SSL_get_rbio(ssl);
+        return had or (rbio != null and c.BIO_ctrl_pending(rbio) > 0);
+    }
+
+    /// Report whether OpenSSL has queued outgoing datagrams ready to drain on `app_bio`.
+    pub fn hasPendingTx(self: *const DgramPair) bool {
+        return c.BIO_ctrl_pending(self.app_bio) > 0;
     }
 
     pub const OutgoingPacket = struct {
@@ -685,6 +706,37 @@ test "OpenSSL 3.6 QUIC v1 mutual Ed25519 handshake over DgramPair" {
 
 test "mandatory hybrid KEX rejects a classical-only QUIC server" {
     try std.testing.expectError(error.ServerHandshakeFailed, handshakePair(true));
+}
+
+test "DgramPair consumePendingRx reports injected packets even after attachToSsl transfers ssl_bio" {
+    const id = try Identity.fromSeed(@splat(0x71));
+    var bundle = try createSelfSignedCert(id, .{});
+    defer bundle.deinit();
+    const matcher = struct {
+        fn match(_: ?*anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    const alpn_policy = AlpnPolicy{ .match_fn = matcher.match };
+    const ctx = try createServerCtx(&bundle, &alpn_policy, .{});
+    defer c.SSL_CTX_free(ctx);
+
+    var pair = try DgramPair.init(64 * 1024);
+    defer pair.deinit();
+    const listener = c.SSL_new_listener(ctx, 0) orelse return error.OpenSslError;
+    defer c.SSL_free(listener);
+
+    pair.attachToSsl(listener);
+    try std.testing.expect(pair.ssl_bio == null);
+    try std.testing.expect(!pair.consumePendingRx(listener));
+
+    const from = std.Io.net.IpAddress{ .ip4 = .loopback(5555) };
+    const injected = try pair.injectDatagram("hello-dgram-rx", from);
+    try std.testing.expect(injected);
+    // Regression guard: `BIO_ctrl_pending(pair.ssl_bio)` would return 0 because `ssl_bio` is null.
+    try std.testing.expect(pair.consumePendingRx(listener));
+    _ = c.SSL_handle_events(listener);
+    try std.testing.expect(!pair.consumePendingRx(listener));
 }
 
 fn handshakePair(incompatible_groups: bool) !void {

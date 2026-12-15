@@ -216,9 +216,15 @@ pub fn stepClientLocked(
         if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
-    if (c.BIO_ctrl_pending(eng.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
+    // so incoming UDP, Relay, and ICE datagrams all advance QUIC streams and ACKs on the same turn.
+    const path_tick = tickPaths(ep, eng);
+    if (path_tick.did_work) res.did_work = true;
+    if (path_tick.hit_burst_cap) res.next_deadline_ns = now_ns;
+
+    if (eng.dgram_pair.consumePendingRx(domain_ssl) or eng.dgram_pair.hasPendingTx()) res.did_work = true;
     _ = c.SSL_handle_events(domain_ssl);
-    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (eng.dgram_pair.hasPendingTx()) res.did_work = true;
 
     // Advance pending outbound handshakes in round-robin order.
     const dial_len = eng.pending_dials.items.len;
@@ -271,12 +277,11 @@ pub fn stepClientLocked(
     }
 
     eng.rr_cursor +%= 1;
-    tickPaths(ep, eng);
-    if (c.BIO_ctrl_pending(eng.dgram_pair.ssl_bio) > 0) {
+    if (eng.dgram_pair.consumePendingRx(domain_ssl)) {
         res.did_work = true;
         _ = c.SSL_handle_events(domain_ssl);
     }
-    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (eng.dgram_pair.hasPendingTx()) res.did_work = true;
     const flushed = (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
     if (flushed > 0) res.did_work = true;
 
@@ -322,9 +327,16 @@ pub fn stepListenerLocked(
         if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
-    if (c.BIO_ctrl_pending(l.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
+    // so incoming UDP, Relay, and ICE datagrams all advance QUIC streams and ACKs on the same turn.
+    const path_tick = tickPaths(ep, l);
+    const eph_ice_tick = tickEphemeralIceLocked(ep, l, now_ns);
+    if (path_tick.did_work or eph_ice_tick.did_work) res.did_work = true;
+    if (path_tick.hit_burst_cap or eph_ice_tick.hit_burst_cap) res.next_deadline_ns = now_ns;
+
+    if (l.dgram_pair.consumePendingRx(lssl) or l.dgram_pair.hasPendingTx()) res.did_work = true;
     _ = c.SSL_handle_events(lssl);
-    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (l.dgram_pair.hasPendingTx()) res.did_work = true;
 
     // Accept any new inbound QUIC connections from the main listener.
     while (c.SSL_accept_connection(lssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
@@ -354,9 +366,9 @@ pub fn stepListenerLocked(
     for (l.ephemeral_routes.items) |r| {
         if (!r.isAliveForGen(l.active_relay_gen)) continue;
         const rssl = r.listener_ssl orelse continue;
-        if (c.BIO_ctrl_pending(r.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
+        if (r.dgram_pair.consumePendingRx(rssl) or r.dgram_pair.hasPendingTx()) res.did_work = true;
         _ = c.SSL_handle_events(rssl);
-        if (c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
+        if (r.dgram_pair.hasPendingTx()) res.did_work = true;
         if (r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen) continue;
         while (c.SSL_accept_connection(rssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
             res.did_work = true;
@@ -543,22 +555,20 @@ pub fn stepListenerLocked(
         l.rr_cursor +%= 1;
     }
 
-    tickPaths(ep, l);
-    tickEphemeralIceLocked(ep, l, now_ns);
-    if (c.BIO_ctrl_pending(l.dgram_pair.ssl_bio) > 0) {
+    if (l.dgram_pair.consumePendingRx(lssl)) {
         res.did_work = true;
         _ = c.SSL_handle_events(lssl);
     }
     for (l.ephemeral_routes.items) |r| {
         if (!r.isAliveForGen(l.active_relay_gen)) continue;
         if (r.listener_ssl) |rssl| {
-            if (c.BIO_ctrl_pending(r.dgram_pair.ssl_bio) > 0) {
+            if (r.dgram_pair.consumePendingRx(rssl)) {
                 res.did_work = true;
                 _ = c.SSL_handle_events(rssl);
             }
         }
     }
-    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (l.dgram_pair.hasPendingTx()) res.did_work = true;
     const owner = TransportOwner{ .listener = l };
     if (owner.flushOutgoingLocked(ep.io) > 0) res.did_work = true;
     if (tickEphemeralRoutesLocked(ep, l, now_ns)) res.did_work = true;
