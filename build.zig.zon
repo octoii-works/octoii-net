@@ -8,7 +8,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "HANDBOOK.md",
+        "rfcs",
         "LICENSE",
         "README.md",
     },

@@ -259,14 +259,24 @@ run_zon_paths_package_test() {
         exit 1
     fi
 
-    # Verify distributable consumer API doc (`HANDBOOK.md`) IS packaged while
+    # Verify distributable consumer docs (`README.md` + `rfcs/*.md`) ARE packaged while
     # development/experiment/relay trees remain excluded by build.zig.zon `.paths`.
-    if ! grep -qx 'HANDBOOK.md' <<< "$pkg_files"; then
-        echo "FAIL: build.zig.zon .paths did not include distributable HANDBOOK.md" >&2
-        printf '%s\n' "$pkg_files" >&2
-        rm -rf "$tmp_root"
-        exit 1
-    fi
+    local req_doc=""
+    for req_doc in \
+        README.md \
+        rfcs/0001-architecture-and-trust.md \
+        rfcs/0002-addressing-and-pairing.md \
+        rfcs/0003-zig-sdk-contract.md \
+        rfcs/0004-relay-and-path-selection.md \
+        rfcs/0005-verification-and-roadmap.md
+    do
+        if ! grep -qx "$req_doc" <<< "$pkg_files"; then
+            echo "FAIL: build.zig.zon .paths did not include distributable doc: $req_doc" >&2
+            printf '%s\n' "$pkg_files" >&2
+            rm -rf "$tmp_root"
+            exit 1
+        fi
+    done
     if grep -Eq '^(tests|experiments|relay|docs)/' <<< "$pkg_files"; then
         echo "FAIL: build.zig.zon .paths unexpectedly included dev/experiment/internal-doc files" >&2
         printf '%s\n' "$pkg_files" >&2

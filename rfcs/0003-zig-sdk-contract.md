@@ -1,0 +1,181 @@
+# RFC-0003: Zig SDK Public Contract, Resources, and Error Semantics
+
+- **RFC**: 0003
+- **Status**: Active (Core)
+- **Applies To**: `octoii_net` Zig SDK (`Endpoint`, `Connection`, `Stream`, `Limits`, `StreamClass`)
+
+---
+
+## 1. Build Options and Package Distribution
+
+The `octoii_net` Zig package exports a single public module (`octoii_net`) built on Zig `0.17.0+` (tested on `0.17.1`) and OpenSSL `3.5+` with QUIC server support (pinned test baseline: `3.6.3`).
+
+### 1.1 Build Options
+
+| Build Option | Default | Behavior |
+| --- | --- | --- |
+| `-Dopenssl-prefix=<prefix>` | Auto-detected on native macOS only; `null` elsewhere | Locates target OpenSSL `3.5+` headers and libraries. Required on cross-targets and when `-Dstatic-openssl=true`. |
+| `-Dstatic-openssl=true` | `false` | Links static OpenSSL archives (`libssl` and `libcrypto`) from the configured OpenSSL prefix. |
+| `-Dlibjuice-prefix=<prefix>` | `null` (disabled) | Opts into the experimental ICE backend using static `libjuice` (`1.7.6` pinned). |
+
+### 1.2 Zero-ICE Default Guarantee
+
+When `-Dlibjuice-prefix` is omitted, the compiled binary contains **zero** `libjuice` code, headers, or symbols, and never initiates ICE candidate gathering or STUN traffic.
+
+### 1.3 Distributed Package Scope
+
+The distributable Zig package includes only the SDK build metadata, SDK implementation, this documentation set (`README.md` and the RFC collection), and [LICENSE](../LICENSE). Test harnesses, experiments, and the standalone Go Relay are excluded from the Zig package archive.
+
+---
+
+## 2. Runtime Ownership and Lifecycle
+
+An `Endpoint` can run in two runtime modes with identical resource-budget enforcement:
+
+| Constructor | Allocator & I/O Ownership | Typical Use |
+| --- | --- | --- |
+| `Endpoint.init(config)` | Owns an internal `SafeAllocator` and `std.Io.Threaded` runtime. | Default zero-boilerplate integration. |
+| `Endpoint.initWithRuntime(runtime, config)` | Borrows caller-supplied `Runtime{ .allocator, .io }`. | Custom allocators, deterministic leak detection, or shared I/O executors. |
+
+### 2.1 Handle Ownership and Teardown Order
+
+- `Endpoint`, `Connection`, and `Stream` are move-only value handles; callers must not duplicate handles by struct copy.
+- Public methods on `Endpoint`, `Connection`, and `Stream` are synchronized internally for concurrent access across tasks/threads.
+- **Required teardown order**:
+  1. Close every `Stream` (`stream.close()`).
+  2. Close every `Connection` (`conn.close()`).
+  3. Call `endpoint.shutdown()` to stop accepting new work, cancel pending operations, and drain active workers within `Limits.drain_timeout_ms`.
+  4. Call `endpoint.deinit()` to release all tracked SDK resources.
+- `shutdown()` and `deinit()` are idempotent. In `initWithRuntime` mode, the caller must keep the borrowed `Runtime` alive until `endpoint.deinit()` returns.
+
+### 2.2 Callback Lifetime Rules
+
+- `AdmissionFn` and `ConnectionHandlerFn` execute on endpoint worker tasks with bounded execution time (`Limits.admission_timeout_ms` for admission).
+- Callers must keep `admission_ctx` and `handler_ctx` valid until either `unregisterProtocol` has fenced the protocol and all in-flight callbacks have returned, or `endpoint.shutdown()` has completed.
+- **Never call `endpoint.shutdown()` or `endpoint.deinit()` from inside `AdmissionFn` or `ConnectionHandlerFn`**; doing so would deadlock waiting for the active worker to finish itself.
+
+---
+
+## 3. Protocol Registration and Connection Lifecycle
+
+### 3.1 Protocol Registration and Generation Fencing
+
+- `Endpoint.registerProtocol(alpn, ProtocolConfig)` registers an inbound ALPN handler with a mandatory fail-closed `admission_fn` and optional `handler_fn`.
+  - If `handler_fn == null`, admitted connections are queued for retrieval via `Endpoint.acceptConnection` / `acceptConnectionWithOptions`.
+  - If `handler_fn != null`, admitted connections are dispatched directly to `handler_fn(ctx, conn)`.
+  - Setting `allow_direct_ice = false` forbids connections on that ALPN from attaching to an ICE-enabled direct route.
+- `Endpoint.unregisterProtocol(alpn)` atomically advances the ALPN's internal registration generation, detaches and closes any queued undelivered connections from the previous generation, wakes waiting `acceptConnection` calls with `error.ProtocolNotRegistered`, and prevents late-finishing `admission_fn` callbacks from publishing or invoking stale handlers—even if the same ALPN is immediately re-registered with a stricter policy.
+- Already-delivered `Connection` handles and unrelated ALPNs are not disrupted by `unregisterProtocol`.
+- Inbound and outbound final publication re-verify the latest protocol policy (`allow_direct_ice` and registration generation) atomically under the endpoint lock so concurrent `registerProtocol` updates cannot be bypassed.
+
+### 3.2 Dialing and Accepting Connections
+
+- **Dialing**:
+  - `Endpoint.connect(peer_id, alpn)` / `connectWithOptions(peer_id, alpn, ConnectOptions)` dials an enrolled peer (or caller-supplied override `candidates`).
+  - `Endpoint.connectAddress(peer_addr, alpn)` / `connectAddressWithOptions(peer_addr, alpn, IoOptions)` dials a `PeerAddress` directly without mutating peer enrollment ([RFC-0002](0002-addressing-and-pairing.md#41-choosing-between-connectaddress-and-enrollpeer--connect)).
+- **Accepting**:
+  - `Endpoint.acceptConnection(alpn)` / `acceptConnectionWithOptions(alpn, IoOptions)` blocks until an admitted connection arrives for `alpn`, the deadline expires (`DeadlineExceeded`), cancellation triggers (`Canceled`), the protocol is unregistered (`ProtocolNotRegistered`), or the endpoint shuts down (`EndpointClosed`).
+- **Inspection**:
+  - `Connection.peerId()` returns the TLS-authenticated remote `PeerId`.
+  - `Connection.alpn()` returns the negotiated ALPN slice valid for the lifetime of the `Connection`.
+  - `Connection.isClosed()` reports whether the connection has closed or failed.
+
+---
+
+## 4. Stream Semantics and Directional Termination
+
+### 4.1 Opening and Accepting Streams
+
+- `Connection.openStream()` / `openStreamWithOptions(StreamOptions)` opens a bidirectional QUIC stream (default class `.interactive`).
+- `Connection.openUniStream()` / `openUniStreamWithOptions(StreamOptions)` opens a send-only unidirectional QUIC stream.
+- `Connection.acceptStream()` / `acceptStreamWithOptions(IoOptions)` accepts the next peer-initiated bidirectional or unidirectional stream.
+- `Stream.id()` returns the QUIC stream ID; `Stream.isUnidirectional()` identifies unidirectional streams.
+
+### 4.2 Reading and Writing
+
+- `Stream.write(data)` / `writeWithOptions(data, IoOptions)` writes up to `data.len` bytes; `writeAll` / `writeAllWithOptions` writes the entire slice or returns an error.
+- **Empty slice contract**: On an active, writable stream, `write("")` and `writeAll("")` return immediately (`0` / `void`) without waiting behind an in-flight backpressured write. On an active, readable stream, `read(&.{})` returns `0` immediately. Calling write on a peer-initiated unidirectional stream or read on a locally initiated unidirectional stream returns `error.WrongDirection`.
+- `Stream.read(buf)` / `readWithOptions(buf, IoOptions)` returns `0` on orderly peer FIN (EOF) when the destination buffer is nonempty. A successful empty-buffer read returns `0` without establishing EOF. Any abrupt reset or connection failure returns an explicit error (`StreamReset`, `ConnectionLost`, etc.), never `0`.
+
+### 4.3 Directional Termination and OpenSSL 3.6.3 Wire Behavior
+
+| Method | Effect | Wire / Compatibility Notes |
+| --- | --- | --- |
+| `finishWrite()` | Signals orderly write completion (QUIC `FIN`) while leaving the read half open. | Idempotent after FIN; subsequent writes return `error.StreamClosed`. |
+| `resetWrite(app_error_code)` | Abruptly aborts the write half with QUIC `RESET_STREAM(app_error_code)`. | `app_error_code` must be within the QUIC 62-bit integer range `[0, 2^62 - 1]`. |
+| `stopRead(app_error_code)` | Stops local reading on the stream and signals peer stop-sending where supported. | **OpenSSL 3.6.3 note**: OpenSSL 3.6.3 does not expose a standalone `STOP_SENDING(code)` API for half-open bidirectional streams. The SDK immediately marks the local read half stopped (`StreamClosed` on future reads) and emits `STOP_SENDING(0)` when releasing the underlying QUIC stream object—immediately on unidirectional or write-finished streams, or once the write half finishes/closes on a bidirectional stream. |
+| `reset(app_error_code)` | Compatibility helper aborting both directions. | Equivalent to aborting local write and read state without closing sibling streams. |
+| `close()` | Releases local stream resources and accounting slots. | Must be called once on every opened or accepted `Stream`. |
+
+---
+
+## 5. `StreamClass` and Backpressure Isolation
+
+`StreamClass` defines three local advisory classes: `.control`, `.interactive` (default), and `.bulk`. A stream's class is set at open time via `StreamOptions.class` and may be inspected (`Stream.class()`) or updated (`Stream.setClass(new_class)`).
+
+### 5.1 What `StreamClass` Guarantees—and What It Does Not
+
+- **Local queue admission ceiling**: `StreamClass` partitions the endpoint's local `Limits.max_queued_bytes` admission threshold:
+  - `.bulk` writes stop admitting new bytes at `max_queued_bytes - effectiveReservedNonBulkBytes()`.
+  - `.interactive` writes stop admitting new bytes at `max_queued_bytes - effectiveReservedControlOnlyBytes()`.
+  - `.control` writes (and transport packets) may use up to `100%` of `max_queued_bytes`.
+- **No wire priority and no starvation immunity**: `StreamClass` confers no QUIC wire scheduling priority. Under sustained contention, `.control` traffic can occupy the full global queue budget.
+- **In-flight write stability**: If `setClass` lowers a stream's class while a write is already retrying under backpressure, that in-flight write keeps its originally committed class until it finishes so its pending retry size cannot exceed the new ceiling and deadlock; subsequent writes use the new class.
+- **Stalled bulk reader isolation requires a separate `Connection`**: Because QUIC shares a single connection-level flow-control window across all streams on a connection, a stalled reader on a `.bulk` stream can eventually exhaust the connection-wide window and pause `.interactive` or `.control` streams on that **same** connection until the bulk stream drains. Applications that require interactive traffic to stay unblocked while bulk readers stall **must** open a dedicated `Connection` for bulk transfers (same peer and ALPN are supported).
+
+---
+
+## 6. Finite Resource Limits and Accounting
+
+Every `Endpoint` validates `Config.limits` at startup (returning `error.InvalidLimits` on invalid configurations) and tracks live usage in `Endpoint.budgetSnapshot()`.
+
+### 6.1 Default `Limits`
+
+| Field | Default | Validation Rule |
+| --- | --- | --- |
+| `max_tracked_memory` | `16 MiB` | `>= 4096` |
+| `max_connections` | `64` | `>= 1` |
+| `max_connections_per_peer` | `8` | `1 ..= max_connections` |
+| `max_handshakes` | `32` | `>= 1` |
+| `max_handshakes_per_peer` | `4` | `1 ..= max_handshakes` |
+| `max_total_streams` | `512` | `>= 1` |
+| `max_streams_per_connection` | `64` | `1 ..= max_total_streams` |
+| `max_queued_bytes` | `4 MiB` | `>= 1` |
+| `max_queued_bytes_per_stream` | `256 KiB` | `1 ..= max_queued_bytes` |
+| `reserved_control_bytes` | `null` (`min(max_queued_bytes / 4, max_queued_bytes_per_stream)`) | `< max_queued_bytes` when non-null |
+| `max_workers` | `8` | `>= 1` |
+| `max_timers` | `128` | `>= 1` |
+| `dial_timeout_ms` | `5,000 ms` | `>= 1` |
+| `drain_timeout_ms` | `1,000 ms` | `>= 1` |
+| `admission_timeout_ms` | `2,000 ms` | `>= 1` |
+
+### 6.2 Accounting Scope
+
+`BudgetSnapshot` reports current and peak counters for `tracked_memory_bytes`, `allocation_count`, `connections`, `handshakes`, `streams`, `queued_bytes`, `workers`, and `active_timers`.
+
+**Explicit accounting boundary**: `tracked_memory_bytes` accounts for all Zig SDK heap allocations made through the endpoint allocator. Kernel UDP socket buffers and OpenSSL C library internal allocations (`CRYPTO_malloc`) are outside `tracked_memory_bytes` and should be monitored via OS process RSS/FD telemetry in long-running services.
+
+---
+
+## 7. Error Sets and Recovery Semantics
+
+The SDK defines seven public error sets: `InitError`, `ConnectError`, `AcceptError`, `StreamOpenError`, `StreamAcceptError`, `StreamReadError`, and `StreamWriteError`.
+
+| Error | Error Sets | Retryable? | Recommended Application Action |
+| --- | --- | --- | --- |
+| `DeadlineExceeded` | `Connect`, `Accept`, `StreamAccept`, `StreamRead`, `StreamWrite` | Yes (at app discretion) | Operation timed out; decide whether to retry, degrade, or cancel. |
+| `Canceled` | `Connect`, `Accept`, `StreamAccept`, `StreamRead`, `StreamWrite` | Only if caller restarts work | Explicit `CancelToken` or `std.Io` cancellation observed. |
+| `ResourceExhausted` | `Init`, `Connect`, `StreamOpen`, `StreamWrite` | Transient (with backoff) | Endpoint `Limits` ceiling reached; shed load, close idle handles, or retry after drain. |
+| `ConnectionLost` | `Connect`, `StreamOpen`, `StreamAccept`, `StreamRead`, `StreamWrite` | Open a **new** connection | Transport failed; unacknowledged writes were **not** replayed. Reconcile app state before re-dialing. |
+| `StreamReset` | `StreamRead`, `StreamWrite` | Open a **new** stream | Peer abruptly reset this stream; sibling streams on the connection may still be healthy. |
+| `StreamClosed` | `StreamRead`, `StreamWrite` | No | Local half was already finished, stopped, or closed. |
+| `WrongDirection` | `StreamRead`, `StreamWrite` | No (bug) | Read attempted on send-only uni stream, or write attempted on receive-only uni stream. |
+| `NoRoute` | `Connect` | Retry after locator refresh | No usable/unexpired direct candidate or Relay route available. |
+| `PeerRevoked` | `Connect`, `StreamOpen`, `StreamAccept`, `StreamRead`, `StreamWrite` | No (until explicit re-enroll) | Local trust policy revoked the peer ([RFC-0002](0002-addressing-and-pairing.md#42-peer-trust-state-machine)). |
+| `IdentityMismatch` | `Connect` | No | Remote TLS leaf `PeerId` did not match the dialed `PeerId`. |
+| `CertificateInvalid` | `Connect` | No | Peer certificate failed Ed25519 self-signature or profile verification. |
+| `ProtocolMismatch` / `AdmissionDenied` | `Connect` | No | Remote listener did not offer the ALPN or its `AdmissionFn` denied access. |
+| `ProtocolNotRegistered` | `Accept` | No (until re-registered) | ALPN was never registered or was unregistered concurrently. |
+| `ConnectionClosed` / `EndpointClosed` | Multiple | No | Local handle was closed or endpoint shut down. |
+| `InvalidAlpn` / `InvalidLimits` | `Init`, `Connect`, `Accept` | No (bug) | Fix configuration or ALPN syntax before retrying. |
+| `OutOfMemory` / `OpenSslError` / `ConcurrencyUnavailable` | `Init`, `Connect`, `StreamOpen` | Bounded retry / alert | Allocation, TLS backend, or worker-pool exhaustion. |

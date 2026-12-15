@@ -1,43 +1,169 @@
 # Octoii Net
 
-**A networking component for interactive applications that connect devices, such as Ark.**
+**Peer-authenticated QUIC networking for interactive cross-device applications.**
 
-When you use a phone to control a computer at home, three questions matter. Is this still the computer you paired with? Will the terminal respond during a file transfer? If the network drops, did the last command run?
+Octoii Net connects applications such as Ark to known devices. It verifies the peer's identity, carries terminal sessions and file transfers over encrypted streams, and reports when a connection fails. Applications decide which operations to authorize and how to resume interrupted work.
 
-Octoii Net authenticates the device by its public key and carries independent streams over an encrypted connection. It tells the application when a connection is lost. To answer the last question, the application needs request IDs and acknowledgments. Octoii Net never replays a command on your behalf.
+Applications can use the Zig library in their own process. When a direct path is unavailable, preconfigured peers can exchange encrypted packets through a self-hosted Go Relay. A standalone forwarder and optional Control Plane integration are planned.
 
-## How a connection works
+---
 
-Suppose you select `studio/ark` on your phone.
+## Core Principles
 
-1. **Find the service.** Ark looks up the expected computer identity, application protocol and address in its local records. On an existing VPN, it can resolve names such as MagicDNS names through the operating system. An optional Octoii Control Plane directory is planned as another source of this information.
-2. **Reach the device.** Dial a known address directly or configure both ends to use the same self-hosted Relay. A public key alone gives you no route to the device.
-3. **Check permissions.** The computer verifies the connecting device. Ark decides whether it may open a terminal. The same phone can have permission to sync files without permission to run commands.
-4. **Run the operation.** Terminals, logs and file transfers can each use a separate stream. If a stalled transfer exhausts connection-wide flow control, the application can isolate bulk traffic on a second connection.
+1. **Identity before transport.** Every endpoint is identified by a 32-byte Ed25519 `PeerId` pinned directly in its self-signed TLS 1.3 leaf certificate. No certificate authority, DNS name, IP address, or relay operator is trusted to vouch for peer identity.
+2. **Layered failure isolation.** Device trust, protocol admission (ALPN), transport paths (direct UDP/ICE vs. blind Relay), and individual operations (QUIC streams) are separated so that a failure or stall in one layer does not corrupt another.
+3. **Honest failure semantics.** Octoii Net never silently replays unacknowledged writes or hides broken connections behind an invisible reconnect loop. Applications observe explicit errors (`ConnectionLost`, `DeadlineExceeded`, `StreamReset`, `PeerRevoked`, `Canceled`) and decide how to recover.
+4. **Bounded resources by construction.** Every endpoint enforces finite defaults for tracked SDK heap memory, handshakes, connections, streams, queued bytes, workers, and timers, inspectable at runtime via `Endpoint.budgetSnapshot()`.
 
-## Choose how to connect
+---
 
-You can use the Zig library inside your application or run it in a separate process you own. Both use the same networking implementation. Neither requires an Octoii account, a virtual network interface or a resident local proxy.
+## Capability Status
 
-| Goal | Approach |
-| --- | --- |
-| Connect two native applications | Follow the [handbook](HANDBOOK.md) to authenticate a peer and exchange a request and reply. |
-| Connect a CLI and a GUI to the same computer | Give each process its own endpoint and protect the shared device identity. For relayed connections, use the draft2 dialer role. |
-| Connect preconfigured devices through an intermediary | Run the standalone Go Relay and configure peer routes and certificate trust at both ends. |
-| Reach an existing HTTP server without changing it | A forwarding tool for a single fixed destination is planned. The project does not yet ship a general forwarding command. |
+| Surface | Status | Scope & Boundaries |
+| --- | --- | --- |
+| **Core Zig SDK** (`Endpoint` / `Connection` / `Stream`) | **Available on main** | Ed25519 `PeerId`, TLS 1.3 leaf pinning, optional hybrid PQ KEX (`X25519MLKEM768`), `PeerAddress` (`octoii1_`), protocol ALPN admission & generation fencing, directional stream close/reset, `StreamClass` local queue ceilings, finite `Limits`, `revokePeer`. |
+| **Standalone Go Relay** (`octoii-relay`) | **Available on main** | Zero-CGO TLS 1.3 WSS blind datagram forwarder with client Ed25519 leaf allowlisting; `octoii-relay.draft1` (single session per peer) and `octoii-relay.draft2` (one stable listener + multiple ephemeral dialers with contact-authorized return routes). |
+| **SDK Relay Attachment & Path Probing** | **Experimental** | `attachRelay`, `attachRelayPeers`, `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. API and wire profiles may evolve. |
+| **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
+| **Single-Loop Non-Blocking Event Loop** | **In Progress** | Not yet shipped in the current release baseline; see [RFC-0005](rfcs/0005-verification-and-roadmap.md) for acceptance criteria. |
+| **Daemon / Forwarder & Control Plane** | **Planned** | Process-isolated forwarder mode, strict interface/VPN-aware binding, UDP-blocked first-contact transport, and optional advisory Control Plane. |
 
-A service directory, hosted coordination and a shared local Agent are optional directions. The current Relay requires advance registration of peer keys. Pairing a previously unknown phone over a network that blocks direct UDP still requires provisioning beyond scanning an invitation.
+---
 
-## Try it from a source checkout
+## Quick Start (Zig SDK)
 
-Use Zig 0.17.1 and OpenSSL 3.5 or later with QUIC server support. From the repository root, run
+### Requirements
 
-```sh
-bash experiments/consumer/run.sh --minimal
+- **Zig**: `0.17.0+` (tested on `0.17.1`)
+- **OpenSSL**: `3.5+` with QUIC server support (pinned test baseline: `3.6.3`)
+- **Go**: `1.26+` (only required when building or testing the standalone `octoii-relay` binary)
+
+Default Zig builds have **zero ICE dependencies**. On native macOS, the build auto-detects Homebrew OpenSSL when `-Dopenssl-prefix` is omitted; on Linux or cross-targets, pass `-Dopenssl-prefix=<openssl-prefix>`.
+
+### Importing the Zig Module
+
+Declare `octoii_net` as a dependency in your Zig package manifest and attach the `octoii_net` module in your Zig build script:
+
+```zig
+const octoii_dep = b.dependency("octoii_net", .{
+    .target = target,
+    .optimize = optimize,
+    // Optional: .@"openssl-prefix" = "<openssl-prefix>",
+    // Optional: .@"static-openssl" = true,
+});
+exe.root_module.addImport("octoii_net", octoii_dep.module("octoii_net"));
 ```
 
-This standalone consumer starts two loopback endpoints through the public API, exchanges an address, checks both sides of a request and reply, and verifies resource cleanup. It uses test identities. The experiment requires a full checkout. The Zig source package includes the library and user documentation.
+### Minimal Loopback Example
 
-- [Handbook](HANDBOOK.md) for application integration, a runnable example and error handling
-- [Engineering guide](https://github.com/octoii-works/octoii-net/blob/main/docs/engineering.md) for design decisions, verification and packaging
-- [License](LICENSE)
+The following self-contained program starts two endpoints on loopback, registers a fail-closed protocol on the server, exports a portable `PeerAddress`, dials it directly, exchanges a message on a bidirectional QUIC stream, and shuts down cleanly:
+
+```zig
+const std = @import("std");
+const octoii = @import("octoii_net");
+
+const app_alpn = "example/echo/1";
+
+fn admitExpectedPeer(ctx: ?*anyopaque, peer_id: octoii.PeerId, alpn: []const u8) octoii.AdmissionDecision {
+    const expected: *const octoii.PeerId = @ptrCast(@alignCast(ctx.?));
+    if (peer_id.eql(expected.*) and std.mem.eql(u8, alpn, app_alpn)) return .admit;
+    return .deny;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const server_id = octoii.Identity.generate(io);
+    const client_id = octoii.Identity.generate(io);
+
+    var server = try octoii.Endpoint.init(.{
+        .identity = server_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer server.deinit();
+    defer server.shutdown();
+
+    var expected_client = client_id.peerId();
+    try server.registerProtocol(app_alpn, .{
+        .admission_fn = admitExpectedPeer,
+        .admission_ctx = &expected_client,
+    });
+
+    const server_addr = try server.address();
+    var ticket_buf: [octoii.PeerAddress.max_encoded_len]u8 = undefined;
+    const ticket = try server_addr.encode(&ticket_buf);
+    const decoded_addr = try octoii.PeerAddress.decode(ticket);
+
+    var client = try octoii.Endpoint.init(.{ .identity = client_id });
+    defer client.deinit();
+    defer client.shutdown();
+
+    var server_future = try io.concurrent(struct {
+        fn run(ep: *octoii.Endpoint) !void {
+            var conn = try ep.acceptConnectionWithOptions(app_alpn, .{ .timeout_ms = 5000 });
+            defer conn.close();
+            var stream = try conn.acceptStreamWithOptions(.{ .timeout_ms = 5000 });
+            defer stream.close();
+
+            var buf: [64]u8 = undefined;
+            const n = try stream.readWithOptions(&buf, .{ .timeout_ms = 5000 });
+            try stream.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 5000 });
+            try stream.finishWrite();
+        }
+    }.run, .{&server});
+    var server_joined = false;
+    defer if (!server_joined) {
+        server_future.await(io) catch {};
+    };
+
+    var conn = try client.connectAddressWithOptions(decoded_addr, app_alpn, .{ .timeout_ms = 5000 });
+    defer conn.close();
+    var stream = try conn.openStream();
+    defer stream.close();
+
+    try stream.writeAllWithOptions("hello octoii", .{ .timeout_ms = 5000 });
+    try stream.finishWrite();
+
+    var reply: [64]u8 = undefined;
+    const n = try stream.readWithOptions(&reply, .{ .timeout_ms = 5000 });
+    if (!std.mem.eql(u8, reply[0..n], "hello octoii")) return error.UnexpectedReply;
+
+    try server_future.await(io);
+    server_joined = true;
+    std.debug.print("reply verified\n", .{});
+}
+```
+
+### Running Local Verification
+
+```bash
+# Default Zig unit and loopback acceptance tests (zero ICE dependency)
+zig build test --summary all
+
+# Compile-and-link check without executing tests
+zig build check
+
+# Dual-ALPN pairing and same-identity re-pairing isolation suite
+zig build exp-pairing-isolation
+```
+
+To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
+
+---
+
+## RFCs
+
+All design specifications, wire formats, operational guides, and verification contracts live alongside this README and are distributed inside the Zig package.
+
+| RFC | Title | Status | Summary |
+| --- | --- | --- | --- |
+| [RFC-0001](rfcs/0001-architecture-and-trust.md) | Architecture, Trust Model, and Isolation Boundaries | Active | Identity pinning, hybrid PQ option, four-layer failure isolation, honest delivery semantics, and integration modes. |
+| [RFC-0002](rfcs/0002-addressing-and-pairing.md) | Portable Peer Addressing, Enrollment, and Pairing | Active | `PeerAddress` (`octoii1_`) v1 wire format, privacy-conservative export, enrollment vs. temporary dialing, revocation, and pairing isolation. |
+| [RFC-0003](rfcs/0003-zig-sdk-contract.md) | Zig SDK Public Contract, Resources, and Error Semantics | Active | Build options, runtime ownership, ALPN generation fencing, directional stream semantics, `StreamClass`, `Limits`, and error recovery. |
+| [RFC-0004](rfcs/0004-relay-and-path-selection.md) | Blind WSS Relay Protocol, Operations, and Path Selection | Active / Experimental | `octoii-relay.draft1` & `draft2` wire formats, self-hosting CLI flags & Go embedding, authenticated direct probes, and opt-in `libjuice` ICE. |
+| [RFC-0005](rfcs/0005-verification-and-roadmap.md) | Verification Methodology, Release Hygiene, and Evolution Roadmap | Living | Measurement rules, pinned dependencies, verification targets, release hygiene, and upcoming capability gates. |
+
+---
+
+## License
+
+Licensed under the terms in [LICENSE](LICENSE).
