@@ -72,7 +72,7 @@ const OpKind = enum(u8) {
 
 const AsyncOpRecord = struct {
     active: bool = false,
-    id: OpId = .{ .index = 0, .gen = 0 },
+    id: OpId = .{ .index = 0, .endpoint_tag = 0, .gen = 0 },
     kind: OpKind = .none,
     conn: ?*ConnectionState = null,
     stream: ?*StreamState = null,

@@ -11,11 +11,13 @@ pub const max_pool_cached_chunks: usize = 16;
 pub const default_event_queue_cap: usize = 256;
 pub const reserved_lifecycle_events: usize = 16;
 
-/// Opaque generation-tagged asynchronous operation identifier.
-/// Generation prevents ABA cancellation when slots are recycled.
+/// Opaque generation- and endpoint-tagged asynchronous operation identifier.
+/// `endpoint_tag` prevents cross-Endpoint handle misdelivery, and non-wrapping
+/// per-slot `gen` paired with a single-word atomic CAS prevents ABA cancellation.
 pub const OpId = packed struct(u64) {
-    index: u16,
-    gen: u48,
+    index: u12,
+    endpoint_tag: u20,
+    gen: u32,
 
     pub fn toInt(self: OpId) u64 {
         return @bitCast(self);
@@ -25,6 +27,14 @@ pub const OpId = packed struct(u64) {
         return @bitCast(v);
     }
 };
+
+var process_endpoint_tag_seq = std.atomic.Value(u32).init(0);
+
+fn nextEndpointTag() u20 {
+    const max_tag: u32 = std.math.maxInt(u20);
+    const seq = process_endpoint_tag_seq.fetchAdd(1, .monotonic);
+    return @intCast((seq % max_tag) + 1);
+}
 
 /// Host-supplied non-blocking wakeup callback (e.g. writing 1 byte to a host pipe/eventfd
 /// or triggering a kqueue `EVFILT_USER` event). Invoked strictly OUTSIDE SDK internal locks.
@@ -128,27 +138,46 @@ pub const BufferPool = struct {
 };
 
 /// Single slot in the bounded asynchronous operation table.
-/// `gen` and `cancel_requested` are atomic so `cancelOp(op_id)` is strictly O(1)
-/// and lock-free (zero mutex acquisition, zero waiter scanning).
+/// Generation and cancellation/completion status live in a SINGLE 64-bit atomic word:
+///   - `0`: free slot
+///   - `(gen << 2) | 0b00`: active, not canceled
+///   - `(gen << 2) | 0b01`: active, cancel requested
+///   - `(gen << 2) | 0b10`: completed (awaiting host drain; cannot be canceled or reused)
+/// Packing generation and state in one word lets `cancelOpLockFree` perform a single
+/// atomic CAS, eliminating load/store/load recycle races. Generations strictly increase
+/// and never wrap; exhausted slots retire permanently.
 pub const OpSlotMeta = struct {
-    /// Active generation (`0` = free; odd/non-zero = active).
-    gen: std.atomic.Value(u64) = .init(0),
-    /// Set atomically by `cancelOp(op_id)` without taking any mutex.
-    cancel_requested: std.atomic.Value(bool) = .init(false),
+    pub const state_active: u64 = 0b00;
+    pub const state_canceled: u64 = 0b01;
+    pub const state_completed: u64 = 0b10;
+    pub const state_mask: u64 = 0b11;
+
+    state: std.atomic.Value(u64) = .init(0),
     /// Monotonic generation counter for this slot (only mutated under table `mu`).
-    next_gen: u48 = 1,
+    next_gen: u32 = 1,
+    /// Permanently set once `maxInt(u32)` has been issued so generation never wraps.
+    exhausted: bool = false,
+
+    pub inline fn pack(gen: u32, st: u64) u64 {
+        return (@as(u64, gen) << 2) | st;
+    }
 };
 
 pub const OpSlotTable = struct {
     mu: std.Io.Mutex = .init,
+    endpoint_tag: u20 = 1,
     slots: []OpSlotMeta = &.{},
     active_count: usize = 0,
     cancel_signals: std.atomic.Value(u64) = .init(0),
 
     pub fn init(alloc: std.mem.Allocator, capacity: u16) !OpSlotTable {
+        std.debug.assert(capacity <= std.math.maxInt(u12) + 1);
         const slots = try alloc.alloc(OpSlotMeta, capacity);
         for (slots) |*s| s.* = .{};
-        return .{ .slots = slots };
+        return .{
+            .endpoint_tag = nextEndpointTag(),
+            .slots = slots,
+        };
     }
 
     pub fn deinit(self: *OpSlotTable, alloc: std.mem.Allocator) void {
@@ -160,57 +189,97 @@ pub const OpSlotTable = struct {
     }
 
     pub fn allocateSlot(self: *OpSlotTable, io: std.Io) ?OpId {
+        return self.allocateSlotInRange(io, 0, self.slots.len);
+    }
+
+    pub fn allocateSlotInRange(self: *OpSlotTable, io: std.Io, start: usize, end: usize) ?OpId {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        for (self.slots, 0..) |*s, idx| {
-            if (s.gen.load(.acquire) == 0) {
+        const hi = @min(end, self.slots.len);
+        if (start >= hi) return null;
+        for (self.slots[start..hi], start..) |*s, idx| {
+            if (s.state.load(.acquire) == 0 and !s.exhausted) {
                 const g = s.next_gen;
-                s.next_gen +%= 1;
-                if (s.next_gen == 0) s.next_gen = 1;
-                s.cancel_requested.store(false, .release);
-                s.gen.store(g, .release);
+                if (g == std.math.maxInt(u32)) {
+                    s.exhausted = true;
+                } else {
+                    s.next_gen = g + 1;
+                }
+                s.state.store(OpSlotMeta.pack(g, OpSlotMeta.state_active), .release);
                 self.active_count += 1;
-                return .{ .index = @intCast(idx), .gen = g };
+                return .{
+                    .index = @intCast(idx),
+                    .endpoint_tag = self.endpoint_tag,
+                    .gen = g,
+                };
             }
         }
         return null;
     }
 
+    /// Atomically transition an active (or canceled) slot into `.state_completed`.
+    /// The slot remains reserved until `releaseSlot` is called when the host drains
+    /// (or drops on `deinit`) its completion event, preventing premature slot reuse
+    /// and rejecting late `cancelOpLockFree` calls cleanly.
+    pub fn markCompleted(self: *OpSlotTable, id: OpId) void {
+        if (id.gen == 0 or id.endpoint_tag == 0 or id.endpoint_tag != self.endpoint_tag or id.index >= self.slots.len) return;
+        const s = &self.slots[id.index];
+        const target = OpSlotMeta.pack(id.gen, OpSlotMeta.state_completed);
+        var cur = s.state.load(.acquire);
+        while ((cur >> 2) == id.gen and (cur & OpSlotMeta.state_mask) != OpSlotMeta.state_completed) {
+            if (s.state.cmpxchgWeak(cur, target, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                return;
+            }
+        }
+    }
+
     pub fn releaseSlot(self: *OpSlotTable, io: std.Io, id: OpId) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (id.index >= self.slots.len) return;
+        if (id.gen == 0 or id.endpoint_tag == 0 or id.endpoint_tag != self.endpoint_tag or id.index >= self.slots.len) return;
         const s = &self.slots[id.index];
-        if (s.gen.load(.acquire) == id.gen) {
-            s.gen.store(0, .release);
-            s.cancel_requested.store(false, .release);
+        if ((s.state.load(.acquire) >> 2) == id.gen) {
+            s.state.store(0, .release);
             if (self.active_count > 0) self.active_count -= 1;
         }
     }
 
-    /// Strictly O(1), lock-free host cancellation.
-    /// Never acquires any Endpoint, Reactor, or slot-table mutex, and never scans
-    /// waiter lists. Sets the slot's atomic cancel flag if the generation matches
-    /// and signals `reactor_wake` so the Reactor drains canceled ops in batches.
+    /// Strictly O(1), lock-free host cancellation via a single-word CAS over `(gen, state)`.
+    /// Never acquires any Endpoint, Reactor, or slot-table mutex, never scans waiter lists,
+    /// rejects cross-Endpoint `OpId` tags, and cannot corrupt a recycled slot under any
+    /// thread interleaving.
     pub fn cancelOpLockFree(self: *const OpSlotTable, id: OpId, reactor_wake: *wake.WakeSignal) bool {
-        if (id.gen == 0 or id.index >= self.slots.len) return false;
+        return self.cancelOpLockFreeHooked(id, reactor_wake, null, null);
+    }
+
+    fn cancelOpLockFreeHooked(
+        self: *const OpSlotTable,
+        id: OpId,
+        reactor_wake: *wake.WakeSignal,
+        hook: ?*const fn (?*anyopaque) void,
+        hook_ctx: ?*anyopaque,
+    ) bool {
+        if (id.gen == 0 or id.endpoint_tag == 0 or id.endpoint_tag != self.endpoint_tag or id.index >= self.slots.len) return false;
         const s = &self.slots[id.index];
-        if (s.gen.load(.acquire) != id.gen) return false;
-        s.cancel_requested.store(true, .seq_cst);
-        // Re-check generation after store to avoid flagging a recycled slot;
-        // even if recycled concurrently, Reactor only observes cancel on active ops
-        // whose `gen` matches before release.
-        if (s.gen.load(.acquire) != id.gen) return false;
+        const expected = OpSlotMeta.pack(id.gen, OpSlotMeta.state_active);
+        const desired = OpSlotMeta.pack(id.gen, OpSlotMeta.state_canceled);
+        if (hook) |h| h(hook_ctx);
+        if (s.state.cmpxchgStrong(expected, desired, .acq_rel, .acquire)) |_| {
+            return false;
+        }
         _ = @constCast(&self.cancel_signals).fetchAdd(1, .monotonic);
         reactor_wake.signal();
         return true;
     }
 
     pub fn isCanceled(self: *const OpSlotTable, id: OpId) bool {
-        if (id.gen == 0 or id.index >= self.slots.len) return true;
+        if (id.gen == 0 or id.endpoint_tag == 0 or id.endpoint_tag != self.endpoint_tag or id.index >= self.slots.len) return true;
         const s = &self.slots[id.index];
-        if (s.gen.load(.acquire) != id.gen) return true;
-        return s.cancel_requested.load(.acquire);
+        const cur = s.state.load(.acquire);
+        if ((cur >> 2) != id.gen) return true;
+        return (cur & OpSlotMeta.state_mask) == OpSlotMeta.state_canceled;
     }
 };
 
@@ -491,4 +560,52 @@ test "O(1) lock-free async cancelOp vs sync CancelToken same-token lock and many
     // cancellation uses lock-free O(1) `OpSlotTable.cancelOpLockFree` instead of sync waiters).
     try std.testing.expect(sync_same_tok_us >= 30_000);
     try std.testing.expect(sync_tok.isCanceled());
+}
+
+test "P0-1: cancelOpLockFree single-word CAS defeats recycle interleaving, cross-Endpoint OpId, and gen exhaustion" {
+    const io = std.testing.io;
+    var w = try wake.WakeSignal.init();
+    defer w.deinit();
+
+    // 1. Exact recycle interleaving: pause stale cancel after initial check while slot 0
+    //    is released and reallocated to a new op. Stale cancel MUST NOT cancel the new op.
+    var tbl = try OpSlotTable.init(std.testing.allocator, 1);
+    defer tbl.deinit(std.testing.allocator);
+    const old_id = tbl.allocateSlot(io).?;
+
+    const HookCtx = struct {
+        io: std.Io,
+        tbl: *OpSlotTable,
+        old_id: OpId,
+        new_id: ?OpId = null,
+        fn recycle(raw: ?*anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.tbl.releaseSlot(c.io, c.old_id);
+            c.new_id = c.tbl.allocateSlot(c.io);
+        }
+    };
+    var hctx = HookCtx{ .io = io, .tbl = &tbl, .old_id = old_id };
+    const stale_res = tbl.cancelOpLockFreeHooked(old_id, &w, HookCtx.recycle, &hctx);
+    const new_id = hctx.new_id.?;
+    try std.testing.expect(!stale_res);
+    try std.testing.expect(!tbl.isCanceled(new_id));
+    tbl.releaseSlot(io, new_id);
+
+    // 2. Cross-Endpoint OpId misdelivery: cancelling table B with an OpId from table A must fail.
+    var tbl_a = try OpSlotTable.init(std.testing.allocator, 4);
+    defer tbl_a.deinit(std.testing.allocator);
+    var tbl_b = try OpSlotTable.init(std.testing.allocator, 4);
+    defer tbl_b.deinit(std.testing.allocator);
+    const id_a = tbl_a.allocateSlot(io).?;
+    const id_b = tbl_b.allocateSlot(io).?;
+    try std.testing.expect(!tbl_b.cancelOpLockFree(id_a, &w));
+    try std.testing.expect(!tbl_b.isCanceled(id_b));
+
+    // 3. Generation exhaustion: slot reaching max generation must retire permanently (never wrap to 1).
+    var tbl_ex = try OpSlotTable.init(std.testing.allocator, 1);
+    defer tbl_ex.deinit(std.testing.allocator);
+    tbl_ex.slots[0].next_gen = std.math.maxInt(@TypeOf(tbl_ex.slots[0].next_gen));
+    const last_id = tbl_ex.allocateSlot(io).?;
+    tbl_ex.releaseSlot(io, last_id);
+    try std.testing.expect(tbl_ex.allocateSlot(io) == null);
 }
