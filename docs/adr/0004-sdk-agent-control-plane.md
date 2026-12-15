@@ -1,4 +1,4 @@
-# ADR 0004 — One networking SDK, multiple ways to connect
+# ADR 0004 — One networking component, multiple ways to connect
 
 **Decision accepted.** The Zig SDK and standalone Relay exist today. This
 decision sets the direction for a local Agent, CLI forwarding and integration
@@ -6,20 +6,23 @@ with Octoii Control Plane. It defines no new public API or wire version.
 
 ## Decision
 
+Octoii Net is a networking component for interactive, cross-device applications
+like Ark. These applications need stable device identities, responsive control
+streams during bulk transfers and predictable recovery after network changes.
+
 Keep one implementation of device authentication, connection management,
-path selection and stream transport in Octoii Net. Ark is the first application
-driving its requirements. A developer can embed the SDK, call a local process
-that embeds it, or connect an existing service through a forwarding tool.
+path selection and stream transport. A developer can access this core through
+the Zig SDK, a local process or a forwarding tool for an existing service.
 Each approach can work with local configuration alone.
 
-Two choices are independent. **Where does the SDK run?** In the application
+Two choices are independent. **Where does the networking core run?** In the application
 or in a separate process. **Where do names and network policy come from?**
 Local configuration or an optional Control Plane client. Either combination
 can use direct connections or an explicitly configured Relay.
 
 | Owner | Responsibilities |
 | --- | --- |
-| Net SDK | Identity, PeerAddress, Endpoint, Connection and Stream. Authenticate the expected peer, enforce transport limits and report path changes and terminal errors. |
+| Networking core | Identity, PeerAddress, Endpoint, Connection and Stream. Authenticate the expected peer, enforce transport limits and report path changes and terminal errors. |
 | Application, such as Ark | Local aliases, durable device approval, invitations, operation permissions, session recovery and decisions about retrying application work. |
 | Optional local Agent | Own SDK handles, authenticate local callers, enforce per-caller service access and account for local resources. |
 | Optional CLI | Make an individual service available or forward a local port to it. A short-lived command can use the SDK directly. |

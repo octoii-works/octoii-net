@@ -1,10 +1,12 @@
 # Octoii Net
 
-**An SDK for connecting applications across devices.**
+**A networking component for interactive, cross-device applications like Ark.**
 
-Pair a device once, then connect to its authenticated identity as addresses
-change. Applications can use the Zig SDK directly without an account, a local
-daemon, a virtual network interface, or changes to system routes.
+Octoii Net authenticates devices, selects a network path and carries encrypted
+streams. We design for applications that reconnect to familiar devices as
+networks change and need responsive terminals during large file transfers.
+The Zig SDK provides direct access to this functionality without an account,
+a local daemon, a virtual network interface, or changes to system routes.
 
 [项目总纲 · Product vision (中文)](docs/vision.md) covers user scenarios,
 integration options, design principles and acceptance criteria.
@@ -14,7 +16,7 @@ integration options, design principles and acceptance criteria.
 - **Identity and trust** binds device keys to locally approved peers. Optional
   cryptographic operations verify signatures and protect short secrets for
   a specific recipient without opening a network connection.
-- **Net SDK** establishes encrypted application connections, serves reliable
+- **Networking core** establishes encrypted application connections, serves reliable
   streams, and negotiates optional datagrams. It reports when a path change
   preserves the connection and when the application must reconnect.
 - **Relay Server** forwards encrypted packets when peers cannot connect directly.
