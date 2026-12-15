@@ -6,6 +6,9 @@ Pair a device once, then connect to its authenticated identity as addresses
 change. Applications can use the Zig SDK directly without an account, a local
 daemon, a virtual network interface, or changes to system routes.
 
+[项目总纲 · Product vision (中文)](docs/vision.md) covers user scenarios,
+integration options, design principles and acceptance criteria.
+
 ## Components
 
 - **Identity and trust** binds device keys to locally approved peers. Optional
