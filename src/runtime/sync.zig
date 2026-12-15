@@ -207,14 +207,14 @@ pub const WaitList = struct {
 /// never contends with other tokens or acquires Endpoint/Reactor transport locks.
 pub const CancelLink = struct {
     tok: ?*CancelToken = null,
-    waiter: *SyncWaiter = undefined,
+    waiter: ?*SyncWaiter = null,
     reactor_wake: ?*wake.WakeSignal = null,
     next: ?*CancelLink = null,
 
     pub fn register(
         self: *CancelLink,
         tok_opt: ?*CancelToken,
-        waiter: *SyncWaiter,
+        waiter: ?*SyncWaiter,
         reactor_wake: ?*wake.WakeSignal,
     ) void {
         const tok = tok_opt orelse return;
@@ -230,7 +230,7 @@ pub const CancelLink = struct {
         const already = tok.canceled.load(.acquire);
         tok.mu.unlock();
         if (already) {
-            waiter.ev.set(waiter.io);
+            if (waiter) |w| w.ev.set(w.io);
             if (reactor_wake) |rw| rw.signal();
         }
     }
@@ -343,7 +343,7 @@ pub const CancelToken = struct {
         defer self.mu.unlock();
         var cur = self.head;
         while (cur) |item| : (cur = item.next) {
-            item.waiter.ev.set(item.waiter.io);
+            if (item.waiter) |w| w.ev.set(w.io);
             if (item.reactor_wake) |rw| rw.signal();
         }
     }

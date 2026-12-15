@@ -80,100 +80,13 @@ pub fn connectAddressAt(
     peer.validate() catch return error.NoRoute;
 
     // 2. Zero-alloc snapshot of local Relay route constraints under `client_init_mutex -> cl.mutex`.
-    //    No borrowed `RelaySession*` or `path.Route*` escapes this lock.
-    var relay_strict = false;
-    var relay_service_addr: ?std.Io.net.IpAddress = null;
-    var peer_has_relay_slot = false;
-    var peer_relay_logical: ?std.Io.net.IpAddress = null;
-    {
-        st.client_init_mutex.lockUncancelable(st.io);
-        defer st.client_init_mutex.unlock(st.io);
-        if (st.isClosing()) return error.EndpointClosed;
-        if (st.relay_session) |session| {
-            if (session.client) |cl| {
-                relay_strict = session.strict_routes;
-                relay_service_addr = session.service_address;
-                if (session.findPeerSlot(peer.peer_id)) |slot| {
-                    if (slot.client_route) |cr| {
-                        peer_has_relay_slot = true;
-                        cl.mutex.lockUncancelable(st.io);
-                        if (!cr.revoked) {
-                            peer_relay_logical = cr.logical;
-                        }
-                        cl.mutex.unlock(st.io);
-                    }
-                }
-            }
-        }
-    }
+    const relay_snap = try snapshotRelayConstraints(st, peer.peer_id);
 
-    // 3. Resolve candidates & route mode strictly honoring local route constraints.
-    var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
-    var stack_len: usize = 0;
-    var route_mode: DialRouteMode = .direct_only;
-    var resolved_slice: []const AddressCandidate = &.{};
-
-    const direct_eps = peer.directEndpoints();
-    const maybe_relay_hint = peer.relayHint();
-
-    if (id_only) {
-        if (peer_has_relay_slot) {
-            const logical = peer_relay_logical orelse return error.NoRoute;
-            stack_cands[0] = .{ .address = logical, .origin = .configured, .expires_at_ns = null };
-            stack_len = 1;
-            route_mode = .{ .relay_route = .{ .expected_service = null } };
-            resolved_slice = stack_cands[0..1];
-        } else if (relay_strict) {
-            return error.NoRoute;
-        } else {
-            route_mode = .direct_only;
-            resolved_slice = enrolled_cands.items;
-        }
-    } else if (direct_eps.len == 0) {
-        // Explicit relay hint only: must match an already-configured local Relay route
-        // for this peer and must be unexpired. Never dial the hint as a peer UDP address.
-        const hint = maybe_relay_hint orelse return error.NoRoute;
-        const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
-        const svc = relay_service_addr orelse return error.NoRoute;
-        if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
-        const logical = peer_relay_logical orelse return error.NoRoute;
-        stack_cands[0] = .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns };
-        stack_len = 1;
-        route_mode = .{ .relay_route = .{ .expected_service = hint.address } };
-        resolved_slice = stack_cands[0..1];
-    } else if (maybe_relay_hint == null) {
-        // Explicit direct list only: never bypass local restricted/relay route and
-        // never fall back to enrolled candidates on expiry or rejection.
-        if (peer_has_relay_slot or relay_strict) return error.NoRoute;
-        stack_len = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
-        route_mode = .direct_only;
-        resolved_slice = stack_cands[0..stack_len];
-    } else {
-        // Direct list plus relay hint: local route constraints take precedence.
-        // - If peer has a local Relay route, only an unexpired matching relay hint is compatible;
-        //   incompatible/mismatched/expired relay hint fails closed (no bypass via direct list).
-        // - If endpoint has strict relay routes without a slot for this peer, fail closed.
-        // - Otherwise (no local Relay binding for this peer), ignore the unconfigured relay hint
-        //   and dial unexpired explicit direct candidates only (no enrolled fallback).
-        if (peer_has_relay_slot) {
-            const hint = maybe_relay_hint.?;
-            const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
-            const svc = relay_service_addr orelse return error.NoRoute;
-            if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
-            const logical = peer_relay_logical orelse return error.NoRoute;
-            stack_cands[0] = .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns };
-            stack_len = 1;
-            route_mode = .{ .relay_route = .{ .expected_service = hint.address } };
-            resolved_slice = stack_cands[0..1];
-        } else if (relay_strict) {
-            return error.NoRoute;
-        } else {
-            stack_len = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
-            route_mode = .direct_only;
-            resolved_slice = stack_cands[0..stack_len];
-        }
-    }
-
+    // 3. Resolve candidates & route mode via shared plan logic strictly honoring local constraints.
+    var resolved: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+    defer resolved.deinit(alloc);
+    const route_mode = try resolveAddressDialPlan(alloc, peer, now_utc_ns, now_mono_ns, relay_snap, enrolled_cands.items, &resolved);
+    const resolved_slice = resolved.items;
     if (resolved_slice.len == 0) return error.NoRoute;
 
     const timeout_ms = opts.timeout_ms orelse st.limits.dial_timeout_ms;
@@ -187,6 +100,181 @@ pub fn connectAddressAt(
     }
 
     return dialRaceCandidatesMode(st, peer.peer_id, alpn, resolved_slice, deadline_ns, start_rev_seq, &inflight, opts.cancel, route_mode);
+}
+
+const RelayConstraintSnapshot = struct {
+    strict: bool = false,
+    service_addr: ?std.Io.net.IpAddress = null,
+    peer_has_slot: bool = false,
+    peer_logical: ?std.Io.net.IpAddress = null,
+};
+
+fn snapshotRelayConstraints(st: *EndpointState, peer_id: PeerId) ConnectError!RelayConstraintSnapshot {
+    var snap = RelayConstraintSnapshot{};
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (st.relay_session) |session| {
+        if (session.client) |cl| {
+            snap.strict = session.strict_routes;
+            snap.service_addr = session.service_address;
+            if (session.findPeerSlot(peer_id)) |slot| {
+                if (slot.client_route) |cr| {
+                    snap.peer_has_slot = true;
+                    cl.mutex.lockUncancelable(st.io);
+                    if (!cr.revoked) {
+                        snap.peer_logical = cr.logical;
+                    }
+                    cl.mutex.unlock(st.io);
+                }
+            }
+        }
+    }
+    return snap;
+}
+
+/// Shared `PeerAddress` candidate & route-mode resolution used identically by synchronous
+/// `connectAddressAt` and asynchronous `AsyncDialMachine`. Never silently truncates candidates.
+fn resolveAddressDialPlan(
+    alloc: std.mem.Allocator,
+    peer: PeerAddress,
+    now_utc_ns: i96,
+    now_mono_ns: i96,
+    relay_snap: RelayConstraintSnapshot,
+    enrolled_cands: []const AddressCandidate,
+    out_cands: *std.ArrayListUnmanaged(AddressCandidate),
+) ConnectError!DialRouteMode {
+    const id_only = peer.isIdentityOnly();
+    const direct_eps = peer.directEndpoints();
+    const maybe_relay_hint = peer.relayHint();
+
+    if (id_only) {
+        if (relay_snap.peer_has_slot) {
+            const logical = relay_snap.peer_logical orelse return error.NoRoute;
+            try out_cands.append(alloc, .{ .address = logical, .origin = .configured, .expires_at_ns = null });
+            return .{ .relay_route = .{ .expected_service = null } };
+        }
+        if (relay_snap.strict) return error.NoRoute;
+        try out_cands.appendSlice(alloc, enrolled_cands);
+        return .direct_only;
+    }
+
+    if (direct_eps.len == 0) {
+        // Explicit relay hint only: must match an already-configured local Relay route
+        // for this peer and must be unexpired. Never dial the hint as a peer UDP address.
+        const hint = maybe_relay_hint orelse return error.NoRoute;
+        const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
+        const svc = relay_snap.service_addr orelse return error.NoRoute;
+        if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
+        const logical = relay_snap.peer_logical orelse return error.NoRoute;
+        try out_cands.append(alloc, .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns });
+        return .{ .relay_route = .{ .expected_service = hint.address } };
+    }
+
+    if (maybe_relay_hint == null) {
+        // Explicit direct list only: never bypass local restricted/relay route and
+        // never fall back to enrolled candidates on expiry or rejection.
+        if (relay_snap.peer_has_slot or relay_snap.strict) return error.NoRoute;
+        var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
+        const n = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
+        try out_cands.appendSlice(alloc, stack_cands[0..n]);
+        return .direct_only;
+    }
+
+    // Direct list plus relay hint: local route constraints take precedence.
+    if (relay_snap.peer_has_slot) {
+        const hint = maybe_relay_hint.?;
+        const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
+        const svc = relay_snap.service_addr orelse return error.NoRoute;
+        if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
+        const logical = relay_snap.peer_logical orelse return error.NoRoute;
+        try out_cands.append(alloc, .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns });
+        return .{ .relay_route = .{ .expected_service = hint.address } };
+    }
+    if (relay_snap.strict) return error.NoRoute;
+    var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
+    const n = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
+    try out_cands.appendSlice(alloc, stack_cands[0..n]);
+    return .direct_only;
+}
+
+/// Shared pre-engine route-mode gate preventing dual-family/trap socket bypass before `ensureClientEngine`.
+fn validateRouteModePreEngine(
+    st: *EndpointState,
+    peer_id: PeerId,
+    family: std.Io.net.IpAddress.Family,
+    route_mode: DialRouteMode,
+) ConnectError!void {
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.relay_session) |session| {
+        switch (route_mode) {
+            .direct_only => {
+                if (session.strict_routes) return error.NoRoute;
+                if (session.findPeerSlot(peer_id)) |slot| {
+                    if (slot.client_route != null) return error.NoRoute;
+                }
+            },
+            .relay_route => |rr| {
+                if (rr.expected_service) |svc| {
+                    if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
+                }
+                const cl = session.client orelse return error.NoRoute;
+                if (cl.family != family) return error.NoRoute;
+            },
+            .any => {},
+        }
+        if (session.findPeerSlot(peer_id)) |slot| {
+            if (slot.client_route != null) {
+                if (session.client.?.family != family) return error.NoRoute;
+            }
+        }
+    } else if (route_mode == .relay_route) {
+        return error.NoRoute;
+    }
+}
+
+/// Shared route-mode verification under `eng.mutex` (and `client_init_mutex` when `.relay_route`).
+fn validateRouteModeLocked(
+    st: *EndpointState,
+    eng: *ClientEngine,
+    peer_id: PeerId,
+    alpn: []const u8,
+    remote_addr: std.Io.net.IpAddress,
+    route_mode: DialRouteMode,
+) ConnectError!void {
+    switch (route_mode) {
+        .relay_route => |rr| {
+            const session = st.relay_session orelse return error.NoRoute;
+            if (session.client != eng) return error.NoRoute;
+            if (rr.expected_service) |svc| {
+                if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
+            }
+            if (eng.port.routes.len == 0) return error.NoRoute;
+            const route = eng.port.findRouteByPeer(peer_id) orelse return error.NoRoute;
+            try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
+        },
+        .direct_only => {
+            if (eng.port.routes.len > 0) {
+                if (eng.port.strict_routes) return error.NoRoute;
+                if (eng.port.findRouteByPeer(peer_id) != null) return error.NoRoute;
+                if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
+                    return error.NoRoute;
+                }
+            }
+        },
+        .any => {
+            if (eng.port.routes.len > 0) {
+                if (eng.port.findRouteByPeer(peer_id)) |route| {
+                    try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
+                } else if (eng.port.strict_routes) {
+                    return error.NoRoute;
+                } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
+                    return error.NoRoute;
+                }
+            }
+        },
+    }
 }
 
 pub fn connectWithOptions(st: *EndpointState, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) ConnectError!Connection {
@@ -726,35 +814,7 @@ pub fn dialSingleCandidateDualCancel(
 
     // Never allow a known relay peer to bypass its bound relay family via an alternate IP family,
     // and enforce `route_mode` before spawning a new client engine socket.
-    {
-        st.client_init_mutex.lockUncancelable(st.io);
-        defer st.client_init_mutex.unlock(st.io);
-        if (st.relay_session) |session| {
-            switch (route_mode) {
-                .direct_only => {
-                    if (session.strict_routes) return error.NoRoute;
-                    if (session.findPeerSlot(peer_id)) |slot| {
-                        if (slot.client_route != null) return error.NoRoute;
-                    }
-                },
-                .relay_route => |rr| {
-                    if (rr.expected_service) |svc| {
-                        if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
-                    }
-                    const cl = session.client orelse return error.NoRoute;
-                    if (cl.family != family) return error.NoRoute;
-                },
-                .any => {},
-            }
-            if (session.findPeerSlot(peer_id)) |slot| {
-                if (slot.client_route != null) {
-                    if (session.client.?.family != family) return error.NoRoute;
-                }
-            }
-        } else if (route_mode == .relay_route) {
-            return error.NoRoute;
-        }
-    }
+    try validateRouteModePreEngine(st, peer_id, family, route_mode);
 
     const eng = try ensureClientEngine(st, family);
 
@@ -850,69 +910,13 @@ pub fn dialSingleCandidateDualCancel(
                     return;
                 }
 
-                switch (op.route_mode) {
-                    .relay_route => |rr| {
-                        const session = op.st.relay_session orelse {
-                            op.err = error.NoRoute;
-                            return;
-                        };
-                        if (session.client != op.eng) {
-                            op.err = error.NoRoute;
-                            return;
-                        }
-                        if (rr.expected_service) |svc| {
-                            if (!peer_address.eqlNumericAddress(session.service_address, svc)) {
-                                op.err = error.NoRoute;
-                                return;
-                            }
-                        }
-                        if (op.eng.port.routes.len == 0) {
-                            op.err = error.NoRoute;
-                            return;
-                        }
-                        const route = op.eng.port.findRouteByPeer(op.peer_id) orelse {
-                            op.err = error.NoRoute;
-                            return;
-                        };
-                        validateBoundRelayRouteLocked(op.st, op.eng, op.peer_id, op.alpn, op.remote_addr, route) catch |e| {
-                            op.err = e;
-                            return;
-                        };
-                        op.st.client_init_mutex.unlock(op.st.io);
-                        session_locked = false;
-                    },
-                    .direct_only => {
-                        if (op.eng.port.routes.len > 0) {
-                            if (op.eng.port.strict_routes) {
-                                op.err = error.NoRoute;
-                                return;
-                            }
-                            if (op.eng.port.findRouteByPeer(op.peer_id) != null) {
-                                op.err = error.NoRoute;
-                                return;
-                            }
-                            if (op.eng.port.findRouteByAddress(op.remote_addr) != null or op.eng.port.findDirect(op.remote_addr) != null) {
-                                op.err = error.NoRoute;
-                                return;
-                            }
-                        }
-                    },
-                    .any => {
-                        if (op.eng.port.routes.len > 0) {
-                            if (op.eng.port.findRouteByPeer(op.peer_id)) |route| {
-                                validateBoundRelayRouteLocked(op.st, op.eng, op.peer_id, op.alpn, op.remote_addr, route) catch |e| {
-                                    op.err = e;
-                                    return;
-                                };
-                            } else if (op.eng.port.strict_routes) {
-                                op.err = error.NoRoute;
-                                return;
-                            } else if (op.eng.port.findRouteByAddress(op.remote_addr) != null or op.eng.port.findDirect(op.remote_addr) != null) {
-                                op.err = error.NoRoute;
-                                return;
-                            }
-                        }
-                    },
+                validateRouteModeLocked(op.st, op.eng, op.peer_id, op.alpn, op.remote_addr, op.route_mode) catch |e| {
+                    op.err = e;
+                    return;
+                };
+                if (session_locked) {
+                    op.st.client_init_mutex.unlock(op.st.io);
+                    session_locked = false;
                 }
 
                 // Re-check expiry/cancellation/revocation AFTER acquiring `eng.mutex` and BEFORE
@@ -1251,14 +1255,20 @@ pub const AsyncDialMachine = struct {
     alpn_buf: [255]u8 = undefined,
     alpn_len: u8 = 0,
     explicit_addr: ?PeerAddress = null,
+    /// Owned copy of caller-supplied `ConnectOptions.candidates` override (never borrowed, never truncated).
+    override_cands: ?[]AddressCandidate = null,
+    /// Borrowed cancellation token; when non-null, caller must keep it alive until the operation's
+    /// `OpComplete` event is drained or `Endpoint.shutdown()` returns.
+    cancel_tok: ?*CancelToken = null,
+    cancel_link: sync.CancelLink = .{},
     deadline_ns: i96 = 0,
+    current_cand_deadline_ns: i96 = 0,
     start_rev_seq: u64 = 0,
     inflight: InFlightPeerOp = .{ .peer_id = .{ .bytes = @splat(0) } },
     inflight_linked: bool = false,
 
-    // Resolved candidate list (up to max_direct_candidates + 1 relay logical fallback).
-    cands: [PeerAddress.max_direct_candidates + 1]AddressCandidate = undefined,
-    cand_count: usize = 0,
+    // Dynamically owned resolved candidate list (zero silent truncation).
+    cands: std.ArrayListUnmanaged(AddressCandidate) = .empty,
     cand_idx: usize = 0,
     route_mode: DialRouteMode = .any,
 
@@ -1275,15 +1285,28 @@ pub const AsyncDialMachine = struct {
         peer_id: PeerId,
         alpn: []const u8,
         explicit_addr: ?PeerAddress,
+        override_cands: ?[]const AddressCandidate,
+        cancel_tok: ?*CancelToken,
         deadline_ns: i96,
         start_rev_seq: u64,
     ) error{OutOfMemory}!*AsyncDialMachine {
         const self = try alloc.create(AsyncDialMachine);
+        errdefer alloc.destroy(self);
+
+        const owned_override: ?[]AddressCandidate = if (override_cands) |slice|
+            try alloc.dupe(AddressCandidate, slice)
+        else
+            null;
+        errdefer if (owned_override) |s| alloc.free(s);
+
         self.* = .{
             .peer_id = peer_id,
             .alpn_len = @intCast(alpn.len),
             .explicit_addr = explicit_addr,
+            .override_cands = owned_override,
+            .cancel_tok = cancel_tok,
             .deadline_ns = deadline_ns,
+            .current_cand_deadline_ns = deadline_ns,
             .start_rev_seq = start_rev_seq,
             .inflight = .{ .peer_id = peer_id },
         };
@@ -1291,11 +1314,19 @@ pub const AsyncDialMachine = struct {
         return self;
     }
 
+    pub fn nextEffectiveDeadlineNs(self: *const AsyncDialMachine) i96 {
+        if (self.current_cand_deadline_ns != 0) {
+            return @min(self.deadline_ns, self.current_cand_deadline_ns);
+        }
+        return self.deadline_ns;
+    }
+
     pub fn alpnSlice(self: *const AsyncDialMachine) []const u8 {
         return self.alpn_buf[0..self.alpn_len];
     }
 
     pub fn cleanupAndDestroy(self: *AsyncDialMachine, ep: *EndpointState) void {
+        self.cancel_link.unregister();
         self.abortCurrentCandidate(ep);
         if (self.inflight_linked) {
             ep.mutex.lockUncancelable(ep.io);
@@ -1303,7 +1334,13 @@ pub const AsyncDialMachine = struct {
             self.inflight_linked = false;
             ep.mutex.unlock(ep.io);
         }
-        ep.allocator().destroy(self);
+        const alloc = ep.allocator();
+        self.cands.deinit(alloc);
+        if (self.override_cands) |s| {
+            alloc.free(s);
+            self.override_cands = null;
+        }
+        alloc.destroy(self);
     }
 
     fn abortCurrentCandidate(self: *AsyncDialMachine, ep: *EndpointState) void {
@@ -1329,11 +1366,16 @@ pub const AsyncDialMachine = struct {
     }
 
     fn initCandidates(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) ConnectError!void {
+        const alloc = ep.allocator();
         const now_utc_ns = std.Io.Clock.real.now(ep.io).nanoseconds;
         var enrolled: std.ArrayListUnmanaged(AddressCandidate) = .empty;
-        defer enrolled.deinit(ep.allocator());
+        defer enrolled.deinit(alloc);
 
-        const need_enrolled = if (self.explicit_addr) |pa| pa.isIdentityOnly() else true;
+        const need_enrolled = if (self.explicit_addr) |pa|
+            pa.isIdentityOnly()
+        else
+            (self.override_cands == null);
+
         // Linearize against the `start_rev_seq` captured AT SUBMISSION TIME (never overwrite
         // it with a later sequence, so a `revokePeer` + `enrollPeer` between submission and
         // first Reactor step STILL fences this pre-revocation dial!).
@@ -1346,7 +1388,7 @@ pub const AsyncDialMachine = struct {
                 if (ep.peers.get(self.peer_id.bytes)) |entry| {
                     for (entry.candidates.items) |cand| {
                         if (!cand.isExpired(now_ns)) {
-                            try enrolled.append(ep.allocator(), cand);
+                            try enrolled.append(alloc, cand);
                         }
                     }
                 }
@@ -1355,85 +1397,60 @@ pub const AsyncDialMachine = struct {
             self.inflight_linked = true;
         }
 
+        self.cands.clearRetainingCapacity();
         if (self.explicit_addr) |pa| {
             pa.validate() catch return error.NoRoute;
-        }
-
-        // Snapshot local relay constraints.
-        var peer_relay_logical: ?std.Io.net.IpAddress = null;
-        var peer_has_relay_slot = false;
-        {
-            ep.client_init_mutex.lockUncancelable(ep.io);
-            defer ep.client_init_mutex.unlock(ep.io);
-            if (ep.isClosing()) return error.EndpointClosed;
-            if (ep.relay_session) |session| {
-                if (session.client) |cl| {
-                    if (session.findPeerSlot(self.peer_id)) |slot| {
-                        if (slot.client_route) |cr| {
-                            peer_has_relay_slot = true;
-                            cl.mutex.lockUncancelable(ep.io);
-                            if (!cr.revoked) peer_relay_logical = cr.logical;
-                            cl.mutex.unlock(ep.io);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.cand_count = 0;
-        if (self.explicit_addr) |pa| {
-            if (pa.isIdentityOnly()) {
-                if (peer_has_relay_slot) {
-                    const logical = peer_relay_logical orelse return error.PeerRevoked;
-                    self.route_mode = .{ .relay_route = .{ .expected_service = null } };
-                    self.cands[0] = .{ .address = logical };
-                    self.cand_count = 1;
-                } else {
-                    self.route_mode = .direct_only;
-                    for (enrolled.items) |cand| {
-                        if (self.cand_count >= self.cands.len) break;
-                        self.cands[self.cand_count] = cand;
-                        self.cand_count += 1;
+            const relay_snap = try snapshotRelayConstraints(ep, self.peer_id);
+            self.route_mode = try resolveAddressDialPlan(
+                alloc,
+                pa,
+                now_utc_ns,
+                now_ns,
+                relay_snap,
+                enrolled.items,
+                &self.cands,
+            );
+        } else {
+            self.route_mode = .any;
+            if (self.override_cands) |ovr| {
+                for (ovr) |cand| {
+                    if (!cand.isExpired(now_ns)) {
+                        try self.cands.append(alloc, cand);
                     }
                 }
             } else {
-                self.route_mode = .direct_only;
-                for (pa.directEndpoints()) |de| {
-                    if (self.cand_count >= self.cands.len) break;
-                    if (de.expires_at_unix_s) |exp_s| {
-                        const rem = peer_address.remainingMonotonicDeadline(exp_s, now_utc_ns, now_ns) catch continue;
-                        self.cands[self.cand_count] = .{ .address = de.address, .expires_at_ns = rem };
-                    } else {
-                        self.cands[self.cand_count] = .{ .address = de.address };
+                try self.cands.appendSlice(alloc, enrolled.items);
+                if (self.cands.items.len == 0) {
+                    const relay_snap = try snapshotRelayConstraints(ep, self.peer_id);
+                    if (relay_snap.peer_has_slot) {
+                        const logical = relay_snap.peer_logical orelse return error.PeerRevoked;
+                        try self.cands.append(alloc, .{ .address = logical });
                     }
-                    self.cand_count += 1;
                 }
             }
-        } else {
-            self.route_mode = .any;
-            for (enrolled.items) |cand| {
-                if (self.cand_count >= self.cands.len) break;
-                self.cands[self.cand_count] = cand;
-                self.cand_count += 1;
-            }
-            if (self.cand_count == 0 and peer_has_relay_slot) {
-                const logical = peer_relay_logical orelse return error.PeerRevoked;
-                self.cands[0] = .{ .address = logical };
-                self.cand_count = 1;
-            }
         }
-        if (self.cand_count == 0) return error.NoRoute;
+        if (self.cands.items.len == 0) return error.NoRoute;
         self.initialized = true;
     }
 
     fn startNextCandidate(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) ConnectError!bool {
         ep.assertReactorWriter();
-        while (self.cand_idx < self.cand_count) {
-            const cand = self.cands[self.cand_idx];
+        while (self.cand_idx < self.cands.items.len) {
+            const cand = self.cands.items[self.cand_idx];
             self.cand_idx += 1;
-            if (cand.expires_at_ns) |exp| {
-                if (now_ns >= exp) continue;
-            }
+            const cand_dl = if (cand.expires_at_ns) |exp| @min(self.deadline_ns, exp) else self.deadline_ns;
+            if (cand_dl <= now_ns) continue;
+
+            const family: std.Io.net.IpAddress.Family = switch (cand.address) {
+                .ip4 => .ip4,
+                .ip6 => .ip6,
+            };
+            // Enforce dual-family / strict-route / relay-service rules BEFORE `ensureClientEngine`
+            // so a disallowed or mismatched-family candidate sends ZERO UDP packets!
+            validateRouteModePreEngine(ep, self.peer_id, family, self.route_mode) catch |e| {
+                self.last_err = e;
+                continue;
+            };
 
             ep.tracker.reserveHandshake(ep.backing_allocator, self.peer_id) catch |err| switch (err) {
                 error.ResourceExhausted => return error.ResourceExhausted,
@@ -1441,10 +1458,6 @@ pub const AsyncDialMachine = struct {
             };
             self.hs_held = true;
 
-            const family: std.Io.net.IpAddress.Family = switch (cand.address) {
-                .ip4 => .ip4,
-                .ip6 => .ip6,
-            };
             const eng = ensureClientEngine(ep, family) catch |e| {
                 self.abortCurrentCandidate(ep);
                 self.last_err = e;
@@ -1464,6 +1477,15 @@ pub const AsyncDialMachine = struct {
             };
             @memcpy(self.dial.alpn_buf[0..self.alpn_len], self.alpnSlice());
             self.eng = eng;
+            self.current_cand_deadline_ns = cand_dl;
+
+            const need_session_lock = (self.route_mode == .relay_route);
+            var session_locked = false;
+            if (need_session_lock) {
+                ep.client_init_mutex.lockUncancelable(ep.io);
+                session_locked = true;
+            }
+            defer if (session_locked) ep.client_init_mutex.unlock(ep.io);
 
             eng.mutex.lockUncancelable(ep.io);
             defer eng.mutex.unlock(ep.io);
@@ -1471,8 +1493,30 @@ pub const AsyncDialMachine = struct {
             if (ep.isClosing() or eng.domain_ssl == null) {
                 return error.EndpointClosed;
             }
+            validateRouteModeLocked(ep, eng, self.peer_id, self.alpnSlice(), cand.address, self.route_mode) catch |e| {
+                if (session_locked) {
+                    ep.client_init_mutex.unlock(ep.io);
+                    session_locked = false;
+                }
+                eng.mutex.unlock(ep.io);
+                self.abortCurrentCandidate(ep);
+                self.last_err = e;
+                eng.mutex.lockUncancelable(ep.io);
+                continue;
+            };
+            if (session_locked) {
+                ep.client_init_mutex.unlock(ep.io);
+                session_locked = false;
+            }
+            if (self.cancel_tok) |tok| if (tok.isCanceled()) return error.Canceled;
             if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) {
                 return error.PeerRevoked;
+            }
+            if (std.Io.Clock.awake.now(ep.io).nanoseconds >= cand_dl) {
+                eng.mutex.unlock(ep.io);
+                self.abortCurrentCandidate(ep);
+                eng.mutex.lockUncancelable(ep.io);
+                continue;
             }
 
             const domain_ssl = eng.domain_ssl.?;
@@ -1634,9 +1678,12 @@ pub const AsyncDialMachine = struct {
     pub fn stepOnReactor(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) StepOutcome {
         ep.assertReactorWriter();
         if (ep.isClosing()) return .{ .err = error.EndpointClosed };
+        if (self.cancel_tok) |tok| if (tok.isCanceled()) return .{ .err = error.Canceled };
         if (now_ns >= self.deadline_ns) return .{ .err = error.DeadlineExceeded };
 
         if (!self.initialized) {
+            self.cancel_link.register(self.cancel_tok, null, &ep.reactor_wake);
+            if (self.cancel_tok) |tok| if (tok.isCanceled()) return .{ .err = error.Canceled };
             self.initCandidates(ep, now_ns) catch |e| return .{ .err = e };
             const started = self.startNextCandidate(ep, now_ns) catch |e| return .{ .err = e };
             if (!started) return .{ .err = self.last_err orelse error.NoRoute };
@@ -1644,6 +1691,16 @@ pub const AsyncDialMachine = struct {
 
         if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) {
             return .{ .err = error.PeerRevoked };
+        }
+
+        // Per-candidate expiry: advance past a silent/expired candidate onto remaining
+        // unexpired candidates before global `deadline_ns` fires.
+        if (self.current_cand_deadline_ns != 0 and now_ns >= self.current_cand_deadline_ns) {
+            self.last_err = error.DeadlineExceeded;
+            self.abortCurrentCandidate(ep);
+            const started = self.startNextCandidate(ep, now_ns) catch |e| return .{ .err = e };
+            if (!started) return .{ .err = self.last_err orelse error.DeadlineExceeded };
+            return .pending;
         }
 
         const eng = self.eng orelse return .{ .err = self.last_err orelse error.ConnectionLost };

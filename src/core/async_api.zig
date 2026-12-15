@@ -41,6 +41,7 @@ pub const SubmitError = error{
     PeerRevoked,
     InvalidAlpn,
     ProtocolNotRegistered,
+    Canceled,
     ResourceExhausted,
     OutOfMemory,
     ConcurrencyUnavailable,
@@ -504,25 +505,32 @@ pub fn cancelOp(ep: *EndpointState, op_id: OpId) void {
 }
 
 /// Non-blocking outbound dial to an enrolled peer (or Relay-bound peer).
-/// Runs natively on the single-writer Reactor with zero extra worker threads and
-/// supports O(1) lock-free cancellation via `cancelOp`.
+/// Owns a cloned copy of `opts.candidates` when provided, honors pre-canceled and live
+/// `opts.cancel` (waking the Reactor immediately when canceled; when non-null, `opts.cancel`
+/// must remain alive until the `OpComplete` event is drained or `shutdown()` returns — prefer
+/// `cancelOp(op_id)` when no shared token lifetime is desired), and runs natively on the Reactor.
 pub fn submitConnect(ep: *EndpointState, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) SubmitError!OpId {
-    return submitConnectInner(ep, peer_id, null, alpn, opts.timeout_ms);
+    return submitConnectInner(ep, peer_id, null, opts.candidates, opts.cancel, alpn, opts.timeout_ms);
 }
 
 /// Non-blocking outbound dial to a portable `PeerAddress` without mutating enrollment.
+/// When `opts.cancel` is non-null, it must remain alive until the `OpComplete` event is drained
+/// or `shutdown()` returns; prefer `cancelOp(op_id)` for fire-and-forget cancellation.
 pub fn submitConnectAddress(ep: *EndpointState, peer_addr: PeerAddress, alpn: []const u8, opts: IoOptions) SubmitError!OpId {
-    return submitConnectInner(ep, peer_addr.peer_id, peer_addr, alpn, opts.timeout_ms);
+    return submitConnectInner(ep, peer_addr.peer_id, peer_addr, null, opts.cancel, alpn, opts.timeout_ms);
 }
 
 fn submitConnectInner(
     ep: *EndpointState,
     peer_id: PeerId,
     explicit_addr: ?PeerAddress,
+    override_cands: ?[]const identity.AddressCandidate,
+    cancel_tok: ?*@import("../runtime/sync.zig").CancelToken,
     alpn: []const u8,
     timeout_ms_opt: ?u32,
 ) SubmitError!OpId {
     identity.validateAlpn(alpn) catch return error.InvalidAlpn;
+    if (cancel_tok) |tok| if (tok.isCanceled()) return error.Canceled;
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
@@ -545,7 +553,16 @@ fn submitConnectInner(
     const deadline_ns = std.Io.Clock.awake.now(ep.io).nanoseconds +
         @as(i96, timeout_ms) * std.time.ns_per_ms;
 
-    const dm = try dial.AsyncDialMachine.create(ep.allocator(), peer_id, alpn, explicit_addr, deadline_ns, start_rev_seq);
+    const dm = try dial.AsyncDialMachine.create(
+        ep.allocator(),
+        peer_id,
+        alpn,
+        explicit_addr,
+        override_cands,
+        cancel_tok,
+        deadline_ns,
+        start_rev_seq,
+    );
     errdefer dm.cleanupAndDestroy(ep);
 
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
@@ -981,8 +998,10 @@ pub fn nextDeadlineNs(ep: *EndpointState) ?i96 {
     const as = ep.async_state_atomic.load(.acquire) orelse return null;
     var earliest: ?i96 = null;
     for (as.ops[0..as.normal_cap]) |*op| {
-        if (!op.active or op.deadline_ns == 0) continue;
-        earliest = if (earliest) |e| @min(e, op.deadline_ns) else op.deadline_ns;
+        if (!op.active) continue;
+        const dl: i96 = if (op.dial_machine) |dm| dm.nextEffectiveDeadlineNs() else op.deadline_ns;
+        if (dl == 0) continue;
+        earliest = if (earliest) |e| @min(e, dl) else dl;
     }
     return earliest;
 }

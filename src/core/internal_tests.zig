@@ -4496,3 +4496,244 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
         }
     }
 }
+
+test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, override candidates, silent->good expiry, pure Relay, wrong hint, dual-family trap 0 packets)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-1-dial-parity/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA5)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA6)),
+    });
+    defer cli.deinit();
+    try cli.setHostWaker(null);
+
+    const srv_addr_udp = srv.listenAddress().?;
+    var pa_real = PeerAddress.fromPeerId(srv.peerId());
+    try pa_real.addDirect(srv_addr_udp, null);
+
+    // 1. Pre-canceled `opts.cancel` MUST immediately reject both `submitConnect` and `submitConnectAddress`,
+    //    AND mid-flight `live_tok.cancel()` MUST wake the Reactor and abort a 5s parked dial promptly!
+    var pre_tok = CancelToken{};
+    pre_tok.cancel();
+    try std.testing.expectError(error.Canceled, cli.submitConnect(srv.peerId(), alpn, .{ .cancel = &pre_tok }));
+    try std.testing.expectError(error.Canceled, cli.submitConnectAddress(pa_real, alpn, .{ .cancel = &pre_tok }));
+
+    const live_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer live_sink.close(io);
+    var pa_silent = PeerAddress.fromPeerId(srv.peerId());
+    try pa_silent.addDirect(live_sink.address, null);
+    var live_tok = CancelToken{};
+    const op_live_cancel = try cli.submitConnectAddress(pa_silent, alpn, .{
+        .cancel = &live_tok,
+        .timeout_ms = 5000,
+    });
+    try io.sleep(.fromMilliseconds(20), .awake);
+    const cancel_t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    live_tok.cancel();
+    var cancel_ev_buf: [4]endpoint.EndpointEvent = undefined;
+    var saw_live_cancel = false;
+    while (!saw_live_cancel) {
+        const dr = cli.drainEvents(&cancel_ev_buf);
+        for (cancel_ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_live_cancel)) {
+                try std.testing.expectEqual(endpoint.OpResult{ .err = error.Canceled }, ev.op_completed.result);
+                saw_live_cancel = true;
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds - cancel_t0 > 500 * std.time.ns_per_ms) return error.LiveCancelTooSlow;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - cancel_t0 < 250 * std.time.ns_per_ms);
+
+    // 2. Explicit `opts.candidates` override (owned copy — mutate caller slice immediately after submit!)
+    //    Peer is enrolled with a silent trap; override points at real server; trap receives 0 UDP packets!
+    const trap_enrolled = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_enrolled.close(io);
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = trap_enrolled.address }});
+
+    var override_buf = [_]identity.AddressCandidate{.{ .address = srv_addr_udp }};
+    const op_ovr = try cli.submitConnect(srv.peerId(), alpn, .{
+        .candidates = &override_buf,
+        .timeout_ms = 3000,
+    });
+    // Clobber caller stack slice right after submit to verify `AsyncDialMachine` owns its copy!
+    override_buf[0] = .{ .address = trap_enrolled.address };
+
+    var ev_buf: [8]endpoint.EndpointEvent = undefined;
+    var conn_ovr: ?Connection = null;
+    defer if (conn_ovr) |*c_h| c_h.close();
+    const dl_ovr = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (conn_ovr == null) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_ovr)) {
+                switch (ev.op_completed.result) {
+                    .connected => |cn| conn_ovr = cn,
+                    else => return error.ExpectedOverrideConnectSuccess,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_ovr) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    var s_ovr = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_ovr.close();
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_enrolled));
+
+    // 3. First silent candidate expires (120ms) -> automatically advances to second good candidate and succeeds!
+    const silent_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent_sink.close(io);
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const seq_cands = [_]identity.AddressCandidate{
+        .{ .address = silent_sink.address, .expires_at_ns = now_ns + 120 * std.time.ns_per_ms },
+        .{ .address = srv_addr_udp, .expires_at_ns = null },
+    };
+    const op_fb = try cli.submitConnect(srv.peerId(), alpn, .{
+        .candidates = &seq_cands,
+        .timeout_ms = 3000,
+    });
+    var conn_fb: ?Connection = null;
+    defer if (conn_fb) |*c_h| c_h.close();
+    const dl_fb = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (conn_fb == null) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_fb)) {
+                switch (ev.op_completed.result) {
+                    .connected => |cn| conn_fb = cn,
+                    else => return error.ExpectedSecondCandidateFallbackSuccess,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_fb) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+    var s_fb = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer s_fb.close();
+
+    // 4. Relay-bound client parity: pure Relay hint, direct + wrong relay hint, and dual-family traps (0 UDP packets!).
+    var rcli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA7)),
+    });
+    defer rcli.deinit();
+    try rcli.setHostWaker(null);
+
+    const st_r = rcli.state.?;
+    const cl_r = try ensureClientEngine(st_r, .ip4);
+    const trap_logical = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_logical.close(io);
+    const trap_dir4 = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_dir4.close(io);
+    const trap_dir6 = try (std.Io.net.IpAddress{ .ip6 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = true });
+    defer trap_dir6.close(io);
+
+    const svc_a = std.Io.net.IpAddress{ .ip4 = .loopback(14553) };
+    const svc_b = std.Io.net.IpAddress{ .ip4 = .loopback(14554) };
+    var route = path.Route{
+        .logical = trap_logical.address,
+        .peer = srv.peerId(),
+        .active = .relay,
+        .failed = false,
+        .opening = false,
+        .tracker = &st_r.tracker,
+    };
+    var ptrs = [_]*path.Route{&route};
+    var slots = [_]RelayPeerSlot{.{
+        .peer = srv.peerId(),
+        .initial = .relay,
+        .client_route = &route,
+    }};
+    var sess = RelaySession{
+        .service_address = svc_a,
+        .client = cl_r,
+        .strict_routes = true,
+        .client_routes = &ptrs,
+        .peers = &slots,
+    };
+    cl_r.mutex.lockUncancelable(io);
+    cl_r.port.routes = &ptrs;
+    cl_r.port.strict_routes = true;
+    cl_r.mutex.unlock(io);
+    st_r.client_init_mutex.lockUncancelable(io);
+    st_r.relay_session = &sess;
+    st_r.client_init_mutex.unlock(io);
+    defer {
+        st_r.client_init_mutex.lockUncancelable(io);
+        st_r.relay_session = null;
+        st_r.client_init_mutex.unlock(io);
+        cl_r.mutex.lockUncancelable(io);
+        route.clear();
+        cl_r.port.routes = &.{};
+        cl_r.port.strict_routes = false;
+        cl_r.mutex.unlock(io);
+    }
+
+    const awaitAsyncErr = struct {
+        fn wait(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId) anyerror!void {
+            var buf: [4]endpoint.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                const dr = ep.drainEvents(&buf);
+                for (buf[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(op_id)) {
+                        return switch (ev.op_completed.result) {
+                            .err => |e| e,
+                            .connected => |cn| blk: {
+                                var cc = cn;
+                                cc.close();
+                                break :blk error.UnexpectedConnected;
+                            },
+                            else => error.UnexpectedEvent,
+                        };
+                    }
+                }
+                if (dr.count == 0) {
+                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                    try my_io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
+    }.wait;
+
+    // 4a. Direct (both IPv4 + IPv6 traps) + wrong relay_hint (`svc_b`) -> MUST fail `NoRoute` with 0 UDP packets!
+    var pa_wrong_hint = PeerAddress.fromPeerId(srv.peerId());
+    try pa_wrong_hint.addDirect(trap_dir4.address, null);
+    try pa_wrong_hint.addDirect(trap_dir6.address, null);
+    try pa_wrong_hint.setRelayHint(.{ .address = svc_b });
+    const op_wh = try rcli.submitConnectAddress(pa_wrong_hint, alpn, .{ .timeout_ms = 500 });
+    try std.testing.expectError(error.NoRoute, awaitAsyncErr(&rcli, io, op_wh));
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_dir4));
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_dir6));
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_logical));
+
+    // 4b. Pure Relay-hint-only PeerAddress with matching `svc_a` -> routes strictly via Relay queue (0 UDP on trap_logical)!
+    var pa_pure_relay = PeerAddress.fromPeerId(srv.peerId());
+    try pa_pure_relay.setRelayHint(.{ .address = svc_a });
+    const op_pr = try rcli.submitConnectAddress(pa_pure_relay, alpn, .{ .timeout_ms = 120 });
+    try std.testing.expectError(error.DeadlineExceeded, awaitAsyncErr(&rcli, io, op_pr));
+    cl_r.mutex.lockUncancelable(io);
+    const queued_on_relay = route.pop() != null;
+    route.clear();
+    cl_r.mutex.unlock(io);
+    try std.testing.expect(queued_on_relay);
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_logical));
+}
