@@ -8,6 +8,7 @@ const probe = @import("probe.zig");
 const Port = path.Port;
 const relay = @import("relay_client.zig");
 const identity = @import("identity.zig");
+const peer_address = @import("peer_address.zig");
 const budget = @import("budget.zig");
 const openssl = @import("openssl.zig");
 const c = openssl.c;
@@ -16,6 +17,9 @@ pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
 pub const AddressCandidate = identity.AddressCandidate;
 pub const CandidateOrigin = identity.CandidateOrigin;
+pub const PeerAddress = peer_address.PeerAddress;
+pub const DirectEndpoint = peer_address.DirectEndpoint;
+pub const RelayHint = peer_address.RelayHint;
 pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
 pub const StreamClass = budget.StreamClass;
@@ -1939,6 +1943,7 @@ pub const Endpoint = struct {
             };
 
             session.* = .{
+                .service_address = relay_cfg.address,
                 .protocol = relay_cfg.protocol,
                 .role = relay_cfg.role,
                 .listener = if (owner == .listener) owner.listener else null,
@@ -2097,6 +2102,7 @@ pub const Endpoint = struct {
             }
 
             session.* = .{
+                .service_address = relay_cfg.address,
                 .protocol = relay_cfg.protocol,
                 .role = relay_cfg.role,
                 .listener = listener_eng,
@@ -2279,7 +2285,7 @@ pub const Endpoint = struct {
 
     /// Replace the remote physical UDP tuple for one local engine. The
     /// host provides a permitted candidate. QUIC keeps its logical address.
-    pub fn updateDirectAddress(self: *Endpoint, peer: PeerId, role: @FieldType(RelayBinding, "role"), address: std.Io.net.IpAddress) !void {
+    pub fn updateDirectAddress(self: *Endpoint, peer: PeerId, role: @FieldType(RelayBinding, "role"), direct_addr: std.Io.net.IpAddress) !void {
         const st = self.state orelse return error.EndpointClosed;
         if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
@@ -2298,17 +2304,17 @@ pub const Endpoint = struct {
         if (route.opening) return error.RegistrationPending;
         if (route.ice_checks != null) return error.InvalidRoute;
         const checks = if (route.auto) |*a| a else return error.ManualPath;
-        if (address.getPort() == 0 or std.meta.activeTag(address) != std.meta.activeTag(route.logical)) return error.InvalidRoute;
-        if (port.findDirect(address)) |bound| {
+        if (direct_addr.getPort() == 0 or std.meta.activeTag(direct_addr) != std.meta.activeTag(route.logical)) return error.InvalidRoute;
+        if (port.findDirect(direct_addr)) |bound| {
             if (bound != route) return error.InvalidRoute;
             checks.networkChanged(route.tracker);
             return;
         }
-        if (port.findRouteByAddress(address)) |bound| if (bound != route) return error.InvalidRoute;
+        if (port.findRouteByAddress(direct_addr)) |bound| if (bound != route) return error.InvalidRoute;
         // Never strand an existing direct connection without an available carrier.
         if (route.failed) return error.ConnectionLost;
         checks.networkChanged(route.tracker);
-        route.direct_address = address;
+        route.direct_address = direct_addr;
         route.choose(.relay, .address_changed);
     }
 
@@ -2316,6 +2322,34 @@ pub const Endpoint = struct {
         const st = self.state orelse return null;
         const l = st.listener orelse return null;
         return l.port.socket.address;
+    }
+
+    /// Export this endpoint's shareable `PeerAddress`: always includes the local
+    /// public `PeerId`, plus the actual bound listener tuple ONLY when this
+    /// endpoint has an explicitly bound, shareable (non-wildcard, non-scoped,
+    /// non-synthetic-relay) UDP listener. Never enumerates interfaces, shares
+    /// client sockets, or implicitly exports Relay/STUN/ICE configuration.
+    pub fn address(self: *const Endpoint) error{EndpointClosed}!PeerAddress {
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+
+        var out = PeerAddress.fromPeerId(st.id.peerId());
+        const l = st.listener orelse return out;
+
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+
+        l.mutex.lockUncancelable(st.io);
+        const strict_relay_listener = l.port.strict_routes;
+        const bound_addr = l.port.socket.address;
+        l.mutex.unlock(st.io);
+
+        if (!strict_relay_listener) {
+            out.addDirect(bound_addr, null) catch {};
+        }
+        return out;
     }
 
     pub fn budgetSnapshot(self: *const Endpoint) BudgetSnapshot {
@@ -2747,6 +2781,180 @@ pub const Endpoint = struct {
         return self.connectWithOptions(peer_id, alpn, .{});
     }
 
+    /// Simplified dialing using a self-contained `PeerAddress` and endpoint dial timeout.
+    pub fn connectAddress(self: *Endpoint, peer: PeerAddress, alpn: []const u8) ConnectError!Connection {
+        return self.connectAddressWithOptions(peer, alpn, .{});
+    }
+
+    /// Dial a `PeerAddress` with optional total timeout and cancellation (`IoOptions`).
+    /// Never mutates peer enrollment, never dials a relay hint as a peer UDP endpoint,
+    /// never bypasses local revocation or restricted/fenced routes, and rejects expired
+    /// hints without silently falling back to enrolled candidates.
+    pub fn connectAddressWithOptions(self: *Endpoint, peer: PeerAddress, alpn: []const u8, opts: IoOptions) ConnectError!Connection {
+        return self.connectAddressAt(peer, alpn, opts, null);
+    }
+
+    fn connectAddressAt(
+        self: *Endpoint,
+        peer: PeerAddress,
+        alpn: []const u8,
+        opts: IoOptions,
+        explicit_utc_ns: ?i96,
+    ) ConnectError!Connection {
+        try identity.validateAlpn(alpn);
+        const st = self.state orelse return error.EndpointClosed;
+        if (!st.beginOp()) return error.EndpointClosed;
+        defer st.endOp();
+
+        if (opts.cancel) |tok| {
+            if (tok.isCanceled()) return error.Canceled;
+        }
+        st.io.checkCancel() catch return error.Canceled;
+
+        const alloc = st.allocator();
+        const now_mono_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
+        const now_utc_ns = explicit_utc_ns orelse std.Io.Clock.real.now(st.io).nanoseconds;
+
+        const id_only = peer.isIdentityOnly();
+
+        var enrolled_cands: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        defer enrolled_cands.deinit(alloc);
+
+        var inflight = InFlightPeerOp{ .peer_id = peer.peer_id };
+        var inflight_linked = false;
+        defer if (inflight_linked) {
+            st.mutex.lockUncancelable(st.io);
+            st.unlinkInFlightPeerOpLocked(&inflight);
+            inflight_linked = false;
+            st.mutex.unlock(st.io);
+        };
+
+        // 1. Check revocation FIRST (before address validation, fallback, or dialing)
+        //    and register stack-local in-flight revocation tracking under `st.mutex`.
+        const start_rev_seq = try snapshotRevocationAndEnrolled(
+            st,
+            peer.peer_id,
+            now_mono_ns,
+            id_only,
+            &inflight,
+            &inflight_linked,
+            &enrolled_cands,
+        );
+
+        // Validate caller-supplied `PeerAddress` after revocation check so revoked peers
+        // always observe `PeerRevoked` and malformed struct literals fail closed cleanly.
+        peer.validate() catch return error.NoRoute;
+
+        // 2. Zero-alloc snapshot of local Relay route constraints under `client_init_mutex -> cl.mutex`.
+        //    No borrowed `RelaySession*` or `path.Route*` escapes this lock.
+        var relay_strict = false;
+        var relay_service_addr: ?std.Io.net.IpAddress = null;
+        var peer_has_relay_slot = false;
+        var peer_relay_logical: ?std.Io.net.IpAddress = null;
+        {
+            st.client_init_mutex.lockUncancelable(st.io);
+            defer st.client_init_mutex.unlock(st.io);
+            if (st.isClosing()) return error.EndpointClosed;
+            if (st.relay_session) |session| {
+                if (session.client) |cl| {
+                    relay_strict = session.strict_routes;
+                    relay_service_addr = session.service_address;
+                    if (session.findPeerSlot(peer.peer_id)) |slot| {
+                        if (slot.client_route) |cr| {
+                            peer_has_relay_slot = true;
+                            cl.mutex.lockUncancelable(st.io);
+                            if (!cr.revoked) {
+                                peer_relay_logical = cr.logical;
+                            }
+                            cl.mutex.unlock(st.io);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Resolve candidates & route mode strictly honoring local route constraints.
+        var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
+        var stack_len: usize = 0;
+        var route_mode: DialRouteMode = .direct_only;
+        var resolved_slice: []const AddressCandidate = &.{};
+
+        const direct_eps = peer.directEndpoints();
+        const maybe_relay_hint = peer.relayHint();
+
+        if (id_only) {
+            if (peer_has_relay_slot) {
+                const logical = peer_relay_logical orelse return error.NoRoute;
+                stack_cands[0] = .{ .address = logical, .origin = .configured, .expires_at_ns = null };
+                stack_len = 1;
+                route_mode = .{ .relay_route = .{ .expected_service = null } };
+                resolved_slice = stack_cands[0..1];
+            } else if (relay_strict) {
+                return error.NoRoute;
+            } else {
+                route_mode = .direct_only;
+                resolved_slice = enrolled_cands.items;
+            }
+        } else if (direct_eps.len == 0) {
+            // Explicit relay hint only: must match an already-configured local Relay route
+            // for this peer and must be unexpired. Never dial the hint as a peer UDP address.
+            const hint = maybe_relay_hint orelse return error.NoRoute;
+            const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
+            const svc = relay_service_addr orelse return error.NoRoute;
+            if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
+            const logical = peer_relay_logical orelse return error.NoRoute;
+            stack_cands[0] = .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns };
+            stack_len = 1;
+            route_mode = .{ .relay_route = .{ .expected_service = hint.address } };
+            resolved_slice = stack_cands[0..1];
+        } else if (maybe_relay_hint == null) {
+            // Explicit direct list only: never bypass local restricted/relay route and
+            // never fall back to enrolled candidates on expiry or rejection.
+            if (peer_has_relay_slot or relay_strict) return error.NoRoute;
+            stack_len = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
+            route_mode = .direct_only;
+            resolved_slice = stack_cands[0..stack_len];
+        } else {
+            // Direct list plus relay hint: local route constraints take precedence.
+            // - If peer has a local Relay route, only an unexpired matching relay hint is compatible;
+            //   incompatible/mismatched/expired relay hint fails closed (no bypass via direct list).
+            // - If endpoint has strict relay routes without a slot for this peer, fail closed.
+            // - Otherwise (no local Relay binding for this peer), ignore the unconfigured relay hint
+            //   and dial unexpired explicit direct candidates only (no enrolled fallback).
+            if (peer_has_relay_slot) {
+                const hint = maybe_relay_hint.?;
+                const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
+                const svc = relay_service_addr orelse return error.NoRoute;
+                if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
+                const logical = peer_relay_logical orelse return error.NoRoute;
+                stack_cands[0] = .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns };
+                stack_len = 1;
+                route_mode = .{ .relay_route = .{ .expected_service = hint.address } };
+                resolved_slice = stack_cands[0..1];
+            } else if (relay_strict) {
+                return error.NoRoute;
+            } else {
+                stack_len = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
+                route_mode = .direct_only;
+                resolved_slice = stack_cands[0..stack_len];
+            }
+        }
+
+        if (resolved_slice.len == 0) return error.NoRoute;
+
+        const timeout_ms = opts.timeout_ms orelse st.limits.dial_timeout_ms;
+        const deadline_ns = now_mono_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+        if (resolved_slice.len == 1) {
+            const c0 = resolved_slice[0];
+            if (c0.isExpired(std.Io.Clock.awake.now(st.io).nanoseconds)) return error.NoRoute;
+            const cand_dl = if (c0.expires_at_ns) |exp| @min(deadline_ns, exp) else deadline_ns;
+            return dialSingleCandidateMode(st, peer.peer_id, alpn, c0.address, cand_dl, start_rev_seq, &inflight, opts.cancel, route_mode);
+        }
+
+        return dialRaceCandidatesMode(st, peer.peer_id, alpn, resolved_slice, deadline_ns, start_rev_seq, &inflight, opts.cancel, route_mode);
+    }
+
     pub fn connectWithOptions(self: *Endpoint, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) ConnectError!Connection {
         try identity.validateAlpn(alpn);
         const st = self.state orelse return error.EndpointClosed;
@@ -2775,25 +2983,15 @@ pub const Endpoint = struct {
             st.mutex.unlock(st.io);
         };
 
-        const start_rev_seq = blk: {
-            st.mutex.lockUncancelable(st.io);
-            defer st.mutex.unlock(st.io);
-            if (st.isClosing()) return error.EndpointClosed;
-            if (st.peers.get(peer_id.bytes)) |entry| {
-                if (entry.revoked) return error.PeerRevoked;
-                if (opts.candidates == null) {
-                    for (entry.candidates.items) |cand| {
-                        if (!cand.isExpired(now_ns)) {
-                            try candidates.append(alloc, cand);
-                        }
-                    }
-                }
-            }
-            const seq = st.revocation_seq.load(.acquire);
-            st.linkInFlightPeerOpLocked(&inflight);
-            inflight_linked = true;
-            break :blk seq;
-        };
+        const start_rev_seq = try snapshotRevocationAndEnrolled(
+            st,
+            peer_id,
+            now_ns,
+            opts.candidates == null,
+            &inflight,
+            &inflight_linked,
+            &candidates,
+        );
 
         if (opts.candidates) |override_cands| {
             for (override_cands) |cand| {
@@ -2808,14 +3006,13 @@ pub const Endpoint = struct {
         const timeout_ms = opts.timeout_ms orelse st.limits.dial_timeout_ms;
         const deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
 
-        // Try candidates sequentially or within single total dial deadline (RFC 0002 §2.2).
-        // If multiple candidates exist, split/race cleanly while selecting at most one winner.
+        // Legacy `connect*` preserves its exact single total deadline behavior (`.any`).
         if (candidates.items.len == 1) {
-            return dialSingleCandidate(st, peer_id, alpn, candidates.items[0].address, deadline_ns, start_rev_seq, &inflight, opts.cancel);
+            return dialSingleCandidateMode(st, peer_id, alpn, candidates.items[0].address, deadline_ns, start_rev_seq, &inflight, opts.cancel, .any);
         }
 
         // Bounded candidate racing (RFC 0001 §4: at most one winner, cancel losers immediately).
-        return dialRaceCandidates(st, peer_id, alpn, candidates.items, deadline_ns, start_rev_seq, &inflight, opts.cancel);
+        return dialRaceCandidatesMode(st, peer_id, alpn, candidates.items, deadline_ns, start_rev_seq, &inflight, opts.cancel, .any);
     }
 
     pub fn acceptConnection(self: *Endpoint, alpn: []const u8) AcceptError!Connection {
@@ -2906,7 +3103,94 @@ fn isHighSignalConnectError(err: ConnectError) bool {
     };
 }
 
-fn dialRaceCandidates(
+fn snapshotRevocationAndEnrolled(
+    st: *EndpointState,
+    peer_id: PeerId,
+    now_mono_ns: i96,
+    collect_enrolled: bool,
+    inflight: *InFlightPeerOp,
+    inflight_linked: *bool,
+    enrolled_out: *std.ArrayListUnmanaged(AddressCandidate),
+) ConnectError!u64 {
+    const alloc = st.allocator();
+    st.mutex.lockUncancelable(st.io);
+    defer st.mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (st.peers.get(peer_id.bytes)) |entry| {
+        if (entry.revoked) return error.PeerRevoked;
+        if (collect_enrolled) {
+            for (entry.candidates.items) |cand| {
+                if (!cand.isExpired(now_mono_ns)) {
+                    try enrolled_out.append(alloc, cand);
+                }
+            }
+        }
+    }
+    const seq = st.revocation_seq.load(.acquire);
+    st.linkInFlightPeerOpLocked(inflight);
+    inflight_linked.* = true;
+    return seq;
+}
+
+fn collectUnexpiredDirectHints(
+    direct_eps: []const peer_address.DirectEndpoint,
+    now_utc_ns: i96,
+    now_mono_ns: i96,
+    dst: *[PeerAddress.max_direct_candidates]AddressCandidate,
+) usize {
+    var count: usize = 0;
+    for (direct_eps) |ep_hint| {
+        const exp_ns = peer_address.remainingMonotonicDeadline(ep_hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch continue;
+        dst[count] = .{
+            .address = ep_hint.address,
+            .origin = .hint,
+            .expires_at_ns = exp_ns,
+        };
+        count += 1;
+    }
+    return count;
+}
+
+const DialRouteMode = union(enum) {
+    /// Legacy `connect` / `connectWithOptions` behavior (unchanged).
+    any,
+    /// `connectAddress` explicit direct / non-relay dial: forbids strict-route bypass
+    /// and forbids colliding with any synthetic Relay route logical address.
+    direct_only,
+    /// `connectAddress` local Relay binding dial: re-verifies under `client_init_mutex -> eng.mutex`
+    /// that the currently attached Relay session still matches `expected_service` (when present)
+    /// and that the exact peer route remains attached (prevents synthetic UDP trap and service swap).
+    relay_route: struct {
+        expected_service: ?std.Io.net.IpAddress = null,
+    },
+};
+
+fn validateBoundRelayRouteLocked(
+    st: *EndpointState,
+    eng: *ClientEngine,
+    peer_id: PeerId,
+    alpn: []const u8,
+    remote_addr: std.Io.net.IpAddress,
+    route: *const path.Route,
+) ConnectError!void {
+    if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
+    if (route.ice_checks != null) {
+        if (!st.isProtocolDirectIceAllowed(alpn)) return error.AdmissionDenied;
+        // ICE 4B: only connections to the same PeerId and exact same ALPN may
+        // share an ICE-enabled peer route. Enforce across live connections and
+        // concurrent in-flight dials.
+        for (eng.connections.items) |other| {
+            if (other.closed or !other.peer_id.eql(peer_id)) continue;
+            if (!std.mem.eql(u8, other.alpnSlice(), alpn)) return error.ProtocolMismatch;
+        }
+        for (eng.pending_dials.items) |other_dial| {
+            if (!other_dial.peer_id.eql(peer_id)) continue;
+            if (!std.mem.eql(u8, other_dial.alpnSlice(), alpn)) return error.ProtocolMismatch;
+        }
+    }
+}
+
+fn dialRaceCandidatesMode(
     st: *EndpointState,
     peer_id: PeerId,
     alpn: []const u8,
@@ -2915,6 +3199,7 @@ fn dialRaceCandidates(
     start_rev_seq: u64,
     inflight: *const InFlightPeerOp,
     caller_cancel: ?*const CancelToken,
+    route_mode: DialRouteMode,
 ) ConnectError!Connection {
     const RaceShared = struct {
         mutex: std.Io.Mutex = .init,
@@ -2931,18 +3216,37 @@ fn dialRaceCandidates(
 
     // Ensure resident client engine(s) for candidate IP families BEFORE optional
     // parallel race workers consume remaining `max_workers` budget (e.g. `max_workers = 1` or `2`).
-    var prepared_v4 = false;
-    var prepared_v6 = false;
-    for (candidates) |cand| {
-        switch (cand.address) {
-            .ip4 => if (!prepared_v4) {
-                prepared_v4 = true;
-                _ = ensureClientEngine(st, .ip4) catch {};
-            },
-            .ip6 => if (!prepared_v6) {
-                prepared_v6 = true;
-                _ = ensureClientEngine(st, .ip6) catch {};
-            },
+    // Skip pre-warming any family disallowed by an active Relay binding.
+    var allow_prewarm = true;
+    {
+        st.client_init_mutex.lockUncancelable(st.io);
+        defer st.client_init_mutex.unlock(st.io);
+        if (st.relay_session) |session| {
+            if (route_mode == .direct_only) {
+                if (session.strict_routes) {
+                    allow_prewarm = false;
+                } else if (session.findPeerSlot(peer_id)) |slot| {
+                    if (slot.client_route != null) allow_prewarm = false;
+                }
+            }
+        } else if (route_mode == .relay_route) {
+            allow_prewarm = false;
+        }
+    }
+    if (allow_prewarm) {
+        var prepared_v4 = false;
+        var prepared_v6 = false;
+        for (candidates) |cand| {
+            switch (cand.address) {
+                .ip4 => if (!prepared_v4) {
+                    prepared_v4 = true;
+                    _ = ensureClientEngine(st, .ip4) catch {};
+                },
+                .ip6 => if (!prepared_v6) {
+                    prepared_v6 = true;
+                    _ = ensureClientEngine(st, .ip6) catch {};
+                },
+            }
         }
     }
 
@@ -2956,6 +3260,7 @@ fn dialRaceCandidates(
             rev_seq: u64,
             op: *const InFlightPeerOp,
             ext_cancel: ?*const CancelToken,
+            mode: DialRouteMode,
             sh: *RaceShared,
             is_bg_worker: bool,
         ) void {
@@ -2977,13 +3282,21 @@ fn dialRaceCandidates(
                     sh.next_idx += 1;
                     break :blk i;
                 };
-                if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) {
+                const now_cand = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                if (now_cand >= dl) {
                     sh.mutex.lockUncancelable(ep.io);
                     if (sh.last_err == error.NoRoute) sh.last_err = error.DeadlineExceeded;
                     sh.mutex.unlock(ep.io);
                     return;
                 }
-                const res = dialSingleCandidateDualCancel(ep, pid, proto, cands[idx].address, dl, rev_seq, op, ext_cancel, &sh.race_cancel);
+                // For `connectAddress*` (`mode != .any`), skip candidates that expired while
+                // waiting for a dial slot and bound each candidate to its remaining UTC lifetime.
+                // Legacy `connectWithOptions` (`mode == .any`) keeps its original total-deadline behavior.
+                if (mode != .any and cands[idx].isExpired(now_cand)) continue;
+                const cand_dl = if (mode != .any) blk_dl: {
+                    break :blk_dl if (cands[idx].expires_at_ns) |exp| @min(dl, exp) else dl;
+                } else dl;
+                const res = dialSingleCandidateDualCancel(ep, pid, proto, cands[idx].address, cand_dl, rev_seq, op, ext_cancel, &sh.race_cancel, mode);
                 sh.mutex.lockUncancelable(ep.io);
                 if (res) |conn| {
                     if (sh.winner == null and !sh.race_cancel.isCanceled()) {
@@ -3006,7 +3319,12 @@ fn dialRaceCandidates(
                     } else if (sh.last_err == error.NoRoute) {
                         sh.last_err = err;
                     }
-                    const stop = (err == error.Canceled or err == error.EndpointClosed or err == error.PeerRevoked or err == error.DeadlineExceeded);
+                    // Distinguish single-candidate expiry (`cand_dl < dl`) from global deadline:
+                    // only terminate the worker loop on `DeadlineExceeded` once global `dl` has elapsed
+                    // so remaining live candidates are still attempted (including under `max_workers=1`).
+                    const global_expired = std.Io.Clock.awake.now(ep.io).nanoseconds >= dl;
+                    const stop = (err == error.Canceled or err == error.EndpointClosed or err == error.PeerRevoked) or
+                        (err == error.DeadlineExceeded and global_expired);
                     sh.mutex.unlock(ep.io);
                     if (stop) return;
                 }
@@ -3033,12 +3351,13 @@ fn dialRaceCandidates(
                 rev_seq: u64,
                 op: *const InFlightPeerOp,
                 ext_cancel: ?*const CancelToken,
+                mode: DialRouteMode,
                 sh: *RaceShared,
             ) void {
                 defer ep.tracker.releaseWorker();
-                Worker.runLoop(ep, pid, proto, cands, dl, rev_seq, op, ext_cancel, sh, true);
+                Worker.runLoop(ep, pid, proto, cands, dl, rev_seq, op, ext_cancel, mode, sh, true);
             }
-        }.entry, .{ st, peer_id, alpn, candidates, deadline_ns, start_rev_seq, inflight, caller_cancel, &shared }) catch {
+        }.entry, .{ st, peer_id, alpn, candidates, deadline_ns, start_rev_seq, inflight, caller_cancel, route_mode, &shared }) catch {
             st.tracker.releaseWorker();
             break;
         };
@@ -3046,7 +3365,7 @@ fn dialRaceCandidates(
     }
 
     // Caller thread works through the shared candidate queue concurrently with any spawned workers.
-    Worker.runLoop(st, peer_id, alpn, candidates, deadline_ns, start_rev_seq, inflight, caller_cancel, &shared, false);
+    Worker.runLoop(st, peer_id, alpn, candidates, deadline_ns, start_rev_seq, inflight, caller_cancel, route_mode, &shared, false);
 
     shared.mutex.lockUncancelable(st.io);
     while (shared.winner == null and shared.completed < spawned) {
@@ -3109,7 +3428,7 @@ fn dialRaceCandidates(
     return final_err;
 }
 
-fn dialSingleCandidate(
+fn dialSingleCandidateMode(
     st: *EndpointState,
     peer_id: PeerId,
     alpn: []const u8,
@@ -3118,8 +3437,9 @@ fn dialSingleCandidate(
     start_rev_seq: u64,
     inflight: *const InFlightPeerOp,
     cancel_a: ?*const CancelToken,
+    route_mode: DialRouteMode,
 ) ConnectError!Connection {
-    return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null);
+    return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null, route_mode);
 }
 
 fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) ConnectError!*ClientEngine {
@@ -3212,6 +3532,7 @@ fn dialSingleCandidateDualCancel(
     inflight: *const InFlightPeerOp,
     cancel_a: ?*const CancelToken,
     cancel_b: ?*const CancelToken,
+    route_mode: DialRouteMode,
 ) ConnectError!Connection {
     const alloc = st.allocator();
 
@@ -3228,16 +3549,35 @@ fn dialSingleCandidateDualCancel(
         .ip6 => .ip6,
     };
 
-    // Never allow a known relay peer to bypass its bound relay family via an alternate IP family.
+    // Never allow a known relay peer to bypass its bound relay family via an alternate IP family,
+    // and enforce `route_mode` before spawning a new client engine socket.
     {
         st.client_init_mutex.lockUncancelable(st.io);
         defer st.client_init_mutex.unlock(st.io);
         if (st.relay_session) |session| {
+            switch (route_mode) {
+                .direct_only => {
+                    if (session.strict_routes) return error.NoRoute;
+                    if (session.findPeerSlot(peer_id)) |slot| {
+                        if (slot.client_route != null) return error.NoRoute;
+                    }
+                },
+                .relay_route => |rr| {
+                    if (rr.expected_service) |svc| {
+                        if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
+                    }
+                    const cl = session.client orelse return error.NoRoute;
+                    if (cl.family != family) return error.NoRoute;
+                },
+                .any => {},
+            }
             if (session.findPeerSlot(peer_id)) |slot| {
                 if (slot.client_route != null) {
                     if (session.client.?.family != family) return error.NoRoute;
                 }
             }
+        } else if (route_mode == .relay_route) {
+            return error.NoRoute;
         }
     }
 
@@ -3268,6 +3608,19 @@ fn dialSingleCandidateDualCancel(
     var connected_ssl: ?*c.SSL = null;
 
     {
+        // For `.relay_route`, acquire `client_init_mutex` BEFORE `eng.mutex` (strict lock order
+        // `client_init_mutex -> engine.mutex`) to atomically verify that the currently attached
+        // RelaySession still matches `expected_service` (preventing service swap on the same
+        // synthetic logical address across failed registration / replacement) before releasing
+        // `client_init_mutex` prior to any handshake wait.
+        const need_session_lock = (route_mode == .relay_route);
+        var session_locked = false;
+        if (need_session_lock) {
+            st.client_init_mutex.lockUncancelable(st.io);
+            session_locked = true;
+        }
+        defer if (session_locked) st.client_init_mutex.unlock(st.io);
+
         eng.mutex.lockUncancelable(st.io);
         var locked = true;
         defer {
@@ -3277,30 +3630,47 @@ fn dialSingleCandidateDualCancel(
 
         if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
 
-        if (eng.port.routes.len > 0) {
-            if (eng.port.findRouteByPeer(peer_id)) |route| {
-                // Known relay peer MUST dial its bound logical address and must be routable.
-                if (!route.logical.eql(&remote_addr) or !route.accepts(peer_id)) return error.NoRoute;
-                if (route.ice_checks != null) {
-                    if (!st.isProtocolDirectIceAllowed(alpn)) return error.AdmissionDenied;
-                    // ICE 4B: only connections to the same PeerId and exact same ALPN may
-                    // share an ICE-enabled peer route. Enforce across live connections and
-                    // concurrent in-flight dials.
-                    for (eng.connections.items) |other| {
-                        if (other.closed or !other.peer_id.eql(peer_id)) continue;
-                        if (!std.mem.eql(u8, other.alpnSlice(), alpn)) return error.ProtocolMismatch;
-                    }
-                    for (eng.pending_dials.items) |other_dial| {
-                        if (!other_dial.peer_id.eql(peer_id)) continue;
-                        if (!std.mem.eql(u8, other_dial.alpnSlice(), alpn)) return error.ProtocolMismatch;
+        switch (route_mode) {
+            .relay_route => |rr| {
+                const session = st.relay_session orelse return error.NoRoute;
+                if (session.client != eng) return error.NoRoute;
+                if (rr.expected_service) |svc| {
+                    if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
+                }
+                if (eng.port.routes.len == 0) return error.NoRoute;
+                const route = eng.port.findRouteByPeer(peer_id) orelse return error.NoRoute;
+                try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
+                st.client_init_mutex.unlock(st.io);
+                session_locked = false;
+            },
+            .direct_only => {
+                if (eng.port.routes.len > 0) {
+                    if (eng.port.strict_routes) return error.NoRoute;
+                    if (eng.port.findRouteByPeer(peer_id) != null) return error.NoRoute;
+                    if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
+                        return error.NoRoute;
                     }
                 }
-            } else if (eng.port.strict_routes) {
-                return error.NoRoute;
-            } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
-                return error.NoRoute;
-            }
+            },
+            .any => {
+                if (eng.port.routes.len > 0) {
+                    if (eng.port.findRouteByPeer(peer_id)) |route| {
+                        try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
+                    } else if (eng.port.strict_routes) {
+                        return error.NoRoute;
+                    } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
+                        return error.NoRoute;
+                    }
+                }
+            },
         }
+
+        // Re-check expiry/cancellation/revocation AFTER acquiring `eng.mutex` and BEFORE
+        // emitting the first ClientHello packet so an expired candidate never transmits UDP.
+        if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
+        if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
+        if (st.isPeerOpRevoked(peer_id, start_rev_seq, inflight)) return error.PeerRevoked;
+        if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
         const domain_ssl = eng.domain_ssl.?;
         const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
         dial.ssl = ssl;
@@ -3524,6 +3894,7 @@ const RelayPeerSlot = struct {
 
 const RelaySession = struct {
     // Protected by client_init_mutex, except for the epoch read by the link pump.
+    service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     status: recovery.Status = .{},
     wake: std.Io.Condition = .init,
     network_epoch: std.atomic.Value(u64) = .init(0),
@@ -9365,4 +9736,270 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
     try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}
+
+fn checkUdpTrapEmpty(io: std.Io, trap: *const std.Io.net.Socket) !bool {
+    var msg_buf: [64]u8 = undefined;
+    const res = trap.receiveTimeout(io, &msg_buf, .{
+        .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) },
+    }) catch |err| switch (err) {
+        error.Timeout => return true,
+        else => return err,
+    };
+    _ = res;
+    return false;
+}
+
+test "Stage 6A: single-candidate mid-dial expiry under max_workers=1 still dials live second candidate" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x61));
+    const cli_id = try Identity.fromSeed(@splat(0x62));
+    const alpn = "addr6a-race/v1";
+
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    // Single worker + single in-flight handshake per peer forces serial candidate attempts.
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_workers = 1,
+            .max_handshakes_per_peer = 1,
+        },
+    });
+    defer cli.deinit();
+
+    // Silent UDP sink for candidate 0 (absorbs Initial without replying).
+    const sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer sink.close(io);
+
+    // Deterministic UTC clock: now_utc = 1_800_000_000.880s so exp = 1_800_000_001s gives
+    // exact 120 ms lifetime for candidate 0 while candidate 1 has no expiry and global dial
+    // timeout is 3000 ms.
+    const exp_s: u64 = 1_800_000_001;
+    const fake_now_utc_ns: i96 = @as(i96, exp_s) * std.time.ns_per_s - 120 * std.time.ns_per_ms;
+
+    var pa = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa.addDirect(sink.address, exp_s);
+    try pa.addDirect(srv.listenAddress().?, null);
+
+    var conn = try cli.connectAddressAt(pa, alpn, .{ .timeout_ms = 3000 }, fake_now_utc_ns);
+    defer conn.close();
+    var sconn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer sconn.close();
+    try std.testing.expect(conn.peerId().eql(srv_id.peerId()));
+}
+
+test "Stage 6A: candidate expiring while waiting for dial slot is skipped with zero UDP packets" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x63));
+    const cli_id = try Identity.fromSeed(@splat(0x64));
+    const alpn = "addr6a-skip/v1";
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_workers = 1,
+            .max_handshakes_per_peer = 1,
+        },
+    });
+    defer cli.deinit();
+
+    const sink0 = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer sink0.close(io);
+    const trap1 = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap1.close(io);
+
+    // Deterministic UTC timestamps:
+    //   now_utc = 1_800_000_000.960s
+    //   cand 0 expires at 1_800_000_002s (1040 ms remaining? too long) -> use 1_800_000_002 vs 1_800_000_001:
+    //   now_utc = 1_800_000_000.950s => cand 1 (exp = +1s => 50 ms) expires while cand 0 (exp = +2s => 1050 ms? No, put cand 0 = 200ms? Can't sub-second in u64!)
+    //   Better: cand 0 has exp = T+2 with 200ms global? Wait: u64 expiry is 1-second resolution:
+    //   Set now_utc_ns = T*1e9 + 940ms:
+    //     cand 1 exp = T+1 => 60 ms remaining!
+    //     cand 0 exp = T+2 => 1060 ms remaining (wait 1060ms? Too slow? No, 1.06s is fine? Even faster:
+    //     set cand 0 to a CLOSED port or fast-fail? No, we want cand 0 to HOLD the slot for > 60ms!)
+    //     Wait: cand 0 with exp = T+1 => 60 ms? No, cand 0 must hold slot LONGER than cand 1's lifetime!
+    //     With 1s resolution: now_utc_ns = T*1e9 + 950ms => cand 1 exp = T+1 (50ms), cand 0 exp = T+2 (1050ms? Or global dial timeout = 250ms, cand 0 = 150ms? No, cand 0 needs to finish before global timeout so worker moves to cand 1!).
+    //     Wait: if now_utc_ns = T*1e9 + 960ms:
+    //       cand 1 exp = T+1 -> 40ms remaining
+    //       cand 0 exp = T+2 -> 1040ms remaining
+    //       global timeout_ms = 1500ms -> cand 0 holds slot for 1040ms, then expires; at t=1040ms cand 1 (exp=40ms) is ALREADY expired and skipped with 0 UDP packets!
+    const base_s: u64 = 1_800_000_000;
+    const fake_now_utc_ns: i96 = @as(i96, base_s) * std.time.ns_per_s + 960 * std.time.ns_per_ms;
+
+    var pa = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa.addDirect(sink0.address, base_s + 2); // 1040 ms remaining
+    try pa.addDirect(trap1.address, base_s + 1); // 40 ms remaining -> expires while cand 0 holds sole slot!
+
+    const res = cli.connectAddressAt(pa, alpn, .{ .timeout_ms = 1600 }, fake_now_utc_ns);
+    try std.testing.expectError(error.DeadlineExceeded, res);
+    // Candidate 1 expired while waiting for the dial slot and MUST receive zero UDP packets!
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap1));
+}
+
+test "Stage 6A: synthetic relay listener privacy, service-swap rejection, and detached-route logical UDP trap" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x65));
+    const cli_id = try Identity.fromSeed(@splat(0x66));
+    const alpn = "addr6a-trap/v1";
+
+    // 1. Dedicated synthetic Relay listener (`strict_routes = true`) exports identity-only PeerAddress.
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    const st_srv = srv.state.?;
+    const l = st_srv.listener.?;
+    l.mutex.lockUncancelable(io);
+    l.port.strict_routes = true;
+    l.mutex.unlock(io);
+    const srv_exported = try srv.address();
+    try std.testing.expect(srv_exported.peer_id.eql(srv_id.peerId()));
+    try std.testing.expect(srv_exported.isIdentityOnly());
+    l.mutex.lockUncancelable(io);
+    l.port.strict_routes = false;
+    l.mutex.unlock(io);
+
+    // 2. Client with a bound RelaySession on logical UDP trap port:
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer cli.deinit();
+    const st_cli = cli.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const trap_logical = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_logical.close(io);
+    const trap_direct = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_direct.close(io);
+
+    const svc_a = std.Io.net.IpAddress{ .ip4 = .loopback(14443) };
+    const svc_b = std.Io.net.IpAddress{ .ip4 = .loopback(14444) };
+
+    var route = path.Route{
+        .logical = trap_logical.address,
+        .peer = srv_id.peerId(),
+        .active = .relay,
+        .failed = false,
+        .opening = false,
+        .tracker = &st_cli.tracker,
+    };
+    var ptrs = [_]*path.Route{&route};
+    var slots = [_]RelayPeerSlot{.{
+        .peer = srv_id.peerId(),
+        .initial = .relay,
+        .client_route = &route,
+    }};
+    var sess = RelaySession{
+        .service_address = svc_a,
+        .protocol = .draft1,
+        .client = cl,
+        .strict_routes = true,
+        .client_routes = &ptrs,
+        .peers = &slots,
+    };
+
+    st_cli.client_init_mutex.lockUncancelable(io);
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &ptrs;
+    cl.port.strict_routes = true;
+    st_cli.relay_session = &sess;
+    cl.mutex.unlock(io);
+    st_cli.client_init_mutex.unlock(io);
+    defer {
+        st_cli.client_init_mutex.lockUncancelable(io);
+        cl.mutex.lockUncancelable(io);
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        st_cli.relay_session = null;
+        cl.mutex.unlock(io);
+        st_cli.client_init_mutex.unlock(io);
+    }
+
+    // 2a. Mismatched relay service hint -> NoRoute, 0 UDP datagrams.
+    var pa_wrong_svc = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_wrong_svc.setRelayHint(.{ .address = svc_b });
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_wrong_svc, alpn, .{ .timeout_ms = 200 }));
+
+    // 2b. Direct-only ticket containing synthetic logical address -> NoRoute, 0 UDP datagrams.
+    var pa_logical_trap = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_logical_trap.addDirect(trap_logical.address, null);
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_logical_trap, alpn, .{ .timeout_ms = 200 }));
+
+    // 2c. Direct + mismatched relay hint -> fails closed NoRoute (no bypass to trap_direct!).
+    var pa_mixed_bad = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_mixed_bad.addDirect(trap_direct.address, null);
+    try pa_mixed_bad.setRelayHint(.{ .address = svc_b });
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_mixed_bad, alpn, .{ .timeout_ms = 200 }));
+
+    // 2d. Disallowed IPv6 family -> NoRoute, never creates client_v6.
+    var pa_v6 = PeerAddress.fromPeerId(srv_id.peerId());
+    try pa_v6.addDirect(.{ .ip6 = .loopback(4433) }, null);
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(pa_v6, alpn, .{ .timeout_ms = 200 }));
+    try std.testing.expect(st_cli.client_v6 == null);
+
+    // 2e. Service-swap window: if RelaySession on same logical address was replaced by `svc_b`
+    //     while a dial expected `svc_a`, `dialSingleCandidateMode` MUST reject under `client_init_mutex -> eng.mutex`
+    //     without sending any packet!
+    sess.service_address = svc_b;
+    var inflight = InFlightPeerOp{ .peer_id = srv_id.peerId() };
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(
+        error.NoRoute,
+        dialSingleCandidateMode(
+            st_cli,
+            srv_id.peerId(),
+            alpn,
+            trap_logical.address,
+            now_ns + 500 * std.time.ns_per_ms,
+            st_cli.revocation_seq.load(.acquire),
+            &inflight,
+            null,
+            .{ .relay_route = .{ .expected_service = svc_a } },
+        ),
+    );
+
+    // 2f. Detached / failed-registration window: routes cleared -> `.relay_route` MUST fail closed
+    //     with `error.NoRoute` and NEVER send synthetic `trap_logical` to the unconstrained UDP socket!
+    st_cli.client_init_mutex.lockUncancelable(io);
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &.{};
+    cl.port.strict_routes = false;
+    st_cli.relay_session = null;
+    cl.mutex.unlock(io);
+    st_cli.client_init_mutex.unlock(io);
+
+    try std.testing.expectError(
+        error.NoRoute,
+        dialSingleCandidateMode(
+            st_cli,
+            srv_id.peerId(),
+            alpn,
+            trap_logical.address,
+            now_ns + 500 * std.time.ns_per_ms,
+            st_cli.revocation_seq.load(.acquire),
+            &inflight,
+            null,
+            .{ .relay_route = .{ .expected_service = svc_a } },
+        ),
+    );
+
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_logical));
+    try std.testing.expect(try checkUdpTrapEmpty(io, &trap_direct));
+    const csnap = st_cli.tracker.snapshot();
+    try std.testing.expectEqual(@as(u32, 0), csnap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), csnap.active_handshakes);
+    try std.testing.expectEqual(@as(usize, 0), csnap.queued_bytes);
 }

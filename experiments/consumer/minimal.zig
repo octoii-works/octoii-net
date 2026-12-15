@@ -64,10 +64,18 @@ pub fn main(init: std.process.Init) !void {
         .admission_ctx = &adm,
     });
 
-    const server_addr = server.listenAddress() orelse return error.MissingListenAddress;
-    try client.enrollPeer(server.peerId(), &.{.{ .address = server_addr }});
+    // Stage 6A target flow: export concrete host PeerAddress -> encode portable ticket ->
+    // decode in independent client -> verify expected PeerId -> connectAddress with NO
+    // persistent enrollment -> exchange framed request/reply + FIN/EOF.
+    var ticket_buf: [net.PeerAddress.max_encoded_len]u8 = undefined;
+    const local_addr = try server.address();
+    if (local_addr.directEndpoints().len != 1) return error.ExpectedSingleDirectEndpoint;
+    const ticket = try local_addr.encode(&ticket_buf);
 
-    var c_conn = try client.connectWithOptions(server.peerId(), alpn, .{ .timeout_ms = 5000 });
+    const decoded_peer = try net.PeerAddress.decode(ticket);
+    if (!decoded_peer.peer_id.eql(server.peerId())) return error.IdentityMismatch;
+
+    var c_conn = try client.connectAddress(decoded_peer, alpn);
     defer c_conn.close();
 
     var s_conn = try server.acceptConnectionWithOptions(alpn, io_opts);
@@ -146,6 +154,68 @@ pub fn main(init: std.process.Init) !void {
     c_conn.close();
     s_conn.close();
 
+    // Confirm `connectAddress` did NOT create any persistent peer enrollment:
+    // dialing by identity-only PeerAddress must fail with error.NoRoute.
+    const id_only = net.PeerAddress.fromPeerId(server.peerId());
+    if (client.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 500 })) |unexpected| {
+        var u = unexpected;
+        u.close();
+        return error.UnexpectedPersistentEnrollment;
+    } else |err| {
+        if (err != error.NoRoute) return err;
+    }
+
+    // Now enroll explicitly and verify implicit identity-only PeerAddress dialing + bidirectional FIN/EOF.
+    const server_addr = server.listenAddress() orelse return error.MissingListenAddress;
+    try client.enrollPeer(server.peerId(), &.{.{ .address = server_addr }});
+    {
+        var c2 = try client.connectAddressWithOptions(id_only, alpn, .{ .timeout_ms = 5000 });
+        defer c2.close();
+        var s2 = try server.acceptConnectionWithOptions(alpn, io_opts);
+        defer s2.close();
+
+        var cs2 = try c2.openStream();
+        defer cs2.close();
+        var s2_err: ?anyerror = null;
+        var g2: std.Io.Group = .init;
+        defer g2.cancel(io);
+        try g2.concurrent(io, struct {
+            fn run(conn: *net.Connection, err_slot: *?anyerror) void {
+                var ss = conn.acceptStreamWithOptions(io_opts) catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+                defer ss.close();
+                var rb: [req_payload.len]u8 = undefined;
+                readAllExact(&ss, &rb) catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+                if (!std.mem.eql(u8, &rb, req_payload)) {
+                    err_slot.* = error.RequestPayloadMismatch;
+                    return;
+                }
+                ss.writeAllWithOptions(rep_payload, io_opts) catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+                ss.finishWrite() catch |e| {
+                    err_slot.* = e;
+                    return;
+                };
+            }
+        }.run, .{ &s2, &s2_err });
+
+        try cs2.writeAllWithOptions(req_payload, io_opts);
+        try cs2.finishWrite();
+        var rb2: [rep_payload.len]u8 = undefined;
+        try readAllExact(&cs2, &rb2);
+        if (!std.mem.eql(u8, &rb2, rep_payload)) return error.ReplyPayloadMismatch;
+        try g2.await(io);
+        if (s2_err) |e| return e;
+        cs2.close();
+    }
+
     const c_snap = client.budgetSnapshot();
     const s_snap = server.budgetSnapshot();
     if (c_snap.active_connections != 0 or c_snap.active_streams != 0 or c_snap.queued_bytes != 0) {
@@ -157,5 +227,5 @@ pub fn main(init: std.process.Init) !void {
 
     client.shutdown();
     server.shutdown();
-    std.debug.print("PASS: minimal external consumer verified public API, QUIC connection, stream send/recv, FIN/EOF, and zero-leak shutdown\n", .{});
+    std.debug.print("PASS: minimal external consumer verified public API, PeerAddress ticket + identity-only dials, FIN/EOF, and zero-leak shutdown\n", .{});
 }

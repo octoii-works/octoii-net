@@ -7,6 +7,9 @@ pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
 pub const AddressCandidate = identity.AddressCandidate;
 pub const CandidateOrigin = identity.CandidateOrigin;
+pub const PeerAddress = peer_address.PeerAddress;
+pub const DirectEndpoint = peer_address.DirectEndpoint;
+pub const RelayHint = peer_address.RelayHint;
 
 pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
@@ -52,6 +55,7 @@ pub const PathStatus = @import("path.zig").Status;
 pub const PathKind = @import("path.zig").Kind;
 
 // --- Legacy submodule re-exports (retained for backward compatibility) ---
+pub const peer_address = @import("peer_address.zig");
 pub const relay_client = @import("relay_client.zig");
 pub const identity = @import("identity.zig");
 pub const budget = @import("budget.zig");
