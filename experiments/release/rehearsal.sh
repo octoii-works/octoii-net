@@ -111,7 +111,8 @@ verify_sdk_tree_hygiene() {
         rfcs/0003-zig-sdk-contract.md \
         rfcs/0004-relay-and-path-selection.md \
         rfcs/0005-verification-and-roadmap.md \
-        rfcs/0006-endpoint-reactor.md
+        rfcs/0006-endpoint-reactor.md \
+        rfcs/0007-reactor-library-evaluation.md
     do
         if ! grep -qx "$req" "$file_list"; then
             echo "HYGIENE FAIL: required package file missing: $req" >&2

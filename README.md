@@ -162,6 +162,7 @@ All design specifications, wire formats, operational guides, and verification co
 | [RFC-0004](rfcs/0004-relay-and-path-selection.md) | Blind WSS Relay Protocol, Operations, and Path Selection | Active / Experimental | `octoii-relay.draft1` & `draft2` wire formats, self-hosting CLI flags & Go embedding, authenticated direct probes, and opt-in `libjuice` ICE. |
 | [RFC-0005](rfcs/0005-verification-and-roadmap.md) | Verification Methodology, Release Hygiene, and Evolution Roadmap | Living | Measurement rules, pinned dependencies, verification targets, release hygiene, and upcoming capability gates. |
 | [RFC-0006](rfcs/0006-endpoint-reactor.md) | Per-Endpoint Single-Reactor Execution Model | Active (In Implementation) | Single-writer per-Endpoint Reactor, multi-socket nearest-deadline wait, strict callback isolation, non-blocking cancel, and quantitative gates. |
+| [RFC-0007](rfcs/0007-reactor-library-evaluation.md) | Reactor and Protocol Library Evaluation | Research | Cross-thread wake measurements, protocol ownership and criteria for adopting a dependency. |
 
 ---
 
