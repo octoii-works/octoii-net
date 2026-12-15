@@ -4372,3 +4372,127 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
         }
     }
 }
+
+test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds start_rev_seq at submission time" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-2-submit-gen/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA3)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(null);
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA4)),
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+    try cli.setHostWaker(null);
+    // Start client Reactor so we can pause it deterministically.
+    try dial.ensureReactorStarted(cli.state.?);
+
+    // Part A: Suspend `srv`'s async stepping -> submitAcceptConnection (gen 1) -> unregister + re-register (gen 2)
+    //         -> resume async stepping -> connect on gen 2. Old accept MUST fail `ProtocolNotRegistered`,
+    //         NOT steal the gen-2 connection!
+    const srv_as = srv.state.?.async_state.?;
+    srv_as.test_pause_step.store(true, .release);
+    defer srv_as.test_pause_step.store(false, .release);
+    const op_old_acc = try srv.submitAcceptConnection(alpn);
+    srv.unregisterProtocol(alpn);
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    srv_as.test_pause_step.store(false, .release);
+    srv.state.?.reactor_wake.signal();
+
+    var c_gen2 = try cli.connect(srv.peerId(), alpn);
+    defer c_gen2.close();
+
+    var ev_buf: [8]endpoint.EndpointEvent = undefined;
+    var saw_old_acc = false;
+    const dl_a = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!saw_old_acc) {
+        const dr = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_old_acc)) {
+                saw_old_acc = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.ProtocolNotRegistered, e),
+                    .connection_accepted => |cn| {
+                        var cc = cn;
+                        cc.close();
+                        return error.OldAcceptStoleNewGenConnection;
+                    },
+                    else => return error.UnexpectedOldAcceptResult,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    // Fresh gen-2 accept receives the gen-2 connection cleanly!
+    const op_new_acc = try srv.submitAcceptConnection(alpn);
+    var s_gen2: ?Connection = null;
+    defer if (s_gen2) |*sc| sc.close();
+    const dl_a2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (s_gen2 == null) {
+        const dr = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_new_acc)) {
+                switch (ev.op_completed.result) {
+                    .connection_accepted => |cn| s_gen2 = cn,
+                    else => return error.ExpectedGen2Accept,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a2) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    // Part B: Suspend `cli`'s async stepping -> submitConnect (before revoke) -> revokePeer + re-enroll
+    //         -> resume async stepping. Old pre-revoke `submitConnect` MUST fail `PeerRevoked` (NOT connect!),
+    //         while a fresh post-reenroll `submitConnect` succeeds!
+    const cli_as = cli.state.?.async_state.?;
+    cli_as.test_pause_step.store(true, .release);
+    defer cli_as.test_pause_step.store(false, .release);
+    const op_old_dial = try cli.submitConnect(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    try cli.revokePeer(srv.peerId());
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+    cli_as.test_pause_step.store(false, .release);
+    cli.state.?.reactor_wake.signal();
+
+    var saw_old_dial = false;
+    const dl_b = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!saw_old_dial) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_old_dial)) {
+                saw_old_dial = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.PeerRevoked, e),
+                    .connected => |cn| {
+                        var cc = cn;
+                        cc.close();
+                        return error.PreRevokeDialRevivedAcrossReenroll;
+                    },
+                    else => return error.UnexpectedOldDialResult,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_b) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+}

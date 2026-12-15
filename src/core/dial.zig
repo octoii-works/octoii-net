@@ -1276,6 +1276,7 @@ pub const AsyncDialMachine = struct {
         alpn: []const u8,
         explicit_addr: ?PeerAddress,
         deadline_ns: i96,
+        start_rev_seq: u64,
     ) error{OutOfMemory}!*AsyncDialMachine {
         const self = try alloc.create(AsyncDialMachine);
         self.* = .{
@@ -1283,6 +1284,7 @@ pub const AsyncDialMachine = struct {
             .alpn_len = @intCast(alpn.len),
             .explicit_addr = explicit_addr,
             .deadline_ns = deadline_ns,
+            .start_rev_seq = start_rev_seq,
             .inflight = .{ .peer_id = peer_id },
         };
         @memcpy(self.alpn_buf[0..alpn.len], alpn);
@@ -1332,15 +1334,26 @@ pub const AsyncDialMachine = struct {
         defer enrolled.deinit(ep.allocator());
 
         const need_enrolled = if (self.explicit_addr) |pa| pa.isIdentityOnly() else true;
-        self.start_rev_seq = try snapshotRevocationAndEnrolled(
-            ep,
-            self.peer_id,
-            now_ns,
-            need_enrolled,
-            &self.inflight,
-            &self.inflight_linked,
-            &enrolled,
-        );
+        // Linearize against the `start_rev_seq` captured AT SUBMISSION TIME (never overwrite
+        // it with a later sequence, so a `revokePeer` + `enrollPeer` between submission and
+        // first Reactor step STILL fences this pre-revocation dial!).
+        {
+            ep.mutex.lockUncancelable(ep.io);
+            defer ep.mutex.unlock(ep.io);
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (ep.isPeerOpRevokedLocked(self.peer_id, self.start_rev_seq)) return error.PeerRevoked;
+            if (need_enrolled) {
+                if (ep.peers.get(self.peer_id.bytes)) |entry| {
+                    for (entry.candidates.items) |cand| {
+                        if (!cand.isExpired(now_ns)) {
+                            try enrolled.append(ep.allocator(), cand);
+                        }
+                    }
+                }
+            }
+            ep.linkInFlightPeerOpLocked(&self.inflight);
+            self.inflight_linked = true;
+        }
 
         if (self.explicit_addr) |pa| {
             pa.validate() catch return error.NoRoute;

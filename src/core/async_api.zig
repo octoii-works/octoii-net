@@ -169,6 +169,8 @@ pub const AsyncState = struct {
     /// Test-only fault injection for `SSL_new_stream` returning `null` with a specific
     /// OpenSSL error reason (0 = disabled).
     test_force_new_stream_null_reason: std.atomic.Value(c_int) = .init(0),
+    /// Test-only gate suspending `stepOnReactor` inbox/op execution without blocking Reactor commands.
+    test_pause_step: std.atomic.Value(bool) = .init(false),
 
     pub fn create(ep: *EndpointState) error{ OutOfMemory, ResourceExhausted }!*AsyncState {
         const alloc = ep.allocator();
@@ -527,11 +529,23 @@ fn submitConnectInner(
     const as = try ensureAsyncState(ep);
     try dial.ensureReactorStarted(ep);
 
+    // Bind revocation generation AT SUBMISSION TIME so a revoke + re-enroll occurring
+    // before the Reactor's first step cannot revive this pre-revocation dial.
+    const start_rev_seq: u64 = blk: {
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.peers.get(peer_id.bytes)) |entry| {
+            if (entry.revoked) return error.PeerRevoked;
+        }
+        break :blk ep.revocation_seq.load(.acquire);
+    };
+
     const timeout_ms = timeout_ms_opt orelse ep.limits.dial_timeout_ms;
     const deadline_ns = std.Io.Clock.awake.now(ep.io).nanoseconds +
         @as(i96, timeout_ms) * std.time.ns_per_ms;
 
-    const dm = try dial.AsyncDialMachine.create(ep.allocator(), peer_id, alpn, explicit_addr, deadline_ns);
+    const dm = try dial.AsyncDialMachine.create(ep.allocator(), peer_id, alpn, explicit_addr, deadline_ns, start_rev_seq);
     errdefer dm.cleanupAndDestroy(ep);
 
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
@@ -561,12 +575,24 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
     const as = try ensureAsyncState(ep);
     try dial.ensureReactorStarted(ep);
 
+    // Bind ALPN registration generation AT SUBMISSION TIME so an `unregisterProtocol`
+    // + `registerProtocol` occurring before the Reactor's first step fences this op.
+    const bound_gen: u64 = blk: {
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        const entry = ep.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
+        if (entry.removed) return error.ProtocolNotRegistered;
+        break :blk entry.generation;
+    };
+
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
     var rec = AsyncOpRecord{
         .active = false,
         .id = id,
         .kind = .accept_connection,
         .alpn_len = @intCast(alpn.len),
+        .protocol_gen = bound_gen,
     };
     @memcpy(rec.alpn_buf[0..alpn.len], alpn);
     as.ops[id.index] = rec;
@@ -874,6 +900,7 @@ pub const AsyncStepResult = struct {
 pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     ep.assertReactorWriter();
     const as = ep.async_state_atomic.load(.acquire) orelse return .{};
+    if (builtin.is_test and as.test_pause_step.load(.acquire)) return .{};
     var res: AsyncStepResult = .{};
 
     // 0a. Drain deferred non-blocking stream and connection closes handed off from host `drainEvents`.
