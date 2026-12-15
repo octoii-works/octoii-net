@@ -278,6 +278,7 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
                 entry.accept_queue = .empty;
                 removed_any = true;
                 st.cond.broadcast(st.io);
+                st.reactor_wake.signal();
             }
         }
     }
@@ -623,4 +624,5 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     ep.cond.broadcast(ep.io);
     ep.mutex.unlock(ep.io);
     l.mutex.unlock(ep.io);
+    ep.reactor_wake.signal();
 }

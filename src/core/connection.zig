@@ -973,6 +973,36 @@ pub const Connection = struct {
         // Release caller handle's ref.
         cs.release();
     }
+
+    /// Close and release a caller-owned `ConnectionState` directly on the single-writer
+    /// Reactor thread (used by non-blocking `submitCloseConnection` and deferred cleanup
+    /// so host threads never block waiting on `submitReactorCmd` or `drainIce`).
+    pub fn closeStateOnWriter(ep: *EndpointState, cs: *ConnectionState) void {
+        ep.assertReactorWriter();
+        const m = cs.owner.mutex();
+        m.lockUncancelable(ep.io);
+        cs.closeLocked(error.ConnectionClosed, true);
+        cs.detachStreamsLocked();
+        m.unlock(ep.io);
+
+        ep.scheduleDrainIceOffReactor();
+
+        ep.mutex.lockUncancelable(ep.io);
+        var removed_from_ep = false;
+        for (ep.all_connections.items, 0..) |item, idx| {
+            if (item == cs) {
+                _ = ep.all_connections.swapRemove(idx);
+                removed_from_ep = true;
+                break;
+            }
+        }
+        ep.mutex.unlock(ep.io);
+
+        if (removed_from_ep) {
+            cs.release();
+        }
+        cs.release();
+    }
 };
 
 pub fn openIceControl(conn: *Connection, stream: *Stream, opts: IoOptions) !control.Channel(Stream) {

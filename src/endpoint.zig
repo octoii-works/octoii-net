@@ -309,6 +309,36 @@ pub const Endpoint = struct {
         async_api.releaseEventBuffer(st, buf);
     }
 
+    pub fn submitConnect(self: *Endpoint, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitConnect(st, peer_id, alpn, opts);
+    }
+
+    pub fn submitConnectAddress(self: *Endpoint, peer_addr: PeerAddress, alpn: []const u8, opts: IoOptions) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitConnectAddress(st, peer_addr, alpn, opts);
+    }
+
+    pub fn submitAcceptConnection(self: *Endpoint, alpn: []const u8) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitAcceptConnection(st, alpn);
+    }
+
+    pub fn submitAcceptStream(self: *Endpoint, conn: *Connection) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitAcceptStream(st, conn);
+    }
+
+    pub fn submitCloseStream(self: *Endpoint, stream: *Stream) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitCloseStream(st, stream);
+    }
+
+    pub fn submitCloseConnection(self: *Endpoint, conn: *Connection) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitCloseConnection(st, conn);
+    }
+
     pub fn submitOpenStream(self: *Endpoint, conn: *Connection, opts: StreamOptions) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitOpenStream(st, conn, false, opts);

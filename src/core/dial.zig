@@ -603,6 +603,15 @@ pub fn dialSingleCandidateMode(
     return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null, route_mode);
 }
 
+/// Fast-path check + lazy Reactor startup for non-blocking host operations on client-only Endpoints.
+pub fn ensureReactorStarted(st: *EndpointState) error{ EndpointClosed, ResourceExhausted, ConcurrencyUnavailable }!void {
+    if (st.reactor_started_atomic.load(.acquire)) return;
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    try reactor.startLocked(st);
+}
+
 pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) ConnectError!*ClientEngine {
     st.client_init_mutex.lockUncancelable(st.io);
     defer st.client_init_mutex.unlock(st.io);
@@ -1227,3 +1236,422 @@ pub fn dialSingleCandidateDualCancel(
 
     return .{ .state = conn };
 }
+
+/// Non-blocking, single-writer Reactor state machine for `submitConnect` / `submitConnectAddress`.
+/// Zero extra worker threads, zero host blocking, full O(1) lock-free cancel support,
+/// and identical trust/ALPN/certificate/revocation/expiry/budget invariants as synchronous `connect`.
+pub const AsyncDialMachine = struct {
+    pub const StepOutcome = union(enum) {
+        pending,
+        connected: Connection,
+        err: ConnectError,
+    };
+
+    peer_id: PeerId,
+    alpn_buf: [255]u8 = undefined,
+    alpn_len: u8 = 0,
+    explicit_addr: ?PeerAddress = null,
+    deadline_ns: i96 = 0,
+    start_rev_seq: u64 = 0,
+    inflight: InFlightPeerOp = .{ .peer_id = .{ .bytes = @splat(0) } },
+    inflight_linked: bool = false,
+
+    // Resolved candidate list (up to max_direct_candidates + 1 relay logical fallback).
+    cands: [PeerAddress.max_direct_candidates + 1]AddressCandidate = undefined,
+    cand_count: usize = 0,
+    cand_idx: usize = 0,
+    route_mode: DialRouteMode = .any,
+
+    // Active candidate dial state.
+    initialized: bool = false,
+    eng: ?*ClientEngine = null,
+    dial: PendingDial = .{ .ssl = null, .peer_id = .{ .bytes = @splat(0) }, .alpn_len = 0 },
+    dial_registered: bool = false,
+    hs_held: bool = false,
+    last_err: ?ConnectError = null,
+
+    pub fn create(
+        alloc: std.mem.Allocator,
+        peer_id: PeerId,
+        alpn: []const u8,
+        explicit_addr: ?PeerAddress,
+        deadline_ns: i96,
+    ) error{OutOfMemory}!*AsyncDialMachine {
+        const self = try alloc.create(AsyncDialMachine);
+        self.* = .{
+            .peer_id = peer_id,
+            .alpn_len = @intCast(alpn.len),
+            .explicit_addr = explicit_addr,
+            .deadline_ns = deadline_ns,
+            .inflight = .{ .peer_id = peer_id },
+        };
+        @memcpy(self.alpn_buf[0..alpn.len], alpn);
+        return self;
+    }
+
+    pub fn alpnSlice(self: *const AsyncDialMachine) []const u8 {
+        return self.alpn_buf[0..self.alpn_len];
+    }
+
+    pub fn cleanupAndDestroy(self: *AsyncDialMachine, ep: *EndpointState) void {
+        self.abortCurrentCandidate(ep);
+        if (self.inflight_linked) {
+            ep.mutex.lockUncancelable(ep.io);
+            ep.unlinkInFlightPeerOpLocked(&self.inflight);
+            self.inflight_linked = false;
+            ep.mutex.unlock(ep.io);
+        }
+        ep.allocator().destroy(self);
+    }
+
+    fn abortCurrentCandidate(self: *AsyncDialMachine, ep: *EndpointState) void {
+        if (self.eng) |eng| {
+            eng.mutex.lockUncancelable(ep.io);
+            if (self.dial_registered) {
+                removePendingDialLocked(eng, &self.dial);
+                self.dial_registered = false;
+            }
+            if (self.dial.ssl) |s| {
+                if (!ep.writer_guard.isActive() or ep.writer_guard.isCurrentThread()) {
+                    closeAndFreeQuicSsl(s, .{ .client = eng }, ep.io);
+                    self.dial.ssl = null;
+                }
+            }
+            eng.mutex.unlock(ep.io);
+            self.eng = null;
+        }
+        if (self.hs_held) {
+            ep.tracker.releaseHandshake(self.peer_id);
+            self.hs_held = false;
+        }
+    }
+
+    fn initCandidates(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) ConnectError!void {
+        const now_utc_ns = std.Io.Clock.real.now(ep.io).nanoseconds;
+        var enrolled: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        defer enrolled.deinit(ep.allocator());
+
+        const need_enrolled = if (self.explicit_addr) |pa| pa.isIdentityOnly() else true;
+        self.start_rev_seq = try snapshotRevocationAndEnrolled(
+            ep,
+            self.peer_id,
+            now_ns,
+            need_enrolled,
+            &self.inflight,
+            &self.inflight_linked,
+            &enrolled,
+        );
+
+        if (self.explicit_addr) |pa| {
+            pa.validate() catch return error.NoRoute;
+        }
+
+        // Snapshot local relay constraints.
+        var peer_relay_logical: ?std.Io.net.IpAddress = null;
+        var peer_has_relay_slot = false;
+        {
+            ep.client_init_mutex.lockUncancelable(ep.io);
+            defer ep.client_init_mutex.unlock(ep.io);
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (ep.relay_session) |session| {
+                if (session.client) |cl| {
+                    if (session.findPeerSlot(self.peer_id)) |slot| {
+                        if (slot.client_route) |cr| {
+                            peer_has_relay_slot = true;
+                            cl.mutex.lockUncancelable(ep.io);
+                            if (!cr.revoked) peer_relay_logical = cr.logical;
+                            cl.mutex.unlock(ep.io);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.cand_count = 0;
+        if (self.explicit_addr) |pa| {
+            if (pa.isIdentityOnly()) {
+                if (peer_has_relay_slot) {
+                    const logical = peer_relay_logical orelse return error.PeerRevoked;
+                    self.route_mode = .{ .relay_route = .{ .expected_service = null } };
+                    self.cands[0] = .{ .address = logical };
+                    self.cand_count = 1;
+                } else {
+                    self.route_mode = .direct_only;
+                    for (enrolled.items) |cand| {
+                        if (self.cand_count >= self.cands.len) break;
+                        self.cands[self.cand_count] = cand;
+                        self.cand_count += 1;
+                    }
+                }
+            } else {
+                self.route_mode = .direct_only;
+                for (pa.directEndpoints()) |de| {
+                    if (self.cand_count >= self.cands.len) break;
+                    if (de.expires_at_unix_s) |exp_s| {
+                        const rem = peer_address.remainingMonotonicDeadline(exp_s, now_utc_ns, now_ns) catch continue;
+                        self.cands[self.cand_count] = .{ .address = de.address, .expires_at_ns = rem };
+                    } else {
+                        self.cands[self.cand_count] = .{ .address = de.address };
+                    }
+                    self.cand_count += 1;
+                }
+            }
+        } else {
+            self.route_mode = .any;
+            for (enrolled.items) |cand| {
+                if (self.cand_count >= self.cands.len) break;
+                self.cands[self.cand_count] = cand;
+                self.cand_count += 1;
+            }
+            if (self.cand_count == 0 and peer_has_relay_slot) {
+                const logical = peer_relay_logical orelse return error.PeerRevoked;
+                self.cands[0] = .{ .address = logical };
+                self.cand_count = 1;
+            }
+        }
+        if (self.cand_count == 0) return error.NoRoute;
+        self.initialized = true;
+    }
+
+    fn startNextCandidate(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) ConnectError!bool {
+        ep.assertReactorWriter();
+        while (self.cand_idx < self.cand_count) {
+            const cand = self.cands[self.cand_idx];
+            self.cand_idx += 1;
+            if (cand.expires_at_ns) |exp| {
+                if (now_ns >= exp) continue;
+            }
+
+            ep.tracker.reserveHandshake(ep.backing_allocator, self.peer_id) catch |err| switch (err) {
+                error.ResourceExhausted => return error.ResourceExhausted,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            self.hs_held = true;
+
+            const family: std.Io.net.IpAddress.Family = switch (cand.address) {
+                .ip4 => .ip4,
+                .ip6 => .ip6,
+            };
+            const eng = ensureClientEngine(ep, family) catch |e| {
+                self.abortCurrentCandidate(ep);
+                self.last_err = e;
+                continue;
+            };
+            const peer_bio_addr = openssl.ipAddressToBioAddr(cand.address) catch {
+                self.abortCurrentCandidate(ep);
+                self.last_err = error.OpenSslError;
+                continue;
+            };
+            defer c.BIO_ADDR_free(peer_bio_addr);
+
+            self.dial = .{
+                .ssl = null,
+                .peer_id = self.peer_id,
+                .alpn_len = self.alpn_len,
+            };
+            @memcpy(self.dial.alpn_buf[0..self.alpn_len], self.alpnSlice());
+            self.eng = eng;
+
+            eng.mutex.lockUncancelable(ep.io);
+            defer eng.mutex.unlock(ep.io);
+
+            if (ep.isClosing() or eng.domain_ssl == null) {
+                return error.EndpointClosed;
+            }
+            if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) {
+                return error.PeerRevoked;
+            }
+
+            const domain_ssl = eng.domain_ssl.?;
+            const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
+            self.dial.ssl = ssl;
+
+            if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+            if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+            openssl.setClientAlpn(ssl, self.alpnSlice()) catch |e| return switch (e) {
+                error.InvalidAlpn => error.InvalidAlpn,
+                error.OpenSslError => error.OpenSslError,
+            };
+            openssl.setClientExpectedPeer(ssl, self.peer_id) catch return error.OpenSslError;
+            if (c.SSL_set1_initial_peer_addr(ssl, peer_bio_addr) != 1) return error.OpenSslError;
+
+            eng.pending_dials.append(ep.allocator(), &self.dial) catch return error.OutOfMemory;
+            self.dial_registered = true;
+
+            _ = eng.port.flush(ep.io, &eng.dgram_pair);
+            const init_rc = c.SSL_connect(ssl);
+            if (init_rc == 1) {
+                self.dial.state = .connected;
+            } else {
+                const ec = c.SSL_get_error(ssl, init_rc);
+                if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
+                    self.dial.state = .failed;
+                    self.dial.err = classifySharedClientHandshakeFailure(ssl);
+                }
+            }
+            _ = c.SSL_handle_events(domain_ssl);
+            const OwnedCidCtx = struct {
+                eng: *const ClientEngine,
+                self_dial: *const PendingDial,
+                fn isOwned(raw_ctx: ?*const anyopaque, cid: *const path.Cid) bool {
+                    const ctx: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
+                    for (ctx.eng.pending_dials.items) |d| {
+                        if (d == ctx.self_dial) continue;
+                        if (d.local_cid.eqlSlice(cid.slice())) return true;
+                    }
+                    for (ctx.eng.connections.items) |conn| {
+                        if (!conn.closed and conn.local_cid.eqlSlice(cid.slice())) return true;
+                    }
+                    return false;
+                }
+            };
+            const cid_ctx = OwnedCidCtx{ .eng = eng, .self_dial = &self.dial };
+            _ = eng.port.flushCaptureCid(ep.io, &eng.dgram_pair, cand.address, &self.dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
+            eng.io_progress_seq +%= 1;
+            eng.cond.broadcast(ep.io);
+            return true;
+        }
+        return false;
+    }
+
+    fn finishConnected(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) ConnectError!Connection {
+        ep.assertReactorWriter();
+        const eng = self.eng orelse return error.ConnectionLost;
+        const alloc = ep.allocator();
+
+        eng.mutex.lockUncancelable(ep.io);
+        if (self.dial.state == .failed) {
+            const e = self.dial.err orelse error.ConnectionLost;
+            eng.mutex.unlock(ep.io);
+            return e;
+        }
+        const ready_ssl = self.dial.ssl orelse {
+            eng.mutex.unlock(ep.io);
+            return error.ConnectionLost;
+        };
+
+        const selected = openssl.getSelectedAlpn(ready_ssl) orelse {
+            eng.mutex.unlock(ep.io);
+            return error.ProtocolMismatch;
+        };
+        if (!std.mem.eql(u8, selected, self.alpnSlice())) {
+            eng.mutex.unlock(ep.io);
+            return error.ProtocolMismatch;
+        }
+
+        const peer_cert = c.SSL_get1_peer_certificate(ready_ssl) orelse {
+            eng.mutex.unlock(ep.io);
+            return error.IdentityMismatch;
+        };
+        defer c.X509_free(peer_cert);
+        switch (openssl.validatePeerCert(peer_cert, .server, self.peer_id)) {
+            .ok => {},
+            .err => |f| {
+                eng.mutex.unlock(ep.io);
+                return if (f == .identity_mismatch) error.IdentityMismatch else error.CertificateInvalid;
+            },
+        }
+        eng.mutex.unlock(ep.io);
+
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) return error.PeerRevoked;
+
+        ep.tracker.reserveConnection(ep.backing_allocator, self.peer_id) catch |err| switch (err) {
+            error.ResourceExhausted => return error.ResourceExhausted,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        var conn_budget_held = true;
+        defer if (conn_budget_held) ep.tracker.releaseConnection(self.peer_id);
+
+        const conn = alloc.create(ConnectionState) catch return error.OutOfMemory;
+        errdefer alloc.destroy(conn);
+        conn.* = .{
+            .refs = .init(2),
+            .endpoint = ep,
+            .owner = .{ .client = eng },
+            .ssl = ready_ssl,
+            .peer_id = self.peer_id,
+            .alpn_len = self.alpn_len,
+            .published = true,
+            .started_rev_seq = self.start_rev_seq,
+            .local_cid = self.dial.local_cid,
+        };
+        @memcpy(conn.alpn_buf[0..self.alpn_len], self.alpnSlice());
+
+        try ep.registerOwnedConnection(conn);
+        errdefer ep.unregisterOwnedConnection(conn);
+
+        eng.mutex.lockUncancelable(ep.io);
+        defer eng.mutex.unlock(ep.io);
+        if (self.dial.state == .failed) return self.dial.err orelse error.ConnectionLost;
+        var is_ice_route = false;
+        if (eng.port.findRouteByPeer(self.peer_id)) |route| {
+            if (!route.accepts(self.peer_id)) return error.ConnectionLost;
+            if (route.ice_checks != null) {
+                is_ice_route = true;
+                for (eng.connections.items) |other| {
+                    if (other.closed or !other.peer_id.eql(self.peer_id)) continue;
+                    if (!std.mem.eql(u8, other.alpnSlice(), self.alpnSlice())) return error.ProtocolMismatch;
+                }
+            }
+        }
+        try eng.connections.ensureUnusedCapacity(alloc, 1);
+        {
+            ep.mutex.lockUncancelable(ep.io);
+            defer ep.mutex.unlock(ep.io);
+            if (ep.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
+            if (self.inflight.revoked or ep.isPeerOpRevokedLocked(self.peer_id, self.start_rev_seq)) return error.PeerRevoked;
+            if (is_ice_route and !ep.isProtocolDirectIceAllowedLocked(self.alpnSlice())) return error.AdmissionDenied;
+            if (now_ns >= self.deadline_ns) return error.DeadlineExceeded;
+            try ep.all_connections.append(alloc, conn);
+            eng.connections.appendAssumeCapacity(conn);
+            removePendingDialLocked(eng, &self.dial);
+            self.dial_registered = false;
+            self.dial.ssl = null;
+        }
+        if (self.hs_held) {
+            ep.tracker.releaseHandshake(self.peer_id);
+            self.hs_held = false;
+        }
+        conn_budget_held = false;
+        self.eng = null;
+        return .{ .state = conn };
+    }
+
+    pub fn stepOnReactor(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) StepOutcome {
+        ep.assertReactorWriter();
+        if (ep.isClosing()) return .{ .err = error.EndpointClosed };
+        if (now_ns >= self.deadline_ns) return .{ .err = error.DeadlineExceeded };
+
+        if (!self.initialized) {
+            self.initCandidates(ep, now_ns) catch |e| return .{ .err = e };
+            const started = self.startNextCandidate(ep, now_ns) catch |e| return .{ .err = e };
+            if (!started) return .{ .err = self.last_err orelse error.NoRoute };
+        }
+
+        if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) {
+            return .{ .err = error.PeerRevoked };
+        }
+
+        const eng = self.eng orelse return .{ .err = self.last_err orelse error.ConnectionLost };
+        eng.mutex.lockUncancelable(ep.io);
+        const st = self.dial.state;
+        const derr = self.dial.err;
+        eng.mutex.unlock(ep.io);
+
+        switch (st) {
+            .handshaking => return .pending,
+            .connected => {
+                const conn = self.finishConnected(ep, now_ns) catch |e| return .{ .err = e };
+                return .{ .connected = conn };
+            },
+            .failed => {
+                self.last_err = derr orelse error.ConnectionLost;
+                self.abortCurrentCandidate(ep);
+                const started = self.startNextCandidate(ep, now_ns) catch |e| return .{ .err = e };
+                if (!started) return .{ .err = self.last_err orelse error.ConnectionLost };
+                return .pending;
+            },
+        }
+    }
+};

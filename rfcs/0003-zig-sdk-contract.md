@@ -82,16 +82,18 @@ An `Endpoint` can run in two runtime modes with identical resource-budget enforc
 
 ### 3.3 Single-Loop Non-Blocking Host Integration (`HostWaker` and Async Operations)
 
-In addition to the synchronous methods above, single-loop applications (such as `kqueue` or `epoll` host loops) may interact with an `Endpoint` without blocking on transport waits:
+In addition to the synchronous methods above, single-loop applications (such as `kqueue` or `epoll` host loops) may drive the entire `Endpoint` connection and stream lifecycle without blocking on transport waits:
 
-- **Wakeup registration and budgeted draining**:
-  - `Endpoint.setHostWaker(waker)` registers a non-blocking `HostWaker{ .ctx, .wake_fn }` callback invoked at most once per coalesced unread batch when completions are published.
-  - `Endpoint.drainEvents(out_slice)` copies up to `out_slice.len` completed `EndpointEvent` entries without blocking and returns `DrainResult{ .count, .has_more }`. When `has_more` is false, calling `Endpoint.rearmHostWaker()` atomically re-enables host notifications (and immediately signals if a concurrent event arrived in the window).
+- **Wakeup registration, callback barrier, and budgeted draining**:
+  - `Endpoint.setHostWaker(waker)` registers a non-blocking `HostWaker{ .ctx, .wake_fn }` callback invoked at most once per coalesced unread batch when completions are published. Calling `setHostWaker(null)` (or replacing the waker) enforces a completion barrier waiting for any in-flight invocation of the previous waker to return before `setHostWaker` returns, so destroying the previous `ctx` immediately afterward is safe.
+  - `Endpoint.drainEvents(out_slice)` copies up to `out_slice.len` completed `EndpointEvent` entries without blocking, linearizes every claimed event against synchronous revocation state, releases each drained operation's pre-reserved completion slot, and returns `DrainResult{ .count, .has_more }`. When `has_more` is false, calling `Endpoint.rearmHostWaker()` atomically re-enables host notifications.
   - Read payloads returned in `EventBuffer` come from the endpoint's bounded shared buffer pool and must be returned via `Endpoint.releaseEventBuffer(buf)`.
-- **Non-blocking operations and O(1) lock-free cancel**:
-  - `submitOpenStream`, `submitOpenUniStream`, `submitRead`, `submitWrite`, `submitFinishWrite`, `submitResetWrite`, `submitStopRead`, `submitRevokePeer`, and `submitShutdown` enqueue bounded work onto the Reactor without blocking on synchronous command waits and return a generation-tagged `OpId`.
-  - `Endpoint.cancelOp(op_id)` performs a strictly O(1), lock-free atomic flag update plus coalescing Reactor wake; the Reactor emits a terminal `Canceled` completion on the next turn.
-  - Terminal lifecycle events (`peer_revoked` and `shutdown_complete`) use dedicated reserved ring slots so data backpressure cannot drop lifecycle results. See [RFC-0006](0006-endpoint-reactor.md) for the underlying Reactor execution model.
+- **Full non-blocking lifecycle, 1-to-1 completion reservation, and O(1) lock-free cancel**:
+  - `submitConnect`, `submitConnectAddress`, `submitAcceptConnection`, `submitOpenStream`, `submitOpenUniStream`, `submitAcceptStream`, `submitRead`, `submitWrite`, `submitFinishWrite`, `submitResetWrite`, `submitStopRead`, `submitCloseStream`, `submitCloseConnection`, `submitRevokePeer`, and `submitShutdown` enqueue bounded work onto the Reactor without blocking on synchronous command waits and return an endpoint- and generation-tagged `OpId` whose endpoint tag and slot generation never wrap silently (rejecting exhaustion with `error.ResourceExhausted`).
+  - Every accepted operation pre-reserves a 1-to-1 completion slot in the event ring across disjoint normal, revocation, and shutdown pools, and that slot is not reused until the host claims the completion in `drainEvents` (or `deinit` cleans up undrained resources). Terminal completions are never silently dropped.
+  - `submitRevokePeer` uses no worker-pool budget and no normal op slots, performs synchronous logical fencing before returning (so pre-revocation handles and already-queued read/open results are fenced even across immediate `enrollPeer`), and delivers its honest persistence outcome (`error{OutOfMemory}!void`) reliably.
+  - When local stream quota permits opening a stream (`Limits.max_streams_per_connection`) but remote QUIC `MAX_STREAMS` flow-control credit is temporarily exhausted, `submitOpenStream` parks non-blockingly on the Reactor and completes automatically once the peer grants `MAX_STREAMS` credit (or terminates on `cancelOp`, `PeerRevoked`, or `ConnectionLost`).
+  - `Endpoint.cancelOp(op_id)` performs a strictly O(1), lock-free single-word atomic CAS plus coalescing Reactor wake; cross-Endpoint and stale-generation handles are rejected atomically. See [RFC-0006](0006-endpoint-reactor.md) for the underlying Reactor execution model.
 
 ---
 

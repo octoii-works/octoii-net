@@ -705,6 +705,7 @@ fn reactorLoop(ep: *EndpointState) void {
 
         const async_step = async_api.stepOnReactor(ep, cmd.default_drain_batch_limit);
         if (async_step.did_work) any_work = true;
+        merged_dl = mergeDeadline(merged_dl, async_api.nextDeadlineNs(ep));
 
         if (wait_out.timed_out) {
             if (any_work) {

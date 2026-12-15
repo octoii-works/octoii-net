@@ -1,122 +1,120 @@
-//! Independent external event-loop consumer (`kqueue` on macOS/BSD, `epoll` on Linux).
-//!
-//! Public-API-only consumer importing ONLY `@import("octoii_net")` and `std`.
-//! Proves the single SDK-driven Reactor + `HostWaker` + budgeted `drainEvents` +
-//! reliable rearm integration model WITHOUT polling and WITHOUT host-driven OpenSSL timers:
-//!   1. Host sleeps in real OS `kevent()` / `epoll_wait()` on a self-pipe triggered solely by `HostWaker`.
-//!   2. Active stream-open quota (`submitOpenStream` -> `ResourceExhausted` at cap, recovers on close).
-//!   3. Pooled bidirectional `submitWrite` / `submitRead` + half-close `submitFinishWrite` -> peer EOF.
-//!   4. Strictly O(1) lock-free `cancelOp` on a parked `submitRead` -> `error.Canceled`.
-//!   5. Budgeted partial `drainEvents` (`batch = 2`) + explicit `rearmHostWaker` with coalesced wakes.
-//!   6. Non-blocking `submitRevokePeer` -> reliable terminal `.peer_revoked`, sibling stream survives.
-//!   7. Non-blocking `submitShutdown` -> reliable terminal `.shutdown_complete` + zero-leak `deinit`.
+// Independent external single-loop OS event-loop consumer (`kqueue` on macOS/BSD,
+// `epoll` on Linux) verifying RFC-0006 single SDK-driven Reactor + HostWaker + budgeted
+// `drainEvents` + reliable rearm across ALL THREE endpoints (`srv`, `cli_a`, `cli_b`)
+// sharing ONE OS multiplexer loop with ZERO synchronous blocking SDK calls (`connect`,
+// `acceptConnection`, `acceptStream`, `openStream`, `read`, `write`, `close`, `revokePeer`,
+// `shutdown`) anywhere on the loop.
 const std = @import("std");
 const builtin = @import("builtin");
 const net = @import("octoii_net");
 
-const c = std.c;
+const is_linux = builtin.os.tag == .linux;
+const is_darwin_or_bsd = builtin.os.tag == .macos or builtin.os.tag == .freebsd or
+    builtin.os.tag == .netbsd or builtin.os.tag == .openbsd or builtin.os.tag == .dragonfly;
 
-/// Minimal OS event-loop wake bridge (`kqueue` on macOS/BSD, `epoll` on Linux)
-/// backed by a non-blocking self-pipe triggered solely by `net.HostWaker`.
+/// Single OS event-loop multiplexer (`kqueue` / `epoll`) shared by all endpoints in the host.
 const HostMux = struct {
-    mux_fd: c.fd_t,
-    pipe_rd: c.fd_t,
-    pipe_wr: c.fd_t,
+    mux_fd: std.posix.fd_t,
+    wake_rd: std.posix.fd_t,
+    wake_wr: std.posix.fd_t,
     waker_calls: std.atomic.Value(u64) = .init(0),
     mux_waits: u64 = 0,
 
     fn init() !HostMux {
-        var fds: [2]c.fd_t = undefined;
-        if (c.pipe(&fds) != 0) return error.PipeFailed;
-        errdefer {
-            _ = c.close(fds[0]);
-            _ = c.close(fds[1]);
-        }
-        setNonBlock(fds[0]);
-        setNonBlock(fds[1]);
+        if (is_linux) {
+            const epfd = std.c.epoll_create1(std.c.EPOLL.CLOEXEC);
+            if (epfd < 0) return error.MuxInitFailed;
+            errdefer _ = std.c.close(epfd);
 
-        if (builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd) {
-            const kq = c.kqueue();
-            if (kq < 0) return error.KqueueFailed;
-            errdefer _ = c.close(kq);
-            var ev = c.Kevent{
+            const efd = std.c.eventfd(0, std.c.EFD.NONBLOCK | std.c.EFD.CLOEXEC);
+            if (efd < 0) return error.MuxInitFailed;
+            errdefer _ = std.c.close(efd);
+
+            var ev = std.os.linux.epoll_event{
+                .events = std.os.linux.EPOLL.IN,
+                .data = .{ .fd = efd },
+            };
+            if (std.c.epoll_ctl(epfd, std.os.linux.EPOLL.CTL_ADD, efd, &ev) != 0) return error.MuxInitFailed;
+            return .{ .mux_fd = epfd, .wake_rd = efd, .wake_wr = efd };
+        } else if (is_darwin_or_bsd) {
+            const kq = std.c.kqueue();
+            if (kq < 0) return error.MuxInitFailed;
+            errdefer _ = std.c.close(kq);
+
+            var fds: [2]std.posix.fd_t = .{ -1, -1 };
+            if (std.c.pipe(&fds) != 0) return error.MuxInitFailed;
+            errdefer {
+                _ = std.c.close(fds[0]);
+                _ = std.c.close(fds[1]);
+            }
+            const nonblock_bit: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+            for (fds) |fd| {
+                const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+                if (fl < 0 or std.c.fcntl(fd, std.c.F.SETFL, fl | nonblock_bit) < 0) return error.MuxInitFailed;
+            }
+
+            const kev = [_]std.c.Kevent{.{
                 .ident = @intCast(fds[0]),
-                .filter = c.EVFILT.READ,
-                .flags = c.EV.ADD | c.EV.ENABLE,
+                .filter = std.c.EVFILT.READ,
+                .flags = std.c.EV.ADD | std.c.EV.ENABLE,
                 .fflags = 0,
                 .data = 0,
                 .udata = 0,
-            };
-            if (c.kevent(kq, @ptrCast(&ev), 1, @ptrCast(&ev), 0, null) < 0) return error.KeventRegisterFailed;
-            return .{ .mux_fd = kq, .pipe_rd = fds[0], .pipe_wr = fds[1] };
-        } else if (builtin.os.tag == .linux) {
-            const epfd = c.epoll_create1(0);
-            if (epfd < 0) return error.EpollFailed;
-            errdefer _ = c.close(epfd);
-            var ev = std.os.linux.epoll_event{
-                .events = std.os.linux.EPOLL.IN,
-                .data = .{ .fd = fds[0] },
-            };
-            if (std.os.linux.epoll_ctl(@intCast(epfd), std.os.linux.EPOLL.CTL_ADD, fds[0], &ev) != 0) {
-                return error.EpollCtlFailed;
-            }
-            return .{ .mux_fd = epfd, .pipe_rd = fds[0], .pipe_wr = fds[1] };
+            }};
+            var empty: [0]std.c.Kevent = .{};
+            if (std.c.kevent(kq, &kev, 1, &empty, 0, null) < 0) return error.MuxInitFailed;
+            return .{ .mux_fd = kq, .wake_rd = fds[0], .wake_wr = fds[1] };
         } else {
-            return error.UnsupportedOs;
+            return error.UnsupportedHostOs;
         }
     }
 
     fn deinit(self: *HostMux) void {
-        _ = c.close(self.mux_fd);
-        _ = c.close(self.pipe_rd);
-        _ = c.close(self.pipe_wr);
+        _ = std.c.close(self.mux_fd);
+        _ = std.c.close(self.wake_rd);
+        if (self.wake_wr != self.wake_rd) _ = std.c.close(self.wake_wr);
     }
 
-    fn setNonBlock(fd: c.fd_t) void {
-        const flags = c.fcntl(fd, c.F.GETFL, @as(c_int, 0));
-        if (flags >= 0) {
-            const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
-            _ = c.fcntl(fd, c.F.SETFL, flags | nonblock);
+    fn wakerCallback(raw: ?*anyopaque) void {
+        const self: *HostMux = @ptrCast(@alignCast(raw.?));
+        _ = self.waker_calls.fetchAdd(1, .acq_rel);
+        if (is_linux) {
+            var one: u64 = 1;
+            _ = std.c.write(self.wake_wr, &one, @sizeOf(u64));
+        } else {
+            var b: [1]u8 = .{1};
+            _ = std.c.write(self.wake_wr, &b, 1);
         }
     }
 
     fn waker(self: *HostMux) net.HostWaker {
-        return .{
-            .ctx = self,
-            .wake_fn = onWake,
-        };
+        return .{ .ctx = self, .wake_fn = wakerCallback };
     }
 
-    fn onWake(ctx: ?*anyopaque) void {
-        const self: *HostMux = @ptrCast(@alignCast(ctx.?));
-        _ = self.waker_calls.fetchAdd(1, .acq_rel);
-        const b = [1]u8{1};
-        _ = c.write(self.pipe_wr, &b, 1);
-    }
-
-    /// Block inside OS `kevent()` / `epoll_wait()` until `HostWaker` fires (or `timeout_ms` expires).
-    fn waitOnce(self: *HostMux, timeout_ms: u32) !bool {
+    fn waitOnce(self: *HostMux, timeout_ms: i32) !bool {
         self.mux_waits += 1;
-        var ready = false;
-        if (builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd or builtin.os.tag == .openbsd) {
-            var out: [1]c.Kevent = undefined;
-            const ts = c.timespec{
-                .sec = @intCast(timeout_ms / 1000),
-                .nsec = @intCast(@as(u64, timeout_ms % 1000) * std.time.ns_per_ms),
+        if (is_linux) {
+            var evs: [4]std.os.linux.epoll_event = undefined;
+            const rc = std.c.epoll_wait(self.mux_fd, &evs, evs.len, timeout_ms);
+            if (rc <= 0) return false;
+            var cnt: u64 = 0;
+            while (std.c.read(self.wake_rd, &cnt, @sizeOf(u64)) > 0) {}
+            return true;
+        } else if (is_darwin_or_bsd) {
+            var ts = std.c.timespec{
+                .sec = @divTrunc(timeout_ms, 1000),
+                .nsec = @as(isize, @rem(timeout_ms, 1000)) * 1_000_000,
             };
-            const rc = c.kevent(self.mux_fd, @ptrCast(&out), 0, @ptrCast(&out), 1, &ts);
-            if (rc < 0) return error.KeventWaitFailed;
-            ready = rc > 0;
-        } else if (builtin.os.tag == .linux) {
-            var out: [1]std.os.linux.epoll_event = undefined;
-            const rc = std.os.linux.epoll_wait(@intCast(self.mux_fd), &out, 1, @intCast(timeout_ms));
-            ready = rc > 0;
-        }
-        if (ready) {
+            var empty: [0]std.c.Kevent = .{};
+            var out: [4]std.c.Kevent = undefined;
+            const rc = std.c.kevent(self.mux_fd, &empty, 0, &out, out.len, &ts);
+            if (rc <= 0) return false;
             var drain_buf: [64]u8 = undefined;
-            while (c.read(self.pipe_rd, &drain_buf, drain_buf.len) > 0) {}
+            while (std.c.read(self.wake_rd, &drain_buf, drain_buf.len) > 0) {}
+            return true;
+        } else {
+            return error.UnsupportedHostOs;
         }
-        return ready;
     }
 };
 
@@ -124,50 +122,85 @@ fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision 
     return .admit;
 }
 
-/// Wait on `mux` using `drainEvents` (budgeted to `batch_size`) until an event matching `target_id` arrives.
-fn awaitOp(
-    ep: *net.Endpoint,
-    mux: *HostMux,
-    target_id: net.OpId,
-    pending: *std.ArrayListUnmanaged(net.EndpointEvent),
+/// Unified single-loop driver hosting ALL endpoints (`srv`, `cli_a`, `cli_b`) on ONE `HostMux`.
+const SingleLoopHost = struct {
+    const num_eps = 3;
+
     alloc: std.mem.Allocator,
-    batch_size: usize,
-) !net.OpResult {
-    // Check already-drained pending buffer first.
-    for (pending.items, 0..) |ev, i| {
-        if (ev.op_completed.op_id.toInt() == target_id.toInt()) {
-            const found = pending.orderedRemove(i);
-            return found.op_completed.result;
+    mux: *HostMux,
+    eps: [num_eps]*net.Endpoint,
+    pending: [num_eps]std.ArrayListUnmanaged(net.EndpointEvent) = .{ .empty, .empty, .empty },
+
+    fn deinit(self: *SingleLoopHost) void {
+        for (0..num_eps) |idx| {
+            for (self.pending[idx].items) |ev| {
+                switch (ev.op_completed.result) {
+                    .stream_read => |rd| self.eps[idx].releaseEventBuffer(rd.buf),
+                    .stream_opened, .stream_accepted => |sv| {
+                        var s = sv;
+                        s.close();
+                    },
+                    .connected, .connection_accepted => |cv| {
+                        var c = cv;
+                        c.close();
+                    },
+                    else => {},
+                }
+            }
+            self.pending[idx].deinit(self.alloc);
         }
     }
 
-    var scratch: [16]net.EndpointEvent = undefined;
-    const cap = @min(batch_size, scratch.len);
-    for (0..200) |_| {
-        while (true) {
-            const dr = ep.drainEvents(scratch[0..cap]);
-            for (scratch[0..dr.count]) |ev| {
-                if (ev.op_completed.op_id.toInt() == target_id.toInt()) {
-                    // Save any remaining drained events from this batch for later lookups.
-                    continue;
-                }
-                try pending.append(alloc, ev);
+    fn takePending(self: *SingleLoopHost, ep_idx: usize, target_id: net.OpId) ?net.OpResult {
+        for (self.pending[ep_idx].items, 0..) |ev, i| {
+            if (ev.op_completed.op_id.eql(target_id)) {
+                const found = self.pending[ep_idx].orderedRemove(i);
+                return found.op_completed.result;
             }
-            for (scratch[0..dr.count]) |ev| {
-                if (ev.op_completed.op_id.toInt() == target_id.toInt()) {
-                    if (dr.has_more) _ = ep.rearmHostWaker();
-                    return ev.op_completed.result;
-                }
-            }
-            if (!dr.has_more) break;
         }
-        // Only sleep in kqueue/epoll if waker is armed (zero lost wakeups).
-        if (ep.rearmHostWaker()) {
-            if (!try mux.waitOnce(3000)) return error.WaitTimeout;
-        }
+        return null;
     }
-    return error.WaitTimeout;
-}
+
+    fn pollAllOnce(self: *SingleLoopHost, batch_size: usize) !bool {
+        var scratch: [16]net.EndpointEvent = undefined;
+        const cap = @min(batch_size, scratch.len);
+        var any_more = false;
+        for (0..num_eps) |idx| {
+            const dr = self.eps[idx].drainEvents(scratch[0..cap]);
+            for (scratch[0..dr.count]) |ev| {
+                try self.pending[idx].append(self.alloc, ev);
+            }
+            if (dr.has_more) any_more = true;
+        }
+        return any_more;
+    }
+
+    /// Drive the single shared `HostMux` with budgeted `drainEvents(batch_size)` + reliable
+    /// rearm across ALL endpoints until `target_id` completes on `ep_idx`.
+    fn awaitOp(self: *SingleLoopHost, ep_idx: usize, target_id: net.OpId, batch_size: usize) !net.OpResult {
+        if (self.takePending(ep_idx, target_id)) |r| return r;
+
+        for (0..4000) |_| {
+            while (true) {
+                const any_more = try self.pollAllOnce(batch_size);
+                if (self.takePending(ep_idx, target_id)) |r| {
+                    if (any_more) _ = self.eps[ep_idx].rearmHostWaker();
+                    return r;
+                }
+                if (!any_more) break;
+            }
+            // Rearm EVERY endpoint atomically; sleep in kqueue/epoll ONLY when ALL are empty.
+            var all_armed = true;
+            for (0..num_eps) |idx| {
+                if (!self.eps[idx].rearmHostWaker()) all_armed = false;
+            }
+            if (all_armed) {
+                if (!try self.mux.waitOnce(3000)) return error.WaitTimeout;
+            }
+        }
+        return error.WaitTimeout;
+    }
+};
 
 pub fn main() !void {
     var gpa_state = std.heap.DebugAllocator(.{}).init;
@@ -186,18 +219,17 @@ pub fn main() !void {
     const cli_a_id = try net.Identity.fromSeed(@splat(0x52));
     const cli_b_id = try net.Identity.fromSeed(@splat(0x53));
 
-    var srv_mux = try HostMux.init();
-    defer srv_mux.deinit();
-    var cli_mux = try HostMux.init();
-    defer cli_mux.deinit();
+    // ONE shared OS multiplexer (`kqueue` / `epoll`) for ALL endpoints!
+    var mux = try HostMux.init();
+    defer mux.deinit();
 
     var srv = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = srv_id,
         .listen_address = .{ .ip4 = .loopback(0) },
-        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 8, .max_total_streams = 16 },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 128, .max_total_streams = 256 },
     });
     defer srv.deinit();
-    try srv.setHostWaker(srv_mux.waker());
+    try srv.setHostWaker(mux.waker());
     try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
 
     var cli_a = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -205,83 +237,179 @@ pub fn main() !void {
         .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 2, .max_total_streams = 8 },
     });
     defer cli_a.deinit();
-    try cli_a.setHostWaker(cli_mux.waker());
+    try cli_a.setHostWaker(mux.waker());
     try cli_a.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
 
     var cli_b = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = cli_b_id,
-        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 4 },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 128, .max_total_streams = 256 },
     });
     defer cli_b.deinit();
-    try cli_b.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+    try cli_b.setHostWaker(mux.waker());
 
-    var srv_pending: std.ArrayListUnmanaged(net.EndpointEvent) = .empty;
-    defer srv_pending.deinit(alloc);
-    var cli_pending: std.ArrayListUnmanaged(net.EndpointEvent) = .empty;
-    defer cli_pending.deinit(alloc);
+    const ep_srv: usize = 0;
+    const ep_a: usize = 1;
+    const ep_b: usize = 2;
+    var host = SingleLoopHost{
+        .alloc = alloc,
+        .mux = &mux,
+        .eps = .{ &srv, &cli_a, &cli_b },
+    };
+    defer host.deinit();
 
-    var conn_a = try cli_a.connect(srv.peerId(), alpn);
-    defer conn_a.close();
-    var srv_a = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
-    defer srv_a.close();
+    // 1. Full non-blocking connect + connectAddress + acceptConnection + parked-accept cancel
+    //    driven concurrently on ONE single kqueue/epoll loop (zero sync connect/accept!).
+    const srv_addr = try srv.address();
+    const op_acc_1 = try srv.submitAcceptConnection(alpn);
+    const op_acc_2 = try srv.submitAcceptConnection(alpn);
+    const op_acc_cancel = try srv.submitAcceptConnection(alpn);
+    const op_dial_a = try cli_a.submitConnect(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
+    const op_dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
 
-    var conn_b = try cli_b.connect(srv.peerId(), alpn);
-    defer conn_b.close();
-    var srv_b = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
-    defer srv_b.close();
+    var conn_a = switch (try host.awaitOp(ep_a, op_dial_a, 2)) {
+        .connected => |c| c,
+        else => return error.ExpectedConnectA,
+    };
+    var conn_b = switch (try host.awaitOp(ep_b, op_dial_b, 2)) {
+        .connected => |c| c,
+        else => return error.ExpectedConnectB,
+    };
+    const srv_c1 = switch (try host.awaitOp(ep_srv, op_acc_1, 2)) {
+        .connection_accepted => |c| c,
+        else => return error.ExpectedAccept1,
+    };
+    const srv_c2 = switch (try host.awaitOp(ep_srv, op_acc_2, 2)) {
+        .connection_accepted => |c| c,
+        else => return error.ExpectedAccept2,
+    };
+    var srv_a = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c1 else srv_c2;
+    var srv_b = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c2 else srv_c1;
 
-    // 1. Active stream-open quota (`max_streams_per_connection = 2`):
-    //    2 succeed, 3rd returns `error.ResourceExhausted`; after closing 1, next succeeds!
+    srv.cancelOp(op_acc_cancel);
+    switch (try host.awaitOp(ep_srv, op_acc_cancel, 2)) {
+        .err => |e| if (e != error.Canceled) return error.ExpectedAcceptCanceled,
+        else => return error.ExpectedAcceptCanceled,
+    }
+    std.debug.print("[ok] 1. non-blocking submitConnect/submitConnectAddress + submitAcceptConnection + cancelOp on single mux\n", .{});
+
+    // 2. Local active stream-open quota (`max_streams_per_connection = 2`) + non-blocking `submitCloseStream` recovery!
     const op_s1 = try cli_a.submitOpenStream(&conn_a, .{ .class = .control });
     const op_s2 = try cli_a.submitOpenStream(&conn_a, .{ .class = .interactive });
     const op_s3 = try cli_a.submitOpenStream(&conn_a, .{ .class = .bulk });
 
-    var s1 = switch (try awaitOp(&cli_a, &cli_mux, op_s1, &cli_pending, alloc, 2)) {
+    var s1 = switch (try host.awaitOp(ep_a, op_s1, 2)) {
         .stream_opened => |s| s,
         else => return error.ExpectedStream1,
     };
-    defer s1.close();
-    var s2 = switch (try awaitOp(&cli_a, &cli_mux, op_s2, &cli_pending, alloc, 2)) {
+    var s2 = switch (try host.awaitOp(ep_a, op_s2, 2)) {
         .stream_opened => |s| s,
         else => return error.ExpectedStream2,
     };
-    switch (try awaitOp(&cli_a, &cli_mux, op_s3, &cli_pending, alloc, 2)) {
+    switch (try host.awaitOp(ep_a, op_s3, 2)) {
         .err => |e| if (e != error.ResourceExhausted) return error.ExpectedResourceExhausted,
         else => return error.ExpectedQuotaError,
     }
-    s2.close();
+    const op_close_s2 = try cli_a.submitCloseStream(&s2);
+    switch (try host.awaitOp(ep_a, op_close_s2, 2)) {
+        .stream_closed => {},
+        else => return error.ExpectedCloseS2,
+    }
     const op_s4 = try cli_a.submitOpenStream(&conn_a, .{ .class = .interactive });
-    var s4 = switch (try awaitOp(&cli_a, &cli_mux, op_s4, &cli_pending, alloc, 2)) {
+    var s4 = switch (try host.awaitOp(ep_a, op_s4, 2)) {
         .stream_opened => |s| s,
         else => return error.ExpectedStream4AfterClose,
     };
-    defer s4.close();
-    std.debug.print("[ok] 1. active stream-open quota enforced (2/2 cap, 3rd ResourceExhausted, recovered after close)\n", .{});
+    std.debug.print("[ok] 2. local stream-open quota (2/2 cap -> ResourceExhausted) recovered via non-blocking submitCloseStream\n", .{});
 
-    // 2. Pooled non-blocking write + read + half-close FIN -> peer EOF over real kqueue/epoll!
+    // 3. Remote QUIC MAX_STREAMS stream-open credit exhaustion & recovery on the SAME single loop!
+    //    `cli_b` & `srv_b` both allow 128 local streams, exceeding OpenSSL's initial 100-bidi-stream
+    //    QUIC peer credit. Open 100 streams + submit 101st (parks waiting for peer MAX_STREAMS),
+    //    then have `cli_b` & `srv_b` close streams non-blockingly on the same loop -> 101st succeeds!
+    const credit_count: usize = 100;
+    var credit_cli_streams: [credit_count]net.Stream = undefined;
+    var credit_srv_streams: [credit_count]net.Stream = undefined;
+    for (0..credit_count) |i| {
+        const oid_open = try cli_b.submitOpenStream(&conn_b, .{});
+        credit_cli_streams[i] = switch (try host.awaitOp(ep_b, oid_open, 4)) {
+            .stream_opened => |s| s,
+            else => return error.ExpectedCreditStreamOpen,
+        };
+        const oid_w = try cli_b.submitWrite(&credit_cli_streams[i], "c");
+        const oid_acc = try srv.submitAcceptStream(&srv_b);
+        switch (try host.awaitOp(ep_b, oid_w, 4)) {
+            .stream_written => {},
+            else => return error.ExpectedCreditWrite,
+        }
+        credit_srv_streams[i] = switch (try host.awaitOp(ep_srv, oid_acc, 4)) {
+            .stream_accepted => |s| s,
+            else => return error.ExpectedCreditAccept,
+        };
+    }
+
+    // 101st openStream MUST park (waiting for peer QUIC MAX_STREAMS credit, NOT failing ResourceExhausted!).
+    const op_credit_101 = try cli_b.submitOpenStream(&conn_b, .{});
+    // Close first 4 streams cleanly on BOTH sides so server transmits QUIC MAX_STREAMS credit!
+    for (0..4) |i| {
+        const op_fc = try cli_b.submitFinishWrite(&credit_cli_streams[i]);
+        const op_fs = try srv.submitFinishWrite(&credit_srv_streams[i]);
+        _ = try host.awaitOp(ep_b, op_fc, 4);
+        _ = try host.awaitOp(ep_srv, op_fs, 4);
+        const op_cc = try cli_b.submitCloseStream(&credit_cli_streams[i]);
+        const op_cs = try srv.submitCloseStream(&credit_srv_streams[i]);
+        _ = try host.awaitOp(ep_b, op_cc, 4);
+        _ = try host.awaitOp(ep_srv, op_cs, 4);
+    }
+    var credit_101 = switch (try host.awaitOp(ep_b, op_credit_101, 4)) {
+        .stream_opened => |s| s,
+        else => return error.ExpectedCredit101Recovery,
+    };
+    // Exercise 101st stream end-to-end and close all 101 streams cleanly on both sides!
+    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&credit_101, "R"), 4);
+    var credit_srv_101 = switch (try host.awaitOp(ep_srv, try srv.submitAcceptStream(&srv_b), 4)) {
+        .stream_accepted => |s| s,
+        else => return error.ExpectedCredit101Accept,
+    };
+    switch (try host.awaitOp(ep_srv, try srv.submitRead(&credit_srv_101, 16), 4)) {
+        .stream_read => |rd| {
+            defer srv.releaseEventBuffer(rd.buf);
+            if (!std.mem.eql(u8, "R", rd.buf.slice())) return error.Credit101PayloadMismatch;
+        },
+        else => return error.ExpectedCredit101Read,
+    }
+    _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&credit_101), 4);
+    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&credit_srv_101), 4);
+    for (4..credit_count) |i| {
+        _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&credit_cli_streams[i]), 8);
+        _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&credit_srv_streams[i]), 8);
+    }
+    std.debug.print("[ok] 3. remote QUIC MAX_STREAMS credit exhaustion (100/100) + recovery (101st stream opened) verified on single mux\n", .{});
+
+    // 4. Pooled non-blocking submitWrite + submitFinishWrite + submitAcceptStream + submitRead -> peer EOF!
     const payload = "hello-via-sdk-reactor-and-host-waker!";
     const op_w = try cli_a.submitWrite(&s1, payload);
     const op_fin = try cli_a.submitFinishWrite(&s1);
+    const op_acc_s1 = try srv.submitAcceptStream(&srv_a);
 
-    const written = switch (try awaitOp(&cli_a, &cli_mux, op_w, &cli_pending, alloc, 2)) {
+    const written = switch (try host.awaitOp(ep_a, op_w, 2)) {
         .stream_written => |n| n,
         else => return error.ExpectedWriteComplete,
     };
     if (written != payload.len) return error.ShortWrite;
-    switch (try awaitOp(&cli_a, &cli_mux, op_fin, &cli_pending, alloc, 2)) {
+    switch (try host.awaitOp(ep_a, op_fin, 2)) {
         .stream_finished => {},
         else => return error.ExpectedFinishComplete,
     }
-
-    var srv_s1 = try srv_a.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
-    defer srv_s1.close();
+    var srv_s1 = switch (try host.awaitOp(ep_srv, op_acc_s1, 2)) {
+        .stream_accepted => |s| s,
+        else => return error.ExpectedAcceptS1,
+    };
 
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(alloc);
     var saw_eof = false;
     while (!saw_eof) {
         const op_r = try srv.submitRead(&srv_s1, 4096);
-        switch (try awaitOp(&srv, &srv_mux, op_r, &srv_pending, alloc, 2)) {
+        switch (try host.awaitOp(ep_srv, op_r, 2)) {
             .stream_read => |rd| {
                 defer srv.releaseEventBuffer(rd.buf);
                 if (rd.buf.len > 0) try received.appendSlice(alloc, rd.buf.slice());
@@ -291,20 +419,20 @@ pub fn main() !void {
         }
     }
     if (!std.mem.eql(u8, payload, received.items)) return error.PayloadMismatch;
-    std.debug.print("[ok] 2. pooled async write/read + half-close FIN -> peer EOF verified (bytes={d})\n", .{received.items.len});
+    std.debug.print("[ok] 4. pooled non-blocking write/acceptStream/read + half-close FIN -> peer EOF (bytes={d})\n", .{received.items.len});
 
-    // 3. O(1) lock-free `cancelOp` on a parked `submitRead` -> `error.Canceled`.
+    // 5. O(1) lock-free `cancelOp` on a parked `submitRead` -> `error.Canceled`.
     const op_parked_read = try cli_a.submitRead(&s1, 1024);
     const c0 = std.Io.Clock.awake.now(io).nanoseconds;
     cli_a.cancelOp(op_parked_read);
     const cancel_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - c0, std.time.ns_per_us);
-    switch (try awaitOp(&cli_a, &cli_mux, op_parked_read, &cli_pending, alloc, 2)) {
+    switch (try host.awaitOp(ep_a, op_parked_read, 2)) {
         .err => |e| if (e != error.Canceled) return error.ExpectedCanceled,
         else => return error.ExpectedCanceled,
     }
-    std.debug.print("[ok] 3. O(1) lock-free cancelOp on parked submitRead -> Canceled (host_call_us={d})\n", .{cancel_us});
+    std.debug.print("[ok] 5. O(1) lock-free cancelOp on parked submitRead -> Canceled (host_call_us={d})\n", .{cancel_us});
 
-    // 4. Budgeted drain (`batch=2`) + coalesced waker + reliable rearm across 6 writes.
+    // 6. Budgeted drain (`batch=2`) + coalesced waker + reliable rearm across 6 writes.
     var op_ws: [6]net.OpId = undefined;
     for (0..6) |i| {
         var msg_buf: [16]u8 = undefined;
@@ -312,52 +440,84 @@ pub fn main() !void {
         op_ws[i] = try cli_a.submitWrite(&s4, msg);
     }
     for (op_ws) |oid| {
-        switch (try awaitOp(&cli_a, &cli_mux, oid, &cli_pending, alloc, 2)) {
+        switch (try host.awaitOp(ep_a, oid, 2)) {
             .stream_written => |n| if (n == 0) return error.ZeroWrite,
             else => |other| {
-                std.debug.print("UNEXPECTED BATCH WRITE RESULT for op={d}: {any}\n", .{ oid.toInt(), other });
+                std.debug.print("UNEXPECTED BATCH WRITE RESULT: {any}\n", .{other});
                 return error.ExpectedBatchWrite;
             },
         }
     }
-    std.debug.print("[ok] 4. budgeted drainEvents(batch=2) + reliable rearm verified (cli_wakes={d}, cli_mux_waits={d})\n", .{
-        cli_mux.waker_calls.load(.acquire),
-        cli_mux.mux_waits,
+    std.debug.print("[ok] 6. budgeted drainEvents(batch=2) + reliable rearm verified (shared_wakes={d}, mux_waits={d})\n", .{
+        mux.waker_calls.load(.acquire),
+        mux.mux_waits,
     });
 
-    // 5. Non-blocking `submitRevokePeer` -> reliable terminal `.peer_revoked`, while sibling B survives!
-    var sb_cli = try conn_b.openStream();
-    defer sb_cli.close();
-    try sb_cli.writeAllWithOptions("sibling-alive-1", .{ .timeout_ms = 2000 });
-    var sb_srv = try srv_b.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
-    defer sb_srv.close();
-    var sb_buf: [32]u8 = undefined;
-    const n_b1 = try sb_srv.readWithOptions(&sb_buf, .{ .timeout_ms = 2000 });
-    if (!std.mem.eql(u8, "sibling-alive-1", sb_buf[0..n_b1])) return error.SiblingMismatch;
+    // 7. Non-blocking `submitRevokePeer` -> reliable terminal `.peer_revoked`, while sibling `cli_b`
+    //    keeps exchanging messages non-blockingly on the SAME single host loop!
+    var sb_cli = switch (try host.awaitOp(ep_b, try cli_b.submitOpenStream(&conn_b, .{}), 2)) {
+        .stream_opened => |s| s,
+        else => return error.ExpectedSiblingOpen,
+    };
+    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&sb_cli, "sibling-alive-1"), 2);
+    var sb_srv = switch (try host.awaitOp(ep_srv, try srv.submitAcceptStream(&srv_b), 2)) {
+        .stream_accepted => |s| s,
+        else => return error.ExpectedSiblingAccept,
+    };
+    switch (try host.awaitOp(ep_srv, try srv.submitRead(&sb_srv, 64), 2)) {
+        .stream_read => |rd| {
+            defer srv.releaseEventBuffer(rd.buf);
+            if (!std.mem.eql(u8, "sibling-alive-1", rd.buf.slice())) return error.SiblingMismatch1;
+        },
+        else => return error.ExpectedSiblingRead1,
+    }
 
     const op_rev = try srv.submitRevokePeer(cli_a.peerId());
-    switch (try awaitOp(&srv, &srv_mux, op_rev, &srv_pending, alloc, 2)) {
+    switch (try host.awaitOp(ep_srv, op_rev, 2)) {
         .peer_revoked => |r| try r,
         else => return error.ExpectedPeerRevoked,
     }
     if (!srv_a.isClosed()) return error.RevokedConnStillOpen;
-    // Sibling B must continue working unimpeded!
-    try sb_cli.writeAllWithOptions("sibling-alive-2", .{ .timeout_ms = 2000 });
-    const n_b2 = try sb_srv.readWithOptions(&sb_buf, .{ .timeout_ms = 2000 });
-    if (!std.mem.eql(u8, "sibling-alive-2", sb_buf[0..n_b2])) return error.SiblingMismatch2;
-    std.debug.print("[ok] 5. non-blocking submitRevokePeer terminal result verified; sibling peer continuous\n", .{});
 
-    // 6. Non-blocking `submitShutdown` -> reliable terminal `.shutdown_complete` on kqueue/epoll!
-    const op_sd = try srv.submitShutdown();
-    switch (try awaitOp(&srv, &srv_mux, op_sd, &srv_pending, alloc, 2)) {
-        .shutdown_complete => {},
-        else => return error.ExpectedShutdownComplete,
+    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&sb_cli, "sibling-alive-2"), 2);
+    switch (try host.awaitOp(ep_srv, try srv.submitRead(&sb_srv, 64), 2)) {
+        .stream_read => |rd| {
+            defer srv.releaseEventBuffer(rd.buf);
+            if (!std.mem.eql(u8, "sibling-alive-2", rd.buf.slice())) return error.SiblingMismatch2;
+        },
+        else => return error.ExpectedSiblingRead2,
     }
-    std.debug.print("[ok] 6. non-blocking submitShutdown terminal result verified (srv_wakes={d}, srv_mux_waits={d})\n", .{
-        srv_mux.waker_calls.load(.acquire),
-        srv_mux.mux_waits,
+    std.debug.print("[ok] 7. non-blocking submitRevokePeer verified; sibling peer continuous on single mux\n", .{});
+
+    // 8. Non-blocking close of ALL remaining streams/connections + `submitShutdown` on ALL 3 endpoints!
+    _ = try host.awaitOp(ep_a, try cli_a.submitCloseStream(&s1), 2);
+    _ = try host.awaitOp(ep_a, try cli_a.submitCloseStream(&s4), 2);
+    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&srv_s1), 2);
+    _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&sb_cli), 2);
+    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&sb_srv), 2);
+
+    _ = try host.awaitOp(ep_a, try cli_a.submitCloseConnection(&conn_a), 2);
+    _ = try host.awaitOp(ep_srv, try srv.submitCloseConnection(&srv_a), 2);
+    _ = try host.awaitOp(ep_b, try cli_b.submitCloseConnection(&conn_b), 2);
+    _ = try host.awaitOp(ep_srv, try srv.submitCloseConnection(&srv_b), 2);
+
+    const op_sd_srv = try srv.submitShutdown();
+    const op_sd_a = try cli_a.submitShutdown();
+    const op_sd_b = try cli_b.submitShutdown();
+    if (try host.awaitOp(ep_srv, op_sd_srv, 2) != .shutdown_complete) return error.ExpectedShutdownSrv;
+    if (try host.awaitOp(ep_a, op_sd_a, 2) != .shutdown_complete) return error.ExpectedShutdownA;
+    if (try host.awaitOp(ep_b, op_sd_b, 2) != .shutdown_complete) return error.ExpectedShutdownB;
+
+    // Unregister HostWaker cleanly (barrier) before destroying shared `mux`.
+    srv.setHostWaker(null) catch {};
+    cli_a.setHostWaker(null) catch {};
+    cli_b.setHostWaker(null) catch {};
+
+    std.debug.print("[ok] 8. non-blocking close + submitShutdown verified across all 3 endpoints (total_wakes={d}, total_mux_waits={d})\n", .{
+        mux.waker_calls.load(.acquire),
+        mux.mux_waits,
     });
-    std.debug.print("PASS: independent OS event-loop consumer ({s}) verified single SDK-driven Reactor + HostWaker + budgeted drain + reliable rearm + zero leak\n", .{
-        if (builtin.os.tag == .linux) "epoll" else "kqueue",
+    std.debug.print("PASS: single-loop both-ends OS multiplexer ({s}) verified full non-blocking lifecycle + MAX_STREAMS credit recovery + zero leak\n", .{
+        if (is_linux) "epoll" else "kqueue",
     });
 }
