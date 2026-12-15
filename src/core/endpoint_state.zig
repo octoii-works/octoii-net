@@ -125,6 +125,7 @@ pub const EndpointState = struct {
     reactor_worker_reserved: bool = false,
     cmd_queue: cmd.Queue = .{},
     writer_guard: cmd.WriterGuard = .{},
+    async_init_mu: wake.OsMutex = .{},
     async_state: ?*async_api.AsyncState = null,
     async_state_atomic: std.atomic.Value(?*async_api.AsyncState) = .init(null),
     group: std.Io.Group = .init,

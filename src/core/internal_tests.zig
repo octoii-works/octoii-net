@@ -3727,7 +3727,7 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     // Submit 4 waves of 64 writes (= 256 normal slots) WITHOUT draining any completions,
     // letting each wave complete on the Reactor (releasing its pooled write buffers while
     // retaining its pre-reserved completion slot until host drain!).
-    var normal_ids: std.ArrayListUnmanaged(u64) = .empty;
+    var normal_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer normal_ids.deinit(alloc);
     for (0..4) |_| {
         for (0..64) |_| {
@@ -3742,7 +3742,7 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     try std.testing.expectError(error.ResourceExhausted, cli.submitWrite(&c_st, "overflow"));
 
     // Submit 20 (>16) lifecycle revokes with ZERO drain (even while all 256 normal slots are full!).
-    var revoke_ids: [20]u64 = undefined;
+    var revoke_ids: [20]u128 = undefined;
     for (0..20) |i| {
         const dummy_peer = PeerId{ .bytes = @splat(@as(u8, @intCast(0xA0 + i))) };
         const rid = try cli.submitRevokePeer(dummy_peer);
@@ -3886,7 +3886,7 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     } else |_| {}
     defer for (0..held_workers) |_| srv_st.tracker.releaseWorker();
 
-    var filler_ids: std.ArrayListUnmanaged(u64) = .empty;
+    var filler_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer filler_ids.deinit(alloc);
     while (srv.submitWrite(&s_st, "")) |fid| {
         try filler_ids.append(alloc, fid.toInt());
@@ -4008,6 +4008,272 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
         if (dr.count == 0) {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
             try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+}
+
+test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex holds and setHostWaker(null) enforces callback barrier" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "p04-hotpath-barrier/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x96)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x97)),
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("hi", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+    var hi_buf: [2]u8 = undefined;
+    _ = try s_st.readWithOptions(&hi_buf, .{ .timeout_ms = 2000 });
+
+    // Part A: Pause BOTH `ep.mutex` AND `ep.client_init_mutex` for 80ms while the host
+    // executes async hot-path calls (`submitOpenStream`, `submitRead`, `submitWrite`,
+    // `cancelOp`, `drainEvents`, `rearmHostWaker`). None may stall on those locks!
+    const srv_st = srv.state.?;
+    var locks_held = std.atomic.Value(bool).init(false);
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, struct {
+        fn hold(my_io: std.Io, ep_st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            ep_st.client_init_mutex.lockUncancelable(my_io);
+            defer ep_st.client_init_mutex.unlock(my_io);
+            ep_st.mutex.lockUncancelable(my_io);
+            defer ep_st.mutex.unlock(my_io);
+            ready.store(true, .release);
+            my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+        }
+    }.hold, .{ io, srv_st, &locks_held });
+    while (!locks_held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const op_r = try srv.submitRead(&s_st, 64);
+    const op_w = try srv.submitWrite(&s_st, "ok");
+    const op_o = try srv.submitOpenStream(&s_conn, .{});
+    srv.cancelOp(op_r);
+    var scratch: [8]endpoint.EndpointEvent = undefined;
+    _ = srv.drainEvents(&scratch);
+    _ = srv.rearmHostWaker();
+    const hot_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+    try g.await(io);
+
+    // Must complete well under the 80ms paused lock window!
+    try std.testing.expect(hot_us < 25_000);
+    _ = op_w;
+    _ = op_o;
+
+    // Drain Part A completions cleanly before Part B.
+    const dl_a = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    var drained_a: usize = 0;
+    while (drained_a < 3) {
+        const dr = srv.drainEvents(&scratch);
+        for (scratch[0..dr.count]) |ev| {
+            drained_a += 1;
+            switch (ev.op_completed.result) {
+                .stream_opened => |sv| {
+                    var s = sv;
+                    s.close();
+                },
+                .stream_read => |rd| srv.releaseEventBuffer(rd.buf),
+                else => {},
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    // Part B: Waker unregister callback barrier.
+    // Install a HostWaker that sleeps 60ms inside `wake_fn`; once `wake_fn` has started,
+    // `setHostWaker(null)` MUST wait until `wake_fn` returns so freeing `ctx` cannot UAF!
+    const BarrierCtx = struct {
+        io: std.Io,
+        entered: std.atomic.Value(bool) = .init(false),
+        exited: std.atomic.Value(bool) = .init(false),
+        fn wakeFn(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.entered.store(true, .release);
+            self.io.sleep(.fromMilliseconds(60), .awake) catch {};
+            self.exited.store(true, .release);
+        }
+    };
+    var bctx = BarrierCtx{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &bctx, .wake_fn = BarrierCtx.wakeFn });
+
+    // Trigger a completion on `srv` so the Reactor invokes `BarrierCtx.wakeFn`.
+    _ = try srv.submitWrite(&s_st, "trigger-waker");
+    const dl_enter = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (!bctx.entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_enter) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // Unregistering while `wake_fn` is in-flight MUST block until `wake_fn` has returned!
+    try srv.setHostWaker(null);
+    try std.testing.expect(bctx.exited.load(.acquire));
+}
+
+test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_opened even across immediate re-enroll" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "p03b-publish-gate/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x98)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x99)),
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("gated-secret-payload", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+
+    // Ensure AsyncState exists and install a deterministic gate that pauses the Reactor
+    // AFTER its `isPeerOpRevoked` check and right BEFORE `events.pushGuaranteed`!
+    const Gate = struct {
+        io: std.Io,
+        target_op: std.atomic.Value(u128) = .init(0),
+        paused: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        fn beforePublish(raw: ?*anyopaque, op_id: endpoint.OpId) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const t = self.target_op.load(.acquire);
+            if (t == 0 or op_id.toInt() != t) return;
+            self.paused.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    };
+    try srv.setHostWaker(null);
+    const as = srv.state.?.async_state.?;
+
+    // Test BOTH `.read` AND `.open_stream` across the exact pause window + immediate re-enroll!
+    inline for (.{ true, false }) |is_read_case| {
+        if (!is_read_case) {
+            // Re-establish fresh connection for the second sub-case after first revoke+re-enroll.
+            c_st.close();
+            s_st.close();
+            c_conn.close();
+            s_conn.close();
+            c_conn = try cli.connect(srv.peerId(), alpn);
+            s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+            c_st = try c_conn.openStream();
+            try c_st.writeAllWithOptions("x", .{ .timeout_ms = 2000 });
+            s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            var xb: [1]u8 = undefined;
+            _ = try s_st.readWithOptions(&xb, .{ .timeout_ms = 2000 });
+        }
+
+        var gate = Gate{ .io = io };
+        as.test_before_publish_ctx = &gate;
+        as.test_before_publish_fn = Gate.beforePublish;
+        defer {
+            gate.release.store(true, .release);
+            as.test_before_publish_fn = null;
+            as.test_before_publish_ctx = null;
+        }
+
+        const gated_op = if (is_read_case)
+            try srv.submitRead(&s_st, 1024)
+        else
+            try srv.submitOpenStream(&s_conn, .{});
+        gate.target_op.store(gated_op.toInt(), .release);
+
+        // Wait until Reactor has passed its `isPeerOpRevoked` check and paused right BEFORE `pushGuaranteed`!
+        const dl_p = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (!gate.paused.load(.acquire)) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_p) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+
+        // While Reactor is paused AFTER its check and BEFORE `pushGuaranteed`:
+        // 1) Host calls `submitRevokePeer` (synchronous fence + first scrub see empty ring!)
+        const op_rev = try srv.submitRevokePeer(cli.peerId());
+        // 2) Host immediately re-enrolls `cli`!
+        try srv.enrollPeer(cli.peerId(), &.{});
+        // 3) Unpause Reactor so it executes `pushGuaranteed`, and IMMEDIATELY spin `drainEvents`
+        //    to grab `gated_op` BEFORE Reactor's next turn can run `.revoke_peer`!
+        gate.release.store(true, .release);
+
+        var saw_gated = false;
+        var saw_rev = false;
+        var ev_buf: [8]endpoint.EndpointEvent = undefined;
+        const dl_d = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (!saw_gated or !saw_rev) {
+            const dr = srv.drainEvents(&ev_buf);
+            for (ev_buf[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.toInt() == gated_op.toInt()) {
+                    saw_gated = true;
+                    switch (ev.op_completed.result) {
+                        .err => |e| try std.testing.expectEqual(error.PeerRevoked, e),
+                        .stream_read => |rd| {
+                            srv.releaseEventBuffer(rd.buf);
+                            return error.StaleReadEscapedPublishGate;
+                        },
+                        .stream_opened => |sv| {
+                            var s = sv;
+                            s.close();
+                            return error.StaleStreamEscapedPublishGate;
+                        },
+                        else => return error.UnexpectedGatedResult,
+                    }
+                } else if (ev.op_completed.op_id.toInt() == op_rev.toInt()) {
+                    saw_rev = true;
+                    switch (ev.op_completed.result) {
+                        .peer_revoked => |r| try r,
+                        else => return error.ExpectedPeerRevoked,
+                    }
+                }
+            }
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_d) return error.DeadlineExceeded;
+                std.atomic.spinLoopHint();
+            }
         }
     }
 }

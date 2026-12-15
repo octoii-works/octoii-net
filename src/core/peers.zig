@@ -182,6 +182,15 @@ pub fn fencePeerRevocationSync(st: *EndpointState, peer_id: PeerId) RevokeFenceR
         op_node = node.next;
     }
 
+    // Mark every pre-revocation live/queued connection revoked synchronously so
+    // lock-free host submitters and `drainEvents` observe revocation immediately
+    // even before Reactor teardown runs and even across immediate `enrollPeer`.
+    for (st.all_connections.items) |conn| {
+        if (conn.peer_id.eql(peer_id) and conn.started_rev_seq < target_seq) {
+            conn.revoked_atomic.store(true, .release);
+        }
+    }
+
     // Remove any queued-but-unpublished pre-revocation connections from accept queues.
     // Each queued connection also holds a ref in `st.all_connections`, so dropping the
     // queue ref here cannot drop refs to zero while holding `st.mutex`.

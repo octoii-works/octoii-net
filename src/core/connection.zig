@@ -47,6 +47,11 @@ pub const ConnectionState = struct {
     published: bool = false,
     started_rev_seq: u64 = 0,
     closed_atomic: std.atomic.Value(bool) = .init(false),
+    /// Set synchronously under `ep.mutex` by `fencePeerRevocationSync` for every
+    /// pre-revocation connection (`started_rev_seq < target_seq`). Remains `true`
+    /// permanently even across immediate `enrollPeer`, enabling lock-free hot-path
+    /// fencing and exact-once linearization on `drainEvents`.
+    revoked_atomic: std.atomic.Value(bool) = .init(false),
     /// Client-side QUIC local SCID captured on the Initial packet for direction
     /// demultiplexing over a shared dual-role WSS relay.
     local_cid: path.Cid = .{},

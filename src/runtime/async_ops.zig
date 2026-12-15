@@ -14,28 +14,44 @@ pub const default_event_queue_cap: usize = 256;
 pub const reserved_lifecycle_events: usize = 16;
 
 /// Opaque generation- and endpoint-tagged asynchronous operation identifier.
-/// `endpoint_tag` prevents cross-Endpoint handle misdelivery, and non-wrapping
+/// 64-bit strictly monotonic non-wrapping `endpoint_tag` prevents cross-Endpoint handle
+/// misdelivery forever (rejecting exhaustion instead of wrapping), and 48-bit non-wrapping
 /// per-slot `gen` paired with a single-word atomic CAS prevents ABA cancellation.
-pub const OpId = packed struct(u64) {
-    index: u12,
-    endpoint_tag: u20,
-    gen: u32,
+pub const OpId = packed struct(u128) {
+    index: u16,
+    gen: u48,
+    endpoint_tag: u64,
 
-    pub fn toInt(self: OpId) u64 {
+    pub fn toInt(self: OpId) u128 {
         return @bitCast(self);
     }
 
-    pub fn fromInt(v: u64) OpId {
+    pub fn fromInt(v: u128) OpId {
         return @bitCast(v);
+    }
+
+    pub fn eql(self: OpId, other: OpId) bool {
+        return self.toInt() == other.toInt();
     }
 };
 
-var process_endpoint_tag_seq = std.atomic.Value(u32).init(0);
+var process_endpoint_tag_seq = std.atomic.Value(u64).init(0);
 
-fn nextEndpointTag() u20 {
-    const max_tag: u32 = std.math.maxInt(u20);
-    const seq = process_endpoint_tag_seq.fetchAdd(1, .monotonic);
-    return @intCast((seq % max_tag) + 1);
+fn nextEndpointTag() error{ResourceExhausted}!u64 {
+    var cur = process_endpoint_tag_seq.load(.acquire);
+    while (true) {
+        if (cur == std.math.maxInt(u64)) return error.ResourceExhausted;
+        const next = cur + 1;
+        if (process_endpoint_tag_seq.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |actual| {
+            cur = actual;
+        } else {
+            return next;
+        }
+    }
+}
+
+fn currentThreadIdU64() u64 {
+    return @intCast(std.Thread.getCurrentId());
 }
 
 /// Host-supplied non-blocking wakeup callback (e.g. writing 1 byte to a host pipe/eventfd
@@ -156,28 +172,28 @@ pub const OpSlotMeta = struct {
 
     state: std.atomic.Value(u64) = .init(0),
     /// Monotonic generation counter for this slot (only mutated under table `mu`).
-    next_gen: u32 = 1,
-    /// Permanently set once `maxInt(u32)` has been issued so generation never wraps.
+    next_gen: u48 = 1,
+    /// Permanently set once `maxInt(u48)` has been issued so generation never wraps.
     exhausted: bool = false,
 
-    pub inline fn pack(gen: u32, st: u64) u64 {
+    pub inline fn pack(gen: u48, st: u64) u64 {
         return (@as(u64, gen) << 2) | st;
     }
 };
 
 pub const OpSlotTable = struct {
     mu: std.Io.Mutex = .init,
-    endpoint_tag: u20 = 1,
+    endpoint_tag: u64 = 1,
     slots: []OpSlotMeta = &.{},
     active_count: usize = 0,
     cancel_signals: std.atomic.Value(u64) = .init(0),
 
-    pub fn init(alloc: std.mem.Allocator, capacity: u16) !OpSlotTable {
-        std.debug.assert(capacity <= std.math.maxInt(u12) + 1);
+    pub fn init(alloc: std.mem.Allocator, capacity: u16) error{ OutOfMemory, ResourceExhausted }!OpSlotTable {
+        const tag = try nextEndpointTag();
         const slots = try alloc.alloc(OpSlotMeta, capacity);
         for (slots) |*s| s.* = .{};
         return .{
-            .endpoint_tag = nextEndpointTag(),
+            .endpoint_tag = tag,
             .slots = slots,
         };
     }
@@ -202,7 +218,7 @@ pub const OpSlotTable = struct {
         for (self.slots[start..hi], start..) |*s, idx| {
             if (s.state.load(.acquire) == 0 and !s.exhausted) {
                 const g = s.next_gen;
-                if (g == std.math.maxInt(u32)) {
+                if (g == std.math.maxInt(u48)) {
                     s.exhausted = true;
                 } else {
                     s.next_gen = g + 1;
@@ -211,8 +227,8 @@ pub const OpSlotTable = struct {
                 self.active_count += 1;
                 return .{
                     .index = @intCast(idx),
-                    .endpoint_tag = self.endpoint_tag,
                     .gen = g,
+                    .endpoint_tag = self.endpoint_tag,
                 };
             }
         }
@@ -299,6 +315,12 @@ pub fn EventRing(comptime EventType: type) type {
         count: usize = 0,
         waker: ?HostWaker = null,
         waker_armed: bool = true,
+        /// Number of `HostWaker.trigger()` invocations currently executing outside `self.mu`.
+        /// `setWaker` waits for this count to reach 0 after replacing `self.waker` so host
+        /// unregister (`setHostWaker(null)`) is a strict callback barrier before freeing `ctx`.
+        in_flight_wakes: usize = 0,
+        waker_owner_tid: std.atomic.Value(u64) = .init(0),
+        waker_barrier_cond: std.Io.Condition = .init,
         waker_fires: std.atomic.Value(u64) = .init(0),
 
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Self {
@@ -327,20 +349,48 @@ pub fn EventRing(comptime EventType: type) type {
             self.waker_armed = true;
         }
 
+        fn invokeWakerWithBarrier(self: *Self, io: std.Io, w: HostWaker) void {
+            const prev_tid = self.waker_owner_tid.swap(currentThreadIdU64(), .acq_rel);
+            w.trigger();
+            self.waker_owner_tid.store(prev_tid, .release);
+
+            self.mu.lockUncancelable(io);
+            std.debug.assert(self.in_flight_wakes > 0);
+            self.in_flight_wakes -= 1;
+            if (self.in_flight_wakes == 0) {
+                self.waker_barrier_cond.broadcast(io);
+            }
+            self.mu.unlock(io);
+        }
+
+        /// Install or unregister (`null`) the `HostWaker`.
+        /// Strictly enforces a callback completion barrier: after replacing the old waker,
+        /// waits until all in-flight invocations of the previous waker have returned (unless
+        /// called re-entrantly from inside the waker callback itself), so freeing the old
+        /// `waker.ctx` immediately after `setWaker(null)` is always safe.
         pub fn setWaker(self: *Self, io: std.Io, waker: ?HostWaker) void {
             var wake_now: ?HostWaker = null;
+            const my_tid = currentThreadIdU64();
+
             self.mu.lockUncancelable(io);
+            // Clear first so no concurrent `push` can pick up the old waker while we wait.
+            self.waker = null;
+            while (self.in_flight_wakes > 0 and self.waker_owner_tid.load(.acquire) != my_tid) {
+                self.waker_barrier_cond.waitUncancelable(io, &self.mu);
+            }
             self.waker = waker;
             if (waker != null and self.count > 0) {
                 self.waker_armed = false;
+                self.in_flight_wakes += 1;
                 wake_now = waker;
             } else {
                 self.waker_armed = true;
             }
             self.mu.unlock(io);
+
             if (wake_now) |w| {
                 _ = self.waker_fires.fetchAdd(1, .monotonic);
-                w.trigger();
+                self.invokeWakerWithBarrier(io, w);
             }
         }
 
@@ -371,6 +421,7 @@ pub fn EventRing(comptime EventType: type) type {
             if (self.waker_armed) {
                 if (self.waker) |w| {
                     self.waker_armed = false;
+                    self.in_flight_wakes += 1;
                     wake_now = w;
                 }
             }
@@ -378,7 +429,7 @@ pub fn EventRing(comptime EventType: type) type {
 
             if (wake_now) |w| {
                 _ = self.waker_fires.fetchAdd(1, .monotonic);
-                w.trigger();
+                self.invokeWakerWithBarrier(io, w);
             }
             return true;
         }
@@ -627,4 +678,44 @@ test "P0-1: cancelOpLockFree single-word CAS defeats recycle interleaving, cross
     const last_id = tbl_ex.allocateSlot(io).?;
     tbl_ex.releaseSlot(io, last_id);
     try std.testing.expect(tbl_ex.allocateSlot(io) == null);
+}
+
+test "P0-1b: endpoint_tag rejects exhaustion without silent wraparound across active and destroyed endpoints" {
+    const io = std.testing.io;
+    var w = try wake.WakeSignal.init();
+    defer w.deinit();
+
+    // Save and restore global tag sequence so subsequent tests get fresh unique tags.
+    const saved = process_endpoint_tag_seq.load(.acquire);
+    defer process_endpoint_tag_seq.store(saved, .release);
+
+    // Active endpoint `tbl_old` and destroyed endpoint `id_destroyed` both captured early tags.
+    process_endpoint_tag_seq.store(0, .release);
+    var tbl_old = try OpSlotTable.init(std.testing.allocator, 2);
+    defer tbl_old.deinit(std.testing.allocator);
+    const id_old = tbl_old.allocateSlot(io).?;
+
+    var id_destroyed: OpId = undefined;
+    {
+        var tbl_dead = try OpSlotTable.init(std.testing.allocator, 2);
+        defer tbl_dead.deinit(std.testing.allocator);
+        id_destroyed = tbl_dead.allocateSlot(io).?;
+    }
+
+    // Jump sequence right to the last valid endpoint tag before exhaustion:
+    // - allocating the last valid tag succeeds and stays distinct from old/destroyed tags,
+    // - allocating past max MUST fail (`error.ResourceExhausted`), NEVER silently wrap to 1!
+    const max_seq = std.math.maxInt(@TypeOf(tbl_old.endpoint_tag));
+    process_endpoint_tag_seq.store(@intCast(max_seq - 1), .release);
+
+    var tbl_last = try OpSlotTable.init(std.testing.allocator, 2);
+    defer tbl_last.deinit(std.testing.allocator);
+    const id_last = tbl_last.allocateSlot(io).?;
+    try std.testing.expect(tbl_last.endpoint_tag != tbl_old.endpoint_tag);
+    try std.testing.expect(!tbl_last.cancelOpLockFree(id_old, &w));
+    try std.testing.expect(!tbl_last.cancelOpLockFree(id_destroyed, &w));
+    try std.testing.expect(!tbl_last.isCanceled(id_last));
+
+    // Past the maximum tag MUST return error.ResourceExhausted (zero silent wraparound!).
+    try std.testing.expectError(error.ResourceExhausted, OpSlotTable.init(std.testing.allocator, 2));
 }

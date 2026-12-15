@@ -1,6 +1,7 @@
 // Single SDK-driven non-blocking host API: HostWaker, batched drainEvents with reliable
 // rearm, bounded shared BufferPool, O(1) lock-free cancelOp, and reserved lifecycle events.
 const std = @import("std");
+const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const budget = @import("../runtime/budget.zig");
 const async_ops = @import("../runtime/async_ops.zig");
@@ -60,12 +61,12 @@ pub const EndpointEvent = union(enum) {
     },
 };
 
-/// Internal ring entry carrying peer/generation provenance so revocation can
-/// synchronously scrub undelivered read buffers and opened handles before delivery.
+/// Internal ring entry carrying a retained `ConnectionState` provenance ref so
+/// `drainEvents` and Reactor revocation share ONE atomic linearization point
+/// (`cs.revoked_atomic`) with exact-once resource reclamation and zero host blocking.
 pub const QueuedEvent = struct {
     event: EndpointEvent,
-    peer_id: ?PeerId = null,
-    started_rev_seq: u64 = 0,
+    conn: ?*ConnectionState = null,
 };
 
 const OpKind = enum(u8) {
@@ -121,6 +122,13 @@ pub const AsyncState = struct {
     revoke_inbox_head: usize = 0,
     revoke_inbox_count: usize = 0,
 
+    /// Non-blocking deferred stream-close queue handed off from host `drainEvents` (scrubbed
+    /// handles) to the single-writer Reactor so host threads NEVER block on `s.close()`.
+    deferred_close_mu: std.Io.Mutex = .init,
+    deferred_close_streams: []?*StreamState,
+    deferred_close_head: usize = 0,
+    deferred_close_count: usize = 0,
+
     /// Round-robin cursor for fair per-turn stepping across active async ops.
     rr_cursor: usize = 0,
 
@@ -128,6 +136,11 @@ pub const AsyncState = struct {
     shutdown_mu: std.Io.Mutex = .init,
     shutdown_thread: ?std.Thread = null,
     shutdown_requested: bool = false,
+
+    /// Test-only deterministic hook invoked in `finishOpOnReactor` AFTER trust check
+    /// and right BEFORE `events.pushGuaranteed`.
+    test_before_publish_fn: ?*const fn (ctx: ?*anyopaque, op_id: OpId) void = null,
+    test_before_publish_ctx: ?*anyopaque = null,
 
     pub fn create(ep: *EndpointState) error{ OutOfMemory, ResourceExhausted }!*AsyncState {
         const alloc = ep.allocator();
@@ -151,6 +164,10 @@ pub const AsyncState = struct {
         const revoke_inbox = try alloc.alloc(u16, revoke_cap);
         errdefer alloc.free(revoke_inbox);
 
+        const deferred_close_streams = try alloc.alloc(?*StreamState, total_cap);
+        errdefer alloc.free(deferred_close_streams);
+        @memset(deferred_close_streams, null);
+
         // Exact 1-to-1 completion ring capacity matching total disjoint op slots:
         // every accepted op owns its completion slot until drained or reclaimed in `deinit`.
         var events = try async_ops.EventRing(QueuedEvent).initExact(alloc, total_cap);
@@ -167,6 +184,7 @@ pub const AsyncState = struct {
             .events = events,
             .inbox = inbox,
             .revoke_inbox = revoke_inbox,
+            .deferred_close_streams = deferred_close_streams,
         };
         return self;
     }
@@ -223,14 +241,36 @@ pub const AsyncState = struct {
         self.revoke_inbox_count -= 1;
         return idx;
     }
+
+    fn pushDeferredCloseStream(self: *AsyncState, io: std.Io, st: *StreamState) bool {
+        self.deferred_close_mu.lockUncancelable(io);
+        defer self.deferred_close_mu.unlock(io);
+        if (self.deferred_close_count >= self.deferred_close_streams.len) return false;
+        const tail = (self.deferred_close_head + self.deferred_close_count) % self.deferred_close_streams.len;
+        self.deferred_close_streams[tail] = st;
+        self.deferred_close_count += 1;
+        return true;
+    }
+
+    fn popDeferredCloseStream(self: *AsyncState, io: std.Io) ?*StreamState {
+        self.deferred_close_mu.lockUncancelable(io);
+        defer self.deferred_close_mu.unlock(io);
+        if (self.deferred_close_count == 0) return null;
+        const st = self.deferred_close_streams[self.deferred_close_head];
+        self.deferred_close_streams[self.deferred_close_head] = null;
+        self.deferred_close_head = (self.deferred_close_head + 1) % self.deferred_close_streams.len;
+        self.deferred_close_count -= 1;
+        return st;
+    }
 };
 
 pub fn ensureAsyncState(ep: *EndpointState) error{ EndpointClosed, OutOfMemory, ResourceExhausted }!*AsyncState {
     if (ep.isClosing()) return error.EndpointClosed;
     if (ep.async_state_atomic.load(.acquire)) |existing| return existing;
 
-    ep.client_init_mutex.lockUncancelable(ep.io);
-    defer ep.client_init_mutex.unlock(ep.io);
+    // Dedicated init mutex — never blocks on `client_init_mutex` or `ep.mutex`!
+    ep.async_init_mu.lock();
+    defer ep.async_init_mu.unlock();
     if (ep.isClosing()) return error.EndpointClosed;
     if (ep.async_state) |existing| return existing;
 
@@ -251,36 +291,70 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
     const as = ep.async_state_atomic.load(.acquire) orelse return .{ .count = 0, .has_more = false };
     var total_drained: usize = 0;
     var has_more = false;
+    var wake_reactor = false;
     var tmp: [32]QueuedEvent = undefined;
 
     while (total_drained < out.len) {
         const want = @min(tmp.len, out.len - total_drained);
         const dr = as.events.drain(ep.io, tmp[0..want]);
         for (tmp[0..dr.count]) |qev| {
-            out[total_drained] = qev.event;
+            var ev = qev.event;
+            // Single atomic linearization point on claim: if `cs.revoked_atomic` was set
+            // synchronously by `fencePeerRevocationSync` (even AFTER Reactor checked
+            // `isPeerOpRevoked` and BEFORE Reactor's second scrub), scrub exact-once here
+            // without ever blocking the host thread on `s.close()` or `ep.mutex`!
+            if (qev.conn) |cs| {
+                defer cs.release();
+                if (cs.revoked_atomic.load(.acquire)) {
+                    switch (ev.op_completed.result) {
+                        .stream_read => |rd| {
+                            if (rd.buf.storage.len > 0) as.pool.release(ep.io, ep.allocator(), rd.buf.storage);
+                            ev.op_completed.result = .{ .err = error.PeerRevoked };
+                        },
+                        .stream_opened => |s_val| {
+                            if (s_val.state) |st| {
+                                if (as.pushDeferredCloseStream(ep.io, st)) {
+                                    wake_reactor = true;
+                                } else {
+                                    // Bounded ring can only be full if already tearing down;
+                                    // fallback avoids leak.
+                                    var s = s_val;
+                                    s.close();
+                                }
+                            }
+                            ev.op_completed.result = .{ .err = error.PeerRevoked };
+                        },
+                        else => {},
+                    }
+                }
+            }
+            out[total_drained] = ev;
             total_drained += 1;
             // Release each drained operation's pre-reserved slot ONLY AFTER the host has
             // claimed its completion event (prevents premature slot/completion reuse).
-            as.slots.releaseSlot(ep.io, qev.event.op_completed.op_id);
+            as.slots.releaseSlot(ep.io, ev.op_completed.op_id);
         }
         has_more = dr.has_more;
         if (dr.count == 0 or !has_more) break;
     }
-    if (total_drained > 0) ep.reactor_wake.signal();
+    if (total_drained > 0 or wake_reactor) ep.reactor_wake.signal();
     return .{ .count = total_drained, .has_more = has_more };
 }
 
-/// Synchronously scrub any already-queued, undelivered read buffers or opened handles
-/// belonging to `(peer_id, started_rev_seq < target_seq)` in the event ring, replacing
-/// their results in-place with `error.PeerRevoked` and releasing scrubbed buffers/handles
-/// strictly outside `events.mu`.
-pub fn scrubRevokedEvents(ep: *EndpointState, peer_id: PeerId, target_seq: u64) void {
-    const as = ep.async_state_atomic.load(.acquire) orelse return;
+/// Single-pass Reactor-thread scrub of still-undrained `QueuedEvent` entries matching
+/// `(peer_id, started_rev_seq < target_seq)`. Runs strictly on the single-writer Reactor
+/// so closing scrubbed streams executes inline (`Stream.closeStateOnWriter`) with zero
+/// `submitReactorCmd` blocking and exact-once reclamation serialized by `events.mu`.
+fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: PeerId, target_seq: u64) void {
+    ep.assertReactorWriter();
+    var bufs_to_free: [32][]u8 = undefined;
+    var streams_to_close: [32]*StreamState = undefined;
+    var conns_to_release: [32]*ConnectionState = undefined;
+
     while (true) {
-        var bufs_to_free: [32][]u8 = undefined;
         var buf_count: usize = 0;
-        var streams_to_close: [32]Stream = undefined;
         var stream_count: usize = 0;
+        var conn_count: usize = 0;
         var more = false;
 
         as.events.mu.lockUncancelable(ep.io);
@@ -289,9 +363,13 @@ pub fn scrubRevokedEvents(ep: *EndpointState, peer_id: PeerId, target_seq: u64) 
         while (i < as.events.count) : (i += 1) {
             const idx = (as.events.head + i) % cap;
             const entry = &as.events.buf[idx];
-            const entry_peer = entry.peer_id orelse continue;
-            if (!entry_peer.eql(peer_id) or entry.started_rev_seq >= target_seq) continue;
+            const cs = entry.conn orelse continue;
+            if (!cs.peer_id.eql(peer_id) or cs.started_rev_seq >= target_seq) continue;
 
+            if (conn_count >= conns_to_release.len) {
+                more = true;
+                break;
+            }
             switch (entry.event.op_completed.result) {
                 .stream_read => |rd| {
                     if (rd.buf.storage.len > 0) {
@@ -303,27 +381,29 @@ pub fn scrubRevokedEvents(ep: *EndpointState, peer_id: PeerId, target_seq: u64) 
                         buf_count += 1;
                     }
                     entry.event.op_completed.result = .{ .err = error.PeerRevoked };
-                    entry.peer_id = null;
                 },
                 .stream_opened => |s_val| {
-                    if (stream_count >= streams_to_close.len) {
-                        more = true;
-                        break;
+                    if (s_val.state) |st| {
+                        if (stream_count >= streams_to_close.len) {
+                            more = true;
+                            break;
+                        }
+                        streams_to_close[stream_count] = st;
+                        stream_count += 1;
                     }
-                    streams_to_close[stream_count] = s_val;
-                    stream_count += 1;
                     entry.event.op_completed.result = .{ .err = error.PeerRevoked };
-                    entry.peer_id = null;
                 },
-                else => {
-                    entry.peer_id = null;
-                },
+                else => {},
             }
+            entry.conn = null;
+            conns_to_release[conn_count] = cs;
+            conn_count += 1;
         }
         as.events.mu.unlock(ep.io);
 
         for (bufs_to_free[0..buf_count]) |b| as.pool.release(ep.io, ep.allocator(), b);
-        for (streams_to_close[0..stream_count]) |*s| s.close();
+        for (streams_to_close[0..stream_count]) |st| Stream.closeStateOnWriter(ep, st);
+        for (conns_to_release[0..conn_count]) |cs| cs.release();
         if (!more) break;
     }
 }
@@ -349,7 +429,7 @@ pub fn submitOpenStream(ep: *EndpointState, conn: *Connection, unidirectional: b
     defer ep.endOp();
     const cs = conn.state orelse return error.ConnectionClosed;
     if (cs.endpoint != ep) return error.ConnectionClosed;
-    if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
+    if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try ensureAsyncState(ep);
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
@@ -378,7 +458,7 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
     const st = stream.state orelse return error.StreamClosed;
     if (st.conn.endpoint != ep) return error.StreamClosed;
     if (!st.can_read) return error.WrongDirection;
-    if (ep.isPeerOpRevoked(st.conn.peer_id, st.conn.started_rev_seq, null)) return error.PeerRevoked;
+    if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try ensureAsyncState(ep);
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
@@ -406,7 +486,7 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
     const st = stream.state orelse return error.StreamClosed;
     if (st.conn.endpoint != ep) return error.StreamClosed;
     if (!st.can_write) return error.WrongDirection;
-    if (ep.isPeerOpRevoked(st.conn.peer_id, st.conn.started_rev_seq, null)) return error.PeerRevoked;
+    if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try ensureAsyncState(ep);
     const buf: []u8 = if (data.len > 0) try as.pool.acquire(ep.io, ep.allocator(), data.len) else &.{};
@@ -452,7 +532,7 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
     if (st.conn.endpoint != ep) return error.StreamClosed;
     if ((kind == .finish_write or kind == .reset_write) and !st.can_write) return error.WrongDirection;
     if (kind == .stop_read and !st.can_read) return error.WrongDirection;
-    if (ep.isPeerOpRevoked(st.conn.peer_id, st.conn.started_rev_seq, null)) return error.PeerRevoked;
+    if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try ensureAsyncState(ep);
     const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
@@ -487,12 +567,13 @@ pub fn submitRevokePeer(ep: *EndpointState, peer_id: PeerId) SubmitError!OpId {
     errdefer as.slots.releaseSlot(ep.io, id);
 
     // Phase 1 (synchronous logical fence BEFORE returning!):
-    // Advances revocation_seq, persists tombstone (or records OOM watermark),
-    // invalidates all in-flight admissions/dials, clears accept queues, and scrubs
-    // any already-queued undelivered read data or handles in `EventRing`.
+    // Advances revocation_seq, persists tombstone (or records OOM watermark), marks
+    // `conn.revoked_atomic = true` on every pre-revocation connection, invalidates all
+    // in-flight admissions/dials, and clears accept queues. Never scans `EventRing` or
+    // blocks on `s.close()` on the host thread; `drainEvents` linearizes against
+    // `conn.revoked_atomic` on claim and Reactor performs single-pass scrub + teardown.
     const fence = peers.fencePeerRevocationSync(ep, peer_id);
     if (fence.closing) return error.EndpointClosed;
-    scrubRevokedEvents(ep, peer_id, fence.target_seq);
 
     const persist_failed = (fence.persist_err != null);
     const result: error{OutOfMemory}!void = if (fence.persist_err) |e| e else {};
@@ -559,14 +640,23 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     const as = ep.async_state_atomic.load(.acquire) orelse return .{};
     var res: AsyncStepResult = .{};
 
-    // 0. Drain priority `revoke_inbox` FIRST so revocation teardowns never wait behind normal ops.
+    // 0a. Drain deferred non-blocking stream closes handed off from host `drainEvents`.
+    var drained_closes: usize = 0;
+    while (drained_closes < max_batch) : (drained_closes += 1) {
+        const st_close = as.popDeferredCloseStream(ep.io) orelse break;
+        Stream.closeStateOnWriter(ep, st_close);
+        res.did_work = true;
+    }
+    if (drained_closes == max_batch) res.has_more = true;
+
+    // 0b. Drain priority `revoke_inbox` FIRST so revocation teardowns never wait behind normal ops.
     var drained_rev: usize = 0;
     while (drained_rev < max_batch) : (drained_rev += 1) {
         const ridx = as.popRevokeInbox(ep.io) orelse break;
         const rop = &as.ops[ridx];
         rop.active = true;
         peers.teardownRevokedPeerOnWriter(ep, rop.peer_id, rop.target_seq, rop.persist_failed);
-        scrubRevokedEvents(ep, rop.peer_id, rop.target_seq);
+        scrubRevokedEventsOnReactor(ep, as, rop.peer_id, rop.target_seq);
         const res_val: error{OutOfMemory}!void = if (rop.persist_failed) error.OutOfMemory else {};
         finishOpOnReactor(ep, as, rop, .{ .peer_revoked = res_val });
         res.did_work = true;
@@ -620,8 +710,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     const st_ref = op.stream;
     const buf = op.buf_storage;
     const held_write = op.holds_write_lock;
-    const ev_peer: ?PeerId = if (conn_ref) |cs| cs.peer_id else if (st_ref) |st| st.conn.peer_id else null;
-    const ev_rev_seq: u64 = if (conn_ref) |cs| cs.started_rev_seq else if (st_ref) |st| st.conn.started_rev_seq else 0;
+    const ev_conn: ?*ConnectionState = conn_ref orelse (if (st_ref) |st| st.conn else null);
 
     op.* = .{};
     as.slots.markCompleted(id);
@@ -642,28 +731,48 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
         as.pool.release(ep.io, ep.allocator(), buf);
     }
 
-    // Final trust fence before publishing any handle or read buffer into `EventRing`:
-    // if the peer was revoked concurrently, discard the payload/handle and publish `PeerRevoked`.
+    // Trust fence before publishing any handle or read buffer into `EventRing`:
+    // if the peer was revoked concurrently, discard the payload/handle immediately on the
+    // single-writer Reactor (`closeStateOnWriter`, zero `submitReactorCmd`!).
     var final_result = result_in;
-    var tag_peer = ev_peer;
-    if (ev_peer) |p| {
-        if (ep.isPeerOpRevoked(p, ev_rev_seq, null)) {
-            switch (final_result) {
-                .stream_read => |rd| {
-                    if (rd.buf.storage.len > 0) as.pool.release(ep.io, ep.allocator(), rd.buf.storage);
-                    final_result = .{ .err = error.PeerRevoked };
-                    tag_peer = null;
-                },
-                .stream_opened => |s_val| {
-                    var s = s_val;
-                    s.close();
-                    final_result = .{ .err = error.PeerRevoked };
-                    tag_peer = null;
-                },
-                else => {},
+    var retain_conn_for_event = false;
+    if (ev_conn) |cs| {
+        const carries_sensitive = switch (final_result) {
+            .stream_read, .stream_opened => true,
+            else => false,
+        };
+        if (carries_sensitive) {
+            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
+                switch (final_result) {
+                    .stream_read => |rd| {
+                        if (rd.buf.storage.len > 0) as.pool.release(ep.io, ep.allocator(), rd.buf.storage);
+                        final_result = .{ .err = error.PeerRevoked };
+                    },
+                    .stream_opened => |s_val| {
+                        if (s_val.state) |st| Stream.closeStateOnWriter(ep, st);
+                        final_result = .{ .err = error.PeerRevoked };
+                    },
+                    else => {},
+                }
+            } else {
+                retain_conn_for_event = true;
             }
         }
     }
+
+    if (builtin.is_test) {
+        if (as.test_before_publish_fn) |hook| {
+            hook(as.test_before_publish_ctx, id);
+        }
+    }
+
+    // Attach retained `ConnectionState` so `drainEvents` linearizes against `cs.revoked_atomic`
+    // even if revocation occurs between the check above and `pushGuaranteed`!
+    const attached_conn: ?*ConnectionState = if (retain_conn_for_event) blk: {
+        const cs = ev_conn.?;
+        cs.retain();
+        break :blk cs;
+    } else null;
 
     // Pre-reserved 1-to-1 completion capacity guarantees this push never drops.
     as.events.pushGuaranteed(ep.io, .{
@@ -673,8 +782,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
                 .result = final_result,
             },
         },
-        .peer_id = tag_peer,
-        .started_rev_seq = ev_rev_seq,
+        .conn = attached_conn,
     });
 
     if (st_ref) |st| st.release();
@@ -1213,6 +1321,9 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
 pub fn deinit(ep: *EndpointState) void {
     const as = ep.async_state orelse return;
 
+    // Enforce HostWaker callback completion barrier before destroying AsyncState.
+    as.events.setWaker(ep.io, null);
+
     // Join `submitShutdown` thread BEFORE freeing `AsyncState` (unless we are on it).
     as.shutdown_mu.lockUncancelable(ep.io);
     const maybe_th = as.shutdown_thread;
@@ -1220,7 +1331,13 @@ pub fn deinit(ep: *EndpointState) void {
     as.shutdown_mu.unlock(ep.io);
     if (maybe_th) |th| th.join();
 
-    // Release any undrained pooled read buffers or opened streams left in the event ring!
+    // Drain any deferred stream closes not yet stepped by Reactor before shutdown.
+    while (as.popDeferredCloseStream(ep.io)) |st| {
+        var s = Stream{ .state = st };
+        s.close();
+    }
+
+    // Release any undrained pooled read buffers, opened streams, and provenance refs!
     var tmp: [32]QueuedEvent = undefined;
     while (true) {
         const dr = as.events.drain(ep.io, &tmp);
@@ -1240,6 +1357,7 @@ pub fn deinit(ep: *EndpointState) void {
                     else => {},
                 },
             }
+            if (qev.conn) |cs| cs.release();
         }
     }
 
@@ -1248,6 +1366,7 @@ pub fn deinit(ep: *EndpointState) void {
     ep.async_state_atomic.store(null, .release);
     as.events.deinit(alloc);
     as.pool.deinit(alloc);
+    alloc.free(as.deferred_close_streams);
     alloc.free(as.revoke_inbox);
     alloc.free(as.inbox);
     alloc.free(as.ops);

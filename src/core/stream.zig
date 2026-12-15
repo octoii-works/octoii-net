@@ -1104,4 +1104,16 @@ pub const Stream = struct {
         // Release caller handle's ref (may destroy `st` and release its ref on `cs`).
         st.release();
     }
+
+    /// Close and release a caller-owned `StreamState` directly on the single-writer
+    /// Reactor thread (used by non-blocking deferred/async close paths so the host
+    /// thread never blocks waiting on `submitReactorCmd`).
+    pub fn closeStateOnWriter(ep: *EndpointState, st: *StreamState) void {
+        ep.assertReactorWriter();
+        const removed_from_conn = closeStreamOnWriter(ep, st.conn, st);
+        if (removed_from_conn) {
+            st.release();
+        }
+        st.release();
+    }
 };

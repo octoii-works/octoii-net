@@ -204,13 +204,7 @@ pub const Endpoint = struct {
 
     pub fn revokePeer(self: *Endpoint, peer_id: PeerId) error{OutOfMemory}!void {
         const st = self.state orelse return;
-        const seq = peers.revokePeerReturningSeq(st, peer_id) catch |err| {
-            // Even on OOM tombstone insertion, still scrub queued events up to latest revocation_seq.
-            const latest_seq = st.revocation_seq.load(.acquire);
-            if (latest_seq > 0) async_api.scrubRevokedEvents(st, peer_id, latest_seq);
-            return err;
-        };
-        if (seq > 0) async_api.scrubRevokedEvents(st, peer_id, seq);
+        return peers.revokePeer(st, peer_id);
     }
 
     pub fn registerProtocol(self: *Endpoint, alpn: []const u8, protocol: ProtocolConfig) error{ InvalidAlpn, EndpointClosed, OutOfMemory }!void {
