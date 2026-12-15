@@ -1,7 +1,7 @@
 // Per UDP tuple. The owning engine's mutex serializes all state transitions.
 const std = @import("std");
 const probe = @import("probe.zig");
-const Tracker = @import("budget.zig").BudgetTracker;
+const Tracker = @import("../runtime/budget.zig").BudgetTracker;
 const ms = std.time.ns_per_ms;
 
 pub const Config = struct {

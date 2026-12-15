@@ -1,5 +1,5 @@
 const std = @import("std");
-const PeerId = @import("identity.zig").PeerId;
+const PeerId = @import("../identity.zig").PeerId;
 
 /// RFC 0001 §5: Local advisory stream service class hint. Confers no wire
 /// privilege or protocol semantics; partitions local endpoint queue admission

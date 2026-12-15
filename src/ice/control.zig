@@ -1,7 +1,7 @@
 // Experimental RFC 0002 §6 records on a caller-designated QUIC stream.
 // No libjuice dependency. No stream discovery, gathering or path changes here.
 const std = @import("std");
-const net = @import("endpoint.zig");
+const net = @import("../endpoint.zig");
 
 const Kind = enum(u8) { request = 1, offer = 2, answer = 3, decline = 4 };
 const version = 1;

@@ -1,5 +1,5 @@
 const std = @import("std");
-const identity = @import("identity.zig");
+const identity = @import("../identity.zig");
 const PeerId = identity.PeerId;
 
 pub const subprotocol = "octoii-relay.draft1";

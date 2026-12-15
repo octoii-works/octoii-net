@@ -1,7 +1,7 @@
 // Single libjuice producer and one SDK engine consumer. Never take SDK locks
 // in the callback. Restore the probe cookie before SDK authentication.
 const std = @import("std");
-const probe = @import("probe.zig");
+const probe = @import("../routing/probe.zig");
 const Packet = struct { data: [2048]u8, len: usize };
 const CheckPacket = struct { data: [probe.size]u8 };
 pub const capacity = 32;

@@ -1,8 +1,8 @@
 const std = @import("std");
-const identity = @import("identity.zig");
+const identity = @import("../identity.zig");
 const openssl = @import("openssl.zig");
 const ws = @import("ws.zig");
-const wake = @import("wake.zig");
+const wake = @import("../runtime/wake.zig");
 const c = openssl.c;
 
 const PeerId = identity.PeerId;
@@ -18,7 +18,7 @@ pub const Config = struct {
     path: []const u8 = "/relay",
     timeout_ms: u32 = 5000,
     /// Endpoint registration only. A bare Client always owns a single WSS link.
-    reconnect: ?@import("recovery.zig").Policy = null,
+    reconnect: ?@import("../routing/recovery.zig").Policy = null,
     /// Relay wire protocol. Defaults to `.draft1` for backward compatibility.
     /// Set `.draft2` explicitly for multi-instance shared-identity routing.
     protocol: Protocol = .draft1,
@@ -31,13 +31,13 @@ pub const Config = struct {
 
 pub const Event = union(enum) {
     packet: struct {
-        peer: @import("identity.zig").PeerId,
+        peer: @import("../identity.zig").PeerId,
         route_id: u64 = 0,
         data: []const u8,
     },
-    unavailable: @import("identity.zig").PeerId,
+    unavailable: @import("../identity.zig").PeerId,
     unavailable_route: struct {
-        peer: @import("identity.zig").PeerId,
+        peer: @import("../identity.zig").PeerId,
         route_id: u64,
     },
 };

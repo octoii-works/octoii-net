@@ -1,17 +1,17 @@
 const std = @import("std");
-const path = @import("path.zig");
-const ice = @import("ice.zig");
-const control = @import("ice_control.zig");
-const recovery = @import("recovery.zig");
-const adaptive = @import("adaptive.zig");
-const probe = @import("probe.zig");
-const wake = @import("wake.zig");
+const path = @import("routing/path.zig");
+const ice = @import("ice/agent.zig");
+const control = @import("ice/control.zig");
+const recovery = @import("routing/recovery.zig");
+const adaptive = @import("routing/adaptive.zig");
+const probe = @import("routing/probe.zig");
+const wake = @import("runtime/wake.zig");
 const Port = path.Port;
-const relay = @import("relay_client.zig");
+const relay = @import("transport/relay_client.zig");
 const identity = @import("identity.zig");
 const peer_address = @import("peer_address.zig");
-const budget = @import("budget.zig");
-const openssl = @import("openssl.zig");
+const budget = @import("runtime/budget.zig");
+const openssl = @import("transport/openssl.zig");
 const c = openssl.c;
 
 pub const PeerId = identity.PeerId;

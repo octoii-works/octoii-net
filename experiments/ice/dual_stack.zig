@@ -3,8 +3,8 @@
 // Uses unmodified pinned libjuice 1.7.6 and reuses `src/ice.zig`'s sanitizer and selected-pair verifier.
 const std = @import("std");
 const c = @import("c_openssl");
-const ice = @import("src/ice.zig");
-const control = @import("src/ice_control.zig");
+const ice = @import("src/ice/agent.zig");
+const control = @import("src/ice/control.zig");
 
 const Peer = struct {
     handle: *c.juice_agent_t,

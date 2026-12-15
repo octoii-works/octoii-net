@@ -1,6 +1,6 @@
 const std = @import("std");
 const net = @import("src/root.zig");
-const path = @import("src/path.zig");
+const path = @import("src/routing/path.zig");
 const alpn = "pair-test/v1";
 const timeout = net.IoOptions{ .timeout_ms = 5000 };
 
@@ -105,7 +105,7 @@ export fn pairTest(side: u8) c_int {
     return 0;
 }
 
-const ice = @import("src/ice_control.zig");
+const ice = @import("src/ice/control.zig");
 const carrier = @import("carrier.zig");
 extern fn createIce() c_int;
 extern fn gatherIce(local: [*]u8, len: usize) c_int;

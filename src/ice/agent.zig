@@ -11,10 +11,10 @@
 // inside `libjuice`. Wildcard dual-stack (`::`) remains restricted to controlled experiments.
 const std = @import("std");
 const c = @import("c_openssl");
-const path = @import("path.zig");
-const control = @import("ice_control.zig");
-const probe = @import("probe.zig");
-const wake = @import("wake.zig");
+const path = @import("../routing/path.zig");
+const control = @import("control.zig");
+const probe = @import("../routing/probe.zig");
+const wake = @import("../runtime/wake.zig");
 pub const enabled = @hasDecl(c, "juice_create");
 
 const Address = std.Io.net.IpAddress;
@@ -44,7 +44,7 @@ pub const max_description_bytes = control.max_description_bytes;
 pub const max_candidate_line_bytes: usize = 255;
 
 pub const Agent = if (enabled) Juice else opaque {};
-const packets = @import("ice_packets.zig");
+const packets = @import("packets.zig");
 
 /// Optional abort/epoch poll hook invoked during bounded async STUN gathering.
 pub const GatherPollHook = struct {
@@ -86,11 +86,11 @@ const Juice = struct {
     rx_wake: std.atomic.Value(?*wake.WakeSignal) = .init(null),
     state_wake: wake.WakeSignal = .{},
 
-    pub fn create(storage: *@import("budget.zig").BudgetedAllocator, family: LoopbackFamily) !*Juice {
+    pub fn create(storage: *@import("../runtime/budget.zig").BudgetedAllocator, family: LoopbackFamily) !*Juice {
         return createWithPolicy(storage, IcePolicy.loopback(family));
     }
 
-    pub fn createWithPolicy(storage: *@import("budget.zig").BudgetedAllocator, policy: IcePolicy) !*Juice {
+    pub fn createWithPolicy(storage: *@import("../runtime/budget.zig").BudgetedAllocator, policy: IcePolicy) !*Juice {
         const self = try storage.createTracked(Juice);
         errdefer storage.allocator().destroy(self);
         const sw = wake.WakeSignal.init() catch return error.IceUnavailable;
@@ -1473,7 +1473,7 @@ test "ICE selected-pair verifier enforces negotiated host candidates, IPv4-mappe
 test "ICE live agent rejects peer-reflexive (prflx) completion and tears down on post-completion policy drift" {
     if (!enabled) return error.SkipZigTest;
     const io = std.testing.io;
-    const budget = @import("budget.zig");
+    const budget = @import("../runtime/budget.zig");
     var tracker = budget.BudgetTracker.init(.{}, io);
     defer tracker.deinit(std.testing.allocator);
     var storage = budget.BudgetedAllocator{ .tracker = &tracker, .backing = std.testing.allocator };
@@ -1560,7 +1560,7 @@ test "ICE live agent rejects peer-reflexive (prflx) completion and tears down on
 
 test "ICE callback before old agent destruction stays out of the replacement queue" {
     if (!enabled) return error.SkipZigTest;
-    const budget = @import("budget.zig");
+    const budget = @import("../runtime/budget.zig");
     var tracker = budget.BudgetTracker.init(.{}, std.testing.io);
     defer tracker.deinit(std.testing.allocator);
     var storage = budget.BudgetedAllocator{ .tracker = &tracker, .backing = std.testing.allocator };

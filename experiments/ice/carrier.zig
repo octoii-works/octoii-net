@@ -1,9 +1,9 @@
 // Single producer (one libjuice agent) and one SDK engine per queue.
 // The callback only copies into bounded storage. It never takes an SDK lock.
 const std = @import("std");
-const probe = @import("src/probe.zig");
-const path = @import("src/path.zig");
-const packets = @import("src/ice_packets.zig");
+const probe = @import("src/routing/probe.zig");
+const path = @import("src/routing/path.zig");
+const packets = @import("src/ice/packets.zig");
 const capacity = packets.capacity;
 pub const Queue = struct {
     inbox: packets.Inbox = .{},
@@ -93,7 +93,7 @@ test "fixed length, authenticated probe and bounded FIFO" {
 }
 
 test "bounded FIFO memory is reserved before agent creation and refunded on teardown" {
-    const budget = @import("src/budget.zig");
+    const budget = @import("src/runtime/budget.zig");
     var tracker = budget.BudgetTracker.init(.{ .max_tracked_memory = @sizeOf(Queue) }, std.testing.io);
     var storage = budget.BudgetedAllocator{ .backing = std.testing.allocator, .tracker = &tracker };
     const alloc = storage.allocator();

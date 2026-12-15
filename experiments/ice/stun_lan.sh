@@ -58,7 +58,7 @@ zig translate-c -lc \
     ${OPENSSL_PREFIX:+-I "$OPENSSL_PREFIX/include"} \
     -I "$JUICE_PREFIX/include" \
     -D OCTOII_WITH_ICE=1 \
-    "$REPO_ROOT_PHYS/src/c_openssl.h" > "$WORK_DIR_PHYS/c_openssl.zig"
+    "$REPO_ROOT_PHYS/src/transport/c_openssl.h" > "$WORK_DIR_PHYS/c_openssl.zig"
 
 BIN="$WORK_DIR_PHYS/stun_lan"
 zig build-exe -O"$OPTIMIZE" -lc \

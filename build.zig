@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     ) orelse if (is_native_target) detectOpenSslPrefix(b, resolved_target) else null;
 
     const translate_openssl = b.addTranslateC(.{
-        .root_source_file = b.path("src/c_openssl.h"),
+        .root_source_file = b.path("src/transport/c_openssl.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

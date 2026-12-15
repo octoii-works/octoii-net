@@ -11,7 +11,7 @@ j="$d/libjuice-${LIBJUICE_VERSION}"
 # parser without making it part of the SDK's public interface.
 ln -s "$PWD/src" "$d/src"
 cp experiments/ice/mesh.zig experiments/ice/carrier.zig experiments/ice/pair.zig "$d/"
-zig translate-c -lc -I "$p/include" src/c_openssl.h > "$d/openssl.zig"
+zig translate-c -lc -I "$p/include" src/transport/c_openssl.h > "$d/openssl.zig"
 opt=${OPTIMIZE:-ReleaseSafe}
 zig test -lc --dep c_openssl -Mroot="$d/carrier.zig" -Mc_openssl="$d/openssl.zig" --test-filter "bounded FIFO"
 zig build-obj -O"$opt" -lc --dep c_openssl -Mroot="$d/pair.zig" -Mc_openssl="$d/openssl.zig" -femit-bin="$d/pair.o"

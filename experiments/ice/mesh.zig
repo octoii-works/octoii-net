@@ -2,7 +2,7 @@
 // run in this process, one per end of each path. All SDP travels over QUIC.
 const std = @import("std");
 const net = @import("src/root.zig");
-const ice = @import("src/ice_control.zig");
+const ice = @import("src/ice/control.zig");
 const Queue = @import("carrier.zig").Queue;
 const pair = @import("pair.zig");
 const timeout = net.IoOptions{ .timeout_ms = 5000 };

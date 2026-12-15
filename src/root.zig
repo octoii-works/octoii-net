@@ -39,8 +39,8 @@ pub const StreamReadError = endpoint.StreamReadError;
 pub const StreamWriteError = endpoint.StreamWriteError;
 
 // --- Experimental public APIs (RFC 0002 / ADR 0002: Relay, path switching, opt-in ICE) ---
-pub const RelayStatus = @import("recovery.zig").Status;
-pub const ReconnectPolicy = @import("recovery.zig").Policy;
+pub const RelayStatus = @import("routing/recovery.zig").Status;
+pub const ReconnectPolicy = @import("routing/recovery.zig").Policy;
 pub const RelayProtocol = relay_client.Protocol;
 pub const RelayRole = relay_client.Role;
 pub const RelayConfig = relay_client.Config;
@@ -50,22 +50,30 @@ pub const IceConfig = endpoint.IceConfig;
 pub const IceLoopbackFamily = endpoint.IceLoopbackFamily;
 pub const IcePrefix = endpoint.IcePrefix;
 pub const IceStunConfig = endpoint.IceStunConfig;
-pub const AutoPathConfig = @import("adaptive.zig").Config;
-pub const PathStatus = @import("path.zig").Status;
-pub const PathKind = @import("path.zig").Kind;
+pub const AutoPathConfig = @import("routing/adaptive.zig").Config;
+pub const PathStatus = @import("routing/path.zig").Status;
+pub const PathKind = @import("routing/path.zig").Kind;
 
-// --- Legacy submodule re-exports (retained for backward compatibility) ---
+// --- Submodule re-exports (retained for compatibility) ---
 pub const peer_address = @import("peer_address.zig");
-pub const relay_client = @import("relay_client.zig");
+pub const relay_client = @import("transport/relay_client.zig");
 pub const identity = @import("identity.zig");
-pub const budget = @import("budget.zig");
-pub const openssl = @import("openssl.zig");
+pub const budget = @import("runtime/budget.zig");
+pub const openssl = @import("transport/openssl.zig");
 pub const endpoint = @import("endpoint.zig");
 
 test {
-    _ = @import("path.zig");
-    _ = @import("wake.zig");
-    _ = @import("ice_control.zig");
-    _ = @import("ice_packets.zig");
+    _ = @import("runtime/wake.zig");
+    _ = @import("runtime/budget.zig");
+    _ = @import("transport/openssl.zig");
+    _ = @import("transport/ws.zig");
+    _ = @import("transport/relay_client.zig");
+    _ = @import("routing/path.zig");
+    _ = @import("routing/probe.zig");
+    _ = @import("routing/adaptive.zig");
+    _ = @import("routing/recovery.zig");
+    _ = @import("ice/agent.zig");
+    _ = @import("ice/control.zig");
+    _ = @import("ice/packets.zig");
     @import("std").testing.refAllDecls(@This());
 }

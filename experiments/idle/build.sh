@@ -4,7 +4,7 @@ set -eu
 d=${1:?provide a scratch output directory}
 mkdir -p "$d"
 p=${OPENSSL_PREFIX:-$(brew --prefix openssl@3)}
-zig translate-c -lc -I "$p/include" src/c_openssl.h > "$d/openssl.zig"
+zig translate-c -lc -I "$p/include" src/transport/c_openssl.h > "$d/openssl.zig"
 zig build-obj -OReleaseFast -lc --dep octoii_net -Mroot=experiments/idle/main.zig -OReleaseFast --dep c_openssl -Moctoii_net=src/root.zig -Mc_openssl="$d/openssl.zig" -femit-bin="$d/bench.o"
 link_bench() {
     output=$1

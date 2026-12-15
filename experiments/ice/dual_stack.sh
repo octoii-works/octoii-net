@@ -10,7 +10,7 @@ sh experiments/ice/upstream.sh "$d"
 j="$d/libjuice-${LIBJUICE_VERSION}"
 ln -s "$PWD/src" "$d/src"
 cp experiments/ice/dual_stack.zig "$d/dual_stack.zig"
-zig translate-c -lc -I "$p/include" -I "$j/include" -D OCTOII_WITH_ICE=1 src/c_openssl.h > "$d/c_openssl.zig"
+zig translate-c -lc -I "$p/include" -I "$j/include" -D OCTOII_WITH_ICE=1 src/transport/c_openssl.h > "$d/c_openssl.zig"
 zig build-exe -O"${OPTIMIZE:-Debug}" -lc \
     --dep c_openssl \
     -Mroot="$d/dual_stack.zig" \

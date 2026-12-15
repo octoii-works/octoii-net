@@ -2,12 +2,12 @@
 // access are serialized by each engine's mutex. No network I/O on the WSS
 // connection runs under an engine lock.
 const std = @import("std");
-const openssl = @import("openssl.zig");
+const openssl = @import("../transport/openssl.zig");
 const adaptive = @import("adaptive.zig");
-const wake = @import("wake.zig");
+const wake = @import("../runtime/wake.zig");
 const Address = std.Io.net.IpAddress;
-const PeerId = @import("identity.zig").PeerId;
-const Tracker = @import("budget.zig").BudgetTracker;
+const PeerId = @import("../identity.zig").PeerId;
+const Tracker = @import("../runtime/budget.zig").BudgetTracker;
 
 pub const Kind = enum { direct, relay };
 
