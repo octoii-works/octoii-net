@@ -162,14 +162,15 @@ fi
 # ---------------------------------------------------------------------------
 # Pinned official upstream ARM64 Linux guest inputs (all SHA-256 verified)
 # ---------------------------------------------------------------------------
-UBUNTU_VMLINUZ_URL="https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic"
+UBUNTU_NOBLE_BUILD="20261215"
+UBUNTU_VMLINUZ_URL="https://cloud-images.ubuntu.com/noble/${UBUNTU_NOBLE_BUILD}/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic"
 UBUNTU_VMLINUZ_SHA="73d8d133e8992c398b0295ee4f2398f589a746e4ec6afad5407ae5b8e556865c"
 
-UBUNTU_INITRD_URL="https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-initrd-generic"
-UBUNTU_INITRD_SHA="84fb1ec7cdb3653f96a0dca89f243639df4f55dd2885e9985627023a93a8f4f1"
+UBUNTU_INITRD_URL="https://cloud-images.ubuntu.com/noble/${UBUNTU_NOBLE_BUILD}/unpacked/noble-server-cloudimg-arm64-initrd-generic"
+UBUNTU_INITRD_SHA="3c2fa4715670ea9f84ac3064bbc74c1a5837a86acbcf76086abedd0ab17f5d80"
 
-UBUNTU_ROOTFS_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64-root.tar.xz"
-UBUNTU_ROOTFS_SHA="218c75aedaab045cbde23e5c34dd0ec69751e241bf49925df86283d05a456c60"
+UBUNTU_ROOTFS_URL="https://cloud-images.ubuntu.com/noble/${UBUNTU_NOBLE_BUILD}/noble-server-cloudimg-arm64-root.tar.xz"
+UBUNTU_ROOTFS_SHA="4d9ef4fc380bf8f501e98a0457473d10f673d3f3ace5e29bc6187b9a3e7d2b29"
 
 ZIG_LINUX_URL="https://ziglang.org/download/${ZIG_TESTED_VERSION}/zig-aarch64-linux-${ZIG_TESTED_VERSION}.tar.xz"
 ZIG_LINUX_SHA="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
