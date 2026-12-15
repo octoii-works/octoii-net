@@ -40,8 +40,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 WORK_DIR_PHYS="$(cd -P "$WORK_DIR" && pwd -P)"
 REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 
+# shellcheck source=../release/deps.env
+source "$REPO_ROOT/experiments/release/deps.env"
 sh "$SCRIPT_DIR/upstream.sh" "$WORK_DIR_PHYS"
-JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-1.7.6"
+JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-${LIBJUICE_VERSION}"
 mkdir -p "$JUICE_PREFIX/lib"
 ln -s ../libjuice.a "$JUICE_PREFIX/lib/libjuice.a"
 

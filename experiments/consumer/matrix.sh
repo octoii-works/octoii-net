@@ -396,8 +396,10 @@ if [[ "$SKIP_NATIVE" != "true" ]]; then
         if [[ -z "$JUICE_PREF" ]]; then
             JUICE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/octoii-matrix-juice.XXXXXX")"
             trap 'rm -rf "$JUICE_TMP"' EXIT
+            # shellcheck source=../release/deps.env
+            source "$REPO_ROOT/experiments/release/deps.env"
             sh experiments/ice/upstream.sh "$JUICE_TMP"
-            JUICE_PREF="$(cd -P "$JUICE_TMP/libjuice-1.7.6" && pwd -P)"
+            JUICE_PREF="$(cd -P "$JUICE_TMP/libjuice-${LIBJUICE_VERSION}" && pwd -P)"
             mkdir -p "$JUICE_PREF/lib"
             ln -sf ../libjuice.a "$JUICE_PREF/lib/libjuice.a"
         fi

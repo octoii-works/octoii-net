@@ -147,8 +147,10 @@ if [[ "$ICE" == "true" ]]; then
             echo "Cross-compiling with --ice requires --libjuice-prefix PATH for the target" >&2
             exit 2
         fi
+        # shellcheck source=../release/deps.env
+        source "$REPO_ROOT/experiments/release/deps.env"
         sh "$SCRIPT_DIR/../ice/upstream.sh" "$WORK_DIR"
-        JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-1.7.6"
+        JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-${LIBJUICE_VERSION}"
         mkdir -p "$JUICE_PREFIX/lib"
         ln -sf ../libjuice.a "$JUICE_PREFIX/lib/libjuice.a"
     fi

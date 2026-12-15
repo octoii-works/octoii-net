@@ -88,6 +88,12 @@ dependency importing only the public `octoii_net` module):
   `bash experiments/soak/run.sh --mode soak --duration-s 60 --optimize ReleaseSafe --ice`
   (configurable bounded soak). See
   [Stage 5B lifecycle & soak measurements](experiments/README.md#sdk-lifecycle-and-bounded-soak-stage-5b).
+- Stage 5D local release rehearsal & delivery verification (builds & verifies
+  reproducible Zig SDK `.paths` source package + standalone Go Relay from an
+  explicit commit, validates outside-repo consumers and negative integrity
+  checks without creating tags or uploading):
+  `bash experiments/release/rehearsal.sh`. See
+  [Release engineering & local rehearsal](docs/release.md).
 
 Static OpenSSL linkage is opt-in via `-Dstatic-openssl=true` with a target prefix
 containing `include/` and `lib/` (or `lib64/`) archives (`libssl.a`/`libcrypto.a`,

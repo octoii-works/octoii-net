@@ -1,11 +1,12 @@
 #!/bin/sh
 # macOS. Run from the repository root. No dependency is added to the SDK.
 set -eu
+. experiments/release/deps.env
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 p=${OPENSSL_PREFIX:-$(brew --prefix openssl@3)}
 sh experiments/ice/upstream.sh "$d"
-j="$d/libjuice-1.7.6"
+j="$d/libjuice-${LIBJUICE_VERSION}"
 # Stage a single Zig module so the probe can reuse the private QUIC header
 # parser without making it part of the SDK's public interface.
 ln -s "$PWD/src" "$d/src"

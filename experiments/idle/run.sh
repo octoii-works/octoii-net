@@ -1,11 +1,12 @@
 #!/bin/sh
 # macOS arm64. Pass --ice to fetch the pinned upstream tarball in a scratch directory.
 set -eu
+. experiments/release/deps.env
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 if [ "${1:-}" = --ice ]; then
     sh experiments/ice/upstream.sh "$d"
-    sh experiments/idle/build.sh "$d" "$d/libjuice-1.7.6"
+    sh experiments/idle/build.sh "$d" "$d/libjuice-${LIBJUICE_VERSION}"
 else
     sh experiments/idle/build.sh "$d"
 fi

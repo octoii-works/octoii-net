@@ -12,13 +12,9 @@ set -euo pipefail
 #     [--targets linux-x86_64,linux-arm64,windows-x86_64,ios-arm64] \
 #     [--cache-dir /tmp/octoii-src-cache] [--no-ice] [--jobs 6]
 
-OPENSSL_VERSION="3.6.3"
-OPENSSL_SHA256="243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1"
-OPENSSL_URL="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
-
-LIBJUICE_VERSION="1.7.6"
-LIBJUICE_SHA256="eeff67ebd5c163e219d93dc1957ec0c60bf9d9e3df5fcf4e7560fdd71d4db062"
-LIBJUICE_URL="https://codeload.github.com/paullouisageneau/libjuice/tar.gz/refs/tags/v${LIBJUICE_VERSION}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=../release/deps.env
+source "$SCRIPT_DIR/../release/deps.env"
 
 OUT_DIR=""
 CACHE_DIR=""

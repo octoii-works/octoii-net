@@ -196,8 +196,10 @@ if [[ "$ICE" == "true" ]]; then
     if [[ -n "$LIBJUICE_PREFIX" ]]; then
         JUICE_PREFIX="$(cd -P "$LIBJUICE_PREFIX" && pwd -P)"
     else
+        # shellcheck source=../release/deps.env
+        source "$REPO_ROOT/experiments/release/deps.env"
         sh "$REPO_ROOT/experiments/ice/upstream.sh" "$WORK_DIR_PHYS"
-        JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-1.7.6"
+        JUICE_PREFIX="$WORK_DIR_PHYS/libjuice-${LIBJUICE_VERSION}"
         mkdir -p "$JUICE_PREFIX/lib"
         ln -sf ../libjuice.a "$JUICE_PREFIX/lib/libjuice.a"
     fi

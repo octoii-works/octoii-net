@@ -1,0 +1,214 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly optional verification of heavier ICE matrix and short lifecycle soak.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      run_optional_ice:
+        description: "Run optional ICE + release rehearsal verification"
+        type: boolean
+        default: true
+      run_short_soak:
+        description: "Run Stage 5B short lifecycle soak regression"
+        type: boolean
+        default: true
+
+# Strict least privilege: read-only checkout, zero release credentials or upload permissions.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Fast required checks (run on every push and pull request)
+  # ---------------------------------------------------------------------------
+  relay-fast:
+    name: Relay (Go verify, vet, race test, reproducible build)
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load pinned toolchain versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Verify Go modules, vet, race tests, and 2x reproducible build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd relay
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay1" ./cmd/octoii-relay
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay2" ./cmd/octoii-relay
+          s1="$(shasum -a 256 "$tmp/relay1" | awk '{print $1}')"
+          s2="$(shasum -a 256 "$tmp/relay2" | awk '{print $1}')"
+          echo "relay_sha256_1=$s1 relay_sha256_2=$s2"
+          if [[ "$s1" != "$s2" ]]; then
+            echo "ERROR: Go Relay 2x reproducible build hash mismatch ($s1 != $s2)" >&2
+            exit 1
+          fi
+
+  sdk-fast:
+    name: Zig SDK (tests, minimal + contract consumers, release rehearsal)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load pinned versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          echo "zig_version=${ZIG_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.deps.outputs.zig_version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Verify OpenSSL 3.5+ QUIC headers on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          test -f "$(brew --prefix openssl@3)/include/openssl/quic.h"
+
+      - name: Run SDK unit, acceptance, and impairment tests (Debug & ReleaseSafe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build test --summary all
+          zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: Run external consumer minimal and public API contract suites (zero-ICE default)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash experiments/consumer/run.sh --minimal --optimize ReleaseSafe
+          bash experiments/consumer/run.sh --contract --optimize Debug
+
+      - name: Run local release rehearsal (SDK + Relay packaging, 2x repro, outside-repo verify, negatives)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash experiments/release/rehearsal.sh
+
+  # ---------------------------------------------------------------------------
+  # Heavier optional checks (weekly schedule or manual workflow_dispatch)
+  # ---------------------------------------------------------------------------
+  optional-ice-and-matrix:
+    name: Optional ICE & Consumer Matrix
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_optional_ice)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load pinned versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          {
+            echo "zig_version=${ZIG_TESTED_VERSION}"
+            echo "go_min=${GO_MIN_VERSION}"
+            echo "libjuice_version=${LIBJUICE_VERSION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.deps.outputs.zig_version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Ensure OpenSSL 3.5+ available
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+
+      - name: Build pinned libjuice outside checkout and run ICE + release verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          juice_tmp="$(mktemp -d)"
+          trap 'rm -rf "$juice_tmp"' EXIT
+          sh experiments/ice/upstream.sh "$juice_tmp"
+          juice_prefix="$juice_tmp/libjuice-${{ steps.deps.outputs.libjuice_version }}"
+          mkdir -p "$juice_prefix/lib"
+          ln -sf ../libjuice.a "$juice_prefix/lib/libjuice.a"
+          zig build test -Doptimize=ReleaseSafe -Dstatic-openssl=true -Dlibjuice-prefix="$juice_prefix" --summary all
+          bash experiments/consumer/run.sh --contract --optimize ReleaseSafe --static-openssl --ice --libjuice-prefix "$juice_prefix"
+          bash experiments/release/rehearsal.sh --libjuice-prefix "$juice_prefix"
+
+  optional-short-soak:
+    name: Optional Stage 5B Short Lifecycle Soak
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_short_soak)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load pinned versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          echo "zig_version=${ZIG_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.deps.outputs.zig_version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Ensure OpenSSL 3.5+ available
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+
+      - name: Run Stage 5B short lifecycle regression (Debug & ReleaseSafe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash experiments/soak/run.sh --mode short --optimize Debug
+          bash experiments/soak/run.sh --mode short --optimize ReleaseSafe
