@@ -169,6 +169,14 @@ pub const Route = struct {
     tracker: *Tracker,
     opening: bool = true,
     failed: bool = false,
+    /// Active WSS session generation (0 when offline). Guards against stale/delayed
+    /// `0x04` notifications from a superseded WSS generation polluting a new lease.
+    wss_gen: u64 = 0,
+    /// Set ONLY on `draft2` dialer routes when Relay WSS or `0x04(target, 0)` drops
+    /// while a validated `.direct` ICE carrier is active. Keeps the live direct
+    /// connection running while preventing Relay send/receive or silent re-attachment
+    /// to a new WSS generation; fallback while set terminates with `error.ConnectionLost`.
+    direct_relay_lost: bool = false,
     last_loss_ns: ?i96 = null,
     revoked: bool = false,
     auto: ?adaptive.State = null,
@@ -218,7 +226,7 @@ pub const Route = struct {
     // An automatic peer may switch its transmit path before our next tick.
     // Continue to accept authenticated inner packets from the registered relay.
     pub fn receiveRelay(self: *const Route) bool {
-        return !self.revoked and !self.failed and (self.active == .relay or self.auto != null);
+        return !self.revoked and !self.failed and !self.direct_relay_lost and (self.active == .relay or self.auto != null);
     }
 
     pub fn admitsHandshake(self: *const Route, peer: PeerId, started_at_ns: i96) bool {
@@ -227,7 +235,7 @@ pub const Route = struct {
     }
 
     pub fn accepts(self: *const Route, peer: PeerId) bool {
-        if (self.revoked) return false;
+        if (self.revoked or self.direct_relay_lost) return false;
         return self.peer.eql(peer) and (self.active != .relay or !self.failed);
     }
 
@@ -254,7 +262,7 @@ pub const Route = struct {
     }
 
     pub fn enqueueControl(self: *Route, io: std.Io, bytes: []const u8) bool {
-        if (self.failed or self.revoked or bytes.len == 0 or bytes.len > 2048) return false;
+        if (self.failed or self.revoked or self.direct_relay_lost or bytes.len == 0 or bytes.len > 2048) return false;
         if (self.control_reserved_bytes >= bytes.len) {
             var p = Packet{
                 .len = bytes.len,
@@ -288,7 +296,7 @@ pub const Route = struct {
     }
 
     pub fn enqueue(self: *Route, io: std.Io, bytes: []const u8) void {
-        if (self.failed or self.revoked or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
+        if (self.failed or self.revoked or self.direct_relay_lost or self.count == self.packets.len or !self.tracker.tryReservePacket(bytes.len)) return;
         const p = &self.packets[(self.head + self.count) % self.packets.len];
         @memcpy(p.bytes[0..bytes.len], bytes);
         p.len = bytes.len;

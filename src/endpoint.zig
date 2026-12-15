@@ -76,6 +76,9 @@ pub const RelayPeer = struct {
     initial: path.Kind = .relay,
     /// Opt-in, relay-first direct checks. Both endpoints must enable this.
     automatic: ?adaptive.Config = null,
+    /// Requires the optional ICE backend. Inherited by both the peer's stable routes
+    /// and every dynamic `draft2` ephemeral route created for `remote`.
+    ice: ?IceConfig = null,
 };
 
 pub const Config = struct {
@@ -319,6 +322,25 @@ const EphemeralRelayRoute = struct {
     /// Number of active PendingInbound, in-flight admissions, and non-closed ConnectionState
     /// instances bound to this ephemeral route (protected by `l.mutex`).
     active_refs: u32 = 0,
+    /// Per-instance ICE configuration & carrier state (protected by `l.mutex`).
+    /// Strictly owned by this `(peer, route_id, wss_gen)` instance — never shared
+    /// across sibling ephemeral routes or the stable `route_id = 0` listener route.
+    carrier: ?path.Carrier = null,
+    ice_agent: ?*anyopaque = null,
+    ice_checks: ?adaptive.Config = null,
+    ice_policy: path.IcePolicy = path.IcePolicy.loopback(.ip4),
+    ice_epoch: u64 = 0,
+    ice_negotiating: bool = false,
+    active: path.Kind = .relay,
+    auto: ?adaptive.State = null,
+    reason: adaptive.Reason = .initial,
+    switches: u64 = 0,
+    probe_cursor: usize = 0,
+    /// True once this route's underlying Relay WSS generation or return-route (`0x04`)
+    /// was lost while a validated `.direct` ICE carrier was active. Prevents any Relay
+    /// traffic or silent re-attachment to a new WSS generation while letting the already
+    /// validated `.direct` connection continue until direct fails or closes.
+    relay_failed: bool = false,
     /// Authenticated liveness probe state (protected by `l.mutex`) used to reclaim
     /// silently vanished peers even without FIN or Relay `0x04`, while keeping healthy
     /// idle streams alive. Strictly separates local enqueue, queued-in-memory, and
@@ -344,6 +366,10 @@ const EphemeralRelayRoute = struct {
 
     fn release(self: *EphemeralRelayRoute) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            if (self.ice_agent != null) {
+                detachEphemeralIceLocked(self.endpoint, self, .address_changed);
+            }
+            self.stopProbing();
             self.clearPackets();
             self.releaseControlBudget();
             if (self.listener_ssl) |lssl| {
@@ -355,6 +381,51 @@ const EphemeralRelayRoute = struct {
         }
     }
 
+    fn status(self: *const EphemeralRelayRoute) path.Status {
+        return .{
+            .active = self.active,
+            .automatic = self.auto != null,
+            .reason = self.reason,
+            .last_direct_rtt_ns = if (self.auto) |a| a.rtt_ns else null,
+            .switches = self.switches,
+        };
+    }
+
+    fn choose(self: *EphemeralRelayRoute, kind: path.Kind, reason: adaptive.Reason) void {
+        if (kind != self.active) {
+            self.clearPackets();
+            self.switches +|= 1;
+        }
+        self.active = kind;
+        self.reason = reason;
+    }
+
+    fn stopProbing(self: *EphemeralRelayRoute) void {
+        if (self.auto) |*a| a.cancel(&self.endpoint.tracker);
+        self.auto = null;
+    }
+
+    fn isDirectSurviving(self: *const EphemeralRelayRoute) bool {
+        return self.relay_failed and self.active == .direct and self.carrier != null and !self.revoked and !self.failed and !self.detached;
+    }
+
+    fn isAliveForGen(self: *const EphemeralRelayRoute, active_relay_gen: u64) bool {
+        if (self.revoked or self.failed or self.detached) return false;
+        if (self.isDirectSurviving()) return true;
+        return !self.relay_failed and active_relay_gen != 0 and self.wss_gen == active_relay_gen;
+    }
+
+    fn receiveRelay(self: *const EphemeralRelayRoute) bool {
+        return !self.revoked and !self.failed and !self.detached and !self.relay_failed and (self.active == .relay or self.auto != null);
+    }
+
+    fn receiveDirect(self: *const EphemeralRelayRoute, now_ns: i96) bool {
+        if (self.revoked or self.failed or self.detached or self.carrier == null) return false;
+        if (self.active == .direct) return true;
+        if (self.auto) |state| return now_ns < state.peer_check_until;
+        return false;
+    }
+
     fn releaseControlBudget(self: *EphemeralRelayRoute) void {
         self.clearControlPacket();
         if (self.control_reserved_bytes > 0) {
@@ -364,7 +435,7 @@ const EphemeralRelayRoute = struct {
     }
 
     fn enqueueControlPacket(self: *EphemeralRelayRoute, io: std.Io, bytes: []const u8) bool {
-        if (self.failed or self.revoked or self.detached or bytes.len == 0 or bytes.len > 2048) return false;
+        if (self.failed or self.relay_failed or self.revoked or self.detached or bytes.len == 0 or bytes.len > 2048) return false;
         if (self.control_reserved_bytes >= bytes.len) {
             var p = path.Packet{
                 .len = bytes.len,
@@ -399,7 +470,7 @@ const EphemeralRelayRoute = struct {
     }
 
     fn confirmLivenessSentLocked(self: *EphemeralRelayRoute, tx: probe.Tx, sent_ns: i96, timeout_ns: i96) void {
-        if (self.failed or self.revoked or self.detached) return;
+        if (self.failed or self.relay_failed or self.revoked or self.detached or self.active != .relay) return;
         if (!std.crypto.timing_safe.eql(probe.Tx, self.liveness_tx, tx)) return;
         if (self.liveness_state == .queued) {
             self.liveness_state = .sent;
@@ -430,7 +501,7 @@ const EphemeralRelayRoute = struct {
     }
 
     fn enqueuePacket(self: *EphemeralRelayRoute, io: std.Io, bytes: []const u8) void {
-        if (self.failed or self.revoked or self.detached or self.count == self.packets.len) return;
+        if (self.failed or self.relay_failed or self.revoked or self.detached or self.count == self.packets.len) return;
         if (!self.endpoint.tracker.tryReservePacket(bytes.len)) return;
         const p = &self.packets[(self.head + self.count) % self.packets.len];
         @memcpy(p.bytes[0..bytes.len], bytes);
@@ -456,8 +527,15 @@ const EphemeralRelayRoute = struct {
     fn flushOutgoingLocked(self: *EphemeralRelayRoute, io: std.Io) void {
         var buf: [2048]u8 = undefined;
         while (self.dgram_pair.drainDatagram(&buf)) |pkt| {
-            // Ephemeral relay routes NEVER send on `l.port.socket` (zero UDP leakage).
+            // Ephemeral routes NEVER send on `l.port.socket` (zero UDP leakage).
             if (self.failed or self.revoked or self.detached) continue;
+            if (self.active == .direct) {
+                if (self.carrier) |car| {
+                    car.send(car.context, buf[0..pkt.len]);
+                }
+                continue;
+            }
+            if (self.relay_failed) continue;
             self.enqueuePacket(io, buf[0..pkt.len]);
         }
     }
@@ -589,6 +667,9 @@ const StreamState = struct {
 
     fn staleIceLocked(self: *StreamState) bool {
         const epoch = self.ice_epoch orelse return false;
+        if (self.conn.ephemeral_route) |r| {
+            return epoch != r.ice_epoch;
+        }
         const route = self.conn.owner.port().findRouteByPeer(self.conn.peer_id) orelse return true;
         return epoch != route.ice_epoch;
     }
@@ -720,6 +801,43 @@ const ConnectionState = struct {
             if (r.liveness_conn == self or r.active_refs == 0) {
                 r.resetLivenessLocked();
             }
+            if (self.owner == .listener) {
+                const connections = self.owner.listener.connections.items;
+                var surviving: usize = 0;
+                var surviving_with_keys: usize = 0;
+                for (connections) |other| {
+                    if (other == self or other.closed or other.ephemeral_route != r) continue;
+                    surviving += 1;
+                    if (keysFor(other) != null) surviving_with_keys += 1;
+                }
+                if (surviving == 0) {
+                    if (r.ice_checks != null) {
+                        r.ice_epoch +%= 1;
+                        detachEphemeralIceLocked(self.endpoint, r, .address_changed);
+                        r.active = .relay;
+                        r.reason = .initial;
+                    }
+                    if (r.relay_failed) {
+                        r.failed = true;
+                    }
+                } else if (r.ice_checks != null and r.ice_agent != null) {
+                    if (surviving_with_keys == 0) {
+                        r.ice_epoch +%= 1;
+                        detachEphemeralIceLocked(self.endpoint, r, .address_changed);
+                        if (r.relay_failed) {
+                            r.failed = true;
+                            for (connections) |other| {
+                                if (other != self and !other.closed and other.ephemeral_route == r) {
+                                    other.closeLocked(error.ConnectionLost, false);
+                                }
+                            }
+                        }
+                    } else if (r.auto) |*state| {
+                        state.cancel(&self.endpoint.tracker);
+                        state.next = std.Io.Clock.awake.now(self.endpoint.io).nanoseconds;
+                    }
+                }
+            }
         }
 
         if (self.budget_held) {
@@ -741,6 +859,7 @@ const ConnectionState = struct {
                 }
                 if (surviving == 0) {
                     // Last-owner cleanup: no live connections remain on this route.
+                    route.direct_relay_lost = false;
                     if (route.ice_checks != null) {
                         route.ice_epoch +%= 1;
                         detachRouteIceLocked(self.endpoint, route, .address_changed);
@@ -759,6 +878,14 @@ const ConnectionState = struct {
                         // detach ICE and fall back to authenticated Relay for renegotiation.
                         route.ice_epoch +%= 1;
                         detachRouteIceLocked(self.endpoint, route, .address_changed);
+                        if (route.failed or route.direct_relay_lost) {
+                            route.direct_relay_lost = false;
+                            for (connections) |other| {
+                                if (other != self and !other.closed and other.ephemeral_route == null and other.peer_id.eql(self.peer_id)) {
+                                    other.closeLocked(error.ConnectionLost, false);
+                                }
+                            }
+                        }
                     } else if (route.auto) |*state| {
                         // Cancel any in-flight probe challenge from the closing connection and
                         // immediately re-verify using a surviving connection's own TLS keys.
@@ -1152,6 +1279,11 @@ const EndpointState = struct {
             if (maybe_engine) |engine| {
                 engine.mutex.lockUncancelable(self.io);
                 defer engine.mutex.unlock(self.io);
+                var close_static_routes: [64]*path.Route = undefined;
+                var close_static_len: usize = 0;
+                var close_eph_routes: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
+                var close_eph_len: usize = 0;
+
                 self.mutex.lockUncancelable(self.io);
                 const disallowed = !self.isProtocolDirectIceAllowedLocked(alpn);
                 if (disallowed) {
@@ -1167,10 +1299,57 @@ const EndpointState = struct {
                         if (serves_alpn) {
                             route.ice_epoch +%= 1;
                             detachRouteIceLocked(self, route, .address_changed);
+                            if (route.failed or route.direct_relay_lost) {
+                                route.direct_relay_lost = false;
+                                if (close_static_len < close_static_routes.len) {
+                                    close_static_routes[close_static_len] = route;
+                                    close_static_len += 1;
+                                }
+                            }
+                        }
+                    }
+                    if (@TypeOf(engine) == *ListenerEngine) {
+                        for (engine.ephemeral_routes.items) |r| {
+                            if (r.ice_checks == null or r.revoked or r.failed or r.detached) continue;
+                            var serves_alpn = false;
+                            for (engine.connections.items) |conn| {
+                                if (!conn.closed and conn.ephemeral_route == r and std.mem.eql(u8, conn.alpnSlice(), alpn)) {
+                                    serves_alpn = true;
+                                    break;
+                                }
+                            }
+                            if (serves_alpn) {
+                                r.ice_epoch +%= 1;
+                                detachEphemeralIceLocked(self, r, .address_changed);
+                                if (r.relay_failed) {
+                                    r.failed = true;
+                                    if (close_eph_len < close_eph_routes.len) {
+                                        close_eph_routes[close_eph_len] = r;
+                                        close_eph_len += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 self.mutex.unlock(self.io);
+
+                for (close_static_routes[0..close_static_len]) |route| {
+                    for (engine.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) {
+                            conn.closeLocked(error.ConnectionLost, false);
+                        }
+                    }
+                }
+                if (@TypeOf(engine) == *ListenerEngine) {
+                    for (close_eph_routes[0..close_eph_len]) |r| {
+                        for (engine.connections.items) |conn| {
+                            if (!conn.closed and conn.ephemeral_route == r) {
+                                conn.closeLocked(error.ConnectionLost, false);
+                            }
+                        }
+                    }
+                }
                 if (disallowed) engine.cond.broadcast(self.io);
             }
         }
@@ -1347,6 +1526,8 @@ const EndpointState = struct {
             l.pending.clearRetainingCapacity();
             l.active_relay_gen = 0;
             for (l.ephemeral_routes.items) |r| {
+                if (r.ice_checks != null) detachEphemeralIceLocked(self, r, .address_changed);
+                r.stopProbing();
                 r.detached = true;
                 r.failed = true;
                 r.clearPackets();
@@ -1360,6 +1541,7 @@ const EndpointState = struct {
             }
             l.port.close(self.io);
             l.mutex.unlock(self.io);
+            self.drainIce();
 
             if (l.worker_reserved) {
                 self.tracker.releaseWorker();
@@ -1669,9 +1851,9 @@ pub const Endpoint = struct {
                     if (r != expected_role) return error.InvalidConfig;
                 }
                 relay_cfg.role = expected_role;
-                // Ruling 3: ephemeral draft2 dialer routes are Relay-only in Batch 1;
-                // reject incompatible ICE and automatic path probing.
-                if (expected_role == .dialer and (binding.ice != null or binding.automatic != null)) {
+                // Ephemeral draft2 dialers have no static direct UDP tuple; direct upgrades
+                // must opt into ICE (`binding.ice`) rather than static `binding.automatic`.
+                if (expected_role == .dialer and binding.automatic != null) {
                     return error.InvalidRoute;
                 }
             },
@@ -1818,6 +2000,18 @@ pub const Endpoint = struct {
         const client_family = std.meta.activeTag(peers[0].listen_address);
 
         for (peers, 0..) |p, i| {
+            if (p.ice) |cfg| {
+                if (!ice.enabled) return error.IceUnavailable;
+                if (p.automatic != null or p.initial != .relay) return error.InvalidRoute;
+                try cfg.checks.validate();
+                _ = try ice.buildPolicy(
+                    cfg.loopback_family,
+                    cfg.bind_address,
+                    cfg.stun,
+                    cfg.allow_srflx,
+                    cfg.allowed_prefixes,
+                );
+            }
             if (p.automatic) |config_auto| {
                 try config_auto.validate();
                 if (p.initial != .relay) return error.InvalidRoute;
@@ -1860,8 +2054,21 @@ pub const Endpoint = struct {
             for (peers, 0..) |p, idx| {
                 const lr = &route_storage[idx * 2];
                 const cr = &route_storage[idx * 2 + 1];
+                const resolved_ice_policy = if (p.ice) |cfg|
+                    ice.buildPolicy(
+                        cfg.loopback_family,
+                        cfg.bind_address,
+                        cfg.stun,
+                        cfg.allow_srflx,
+                        cfg.allowed_prefixes,
+                    ) catch unreachable
+                else
+                    path.IcePolicy.loopback(.ip4);
+                const ice_checks = if (p.ice) |cfg| cfg.checks else null;
                 lr.* = .{
                     .logical = p.dial_address,
+                    .ice_checks = ice_checks,
+                    .ice_policy = resolved_ice_policy,
                     .auto = if (p.automatic) |cfg| .{ .config = cfg } else null,
                     .peer = p.remote,
                     .active = .relay,
@@ -1870,6 +2077,8 @@ pub const Endpoint = struct {
                 };
                 cr.* = .{
                     .logical = p.listen_address,
+                    .ice_checks = ice_checks,
+                    .ice_policy = resolved_ice_policy,
                     .auto = if (p.automatic) |cfg| .{ .config = cfg } else null,
                     .peer = p.remote,
                     .active = .relay,
@@ -2045,11 +2254,24 @@ pub const Endpoint = struct {
                     if (route.ice_checks != null) {
                         route.ice_epoch +%= 1;
                         engine.cond.broadcast(st.io);
-                        if (!route.failed) {
+                        if (!route.failed and !route.direct_relay_lost) {
                             detachRouteIceLocked(st, route, .address_changed);
                         }
                     }
                     if (route.auto) |*state| state.networkChanged(route.tracker);
+                }
+                if (@TypeOf(engine) == *ListenerEngine) {
+                    for (engine.ephemeral_routes.items) |r| {
+                        if (r.revoked or r.failed or r.detached) continue;
+                        if (r.ice_checks != null) {
+                            r.ice_epoch +%= 1;
+                            engine.cond.broadcast(st.io);
+                            if (!r.relay_failed) {
+                                detachEphemeralIceLocked(st, r, .address_changed);
+                            }
+                        }
+                        if (r.auto) |*state| state.networkChanged(&st.tracker);
+                    }
                 }
             }
         }
@@ -2171,6 +2393,7 @@ pub const Endpoint = struct {
                         if (restore) {
                             cr.clear();
                             cr.revoked = false;
+                            cr.direct_relay_lost = false;
                             cr.active = slot.initial;
                             cr.reason = .initial;
                             cr.ice_epoch += 1;
@@ -2351,6 +2574,11 @@ pub const Endpoint = struct {
                         while (ei < l.ephemeral_routes.items.len) {
                             const r = l.ephemeral_routes.items[ei];
                             if (r.peer.eql(peer_id)) {
+                                if (r.ice_checks != null) {
+                                    r.ice_epoch +%= 1;
+                                    detachEphemeralIceLocked(st, r, .address_changed);
+                                }
+                                r.stopProbing();
                                 r.revoked = true;
                                 r.detached = true;
                                 r.clearPackets();
@@ -2395,6 +2623,7 @@ pub const Endpoint = struct {
                             }
                             cr.stopProbing();
                             cr.revoked = true;
+                            cr.direct_relay_lost = false;
                             cr.clear();
                         }
                         st.mutex.unlock(st.io);
@@ -3324,6 +3553,8 @@ const RelaySession = struct {
             l.mutex.lockUncancelable(ep.io);
             l.active_relay_gen = 0;
             for (l.ephemeral_routes.items) |r| {
+                if (r.ice_checks != null) detachEphemeralIceLocked(ep, r, .address_changed);
+                r.stopProbing();
                 r.detached = true;
                 r.failed = true;
                 r.clearPackets();
@@ -3392,8 +3623,9 @@ fn findExistingEphemeralRouteLocked(
     route_id: u64,
     wss_gen: u64,
 ) ?*EphemeralRelayRoute {
+    if (wss_gen == 0) return null;
     for (l.ephemeral_routes.items) |r| {
-        if (r.route_id == route_id and r.peer.eql(peer) and r.wss_gen == wss_gen and !r.revoked and !r.failed and !r.detached) {
+        if (r.route_id == route_id and r.peer.eql(peer) and r.wss_gen == wss_gen and !r.relay_failed and !r.revoked and !r.failed and !r.detached) {
             return r;
         }
     }
@@ -3422,13 +3654,15 @@ fn findOrCreateEphemeralRouteLocked(
         var oldest_idx: ?usize = null;
         var oldest_ns: i96 = std.math.maxInt(i96);
         for (l.ephemeral_routes.items, 0..) |cand, idx| {
-            if (cand.active_refs == 0 and cand.last_activity_ns < oldest_ns) {
+            if (cand.active_refs == 0 and !cand.ice_negotiating and cand.last_activity_ns < oldest_ns) {
                 oldest_ns = cand.last_activity_ns;
                 oldest_idx = idx;
             }
         }
         if (oldest_idx) |idx| {
             const victim = l.ephemeral_routes.swapRemove(idx);
+            if (victim.ice_checks != null) detachEphemeralIceLocked(ep, victim, .address_changed);
+            victim.stopProbing();
             victim.detached = true;
             victim.clearPackets();
             victim.releaseControlBudget();
@@ -3460,6 +3694,7 @@ fn findOrCreateEphemeralRouteLocked(
     if (c.SSL_set_blocking_mode(lssl, 0) != 1) return error.OpenSslError;
     if (c.SSL_listen(lssl) != 1) return error.OpenSslError;
 
+    const inherited_route = l.port.findRouteByPeer(peer);
     r.* = .{
         .refs = .init(1),
         .endpoint = ep,
@@ -3471,6 +3706,8 @@ fn findOrCreateEphemeralRouteLocked(
         .logical = logical,
         .created_ns = now_ns,
         .last_activity_ns = now_ns,
+        .ice_checks = if (inherited_route) |lr| lr.ice_checks else null,
+        .ice_policy = if (inherited_route) |lr| lr.ice_policy else path.IcePolicy.loopback(.ip4),
         .control_reserved_bytes = probe.size,
     };
 
@@ -3526,11 +3763,14 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
     var i: usize = 0;
     while (i < l.ephemeral_routes.items.len) {
         const r = l.ephemeral_routes.items[i];
-        var stale_or_bad = r.revoked or r.failed or r.detached or (r.wss_gen != l.active_relay_gen);
-        const idle_expired = r.active_refs == 0 and (now_ns - r.last_activity_ns) >= idle_ttl_ns;
-        const unconnected_expired = r.active_refs == 0 and !r.ever_connected and (now_ns - r.created_ns) >= max_unconnected_ns;
+        var stale_or_bad = !r.isAliveForGen(l.active_relay_gen);
+        const idle_expired = r.active_refs == 0 and !r.ice_negotiating and (now_ns - r.last_activity_ns) >= idle_ttl_ns;
+        const unconnected_expired = r.active_refs == 0 and !r.ice_negotiating and !r.ever_connected and (now_ns - r.created_ns) >= max_unconnected_ns;
 
-        if (!stale_or_bad and r.active_refs > 0) {
+        // Relay liveness probes ONLY run while this ephemeral route's active path is `.relay`
+        // and Relay is healthy. When `.direct` is active, direct ICE path probes monitor liveness
+        // exclusively over the ICE carrier without cross-talking with Relay.
+        if (!stale_or_bad and r.active == .relay and !r.relay_failed and r.active_refs > 0) {
             // Find a live connection on `r` with valid TLS exporter keys to drive liveness.
             var live_conn: ?*ConnectionState = null;
             var live_keys: ?*const ProbeKeys = null;
@@ -3603,6 +3843,11 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
 
         if (stale_or_bad or idle_expired or unconnected_expired) {
             _ = l.ephemeral_routes.swapRemove(i);
+            if (r.ice_checks != null) {
+                r.ice_epoch +%= 1;
+                detachEphemeralIceLocked(ep, r, .address_changed);
+            }
+            r.stopProbing();
             r.detached = true;
             if (stale_or_bad) {
                 r.failed = true;
@@ -3645,7 +3890,7 @@ fn matchesActiveClientCidLocked(cl: *const ClientEngine, peer: PeerId, hdr: path
     return false;
 }
 
-fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerId, route_id: u64) void {
+fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerId, route_id: u64, wss_gen: u64) void {
     const io = ep.io;
 
     if (route_id != 0) {
@@ -3653,8 +3898,38 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
         var detached: ?*EphemeralRelayRoute = null;
         l.mutex.lockUncancelable(io);
         for (l.ephemeral_routes.items, 0..) |r, idx| {
-            if (r.route_id == route_id and r.peer.eql(peer)) {
+            if (r.route_id == route_id and r.peer.eql(peer) and r.wss_gen == wss_gen and !r.relay_failed) {
+                if (!ep.isClosing() and r.active == .direct and r.carrier != null) {
+                    // Validated direct ICE route survives Relay 0x04; permanently fence
+                    // its Relay leg so it never touches Relay again or re-attaches later,
+                    // and reject any unpublished/queued connections from the lost lease.
+                    r.relay_failed = true;
+                    r.wss_gen = 0;
+                    r.clearPackets();
+                    r.resetLivenessLocked();
+                    r.releaseControlBudget();
+                    closePendingForEphemeralLocked(ep, l, r);
+                    ep.mutex.lockUncancelable(io);
+                    for (l.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == r and !conn.published) {
+                            conn.lost.store(true, .release);
+                        }
+                    }
+                    ep.mutex.unlock(io);
+                    for (l.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == r and conn.lost.load(.acquire)) {
+                            conn.closeLocked(error.ConnectionLost, false);
+                        }
+                    }
+                    l.cond.broadcast(io);
+                    break;
+                }
                 _ = l.ephemeral_routes.swapRemove(idx);
+                if (r.ice_checks != null) {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .address_changed);
+                }
+                r.stopProbing();
                 r.failed = true;
                 r.detached = true;
                 r.clearPackets();
@@ -3670,6 +3945,7 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
         }
         l.mutex.unlock(io);
         if (detached) |r| r.release();
+        ep.drainIce();
         return;
     }
 
@@ -3678,25 +3954,41 @@ fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerI
     if (slot.client_route) |cr| {
         const cl = session.client.?;
         cl.mutex.lockUncancelable(io);
-        if (cr.active == .relay) {
-            cr.clear();
-            for (cl.connections.items) |conn| {
-                if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
-            }
-            for (cl.pending_dials.items) |d| {
-                if (d.peer_id.eql(peer)) {
-                    d.state = .failed;
-                    d.err = error.NoRoute;
+        // Ignore stale/delayed 0x04 notifications from a superseded WSS generation so
+        // they can never pollute a newly established lease.
+        if (wss_gen == 0 or cr.wss_gen == wss_gen) {
+            if (cr.active == .relay) {
+                if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
+                    cr.ice_epoch +%= 1;
+                    detachRouteIceLocked(ep, cr, .address_changed);
                 }
+                cr.clear();
+                for (cl.connections.items) |conn| {
+                    if (conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
+                }
+                for (cl.pending_dials.items) |d| {
+                    if (d.peer_id.eql(peer)) {
+                        d.state = .failed;
+                        d.err = error.NoRoute;
+                    }
+                }
+                cl.cond.broadcast(io);
+            } else if (session.protocol == .draft2 and session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
+                // Validated direct ICE on a draft2 ephemeral dialer survives 0x04(target, 0);
+                // fence its Relay leg so any subsequent direct failure terminates with
+                // `ConnectionLost` instead of falling back onto a missing/replaced listener lease.
+                cr.direct_relay_lost = true;
+                cr.clear();
+                cl.cond.broadcast(io);
             }
-            cl.cond.broadcast(io);
         }
         cl.mutex.unlock(io);
+        ep.drainIce();
     }
     if (slot.listener_route) |lr| {
         const l = session.listener.?;
         l.mutex.lockUncancelable(io);
-        if (lr.active == .relay) {
+        if ((wss_gen == 0 or lr.wss_gen == wss_gen) and lr.active == .relay) {
             lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
             lr.clear();
             for (l.connections.items) |conn| {
@@ -3854,6 +4146,7 @@ fn activateRelay(ep: *EndpointState, session: *RelaySession, initial: bool, wss_
         for (l.port.routes, session.peers) |route, slot| {
             route.opening = false;
             route.failed = false;
+            route.wss_gen = wss_gen;
             if (initial) route.active = slot.initial;
         }
         l.cond.broadcast(io);
@@ -3864,6 +4157,7 @@ fn activateRelay(ep: *EndpointState, session: *RelaySession, initial: bool, wss_
         for (cl.port.routes, session.peers) |route, slot| {
             route.opening = false;
             route.failed = false;
+            route.wss_gen = wss_gen;
             if (initial) route.active = slot.initial;
         }
         cl.cond.broadcast(io);
@@ -3885,7 +4179,42 @@ fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, 
 
         l.mutex.lockUncancelable(io);
         l.active_relay_gen = 0;
-        for (l.ephemeral_routes.items) |r| {
+        var ei: usize = 0;
+        while (ei < l.ephemeral_routes.items.len) {
+            const r = l.ephemeral_routes.items[ei];
+            if (!ep.isClosing() and r.active == .direct and r.carrier != null and !r.revoked and !r.failed and !r.detached) {
+                // Validated direct ICE route survives Relay WSS disconnect/restart.
+                // Permanently fence its Relay leg (`relay_failed = true`, `wss_gen = 0`)
+                // so it never re-attaches to a future WSS generation; close any pending
+                // or undelivered/queued connections from the lost generation while keeping
+                // already-delivered (`published == true`) direct connections intact.
+                r.relay_failed = true;
+                r.wss_gen = 0;
+                r.clearPackets();
+                r.resetLivenessLocked();
+                r.releaseControlBudget();
+                closePendingForEphemeralLocked(ep, l, r);
+                ep.mutex.lockUncancelable(io);
+                for (l.connections.items) |conn| {
+                    if (!conn.closed and conn.ephemeral_route == r and !conn.published) {
+                        conn.lost.store(true, .release);
+                    }
+                }
+                ep.mutex.unlock(io);
+                for (l.connections.items) |conn| {
+                    if (!conn.closed and conn.ephemeral_route == r and conn.lost.load(.acquire)) {
+                        conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
+                ei += 1;
+                continue;
+            }
+            _ = l.ephemeral_routes.swapRemove(ei);
+            if (r.ice_checks != null) {
+                r.ice_epoch +%= 1;
+                detachEphemeralIceLocked(ep, r, .address_changed);
+            }
+            r.stopProbing();
             r.failed = true;
             r.detached = true;
             r.clearPackets();
@@ -3903,11 +4232,11 @@ fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, 
                 r.release();
             }
         }
-        l.ephemeral_routes.clearRetainingCapacity();
 
         for (session.peers) |slot| {
             if (slot.listener_route) |lr| {
                 lr.failed = true;
+                lr.wss_gen = 0;
                 lr.clear();
                 if (!ep.isClosing() and lr.active == .relay) {
                     lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
@@ -3923,14 +4252,24 @@ fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, 
         l.mutex.unlock(io);
 
         for (detached_eph[0..detached_len]) |r| r.release();
+        ep.drainIce();
     }
     if (session.client) |cl| {
         cl.mutex.lockUncancelable(io);
         for (session.peers) |slot| {
             if (slot.client_route) |cr| {
                 cr.failed = true;
+                cr.wss_gen = 0;
                 cr.clear();
-                if (!ep.isClosing() and cr.active == .relay) {
+                if (session.protocol == .draft2 and session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
+                    // Validated direct ICE route survives Relay WSS outage; fence it from
+                    // silently re-attaching to a future draft2 WSS generation on fallback.
+                    cr.direct_relay_lost = true;
+                } else if (!ep.isClosing() and cr.active == .relay) {
+                    if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
+                        cr.ice_epoch +%= 1;
+                        detachRouteIceLocked(ep, cr, .address_changed);
+                    }
                     for (cl.connections.items) |conn| {
                         if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
                     }
@@ -3945,6 +4284,7 @@ fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, 
         }
         cl.cond.broadcast(io);
         cl.mutex.unlock(io);
+        ep.drainIce();
     }
 }
 
@@ -4035,7 +4375,7 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                         while (scanned < n) : (scanned += 1) {
                             const r = l.ephemeral_routes.items[l.eph_rr_cursor % n];
                             l.eph_rr_cursor = (l.eph_rr_cursor + 1) % n;
-                            if (r.wss_gen != wss_gen or r.revoked or r.failed or r.detached) continue;
+                            if (r.wss_gen != wss_gen or r.relay_failed or r.revoked or r.failed or r.detached) continue;
                             if (r.popControlPacket()) |cp| {
                                 break :blk .{
                                     .peer = r.peer,
@@ -4111,9 +4451,11 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                                 handleEphemeralProbeLocked(l, r, pkt.data, now_ns);
                             }
                         } else if (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, lr.logical, now_ns)) |r| {
-                            if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
-                            _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
-                            l.cond.broadcast(io);
+                            if (r.receiveRelay()) {
+                                if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
+                                _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
+                                l.cond.broadcast(io);
+                            }
                         } else |_| {}
                     }
                     l.mutex.unlock(io);
@@ -4186,11 +4528,11 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
             },
             .unavailable => |peer| {
                 // Only affect the unreachable peer's stable route; keep WSS session alive for all other peers!
-                handlePeerUnavailable(ep, session, peer, 0);
+                handlePeerUnavailable(ep, session, peer, 0, wss_gen);
             },
             .unavailable_route => |u| {
                 // Only affect the specific unreachable ephemeral dialer route; sibling instances stay alive!
-                handlePeerUnavailable(ep, session, u.peer, u.route_id);
+                handlePeerUnavailable(ep, session, u.peer, u.route_id, wss_gen);
             },
         }
     }
@@ -4286,6 +4628,131 @@ fn detachRouteIceLocked(ep: *EndpointState, route: *path.Route, reason: adaptive
     while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
 }
 
+fn ephemeralIceAgent(r: *const EphemeralRelayRoute) ?*ice.Agent {
+    if (!ice.enabled) return null;
+    const raw = r.ice_agent orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
+fn detachEphemeralIceLocked(ep: *EndpointState, r: *EphemeralRelayRoute, reason: adaptive.Reason) void {
+    if (!ice.enabled) return;
+    const agent = ephemeralIceAgent(r) orelse return;
+    agent.invalidate();
+    r.ice_agent = null;
+    r.carrier = null;
+    r.stopProbing();
+    r.choose(.relay, reason);
+    r.last_activity_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    const retired = &ep.ice_retired;
+    agent.next = retired.load(.acquire);
+    while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
+}
+
+fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
+    if (!probe.isProbe(data)) {
+        if (r.receiveDirect(now_ns)) {
+            r.last_activity_ns = now_ns;
+            _ = r.dgram_pair.injectDatagram(data, r.logical) catch {};
+        }
+        return;
+    }
+    if (r.revoked or r.failed or r.detached) return;
+    const state = if (r.auto) |*a| a else return;
+    for (l.connections.items) |conn| {
+        if (conn.closed or conn.ephemeral_route != r) continue;
+        const keys = keysFor(conn) orelse continue;
+        const message = probe.verify(data, keys.receive) orelse continue;
+        switch (message.kind) {
+            .request => {
+                if (now_ns < state.respond_at) return;
+                state.respond_at = now_ns + 50 * std.time.ns_per_ms;
+                state.peer_check_until = now_ns + @as(i96, state.config.interval_ms) * 3 * std.time.ns_per_ms;
+                var buf: [probe.size]u8 = undefined;
+                probe.success(&buf, message.tx, keys.send, r.logical);
+                if (r.carrier) |car| car.send(car.context, &buf);
+            },
+            .success => {
+                if (state.reply(now_ns, message.tx, &ep.tracker) and r.active == .relay) {
+                    r.resetLivenessLocked();
+                    r.choose(.direct, .direct_validated);
+                }
+            },
+        }
+        return;
+    }
+}
+
+fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) void {
+    if (l.ephemeral_routes.items.len == 0 or ep.isClosing()) return;
+    for (l.ephemeral_routes.items) |r| {
+        if (r.revoked or r.failed or r.detached) continue;
+        if (ice.enabled and r.ice_checks != null and r.carrier != null) {
+            if (ephemeralIceAgent(r)) |agent| {
+                if (!agent.isPolicyValid()) {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .address_changed);
+                    if (r.relay_failed) {
+                        r.failed = true;
+                        for (l.connections.items) |conn| {
+                            if (!conn.closed and conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if (r.carrier) |carrier| {
+            var buffer: [2048]u8 = undefined;
+            for (0..32) |_| {
+                const len = carrier.receive(carrier.context, &buffer) orelse break;
+                if (len == 0 or len > buffer.len) continue;
+                receiveEphemeralDirectLocked(ep, l, r, buffer[0..len], now_ns);
+            }
+        }
+        const state = if (r.auto) |*a| a else continue;
+        if (state.challenge == null and now_ns < state.next) continue;
+        const action = state.tick(now_ns, r.active == .direct, &ep.tracker);
+        switch (action) {
+            .wait => continue,
+            .fallback => {
+                r.choose(.relay, .direct_timeout);
+                r.last_activity_ns = now_ns;
+                if (r.relay_failed) {
+                    r.failed = true;
+                    for (l.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
+            },
+            .send => {
+                const conns = l.connections.items;
+                var sent = false;
+                if (conns.len > 0) {
+                    const start_idx = r.probe_cursor % conns.len;
+                    for (0..conns.len) |offset| {
+                        const idx = (start_idx + offset) % conns.len;
+                        const conn = conns[idx];
+                        if (conn.closed or conn.ephemeral_route != r) continue;
+                        const keys = keysFor(conn) orelse continue;
+                        var tx: probe.Tx = undefined;
+                        ep.io.random(&tx);
+                        if (!state.start(now_ns, tx, &ep.tracker)) break;
+                        var packet: [probe.size]u8 = undefined;
+                        probe.request(&packet, tx, keys.send);
+                        if (r.carrier) |car| car.send(car.context, &packet);
+                        r.probe_cursor = idx + 1;
+                        sent = true;
+                        break;
+                    }
+                }
+                if (!sent) {
+                    state.next = now_ns + 100 * std.time.ns_per_ms;
+                }
+            },
+        }
+    }
+}
+
 fn tickPaths(ep: *EndpointState, engine: anytype) void {
     const port = &engine.port;
     if (port.routes.len == 0 or ep.isClosing()) return;
@@ -4297,7 +4764,8 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
                 if (!agent.isPolicyValid()) {
                     route.ice_epoch +%= 1;
                     detachRouteIceLocked(ep, route, .address_changed);
-                    if (route.failed) {
+                    if (route.failed or route.direct_relay_lost) {
+                        route.direct_relay_lost = false;
                         for (engine.connections.items) |conn| {
                             if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
                         }
@@ -4323,7 +4791,12 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
             .wait => continue,
             .fallback => {
                 route.choose(.relay, .direct_timeout);
-                if (route.failed) {
+                if (route.failed or route.direct_relay_lost) {
+                    route.direct_relay_lost = false;
+                    if (route.ice_checks != null) {
+                        route.ice_epoch +%= 1;
+                        detachRouteIceLocked(ep, route, .direct_timeout);
+                    }
                     for (engine.connections.items) |conn| {
                         if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
                     }
@@ -4536,9 +5009,10 @@ fn listenerLoop(ep: *EndpointState) void {
         // Drive each isolated `draft2` ephemeral route listener and bind accepted
         // QUIC handshakes directly to their owning `EphemeralRelayRoute` (Ruling 2).
         for (l.ephemeral_routes.items) |r| {
-            if (r.revoked or r.failed or r.detached or r.wss_gen != l.active_relay_gen) continue;
+            if (!r.isAliveForGen(l.active_relay_gen)) continue;
             const rssl = r.listener_ssl orelse continue;
             _ = c.SSL_handle_events(rssl);
+            if (r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen) continue;
             while (c.SSL_accept_connection(rssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
                 _ = c.SSL_set_blocking_mode(accepted, 0);
                 _ = c.SSL_set_default_stream_mode(accepted, c.SSL_DEFAULT_STREAM_MODE_NONE);
@@ -4584,7 +5058,7 @@ fn listenerLoop(ep: *EndpointState) void {
             const p = l.pending.items[pi];
             const elapsed_ms = @divTrunc(now_ns - p.started_at_ns, std.time.ns_per_ms);
             const eph_invalid = if (p.ephemeral_route) |r|
-                (r.revoked or r.failed or r.detached or r.wss_gen != l.active_relay_gen)
+                (r.revoked or r.failed or r.detached or r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen)
             else
                 false;
             if (elapsed_ms > ep.limits.dial_timeout_ms or eph_invalid) {
@@ -4629,7 +5103,7 @@ fn listenerLoop(ep: *EndpointState) void {
                 if (p.ephemeral_route) |r| {
                     // Ruling 2: inner authenticated QUIC PeerId MUST match outer Relay sender
                     // lease, active WSS generation, and non-revoked listener peer policy.
-                    const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and r.wss_gen == l.active_relay_gen;
+                    const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and !r.relay_failed and l.active_relay_gen != 0 and r.wss_gen == l.active_relay_gen;
                     const port_ok = if (l.port.routes.len > 0) blk: {
                         if (l.port.findRouteByPeer(peer_id)) |route| {
                             break :blk !route.revoked and !route.opening and !route.failed;
@@ -4724,6 +5198,7 @@ fn listenerLoop(ep: *EndpointState) void {
         }
 
         tickPaths(ep, l);
+        tickEphemeralIceLocked(ep, l, now_ns);
         const owner = TransportOwner{ .listener = l };
         owner.flushOutgoingLocked(ep.io);
         tickEphemeralRoutesLocked(ep, l, now_ns);
@@ -4877,12 +5352,14 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
         return;
     };
 
-    // Register in listener and endpoint, rechecking closing, ephemeral lease/generation,
-    // and revocation fence atomically.
+    // Atomically validate ephemeral WSS generation / route policy and publish under
+    // strict lock order `l.mutex -> ep.mutex` (zero window for concurrent `markRelayLost`
+    // or `handlePeerUnavailable` to fence a surviving `.direct` route without fencing this
+    // unpublished inbound connection).
     l.mutex.lockUncancelable(ep.io);
     var is_ice_route = false;
     if (ephemeral_route) |r| {
-        const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and r.wss_gen == l.active_relay_gen;
+        const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and !r.relay_failed and l.active_relay_gen != 0 and r.wss_gen == l.active_relay_gen;
         const port_ok = if (l.port.routes.len > 0) blk: {
             if (l.port.findRouteByPeer(peer_id)) |route| {
                 break :blk !route.revoked and !route.opening and !route.failed;
@@ -4895,7 +5372,24 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
             conn.release();
             return;
         }
-        r.ever_connected = true;
+        if (r.ice_checks != null) {
+            is_ice_route = true;
+            if (!proto_cfg.allow_direct_ice) {
+                l.mutex.unlock(ep.io);
+                conn.release();
+                conn.release();
+                return;
+            }
+            for (l.connections.items) |other| {
+                if (other.closed or other.ephemeral_route != r) continue;
+                if (!std.mem.eql(u8, other.alpnSlice(), alpn)) {
+                    l.mutex.unlock(ep.io);
+                    conn.release();
+                    conn.release();
+                    return;
+                }
+            }
+        }
     } else {
         if (l.port.routes.len > 0) {
             const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
@@ -4932,13 +5426,12 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
             }
         }
     }
-    l.connections.append(alloc, conn) catch {
+    l.connections.ensureUnusedCapacity(alloc, 1) catch {
         l.mutex.unlock(ep.io);
         conn.release();
         conn.release();
         return;
     };
-    l.mutex.unlock(ep.io);
 
     ep.mutex.lockUncancelable(ep.io);
     const fence_rev = slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
@@ -4951,7 +5444,6 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
         ep.releaseInboundSlotLocked(slot);
         slot_held = false;
         ep.mutex.unlock(ep.io);
-        l.mutex.lockUncancelable(ep.io);
         conn.closeLocked(if (fence_rev) error.PeerRevoked else error.ConnectionClosed, true);
         l.mutex.unlock(ep.io);
         conn.release();
@@ -4959,38 +5451,51 @@ fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, al
         return;
     }
 
-    ep.all_connections.append(alloc, conn) catch {
+    ep.all_connections.ensureUnusedCapacity(alloc, 1) catch {
         ep.releaseInboundSlotLocked(slot);
         slot_held = false;
         ep.mutex.unlock(ep.io);
+        conn.closeLocked(error.ConnectionClosed, true);
+        l.mutex.unlock(ep.io);
         conn.release();
         conn.release();
         return;
     };
-    // Atomic handoff: `conn` is now visible in `ep.all_connections` before releasing `slot`.
+    if (proto_cfg.handler_fn == null) {
+        pentry.?.accept_queue.ensureUnusedCapacity(alloc, 1) catch {
+            ep.releaseInboundSlotLocked(slot);
+            slot_held = false;
+            ep.mutex.unlock(ep.io);
+            conn.closeLocked(error.ConnectionClosed, true);
+            l.mutex.unlock(ep.io);
+            conn.release();
+            conn.release();
+            return;
+        };
+    }
+
+    // Zero-fail atomic commit across `l.connections`, `ep.all_connections`, and delivery target.
+    l.connections.appendAssumeCapacity(conn);
+    if (ephemeral_route) |r| r.ever_connected = true;
+    ep.all_connections.appendAssumeCapacity(conn);
     ep.releaseInboundSlotLocked(slot);
     slot_held = false;
-
-    // Release handshake slot now that connection is established.
     hs_held = false;
     ep.tracker.releaseHandshake(null);
 
     if (proto_cfg.handler_fn) |handler| {
         conn.published = true;
         ep.mutex.unlock(ep.io);
+        l.mutex.unlock(ep.io);
         // Handler receives ownership of the second ref and must call `conn.close()`.
         handler(proto_cfg.handler_ctx, .{ .state = conn });
         return;
     }
 
-    pentry.?.accept_queue.append(alloc, conn) catch {
-        ep.mutex.unlock(ep.io);
-        if (ep.unregisterConnection(conn)) conn.release();
-        conn.release(); // queue ref
-        return;
-    };
+    pentry.?.accept_queue.appendAssumeCapacity(conn);
     ep.cond.broadcast(ep.io);
     ep.mutex.unlock(ep.io);
+    l.mutex.unlock(ep.io);
 }
 
 fn closeAndFreeQuicSsl(ssl: *c.SSL, owner: TransportOwner, io: std.Io) void {
@@ -5021,33 +5526,125 @@ pub const Connection = struct {
         return self.state.?.alpnSlice();
     }
 
-    /// Exchange experimental loopback ICE on an explicitly designated stream.
+    const IceRouteHandle = union(enum) {
+        static: *path.Route,
+        ephemeral: *EphemeralRelayRoute,
+
+        fn iceAgent(self: IceRouteHandle) ?*anyopaque {
+            return switch (self) {
+                .static => |r| r.ice_agent,
+                .ephemeral => |r| r.ice_agent,
+            };
+        }
+
+        fn isTimedOutFallback(self: IceRouteHandle) bool {
+            return switch (self) {
+                .static => |r| r.ice_agent != null and r.active == .relay and r.reason == .direct_timeout,
+                .ephemeral => |r| r.ice_agent != null and r.active == .relay and r.reason == .direct_timeout,
+            };
+        }
+
+        fn isNegotiating(self: IceRouteHandle) bool {
+            return switch (self) {
+                .static => |r| r.ice_negotiating,
+                .ephemeral => |r| r.ice_negotiating,
+            };
+        }
+
+        fn setNegotiating(self: IceRouteHandle, val: bool) void {
+            switch (self) {
+                .static => |r| r.ice_negotiating = val,
+                .ephemeral => |r| r.ice_negotiating = val,
+            }
+        }
+
+        fn iceEpoch(self: IceRouteHandle) u64 {
+            return switch (self) {
+                .static => |r| r.ice_epoch,
+                .ephemeral => |r| r.ice_epoch,
+            };
+        }
+
+        fn icePolicy(self: IceRouteHandle) path.IcePolicy {
+            return switch (self) {
+                .static => |r| r.ice_policy,
+                .ephemeral => |r| r.ice_policy,
+            };
+        }
+
+        fn detachTimedOutLocked(self: IceRouteHandle, ep: *EndpointState) void {
+            switch (self) {
+                .static => |r| {
+                    r.ice_epoch +%= 1;
+                    detachRouteIceLocked(ep, r, .address_changed);
+                },
+                .ephemeral => |r| {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .address_changed);
+                },
+            }
+        }
+
+        fn installIce(self: IceRouteHandle, agent: *ice.Agent) void {
+            switch (self) {
+                .static => |r| {
+                    r.ice_agent = agent;
+                    r.carrier = agent.binding();
+                    r.auto = .{ .config = r.ice_checks.? };
+                },
+                .ephemeral => |r| {
+                    r.ice_agent = agent;
+                    r.carrier = agent.binding();
+                    r.auto = .{ .config = r.ice_checks.? };
+                },
+            }
+        }
+    };
+
+    /// Exchange experimental ICE on an explicitly designated stream.
+    /// Works on both dedicated/static relay routes and per-instance `draft2` ephemeral routes.
     /// The caller owns both handles and closes the stream after this returns.
-    /// Successful negotiation still requires path validation before promotion.
+    /// Successful negotiation still requires authenticated path validation before promotion.
     pub fn negotiateIce(self: *Connection, stream: *Stream, opts: IoOptions) !void {
         if (!ice.enabled) return error.IceUnavailable;
         const cs = self.state orelse return error.ConnectionClosed;
         const ep = cs.endpoint;
         if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
+        if (cs.ephemeral_route) |r| r.retain();
+        defer if (cs.ephemeral_route) |r| r.release();
         var ch = try control.Channel.init(self, stream, opts);
         defer ch.deinit();
         const mutex = cs.owner.mutex();
+        var replaced_timed_out = false;
         const route_info = blk: {
             mutex.lockUncancelable(ep.io);
             defer mutex.unlock(ep.io);
             const route = try iceRouteLocked(cs);
-            if (route.ice_agent != null) return error.AlreadyNegotiated;
-            if (route.ice_negotiating) return error.AttemptInProgress;
+            if (route.isNegotiating()) return error.AttemptInProgress;
             if (!ep.isProtocolDirectIceAllowed(cs.alpnSlice())) return error.InvalidRoute;
-            route.ice_negotiating = true;
-            stream.state.?.ice_epoch = route.ice_epoch;
-            break :blk .{ .epoch = route.ice_epoch, .policy = route.ice_policy };
+            if (route.iceAgent() != null) {
+                if (route.isTimedOutFallback()) {
+                    // Direct probes already timed out and fell back to Relay (e.g. after
+                    // single-side peer `networkChanged`); retire the dead agent in place
+                    // so this instance can renegotiate without disturbing sibling routes.
+                    route.detachTimedOutLocked(ep);
+                    replaced_timed_out = true;
+                } else {
+                    return error.AlreadyNegotiated;
+                }
+            }
+            route.setNegotiating(true);
+            stream.state.?.ice_epoch = route.iceEpoch();
+            break :blk .{ .epoch = route.iceEpoch(), .policy = route.icePolicy() };
         };
+        if (replaced_timed_out) ep.drainIce();
         defer {
             mutex.lockUncancelable(ep.io);
             stream.state.?.ice_epoch = null;
-            if (cs.owner.port().findRouteByPeer(cs.peer_id)) |r| {
+            if (cs.ephemeral_route) |r| {
+                r.ice_negotiating = false;
+            } else if (cs.owner.port().findRouteByPeer(cs.peer_id)) |r| {
                 r.ice_negotiating = false;
             }
             mutex.unlock(ep.io);
@@ -5084,7 +5681,7 @@ pub const Connection = struct {
                 const m = self.cs.owner.mutex();
                 m.lockUncancelable(e.io);
                 defer m.unlock(e.io);
-                if ((try iceRouteLocked(self.cs)).ice_epoch != self.epoch) return error.NetworkChanged;
+                if ((try iceRouteLocked(self.cs)).iceEpoch() != self.epoch) return error.NetworkChanged;
             }
         };
         var gather_abort = GatherAbort{ .cs = cs, .epoch = epoch };
@@ -5096,15 +5693,15 @@ pub const Connection = struct {
             {
                 mutex.lockUncancelable(ep.io);
                 defer mutex.unlock(ep.io);
-                if ((try iceRouteLocked(cs)).ice_epoch != epoch) return error.NetworkChanged;
+                if ((try iceRouteLocked(cs)).iceEpoch() != epoch) return error.NetworkChanged;
             }
             try ep.io.sleep(.fromMilliseconds(2), .awake);
         }
         mutex.lockUncancelable(ep.io);
         defer mutex.unlock(ep.io);
         const route = try iceRouteLocked(cs);
-        if (epoch != route.ice_epoch) return error.NetworkChanged;
-        if (route.ice_agent != null) return error.AlreadyNegotiated;
+        if (epoch != route.iceEpoch()) return error.NetworkChanged;
+        if (route.iceAgent() != null) return error.AlreadyNegotiated;
         _ = try ch.remaining();
         try agent.verifySelected();
 
@@ -5117,18 +5714,23 @@ pub const Connection = struct {
         if (ep.isClosing()) return error.EndpointClosed;
         if (ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq)) return error.PeerRevoked;
         if (!ep.isProtocolDirectIceAllowedLocked(cs.alpnSlice())) return error.InvalidRoute;
-        route.ice_agent = agent;
-        route.carrier = agent.binding();
-        route.auto = .{ .config = route.ice_checks.? };
+        route.installIce(agent);
     }
 
-    fn iceRouteLocked(cs: *ConnectionState) !*path.Route {
+    fn iceRouteLocked(cs: *ConnectionState) !IceRouteHandle {
         if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
-        if (cs.ephemeral_route != null) return error.InvalidRoute;
+        if (cs.ephemeral_route) |r| {
+            if (r.ice_checks == null) return error.InvalidRoute;
+            if (r.revoked) return error.PeerRevoked;
+            if (r.failed or r.detached or r.relay_failed) return error.ConnectionLost;
+            if (cs.owner != .listener or cs.owner.listener.active_relay_gen == 0 or r.wss_gen != cs.owner.listener.active_relay_gen) return error.ConnectionLost;
+            return .{ .ephemeral = r };
+        }
         const route = cs.owner.port().findRouteByPeer(cs.peer_id) orelse return error.InvalidRoute;
         if (route.ice_checks == null) return error.InvalidRoute;
         if (route.revoked) return error.PeerRevoked;
-        return route;
+        if (route.direct_relay_lost) return error.ConnectionLost;
+        return .{ .static = route };
     }
 
     /// Last path decision for this connection's direction. Direct-only
@@ -5139,8 +5741,8 @@ pub const Connection = struct {
         mutex.lockUncancelable(cs.endpoint.io);
         defer mutex.unlock(cs.endpoint.io);
         if (cs.closed) return null;
-        if (cs.ephemeral_route != null) {
-            return .{ .active = .relay, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
+        if (cs.ephemeral_route) |r| {
+            return r.status();
         }
         if (cs.owner.port().findRouteByPeer(cs.peer_id)) |route| return route.status();
         return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
@@ -6389,7 +6991,7 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
     }
 }
 
-test "draft2 config rejects incompatible role, ICE, and automatic path probing on ephemeral dialers" {
+test "draft2 config rejects incompatible role and static automatic path probing on ephemeral dialers" {
     const id_a = try Identity.fromSeed(@splat(0xD1));
     const id_b = (try Identity.fromSeed(@splat(0xD2))).peerId();
     var ep = try Endpoint.init(.{
@@ -6414,15 +7016,36 @@ test "draft2 config rejects incompatible role, ICE, and automatic path probing o
         .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .listener },
     ));
-    // Ruling 3: draft2 ephemeral dialer rejects automatic path probing and ICE.
+    // draft2 ephemeral dialer rejects static automatic path probing (no static direct UDP tuple).
     try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
         .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .dialer, .automatic = .{} },
     ));
-    try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = null },
-        .{ .remote = id_b, .logical = ip, .role = .dialer, .ice = .{} },
-    ));
+    // draft2 ephemeral dialer ICE opt-in: IceUnavailable without ICE backend, and rejects
+    // initial=.direct or automatic!=null when ICE backend is enabled.
+    if (!ice.enabled) {
+        try std.testing.expectError(error.IceUnavailable, ep.attachRelay(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = null },
+            .{ .remote = id_b, .logical = ip, .role = .dialer, .ice = .{} },
+        ));
+        try std.testing.expectError(error.IceUnavailable, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .ice = .{} }},
+        ));
+    } else {
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+            .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct, .ice = .{} },
+        ));
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .initial = .direct, .ice = .{} }},
+        ));
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
+            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .automatic = .{}, .ice = .{} }},
+        ));
+    }
     // attachRelayPeers binds a stable listener; explicit dialer role is rejected.
     try std.testing.expectError(error.InvalidConfig, ep.attachRelayPeers(
         .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
@@ -7387,4 +8010,1359 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
         defer l.mutex.unlock(io);
         try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
     }
+}
+
+test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key rejection, probe separation, WSS loss survival without gen-2 reattach, and direct-failure ConnectionLost" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xE1));
+    const dev_id = try Identity.fromSeed(@splat(0xE2));
+    const alpn = "/octoii/eph-ice-iso/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const dev_peer = dev_id.peerId();
+    const srv_peer = srv_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47111) };
+
+    const MemPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Queue = struct {
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            total_pushed: usize = 0,
+
+            fn push(self: *@This(), data: []const u8) void {
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+                self.total_pushed += 1;
+            }
+
+            fn pop(self: *@This(), out: []u8) ?usize {
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+
+        srv_to_cli: Queue = .{},
+        cli_to_srv: Queue = .{},
+        blackhole: std.atomic.Value(bool) = .init(false),
+
+        fn sendFromServer(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.srv_to_cli.push(data);
+        }
+        fn recvAtServer(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.cli_to_srv.pop(out);
+        }
+        fn serverCarrier(self: *@This()) path.Carrier {
+            return .{ .context = self, .send = sendFromServer, .receive = recvAtServer };
+        }
+    };
+
+    const SimCli = struct {
+        bundle: openssl.CertBundle,
+        ctx: *c.SSL_CTX,
+        pair: openssl.DgramPair,
+        domain: *c.SSL,
+        ssl: *c.SSL,
+        addr: std.Io.net.IpAddress,
+        send_key: ?probe.Key = null,
+        recv_key: ?probe.Key = null,
+        use_direct: bool = false,
+        pipe: ?*MemPipe = null,
+        direct_probes_rx: usize = 0,
+        relay_probes_rx: usize = 0,
+
+        fn init(id: Identity, target: PeerId, proto: []const u8, addr: std.Io.net.IpAddress) !@This() {
+            var bundle = try openssl.createSelfSignedCert(id, .{});
+            errdefer bundle.deinit();
+            const ctx = try openssl.createSharedClientCtx(&bundle, .{});
+            errdefer c.SSL_CTX_free(ctx);
+            var pair = try openssl.DgramPair.init(64 * 1024);
+            errdefer pair.deinit();
+            const domain = c.SSL_new_listener(ctx, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(domain);
+            pair.attachToSsl(domain);
+            if (c.SSL_set_blocking_mode(domain, 0) != 1) return error.OpenSslError;
+            const ssl = c.SSL_new_from_listener(domain, 0) orelse return error.OpenSslError;
+            errdefer c.SSL_free(ssl);
+            if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
+            if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
+            try openssl.setClientAlpn(ssl, proto);
+            try openssl.setClientExpectedPeer(ssl, target);
+            const bio_addr = try openssl.ipAddressToBioAddr(addr);
+            defer c.BIO_ADDR_free(bio_addr);
+            if (c.SSL_set1_initial_peer_addr(ssl, bio_addr) != 1) return error.OpenSslError;
+            return .{ .bundle = bundle, .ctx = ctx, .pair = pair, .domain = domain, .ssl = ssl, .addr = addr };
+        }
+
+        fn deinit(self: *@This()) void {
+            c.SSL_free(self.ssl);
+            c.SSL_free(self.domain);
+            self.pair.deinit();
+            c.SSL_CTX_free(self.ctx);
+            self.bundle.deinit();
+        }
+
+        fn ensureKeys(self: *@This()) void {
+            if (self.send_key != null) return;
+            const label = "EXPORTER-octoii-net-direct-check-v1";
+            var mat: [64]u8 = undefined;
+            if (c.SSL_export_keying_material(self.ssl, &mat, mat.len, label, label.len, null, 0, 1) == 1) {
+                self.send_key = mat[0..32].*;
+                self.recv_key = mat[32..64].*;
+            }
+        }
+
+        fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, relay_up: bool) bool {
+            const rc = c.SSL_connect(self.ssl);
+            if (rc == 1) self.ensureKeys();
+            _ = c.SSL_handle_events(self.domain);
+
+            // Outgoing client -> server
+            var buf: [2048]u8 = undefined;
+            while (self.pair.drainDatagram(&buf)) |pkt| {
+                if (self.use_direct) {
+                    if (self.pipe) |p| {
+                        if (!p.blackhole.load(.acquire)) p.cli_to_srv.push(buf[0..pkt.len]);
+                    }
+                } else if (relay_up) {
+                    const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    eng.mutex.lockUncancelable(my_io);
+                    if (route.receiveRelay()) {
+                        if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                        _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                        eng.cond.broadcast(my_io);
+                    }
+                    eng.mutex.unlock(my_io);
+                }
+            }
+
+            // Incoming server -> client via direct pipe
+            if (self.pipe) |p| {
+                while (p.srv_to_cli.pop(&buf)) |n| {
+                    const data = buf[0..n];
+                    if (probe.isProbe(data)) {
+                        self.direct_probes_rx += 1;
+                        if (self.recv_key) |rk| {
+                            if (probe.verify(data, rk)) |msg| {
+                                if (msg.kind == .request and !p.blackhole.load(.acquire)) {
+                                    var rep: [probe.size]u8 = undefined;
+                                    probe.success(&rep, msg.tx, self.send_key.?, self.addr);
+                                    p.cli_to_srv.push(&rep);
+                                }
+                            }
+                        }
+                    } else {
+                        _ = self.pair.injectDatagram(data, self.addr) catch {};
+                    }
+                }
+            }
+
+            // Incoming server -> client via Relay
+            if (relay_up) {
+                while (true) {
+                    var is_ctrl = false;
+                    var ctrl_tx: probe.Tx = @splat(0);
+                    var timeout_ns: i96 = 0;
+                    eng.mutex.lockUncancelable(my_io);
+                    const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
+                        is_ctrl = true;
+                        ctrl_tx = route.liveness_tx;
+                        timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                        break :blk cp;
+                    } else route.popPacket();
+                    eng.mutex.unlock(my_io);
+                    const pkt = maybe_p orelse break;
+                    if (is_ctrl) {
+                        eng.mutex.lockUncancelable(my_io);
+                        route.confirmLivenessSentLocked(ctrl_tx, std.Io.Clock.awake.now(my_io).nanoseconds, timeout_ns);
+                        eng.mutex.unlock(my_io);
+                    }
+                    const data = pkt.bytes[0..pkt.len];
+                    if (probe.isProbe(data)) {
+                        self.relay_probes_rx += 1;
+                        if (self.recv_key) |rk| {
+                            if (probe.verify(data, rk)) |msg| {
+                                if (msg.kind == .request) {
+                                    var rep: [probe.size]u8 = undefined;
+                                    probe.success(&rep, msg.tx, self.send_key.?, self.addr);
+                                    eng.mutex.lockUncancelable(my_io);
+                                    handleEphemeralProbeLocked(eng, route, &rep, std.Io.Clock.awake.now(my_io).nanoseconds);
+                                    eng.mutex.unlock(my_io);
+                                }
+                            }
+                        }
+                    } else {
+                        _ = self.pair.injectDatagram(data, self.addr) catch {};
+                    }
+                }
+            }
+            return rc == 1;
+        }
+    };
+
+    // Create two isolated ephemeral routes for the SAME PeerId (`dev_peer`) on wss_gen = 1.
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    l.ephemeral_liveness_quiet_ms = 80;
+    l.ephemeral_liveness_timeout_ms = 300;
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const r_a = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 10, 1, logical, now0);
+    r_a.ice_checks = checks;
+    const r_b = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 20, 1, logical, now0);
+    r_b.ice_checks = checks;
+    l.mutex.unlock(io);
+
+    var cli_a = try SimCli.init(dev_id, srv_peer, alpn, logical);
+    defer cli_a.deinit();
+    var cli_b = try SimCli.init(dev_id, srv_peer, alpn, logical);
+    defer cli_b.deinit();
+
+    var a_done = false;
+    var b_done = false;
+    for (0..300) |_| {
+        if (cli_a.pump(l, r_a, io, true)) a_done = true;
+        if (cli_b.pump(l, r_b, io, true)) b_done = true;
+        if (a_done and b_done) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expect(a_done and b_done);
+
+    var c1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c1.close();
+    var c2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer c2.close();
+    const conn_a = if (c1.state.?.ephemeral_route == r_a) &c1 else &c2;
+    const conn_b = if (c1.state.?.ephemeral_route == r_b) &c1 else &c2;
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), conn_a.state.?.ephemeral_route);
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_b), conn_b.state.?.ephemeral_route);
+
+    // 1. Cross-key rejection test: install direct pipe ONLY on `r_a`, inject a probe signed by `cli_b`'s keys
+    //    into `r_a`'s direct carrier -> `r_a` MUST ignore it (zero replies, stays `.relay`)!
+    var pipe_a = MemPipe{};
+    cli_a.pipe = &pipe_a;
+    l.mutex.lockUncancelable(io);
+    r_a.carrier = pipe_a.serverCarrier();
+    r_a.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    {
+        const forged_tx: probe.Tx = @splat(0x77);
+        var forged_req: [probe.size]u8 = undefined;
+        probe.request(&forged_req, forged_tx, cli_b.send_key.?);
+        pipe_a.cli_to_srv.push(&forged_req);
+        try io.sleep(.fromMilliseconds(15), .awake);
+        // `r_a` MUST NOT reply to `cli_b`'s probe (zero cross-instance key reuse).
+        var tmp: [2048]u8 = undefined;
+        while (pipe_a.srv_to_cli.pop(&tmp)) |n| {
+            if (probe.isProbe(tmp[0..n])) {
+                if (probe.verify(tmp[0..n], cli_b.recv_key.?)) |m| {
+                    try std.testing.expect(!std.crypto.timing_safe.eql(probe.Tx, m.tx, forged_tx));
+                }
+            }
+        }
+    }
+
+    // 2. Drive `r_a` direct probes to promotion while `r_b` stays on `.relay`!
+    for (0..120) |_| {
+        _ = cli_a.pump(l, r_a, io, true);
+        _ = cli_b.pump(l, r_b, io, true);
+        if (conn_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const st_a = conn_a.pathStatus().?;
+    const st_b = conn_b.pathStatus().?;
+    try std.testing.expectEqual(path.Kind.direct, st_a.active);
+    try std.testing.expectEqual(adaptive.Reason.direct_validated, st_a.reason);
+    try std.testing.expectEqual(@as(u64, 1), st_a.switches);
+    try std.testing.expectEqual(path.Kind.relay, st_b.active);
+    try std.testing.expectEqual(@as(u64, 0), st_b.switches);
+    try std.testing.expect(cli_a.direct_probes_rx >= 2);
+
+    // 3. Switch `cli_a` outgoing to direct and verify Relay liveness probes ONLY run on `r_b`,
+    //    NEVER on `r_a` while `r_a` is `.direct`!
+    cli_a.use_direct = true;
+    const a_relay_probes_before = cli_a.relay_probes_rx;
+    const b_relay_probes_before = cli_b.relay_probes_rx;
+    for (0..40) |_| {
+        _ = cli_a.pump(l, r_a, io, true);
+        _ = cli_b.pump(l, r_b, io, true);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(a_relay_probes_before, cli_a.relay_probes_rx);
+    try std.testing.expect(cli_b.relay_probes_rx > b_relay_probes_before);
+
+    // 4. Relay WSS disconnect (`markRelayLost`):
+    //    - `r_b` (`.relay`) MUST close immediately with ConnectionLost and be removed.
+    //    - `r_a` (validated `.direct`) MUST SURVIVE with `relay_failed = true`, `wss_gen = 0`,
+    //      `control_reserved_bytes = 0`, and continue exchanging QUIC stream data over `pipe_a`!
+    var dummy_session = RelaySession{
+        .protocol = .draft2,
+        .role = .listener,
+        .listener = l,
+    };
+    markRelayLost(st, &dummy_session, error.ConnectionLost, false);
+
+    try std.testing.expect(conn_b.isClosed());
+    try std.testing.expect(!conn_a.isClosed());
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        try std.testing.expectEqual(r_a, l.ephemeral_routes.items[0]);
+        try std.testing.expect(r_a.relay_failed);
+        try std.testing.expectEqual(@as(u64, 0), r_a.wss_gen);
+        try std.testing.expectEqual(@as(usize, 0), r_a.control_reserved_bytes);
+    }
+
+    // Simulate Relay restart (`active_relay_gen = 2`): old `r_a` MUST NOT match gen 2,
+    // and creating `(dev_peer, route_id = 10, wss_gen = 2)` creates a brand-new distinct route!
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        l.active_relay_gen = 2;
+        try std.testing.expect(findExistingEphemeralRouteLocked(l, dev_peer, 10, 2) == null);
+        const r_a_gen2 = try findOrCreateEphemeralRouteLocked(st, l, dev_peer, 10, 2, logical, std.Io.Clock.awake.now(io).nanoseconds);
+        try std.testing.expect(r_a_gen2 != r_a);
+        // Clean up `r_a_gen2` before checking final budget later.
+        r_a_gen2.failed = true;
+    }
+
+    // Exchange real QUIC stream data on surviving direct `conn_a` while Relay is down / restarted!
+    const cli_stream = c.SSL_new_stream(cli_a.ssl, c.SSL_STREAM_FLAG_NO_BLOCK) orelse return error.OpenSslError;
+    defer c.SSL_free(cli_stream);
+    const payload = "direct-survives-wss-loss!";
+    var wrote_cli: usize = 0;
+    for (0..80) |_| {
+        if (wrote_cli == 0) {
+            var w: usize = 0;
+            if (c.SSL_write_ex(cli_stream, payload.ptr, payload.len, &w) == 1) wrote_cli = w;
+        }
+        _ = cli_a.pump(l, r_a, io, false);
+        if (wrote_cli == payload.len) break;
+        try io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expectEqual(payload.len, wrote_cli);
+    var srv_stream = try conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_stream.close();
+    var rbuf: [64]u8 = undefined;
+    var got: usize = 0;
+    for (0..80) |_| {
+        _ = cli_a.pump(l, r_a, io, false);
+        const n = srv_stream.readWithOptions(rbuf[got..], .{ .timeout_ms = 20 }) catch |err| switch (err) {
+            error.DeadlineExceeded => 0,
+            else => return err,
+        };
+        got += n;
+        if (got == payload.len) break;
+    }
+    try std.testing.expectEqualStrings(payload, rbuf[0..got]);
+
+    // 5. Break direct carrier (`pipe_a.blackhole = true`) while `r_a.relay_failed == true`:
+    //    `r_a` MUST hit `.fallback`, terminate `conn_a` with `error.ConnectionLost` (NO replay
+    //    onto gen-2 Relay!), reap `r_a`, and refund all timers & queue budget to 0!
+    pipe_a.blackhole.store(true, .release);
+    for (0..120) |_| {
+        if (conn_a.isClosed()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(conn_a.isClosed());
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), conn_a.state.?.terminal_err);
+
+    // Wait briefly for `tickEphemeralRoutesLocked` to reap both `r_a` and `r_a_gen2`.
+    for (0..40) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), l.ephemeral_routes.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), st.tracker.snapshot().queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+}
+
+test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerProtocol detach, single-side networkChanged renegotiation, and revokePeer isolation" {
+    if (!ice.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xF1));
+    const dev_id = try Identity.fromSeed(@splat(0xF2));
+    const other_id = try Identity.fromSeed(@splat(0xF3));
+    const alpn_main = "/octoii/eph-ice-main/1";
+    const alpn_alt = "/octoii/eph-ice-alt/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 12, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+    try srv_ep.registerProtocol(alpn_alt, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+
+    var cli_a_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = dev_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_a_ep.deinit();
+    var cli_b_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = dev_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_b_ep.deinit();
+    var cli_u_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = other_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_u_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const dev_peer = dev_id.peerId();
+    const u_peer = other_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47222) };
+    const checks = adaptive.Config{
+        .interval_ms = 60,
+        .timeout_ms = 60,
+        .min_dwell_ms = 60,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    // Wire synthetic in-memory Relay routes on client endpoints + server ephemeral routes (no external relay needed).
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const cl_a = try ensureClientEngine(cli_a_ep.state.?, .ip4);
+    const cl_b = try ensureClientEngine(cli_b_ep.state.?, .ip4);
+    const cl_u = try ensureClientEngine(cli_u_ep.state.?, .ip4);
+
+    var route_a = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_a_ep.state.?.tracker,
+    };
+    var route_b = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_b_ep.state.?.tracker,
+    };
+    var route_u = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .ice_checks = checks,
+        .ice_policy = path.IcePolicy.loopback(.ip4),
+        .tracker = &cli_u_ep.state.?.tracker,
+    };
+    var ptrs_a = [_]*path.Route{&route_a};
+    var ptrs_b = [_]*path.Route{&route_b};
+    var ptrs_u = [_]*path.Route{&route_u};
+
+    var sess_a = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_a, .client_routes = &ptrs_a };
+    var sess_b = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_b, .client_routes = &ptrs_b };
+    var sess_u = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_u, .client_routes = &ptrs_u };
+    var sess_srv = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+
+    cl_a.mutex.lockUncancelable(io);
+    cl_a.port.routes = &ptrs_a;
+    cl_a.port.strict_routes = true;
+    cl_a.mutex.unlock(io);
+    cl_b.mutex.lockUncancelable(io);
+    cl_b.port.routes = &ptrs_b;
+    cl_b.port.strict_routes = true;
+    cl_b.mutex.unlock(io);
+    cl_u.mutex.lockUncancelable(io);
+    cl_u.port.routes = &ptrs_u;
+    cl_u.port.strict_routes = true;
+    cl_u.mutex.unlock(io);
+
+    cli_a_ep.state.?.relay_session = &sess_a;
+    cli_b_ep.state.?.relay_session = &sess_b;
+    cli_u_ep.state.?.relay_session = &sess_u;
+    st_srv.relay_session = &sess_srv;
+    defer {
+        // Detach stack-local mock sessions before Endpoint.deinit frees heap RelaySessions!
+        inline for (.{
+            .{ cli_a_ep.state.?, cl_a, &route_a },
+            .{ cli_b_ep.state.?, cl_b, &route_b },
+            .{ cli_u_ep.state.?, cl_u, &route_u },
+        }) |tup| {
+            tup[0].relay_session = null;
+            tup[1].mutex.lockUncancelable(io);
+            detachRouteIceLocked(tup[0], tup[2], .address_changed);
+            tup[2].stopProbing();
+            tup[2].clear();
+            tup[1].port.routes = &.{};
+            tup[1].port.strict_routes = false;
+            tup[1].mutex.unlock(io);
+            tup[0].drainIce();
+        }
+        st_srv.relay_session = null;
+    }
+
+    const now0 = std.Io.Clock.awake.now(io).nanoseconds;
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r_a = try findOrCreateEphemeralRouteLocked(st_srv, l, dev_peer, 1, 1, logical, now0);
+    r_a.ice_checks = checks;
+    r_a.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_a.retain();
+    const r_b = try findOrCreateEphemeralRouteLocked(st_srv, l, dev_peer, 2, 1, logical, now0);
+    r_b.ice_checks = checks;
+    r_b.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_b.retain();
+    const r_u = try findOrCreateEphemeralRouteLocked(st_srv, l, u_peer, 3, 1, logical, now0);
+    r_u.ice_checks = checks;
+    r_u.ice_policy = path.IcePolicy.loopback(.ip4);
+    r_u.retain();
+    l.mutex.unlock(io);
+    defer {
+        r_a.release();
+        r_b.release();
+        r_u.release();
+    }
+
+    try cli_a_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+    try cli_b_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+    try cli_u_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    // Background in-memory relay bridge forwarding packets between (cl_a <-> r_a), (cl_b <-> r_b), (cl_u <-> r_u).
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        l: *ListenerEngine,
+        links: [3]struct { cl: *ClientEngine, cr: *path.Route, r: *EphemeralRelayRoute },
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                for (self.links) |link| {
+                    // Client -> Server
+                    while (true) {
+                        link.cl.mutex.lockUncancelable(self.io);
+                        const mp = link.cr.popControl() orelse link.cr.pop();
+                        link.cl.mutex.unlock(self.io);
+                        const pkt = mp orelse break;
+                        moved = true;
+                        self.l.mutex.lockUncancelable(self.io);
+                        if (link.r.receiveRelay()) {
+                            _ = link.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.r.logical) catch {};
+                            self.l.cond.broadcast(self.io);
+                        }
+                        self.l.mutex.unlock(self.io);
+                    }
+                    // Server -> Client
+                    while (true) {
+                        self.l.mutex.lockUncancelable(self.io);
+                        const mp = link.r.popPacket();
+                        self.l.mutex.unlock(self.io);
+                        const pkt = mp orelse break;
+                        moved = true;
+                        link.cl.mutex.lockUncancelable(self.io);
+                        if (link.cr.receiveRelay()) {
+                            _ = link.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.cr.logical) catch {};
+                            link.cl.cond.broadcast(self.io);
+                        }
+                        link.cl.mutex.unlock(self.io);
+                    }
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{
+        .io = io,
+        .stop = &stop_bridge,
+        .l = l,
+        .links = .{
+            .{ .cl = cl_a, .cr = &route_a, .r = r_a },
+            .{ .cl = cl_b, .cr = &route_b, .r = r_b },
+            .{ .cl = cl_u, .cr = &route_u, .r = r_u },
+        },
+    };
+    var bg_group: std.Io.Group = .init;
+    try bg_group.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg_group.await(io) catch {};
+    }
+
+    // Connect A (`alpn_main`), B (`alpn_alt` — proves sibling ephemeral routes can use different ALPNs!), and U (`alpn_main`).
+    var c_a = try cli_a_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_a.close();
+    var s_a = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_a.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), s_a.state.?.ephemeral_route);
+
+    var c_b = try cli_b_ep.connectWithOptions(srv_peer, alpn_alt, .{ .timeout_ms = 4000 });
+    defer c_b.close();
+    var s_b = try srv_ep.acceptConnectionWithOptions(alpn_alt, .{ .timeout_ms = 4000 });
+    defer s_b.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_b), s_b.state.?.ephemeral_route);
+
+    var c_u = try cli_u_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_u.close();
+    var s_u = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_u.close();
+
+    // Stage 4B rule on SAME ephemeral route `r_a`:
+    // - Mismatched ALPN (`alpn_alt`) on `cli_a_ep` is rejected with `ProtocolMismatch`!
+    try std.testing.expectError(error.ProtocolMismatch, cli_a_ep.connectWithOptions(srv_peer, alpn_alt, .{ .timeout_ms = 1000 }));
+    // - Same ALPN (`alpn_main`) bulk connection on `cli_a_ep` shares `r_a`!
+    var c_a_bulk = try cli_a_ep.connectWithOptions(srv_peer, alpn_main, .{ .timeout_ms = 4000 });
+    defer c_a_bulk.close();
+    var s_a_bulk = try srv_ep.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 4000 });
+    defer s_a_bulk.close();
+    try std.testing.expectEqual(@as(?*EphemeralRelayRoute, r_a), s_a_bulk.state.?.ephemeral_route);
+
+    // Helper to run real `negotiateIce` concurrently on both sides.
+    const negPair = struct {
+        fn run(my_io: std.Io, client_c: *Connection, server_c: *Connection) !void {
+            var cs = try client_c.openStream();
+            defer cs.close();
+            var srv_err: ?anyerror = null;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(my_io, struct {
+                fn go(sc: *Connection, out: *?anyerror) void {
+                    var ss = sc.acceptStreamWithOptions(.{ .timeout_ms = 4000 }) catch |e| {
+                        out.* = e;
+                        return;
+                    };
+                    defer ss.close();
+                    sc.negotiateIce(&ss, .{ .timeout_ms = 4000 }) catch |e| {
+                        out.* = e;
+                    };
+                }
+            }.go, .{ server_c, &srv_err });
+            const cli_res = client_c.negotiateIce(&cs, .{ .timeout_ms = 4000 });
+            grp.await(my_io) catch {};
+            try cli_res;
+            if (srv_err) |e| return e;
+        }
+    }.run;
+
+    // 1. Real libjuice ICE negotiation on A (both sides promote to `.direct`), while B stays `.relay`!
+    try negPair(io, &c_a, &s_a);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a_bulk.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.relay, s_b.pathStatus().?.active);
+
+    // 2. Dynamic `registerProtocol(alpn_main, .{ .allow_direct_ice = false })` atomically detaches
+    //    `r_a`'s ICE back to `.relay` without closing `s_a` or `s_a_bulk`!
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = false });
+    try std.testing.expectEqual(path.Kind.relay, s_a.pathStatus().?.active);
+    try std.testing.expect(!s_a.isClosed());
+    try std.testing.expect(!s_a_bulk.isClosed());
+
+    // Wait for client A to also observe direct timeout fallback to `.relay`.
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .relay) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
+
+    // Re-enable `allow_direct_ice = true`, negotiate ICE on BOTH A and B simultaneously!
+    try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
+    try negPair(io, &c_a, &s_a);
+    try negPair(io, &c_b, &s_b);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct and
+            c_b.pathStatus().?.active == .direct and s_b.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+
+    // 3. Single-side `cli_a_ep.networkChanged()` ONLY:
+    //    - A falls back to `.relay` on BOTH ends (`s_a` via `.direct_timeout`) while B stays `.direct`!
+    //    - Fresh stream `negotiateIce` on A replaces timed-out agent on `r_a` and promotes back to `.direct`!
+    cli_a_ep.networkChanged();
+    try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
+    for (0..150) |_| {
+        if (s_a.pathStatus().?.active == .relay) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.relay, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(adaptive.Reason.direct_timeout, s_a.pathStatus().?.reason);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, c_b.pathStatus().?.active);
+
+    try negPair(io, &c_a, &s_a);
+    for (0..150) |_| {
+        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
+
+    // 4. `srv_ep.revokePeer(dev_peer)` tears down ALL `dev_peer` ephemeral routes (A primary, A bulk, B)
+    //    and detaches their ICE agents, while unrelated `u_peer` stays alive and unaffected!
+    try srv_ep.revokePeer(dev_peer);
+    try std.testing.expect(s_a.isClosed());
+    try std.testing.expect(s_a_bulk.isClosed());
+    try std.testing.expect(s_b.isClosed());
+    try std.testing.expect(!s_u.isClosed());
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        try std.testing.expectEqual(r_u, l.ephemeral_routes.items[0]);
+    }
+
+    // Close U and verify clean zero-timer / zero-queue teardown.
+    c_u.close();
+    s_u.close();
+    {
+        l.mutex.lockUncancelable(io);
+        r_u.failed = true;
+        l.mutex.unlock(io);
+    }
+    for (0..40) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 0), st_srv.tracker.snapshot().active_timers);
+    try std.testing.expectEqual(@as(usize, 0), st_srv.tracker.snapshot().queued_bytes);
+}
+
+test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, terminates with ConnectionLost on direct failure without gen-2 replay, and ignores stale-gen 0x04" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xB1));
+    const cli_id = try Identity.fromSeed(@splat(0xB2));
+    const alpn = "/octoii/dialer-04/1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const cli_peer = cli_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47333) };
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const st_cli = cli_ep.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const BiPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Q = struct {
+            mu: std.Io.Mutex = .init,
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            fn push(self: *@This(), my_io: std.Io, data: []const u8) void {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+            }
+            fn pop(self: *@This(), my_io: std.Io, out: []u8) ?usize {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+        io: std.Io,
+        c2s: Q = .{},
+        s2c: Q = .{},
+        blackhole: std.atomic.Value(bool) = .init(false),
+        fn cliSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.c2s.push(self.io, data);
+        }
+        fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.s2c.pop(self.io, out);
+        }
+        fn srvSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.blackhole.load(.acquire)) return;
+            self.s2c.push(self.io, data);
+        }
+        fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.c2s.pop(self.io, out);
+        }
+    };
+    var pipe = BiPipe{ .io = io };
+
+    var cr = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .ice_checks = checks,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr};
+    var cli_slots = [_]RelayPeerSlot{.{
+        .peer = srv_peer,
+        .initial = .relay,
+        .client_route = &cr,
+    }};
+    var cli_sess = RelaySession{
+        .protocol = .draft2,
+        .role = .dialer,
+        .client = cl,
+        .client_routes = &cr_ptrs,
+        .peers = &cli_slots,
+    };
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &cr_ptrs;
+    cl.port.strict_routes = true;
+    cl.mutex.unlock(io);
+    st_cli.relay_session = &cli_sess;
+    defer {
+        st_cli.relay_session = null;
+        cl.mutex.lockUncancelable(io);
+        cr.stopProbing();
+        cr.clear();
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        cl.mutex.unlock(io);
+    }
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 77, 1, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r.ice_checks = checks;
+    r.retain();
+    l.mutex.unlock(io);
+    defer r.release();
+
+    try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    var active_r = std.atomic.Value(*EphemeralRelayRoute).init(r);
+    var relay_c2s_sent = std.atomic.Value(usize).init(0);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        cl: *ClientEngine,
+        cr: *path.Route,
+        l: *ListenerEngine,
+        active_r: *std.atomic.Value(*EphemeralRelayRoute),
+        c2s_count: *std.atomic.Value(usize),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                const cur_r = self.active_r.load(.acquire);
+                while (true) {
+                    self.cl.mutex.lockUncancelable(self.io);
+                    const mp = self.cr.popControl() orelse self.cr.pop();
+                    self.cl.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    _ = self.c2s_count.fetchAdd(1, .acq_rel);
+                    self.l.mutex.lockUncancelable(self.io);
+                    if (cur_r.receiveRelay()) {
+                        _ = cur_r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], cur_r.logical) catch {};
+                        self.l.cond.broadcast(self.io);
+                    }
+                    self.l.mutex.unlock(self.io);
+                }
+                while (true) {
+                    self.l.mutex.lockUncancelable(self.io);
+                    const mp = cur_r.popPacket();
+                    self.l.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.cl.mutex.lockUncancelable(self.io);
+                    if (self.cr.receiveRelay()) {
+                        _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
+                        self.cl.cond.broadcast(self.io);
+                    }
+                    self.cl.mutex.unlock(self.io);
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .active_r = &active_r, .c2s_count = &relay_c2s_sent };
+    var bg: std.Io.Group = .init;
+    try bg.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg.await(io) catch {};
+    }
+
+    var cli_conn = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer cli_conn.close();
+    var srv_conn = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer srv_conn.close();
+
+    // Install direct carrier on both ends and wait for validated `.direct` on wss_gen = 1.
+    cl.mutex.lockUncancelable(io);
+    cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
+    cr.auto = .{ .config = checks };
+    cl.mutex.unlock(io);
+    l.mutex.lockUncancelable(io);
+    r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
+    r.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    for (0..150) |_| {
+        if (cli_conn.pathStatus().?.active == .direct and srv_conn.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, cli_conn.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.direct, srv_conn.pathStatus().?.active);
+
+    // 1. Deliver `0x04(srv_peer, route_id = 0)` on wss_gen = 1 while `cr.active == .direct`!
+    handlePeerUnavailable(st_cli, &cli_sess, srv_peer, 0, 1);
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(cr.direct_relay_lost);
+        try std.testing.expectEqual(path.Kind.direct, cr.active);
+    }
+    try std.testing.expect(!cli_conn.isClosed());
+
+    // While old direct connection is fenced (`direct_relay_lost = true`), a new dial on this
+    // same Endpoint is explicitly rejected with `error.NoRoute`, while old direct stream stays live!
+    try std.testing.expectError(error.NoRoute, cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 1000 }));
+    var cs = try cli_conn.openStream();
+    defer cs.close();
+    try cs.writeAllWithOptions("direct-after-04", .{ .timeout_ms = 2000 });
+    var ss = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ss.close();
+    var rbuf: [32]u8 = undefined;
+    const rn = try ss.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("direct-after-04", rbuf[0..rn]);
+
+    // 2. Simulate dialer Endpoint reconnecting to WSS generation 2 (`cr.failed = false, cr.wss_gen = 2`)
+    //    while old gen-1 direct is STILL active, then break direct carrier (`blackhole = true`).
+    //    Old connection MUST close with `ConnectionLost` and send ZERO packets onto gen-2 Relay!
+    activateRelay(st_cli, &cli_sess, false, 2);
+    const c2s_before_fail = relay_c2s_sent.load(.acquire);
+    pipe.blackhole.store(true, .release);
+    for (0..150) |_| {
+        if (cli_conn.isClosed()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(cli_conn.isClosed());
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), cli_conn.state.?.terminal_err);
+    try std.testing.expectEqual(c2s_before_fail, relay_c2s_sent.load(.acquire));
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(!cr.direct_relay_lost);
+        try std.testing.expectEqual(@as(u64, 2), cr.wss_gen);
+    }
+
+    // 3. Clean up old handles, establish fresh gen-2 connection on SAME Endpoint, and verify a
+    //    stale/late `0x04(srv_peer, 0)` from gen 1 is completely ignored and cannot pollute gen 2!
+    cs.close();
+    cli_conn.close();
+    ss.close();
+    srv_conn.close();
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 2;
+    const r2 = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 88, 2, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r2.retain();
+    l.mutex.unlock(io);
+    defer r2.release();
+    active_r.store(r2, .release);
+
+    var cli_conn2 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer cli_conn2.close();
+    var srv_conn2 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer srv_conn2.close();
+
+    // Inject stale gen-1 `0x04(srv_peer, 0)` onto gen-2 client route -> MUST be ignored!
+    handlePeerUnavailable(st_cli, &cli_sess, srv_peer, 0, 1);
+    try std.testing.expect(!cli_conn2.isClosed());
+    {
+        cl.mutex.lockUncancelable(io);
+        defer cl.mutex.unlock(io);
+        try std.testing.expect(!cr.direct_relay_lost);
+        try std.testing.expectEqual(@as(u64, 2), cr.wss_gen);
+    }
+    var cs2 = try cli_conn2.openStream();
+    defer cs2.close();
+    try cs2.writeAllWithOptions("gen2-ok", .{ .timeout_ms = 2000 });
+    var ss2 = try srv_conn2.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer ss2.close();
+    const rn2 = try ss2.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("gen2-ok", rbuf[0..rn2]);
+}
+
+test "delayed inbound admission and unaccepted queued connection from lost WSS gen are fenced while already-delivered direct connection survives" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xC1));
+    const cli_id = try Identity.fromSeed(@splat(0xC2));
+    const alpn = "/octoii/gen-fence/1";
+
+    const Gate = struct {
+        io: std.Io,
+        call_num: std.atomic.Value(u32) = .init(0),
+        entered_delayed: std.Io.Event = .unset,
+        release_delayed: std.Io.Event = .unset,
+
+        fn admit(raw: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const n = self.call_num.fetchAdd(1, .acq_rel) + 1;
+            if (n == 3) {
+                // 3rd inbound connection blocks in admission_fn across WSS gen loss + restart!
+                self.entered_delayed.set(self.io);
+                self.release_delayed.waitUncancelable(self.io);
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_timers = 32, .admission_timeout_ms = 5000 },
+    });
+    defer srv_ep.deinit();
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = Gate.admit, .admission_ctx = &gate });
+
+    var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_timers = 32 },
+    });
+    defer cli_ep.deinit();
+
+    const srv_peer = srv_id.peerId();
+    const cli_peer = cli_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47444) };
+    const checks = adaptive.Config{
+        .interval_ms = 50,
+        .timeout_ms = 50,
+        .min_dwell_ms = 50,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    const st_srv = srv_ep.state.?;
+    const l = st_srv.listener.?;
+    const st_cli = cli_ep.state.?;
+    const cl = try ensureClientEngine(st_cli, .ip4);
+
+    const BiPipe = struct {
+        const Slot = struct { buf: [2048]u8 = undefined, len: usize = 0 };
+        const Q = struct {
+            mu: std.Io.Mutex = .init,
+            items: [32]Slot = undefined,
+            head: usize = 0,
+            count: usize = 0,
+            fn push(self: *@This(), my_io: std.Io, data: []const u8) void {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (data.len == 0 or data.len > 2048 or self.count == self.items.len) return;
+                const s = &self.items[(self.head + self.count) % self.items.len];
+                @memcpy(s.buf[0..data.len], data);
+                s.len = data.len;
+                self.count += 1;
+            }
+            fn pop(self: *@This(), my_io: std.Io, out: []u8) ?usize {
+                self.mu.lockUncancelable(my_io);
+                defer self.mu.unlock(my_io);
+                if (self.count == 0) return null;
+                const s = &self.items[self.head];
+                self.head = (self.head + 1) % self.items.len;
+                self.count -= 1;
+                @memcpy(out[0..s.len], s.buf[0..s.len]);
+                return s.len;
+            }
+        };
+        io: std.Io,
+        c2s: Q = .{},
+        s2c: Q = .{},
+        fn cliSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.c2s.push(self.io, data);
+        }
+        fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.s2c.pop(self.io, out);
+        }
+        fn srvSend(raw: *anyopaque, data: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.s2c.push(self.io, data);
+        }
+        fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.c2s.pop(self.io, out);
+        }
+    };
+    var pipe = BiPipe{ .io = io };
+
+    var cr = path.Route{
+        .logical = logical,
+        .peer = srv_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .ice_checks = checks,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr};
+    cl.mutex.lockUncancelable(io);
+    cl.port.routes = &cr_ptrs;
+    cl.port.strict_routes = true;
+    cl.mutex.unlock(io);
+    defer {
+        cl.mutex.lockUncancelable(io);
+        cr.stopProbing();
+        cr.clear();
+        cl.port.routes = &.{};
+        cl.port.strict_routes = false;
+        cl.mutex.unlock(io);
+    }
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 1;
+    const r = try findOrCreateEphemeralRouteLocked(st_srv, l, cli_peer, 99, 1, logical, std.Io.Clock.awake.now(io).nanoseconds);
+    r.ice_checks = checks;
+    r.retain();
+    l.mutex.unlock(io);
+    defer r.release();
+
+    try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
+
+    var stop_bridge = std.atomic.Value(bool).init(false);
+    const Bridge = struct {
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        cl: *ClientEngine,
+        cr: *path.Route,
+        l: *ListenerEngine,
+        r: *EphemeralRelayRoute,
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var moved = false;
+                while (true) {
+                    self.cl.mutex.lockUncancelable(self.io);
+                    const mp = self.cr.popControl() orelse self.cr.pop();
+                    self.cl.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.l.mutex.lockUncancelable(self.io);
+                    if (self.r.receiveRelay()) {
+                        _ = self.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.r.logical) catch {};
+                        self.l.cond.broadcast(self.io);
+                    }
+                    self.l.mutex.unlock(self.io);
+                }
+                while (true) {
+                    self.l.mutex.lockUncancelable(self.io);
+                    const mp = self.r.popPacket();
+                    self.l.mutex.unlock(self.io);
+                    const pkt = mp orelse break;
+                    moved = true;
+                    self.cl.mutex.lockUncancelable(self.io);
+                    if (self.cr.receiveRelay()) {
+                        _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
+                        self.cl.cond.broadcast(self.io);
+                    }
+                    self.cl.mutex.unlock(self.io);
+                }
+                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+            }
+        }
+    };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .r = r };
+    var bg: std.Io.Group = .init;
+    try bg.concurrent(io, Bridge.run, .{&bridge});
+    defer {
+        stop_bridge.store(true, .release);
+        bg.await(io) catch {};
+    }
+
+    // 1. Connection 1 is accepted (`published == true`) and promotes `r` to validated `.direct`.
+    var c1 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c1.close();
+    var s1 = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer s1.close();
+    try std.testing.expect(s1.state.?.published);
+
+    cl.mutex.lockUncancelable(io);
+    cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
+    cr.auto = .{ .config = checks };
+    cl.mutex.unlock(io);
+    l.mutex.lockUncancelable(io);
+    r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
+    r.auto = .{ .config = checks };
+    l.mutex.unlock(io);
+
+    for (0..150) |_| {
+        if (c1.pathStatus().?.active == .direct and s1.pathStatus().?.active == .direct) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expectEqual(path.Kind.direct, s1.pathStatus().?.active);
+
+    // 2. Connection 2 completes admission and sits UNACCEPTED (`published == false`) in `accept_queue`.
+    var c2 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c2.close();
+    for (0..100) |_| {
+        st_srv.mutex.lockUncancelable(io);
+        const qlen = st_srv.protocols.get(alpn).?.accept_queue.items.len;
+        st_srv.mutex.unlock(io);
+        if (qlen == 1) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    {
+        st_srv.mutex.lockUncancelable(io);
+        defer st_srv.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), st_srv.protocols.get(alpn).?.accept_queue.items.len);
+    }
+
+    // 3. Connection 3 enters `admission_fn` and blocks on `gate` (delayed in-flight admission!).
+    var c3 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
+    defer c3.close();
+    gate.entered_delayed.waitUncancelable(io);
+
+    // 4. Trigger `markRelayLost` while `r.active == .direct`, then advance Server S to gen 2!
+    var srv_sess = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+    markRelayLost(st_srv, &srv_sess, error.ConnectionLost, true);
+
+    l.mutex.lockUncancelable(io);
+    l.active_relay_gen = 2;
+    l.mutex.unlock(io);
+
+    // Release delayed admission for Connection 3 AFTER gen 1 died and gen 2 started!
+    gate.release_delayed.set(io);
+    try io.sleep(.fromMilliseconds(40), .awake);
+
+    // NEITHER unaccepted queued `c2` NOR delayed-admission `c3` may be published on gen 2!
+    try std.testing.expectError(error.DeadlineExceeded, srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 120 }));
+
+    // Already-delivered direct Connection 1 (`s1`) MUST survive and keep transferring bytes over `pipe`!
+    try std.testing.expect(!s1.isClosed());
+    var st_c1 = try c1.openStream();
+    defer st_c1.close();
+    try st_c1.writeAllWithOptions("delivered-direct-survives", .{ .timeout_ms = 2000 });
+    var st_s1 = try s1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer st_s1.close();
+    var rbuf: [32]u8 = undefined;
+    const got = try st_s1.readWithOptions(&rbuf, .{ .timeout_ms = 2000 });
+    try std.testing.expectEqualStrings("delivered-direct-survives", rbuf[0..got]);
+
+    // Clean teardown verifies zero leaked handshakes, connections, timers, or queued bytes.
+    st_c1.close();
+    st_s1.close();
+    c1.close();
+    c2.close();
+    c3.close();
+    s1.close();
+    for (0..60) |_| {
+        l.mutex.lockUncancelable(io);
+        const rem = l.ephemeral_routes.items.len;
+        l.mutex.unlock(io);
+        if (rem == 0) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const snap = st_srv.tracker.snapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
 }

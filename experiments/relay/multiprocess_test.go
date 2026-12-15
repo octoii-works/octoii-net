@@ -171,7 +171,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 	if *peerExe == "" {
 		t.Skip("pass -peer <compiled multi_process exe> (run via zig build exp-multi-process)")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 
 	// Part 1: Direct UDP multi-process (Server S + Client A + Client B sharing Device seed 0x42)
@@ -494,7 +494,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 
 		srv.send(t, "QUIT")
 		budgetLine := srv.expectLine(t, 5*time.Second)
-		if budgetLine != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0" {
+		if budgetLine != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0" {
 			t.Fatalf("unexpected relay-server final budget: %q", budgetLine)
 		}
 		t.Logf("relay-server %s", budgetLine)
@@ -638,10 +638,497 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 
 		srv.send(t, "QUIT")
 		finalBudget := srv.expectLine(t, 5*time.Second)
-		if finalBudget != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0" {
+		if finalBudget != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0" {
 			t.Fatalf("unexpected final budget: %q", finalBudget)
 		}
 		t.Logf("relay-server-live %s", finalBudget)
+		srv.waitExit(t, 5*time.Second)
+	})
+
+	// Helper to check whether the compiled multi_process peer binary has ICE (`libjuice`) linked.
+	iceEnabled := func(t *testing.T) bool {
+		t.Helper()
+		probe := startPeerProc(t, ctx, "ice-probe", *peerExe, "ice-probe")
+		line := probe.expectLine(t, 5*time.Second)
+		probe.waitExit(t, 5*time.Second)
+		switch line {
+		case "ICE_ENABLED 1":
+			return true
+		case "ICE_ENABLED 0":
+			return false
+		default:
+			t.Fatalf("unexpected ice-probe output: %q", line)
+			return false
+		}
+	}
+
+	// Helper to build standalone octoii-relay + ephemeral TLS cert/allowlist + pick loopback port.
+	setupRelayFixture := func(t *testing.T) (relayBin, addr, port, crt, keyfile, allowed string) {
+		t.Helper()
+		dir := t.TempDir()
+		relayBin = filepath.Join(dir, "octoii-relay")
+		build := exec.CommandContext(ctx, "go", "build", "-o", relayBin, "github.com/octoii-works/octoii-net/relay/cmd/octoii-relay")
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build octoii-relay: %v\n%s", err, out)
+		}
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			NotBefore:    time.Now().Add(-time.Minute),
+			NotAfter:     time.Now().Add(time.Hour),
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, pub, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pk, err := x509.MarshalPKCS8PrivateKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile := func(name string, data []byte) string {
+			p := filepath.Join(dir, name)
+			if err := os.WriteFile(p, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		crt = writeFile("tls.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		keyfile = writeFile("tls.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}))
+		var peers []byte
+		for _, seed := range []byte{0x41, 0x42, 0x43} {
+			_, id, err := identity(seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peers = fmt.Appendf(peers, "%x\n", id)
+		}
+		allowed = writeFile("peers", peers)
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = ln.Addr().String()
+		ln.Close()
+		_, port, err = net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// Part 4 (Stage 5F Batch 2): True multi-process IPv4 loopback ICE upgrade, independent
+	// per-instance paths (A direct + B relay -> both direct + bulk conn sharing A's route),
+	// single-side networkChanged fallback & renegotiation on original stream, Relay restart
+	// survival of validated direct connections without gen-2 re-attachment, SIGKILL reclaim,
+	// revokePeer tearing down both direct and relay same-PeerId instances while U survives,
+	// and zero residual budget/timers.
+	t.Run("SameRelay_Draft2_MultiProcess_ICE_IPv4_FullLifecycle", func(t *testing.T) {
+		if !iceEnabled(t) {
+			t.Skip("peer binary compiled without ICE (-Dlibjuice-prefix not set); IceUnavailable verified")
+		}
+		relayBin, addr, port, crt, keyfile, allowed := setupRelayFixture(t)
+		relayCmd, err := startStandaloneRelayV2(ctx, relayBin, addr, crt, keyfile, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopRelay := func() {
+			t.Helper()
+			if relayCmd != nil && relayCmd.ProcessState == nil {
+				_ = relayCmd.Process.Signal(os.Interrupt)
+				_ = relayCmd.Wait()
+				relayCmd = nil
+			}
+		}
+		defer stopRelay()
+
+		// 1. Start Target Server S (IPv4 loopback ICE enabled), Device-local stable listener L (route_id=0),
+		//    Client A (0x42), Client B (0x42), and Unrelated U (0x43) on the SAME ALPN `ark/v1`.
+		srv := startPeerProc(t, ctx, "ice4-server", *peerExe, "relay-server", "0x41", port, crt, "ark/v1", "0x42", "0x43", "5000", "ip4")
+		srv.expectExact(t, "READY", 8*time.Second)
+
+		devListener := startPeerProc(t, ctx, "ice4-dev-listener", *peerExe, "relay-listener-probe", "0x42", "0x41", port, crt, "hold")
+		devListener.expectExact(t, "LISTENER_READY", 8*time.Second)
+
+		cliA := startPeerProc(t, ctx, "ice4-A", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "A", "ip4")
+		cliB := startPeerProc(t, ctx, "ice4-B", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "B", "ip4")
+		cliU := startPeerProc(t, ctx, "ice4-U", *peerExe, "relay-dialer", "0x43", "0x41", port, crt, "ark/v1", "U", "ip4")
+		cliA.expectExact(t, "CONNECTED", 8*time.Second)
+		cliB.expectExact(t, "CONNECTED", 8*time.Second)
+		cliU.expectExact(t, "CONNECTED", 8*time.Second)
+
+		// Initial relay echoes on all three instances.
+		cliA.send(t, "ECHO a-relay-0")
+		cliB.send(t, "ECHO b-relay-0")
+		cliU.send(t, "ECHO u-relay-0")
+		cliA.expectExact(t, "ECHO_OK a-relay-0", 5*time.Second)
+		cliB.expectExact(t, "ECHO_OK b-relay-0", 5*time.Second)
+		cliU.expectExact(t, "ECHO_OK u-relay-0", 5*time.Second)
+
+		// 2. First verify canceled `negotiateIce` fails closed cleanly with `Canceled` while
+		//    leaving Relay intact and `ice_negotiating` reset; then upgrade ONLY A to `.direct`!
+		cliA.send(t, "CANCEL_ICE")
+		cliA.expectExact(t, "ICE_CANCELED", 5*time.Second)
+		cliA.send(t, "ECHO a-after-cancel-relay")
+		cliA.expectExact(t, "ECHO_OK a-after-cancel-relay", 5*time.Second)
+
+		// Upgrade ONLY A to `.direct`; verify BOTH ends of A are `.direct` while BOTH ends of B remain `.relay`!
+		cliA.send(t, "NEGOTIATE_ICE")
+		aIce := cliA.expectLine(t, 8*time.Second)
+		if !strings.HasPrefix(aIce, "ICE_DIRECT ") {
+			t.Fatalf("expected A ICE_DIRECT, got %q", aIce)
+		}
+		cliA.send(t, "WAIT_SRV_PATH direct")
+		aSrvPath := cliA.expectLine(t, 8*time.Second)
+		if !strings.HasPrefix(aSrvPath, "SRV_PATH direct direct_validated ") {
+			t.Fatalf("expected server A direct_validated, got %q", aSrvPath)
+		}
+		cliB.send(t, "CLI_PATH")
+		cliB.expectExact(t, "CLI_PATH relay initial 0", 5*time.Second)
+		cliB.send(t, "SRV_PATH")
+		cliB.expectExact(t, "SRV_PATH relay initial 0", 5*time.Second)
+		t.Logf("A upgraded (%s / %s) while B remained relay", aIce, aSrvPath)
+
+		// Interleaved echoes: A over direct ICE, B & U over Relay (original streams, zero cross-talk).
+		for i := 0; i < 3; i++ {
+			cliA.send(t, fmt.Sprintf("ECHO a-direct-%d", i))
+			cliB.send(t, fmt.Sprintf("ECHO b-relay-%d", i))
+			cliU.send(t, fmt.Sprintf("ECHO u-relay-%d", i))
+			cliA.expectExact(t, fmt.Sprintf("ECHO_OK a-direct-%d", i), 5*time.Second)
+			cliB.expectExact(t, fmt.Sprintf("ECHO_OK b-relay-%d", i), 5*time.Second)
+			cliU.expectExact(t, fmt.Sprintf("ECHO_OK u-relay-%d", i), 5*time.Second)
+		}
+
+		// 3. Upgrade B to `.direct` too (independent libjuice agent & carrier!) + open bulk conn sharing A's direct route
+		//    + verify mismatched ALPN on A is rejected with ProtocolMismatch!
+		cliB.send(t, "NEGOTIATE_ICE")
+		bIce := cliB.expectLine(t, 8*time.Second)
+		if !strings.HasPrefix(bIce, "ICE_DIRECT ") {
+			t.Fatalf("expected B ICE_DIRECT, got %q", bIce)
+		}
+		cliB.send(t, "WAIT_SRV_PATH direct")
+		bSrvPath := cliB.expectLine(t, 8*time.Second)
+		if !strings.HasPrefix(bSrvPath, "SRV_PATH direct direct_validated ") {
+			t.Fatalf("expected server B direct_validated, got %q", bSrvPath)
+		}
+
+		cliA.send(t, "OPEN_BULK")
+		cliA.expectExact(t, "BULK_OK", 8*time.Second)
+		cliA.send(t, "DIAL_BAD_ALPN")
+		cliA.expectExact(t, "BAD_ALPN_REJECTED", 5*time.Second)
+
+		// 4. Single-side `networkChanged()` on A ONLY:
+		//    - A falls back to `.relay` on BOTH ends (server observes `direct_timeout`), original stream stays continuous!
+		//    - B stays `.direct` with switches=1 (completely uninterrupted!).
+		//    - Fresh control stream on A renegotiates ICE back to `.direct` on BOTH ends!
+		cliA.send(t, "NET_CHANGE")
+		cliA.expectExact(t, "NET_CHANGED", 5*time.Second)
+		cliA.send(t, "CLI_PATH")
+		aCliFallback := cliA.expectLine(t, 5*time.Second)
+		if !strings.HasPrefix(aCliFallback, "CLI_PATH relay address_changed 2") {
+			t.Fatalf("expected A client relay address_changed 2, got %q", aCliFallback)
+		}
+		cliA.send(t, "WAIT_SRV_PATH relay")
+		aSrvFallback := cliA.expectLine(t, 8*time.Second)
+		if !strings.HasPrefix(aSrvFallback, "SRV_PATH relay direct_timeout 2") {
+			t.Fatalf("expected A server relay direct_timeout 2, got %q", aSrvFallback)
+		}
+
+		// Original stream on A stays continuous over Relay while B stays direct (switches=1)!
+		cliA.send(t, "ECHO a-after-netchange-relay")
+		cliA.expectExact(t, "ECHO_OK a-after-netchange-relay", 5*time.Second)
+		cliB.send(t, "CLI_PATH")
+		cliB.expectExact(t, "CLI_PATH direct direct_validated 1", 5*time.Second)
+		cliB.send(t, "SRV_PATH")
+		cliB.expectExact(t, "SRV_PATH direct direct_validated 1", 5*time.Second)
+		cliB.send(t, "ECHO b-unaffected-direct")
+		cliB.expectExact(t, "ECHO_OK b-unaffected-direct", 5*time.Second)
+
+		// Renegotiate ICE on A back to `.direct`!
+		cliA.send(t, "NEGOTIATE_ICE")
+		cliA.expectExact(t, "ICE_DIRECT 3", 8*time.Second)
+		cliA.send(t, "WAIT_SRV_PATH direct")
+		cliA.expectExact(t, "SRV_PATH direct direct_validated 3", 8*time.Second)
+		cliA.send(t, "ECHO a-repromoted-direct")
+		cliA.expectExact(t, "ECHO_OK a-repromoted-direct", 5*time.Second)
+		t.Logf("single-side networkChanged fallback (%s / %s) and fresh ICE repromotion verified while B stayed direct", aCliFallback, aSrvFallback)
+
+		// 5. Stop standalone Relay while A & B are validated `.direct` and U is `.relay`:
+		//    - U (`.relay`) MUST terminate (`OBSERVED_CLOSED`).
+		//    - A & B (validated `.direct`) MUST SURVIVE uninterrupted even while Relay is completely stopped!
+		stopRelay()
+		cliU.send(t, "WAIT_CLOSED")
+		cliU.expectExact(t, "OBSERVED_CLOSED", 5*time.Second)
+		cliU.send(t, "QUIT")
+		cliU.waitExit(t, 5*time.Second)
+		devListener.send(t, "QUIT")
+		devListener.waitExit(t, 5*time.Second)
+
+		for i := 0; i < 3; i++ {
+			cliA.send(t, fmt.Sprintf("ECHO a-relay-down-%d", i))
+			cliB.send(t, fmt.Sprintf("ECHO b-relay-down-%d", i))
+			cliA.expectExact(t, fmt.Sprintf("ECHO_OK a-relay-down-%d", i), 5*time.Second)
+			cliB.expectExact(t, fmt.Sprintf("ECHO_OK b-relay-down-%d", i), 5*time.Second)
+		}
+
+		// Restart Relay -> BOTH Server S AND the original dialer Endpoints A & B auto-reconnect
+		// to generation 2 while keeping their surviving gen-1 `.direct` connections alive!
+		time.Sleep(100 * time.Millisecond)
+		relayCmd, err = startStandaloneRelayV2(ctx, relayBin, addr, crt, keyfile, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.send(t, "WAIT_ONLINE 2")
+		onlineLine := srv.expectLine(t, 10*time.Second)
+		if !strings.HasPrefix(onlineLine, "ONLINE ") {
+			t.Fatalf("expected server ONLINE after restart, got %q", onlineLine)
+		}
+		cliA.send(t, "WAIT_ONLINE 2")
+		aOnline := cliA.expectLine(t, 10*time.Second)
+		if !strings.HasPrefix(aOnline, "ONLINE ") {
+			t.Fatalf("expected original dialer A ONLINE 2 after restart, got %q", aOnline)
+		}
+		cliB.send(t, "WAIT_ONLINE 2")
+		bOnline := cliB.expectLine(t, 10*time.Second)
+		if !strings.HasPrefix(bOnline, "ONLINE ") {
+			t.Fatalf("expected original dialer B ONLINE 2 after restart, got %q", bOnline)
+		}
+		t.Logf("both-sides auto-reconnect verified: srv=%s cliA=%s cliB=%s", onlineLine, aOnline, bOnline)
+
+		// Fresh gen-2 U2 connects cleanly while old A & B continue on surviving `.direct` ICE
+		// without ever re-attaching to gen 2!
+		cliU2 := startPeerProc(t, ctx, "ice4-U2", *peerExe, "relay-dialer", "0x43", "0x41", port, crt, "ark/v1", "U2", "ip4")
+		cliU2.expectExact(t, "CONNECTED", 8*time.Second)
+		cliU2.send(t, "ECHO u2-gen2-relay")
+		cliU2.expectExact(t, "ECHO_OK u2-gen2-relay", 5*time.Second)
+
+		cliA.send(t, "ECHO a-still-direct-after-both-gen2")
+		cliB.send(t, "ECHO b-still-direct-after-both-gen2")
+		cliA.expectExact(t, "ECHO_OK a-still-direct-after-both-gen2", 5*time.Second)
+		cliB.expectExact(t, "ECHO_OK b-still-direct-after-both-gen2", 5*time.Second)
+
+		// On the SAME dialer Endpoint A while its gen-1 surviving `.direct` connection is still active
+		// (`direct_relay_lost == true`), a new `connect` MUST be explicitly rejected with `NoRoute`
+		// (never silently mixing onto the orphaned gen-1 carrier or leaking onto gen-2 Relay)!
+		cliA.send(t, "DIAL_EXPECT_NOROUTE")
+		cliA.expectExact(t, "DIAL_REJECTED NoRoute", 5*time.Second)
+		cliA.send(t, "ECHO a-still-direct-after-noroute")
+		cliA.expectExact(t, "ECHO_OK a-still-direct-after-noroute", 5*time.Second)
+
+		// Force A's surviving gen-1 direct ICE path to fail while BOTH Server S and Client A are ONLINE 2:
+		// - A's old stream MUST explicitly return `ConnectionLost` (never falling back or replaying onto gen 2).
+		// - Server S reaps A's gen-1 route on direct timeout (leaving B's surviving direct + U2's gen-2 relay).
+		// - Sibling B stays 100% healthy on its surviving `.direct` stream!
+		// - After closing the dead handle, the EXACT SAME Endpoint A cleanly redials on gen 2 and promotes `.direct`!
+		failStart := time.Now()
+		cliA.send(t, "FORCE_DIRECT_FAIL")
+		cliA.expectExact(t, "DIRECT_FAILED", 5*time.Second)
+		cliA.send(t, "ECHO a-old-stream-must-fail")
+		cliA.expectExact(t, "ECHO_ERR ConnectionLost", 5*time.Second)
+
+		// Wait for Server S to reap A's gen-1 surviving-direct route via direct_timeout (B + U2 remain: conns=2, queued=1200).
+		var afterFailBudget string
+		failDeadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(failDeadline) {
+			srv.send(t, "BUDGET_TIMERS")
+			afterFailBudget = srv.expectLine(t, 5*time.Second)
+			if afterFailBudget == "BUDGET_TIMERS conns=2 streams=2 queued=1200 hs=0 timers=0" {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if afterFailBudget != "BUDGET_TIMERS conns=2 streams=2 queued=1200 hs=0 timers=0" {
+			t.Fatalf("expected server to reap failed surviving-direct A leaving B+U2, got %q", afterFailBudget)
+		}
+		t.Logf("failed surviving-direct A reaped on server in %v: %s", time.Since(failStart).Round(time.Millisecond), afterFailBudget)
+
+		// Sibling B stays 100% alive on its surviving direct path!
+		cliB.send(t, "ECHO b-survives-a-direct-fail")
+		cliB.expectExact(t, "ECHO_OK b-survives-a-direct-fail", 5*time.Second)
+
+		// Same Endpoint A cleans up its dead gen-1 handle, redials cleanly on gen 2, and promotes `.direct`!
+		cliA.send(t, "REDIAL")
+		cliA.expectExact(t, "REDIALED", 8*time.Second)
+		cliA.send(t, "ECHO a-same-ep-gen2-relay")
+		cliA.expectExact(t, "ECHO_OK a-same-ep-gen2-relay", 5*time.Second)
+		// Same Endpoint A keeps cumulative client switches (1->2->3->4->5), while Server S
+		// created a brand-new gen-2 EphemeralRelayRoute (switches=1)!
+		cliA.send(t, "NEGOTIATE_ICE")
+		cliA.expectExact(t, "ICE_DIRECT 5", 8*time.Second)
+		cliA.send(t, "WAIT_SRV_PATH direct")
+		cliA.expectExact(t, "SRV_PATH direct direct_validated 1", 8*time.Second)
+		cliA.send(t, "ECHO a-same-ep-gen2-direct")
+		cliA.expectExact(t, "ECHO_OK a-same-ep-gen2-direct", 5*time.Second)
+
+		// Cleanly close A (gen-2 direct), and hard-kill B (surviving gen-1 direct, SIGKILL, no FIN) ->
+		// Server S MUST detect direct probe timeout and reclaim B cleanly, leaving ONLY U2!
+		cliA.send(t, "CLOSE_BARRIER")
+		cliA.expectExact(t, "CLOSED", 5*time.Second)
+		cliA.waitExit(t, 5*time.Second)
+
+		killStart := time.Now()
+		cliB.forceStop()
+		var afterKillBudget string
+		killDeadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(killDeadline) {
+			srv.send(t, "BUDGET_TIMERS")
+			afterKillBudget = srv.expectLine(t, 5*time.Second)
+			if afterKillBudget == "BUDGET_TIMERS conns=1 streams=1 queued=1200 hs=0 timers=0" {
+				break
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		if afterKillBudget != "BUDGET_TIMERS conns=1 streams=1 queued=1200 hs=0 timers=0" {
+			t.Fatalf("expected SIGKILL surviving-direct B reclaimed leaving only U2, got %q", afterKillBudget)
+		}
+		t.Logf("surviving-direct SIGKILL B reclaimed in %v: %s", time.Since(killStart).Round(time.Millisecond), afterKillBudget)
+
+		// 6. Fresh gen-2 A3 (`.direct`) + B3 (`.relay`) + U2 (`.relay`), then `revokePeer(0x42)`:
+		//    MUST tear down BOTH A3 (direct) AND B3 (relay) while U2 stays alive!
+		cliA3 := startPeerProc(t, ctx, "ice4-A3", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "A3", "ip4")
+		cliB3 := startPeerProc(t, ctx, "ice4-B3", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "B3", "ip4")
+		cliA3.expectExact(t, "CONNECTED", 8*time.Second)
+		cliB3.expectExact(t, "CONNECTED", 8*time.Second)
+		cliA3.send(t, "NEGOTIATE_ICE")
+		cliA3.expectExact(t, "ICE_DIRECT 1", 8*time.Second)
+		cliA3.send(t, "WAIT_SRV_PATH direct")
+		cliA3.expectExact(t, "SRV_PATH direct direct_validated 1", 8*time.Second)
+
+		srv.send(t, "REVOKE_DEVICE")
+		srv.expectExact(t, "REVOKED", 5*time.Second)
+
+		var postRevoke string
+		revDeadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(revDeadline) {
+			srv.send(t, "BUDGET_TIMERS")
+			postRevoke = srv.expectLine(t, 5*time.Second)
+			if postRevoke == "BUDGET_TIMERS conns=1 streams=1 queued=1200 hs=0 timers=0" {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if postRevoke != "BUDGET_TIMERS conns=1 streams=1 queued=1200 hs=0 timers=0" {
+			t.Fatalf("expected revokePeer to tear down both direct A3 and relay B3 leaving only U2, got %q", postRevoke)
+		}
+		t.Logf("after revokePeer(device_id) across direct+relay instances: %s", postRevoke)
+
+		cliA3.send(t, "ECHO_SHORT after-revoke-a3")
+		cliB3.send(t, "ECHO_SHORT after-revoke-b3")
+		if got := cliA3.expectLine(t, 5*time.Second); !strings.HasPrefix(got, "ECHO_ERR ") {
+			t.Fatalf("expected A3 rejected after revoke, got %q", got)
+		}
+		if got := cliB3.expectLine(t, 5*time.Second); !strings.HasPrefix(got, "ECHO_ERR ") {
+			t.Fatalf("expected B3 rejected after revoke, got %q", got)
+		}
+		cliA3.send(t, "QUIT")
+		cliB3.send(t, "QUIT")
+		cliA3.waitExit(t, 5*time.Second)
+		cliB3.waitExit(t, 5*time.Second)
+
+		// Unrelated U2 survives & fresh dial from revoked 0x42 is rejected.
+		cliU2.send(t, "ECHO u2-survives-ice-revoke")
+		cliU2.expectExact(t, "ECHO_OK u2-survives-ice-revoke", 5*time.Second)
+		cliRev := startPeerProc(t, ctx, "ice4-revoked", *peerExe, "relay-dialer-expect-rejected", "0x42", "0x41", port, crt, "ark/v1")
+		cliRev.expectExact(t, "CONNECT_REJECTED", 8*time.Second)
+		cliRev.waitExit(t, 5*time.Second)
+
+		cliU2.send(t, "CLOSE_BARRIER")
+		cliU2.expectExact(t, "CLOSED", 5*time.Second)
+		cliU2.waitExit(t, 5*time.Second)
+
+		srv.send(t, "QUIT")
+		finalBudget := srv.expectLine(t, 5*time.Second)
+		if finalBudget != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0" {
+			t.Fatalf("unexpected ice4-server final budget: %q", finalBudget)
+		}
+		t.Logf("ice4-server %s", finalBudget)
+		srv.waitExit(t, 5*time.Second)
+		stopRelay()
+	})
+
+	// Part 5 (Stage 5F Batch 2): True multi-process IPv6 loopback (`::1`) ICE upgrade,
+	// independent A/B paths, single-side networkChanged fallback & renegotiation, zero leak.
+	t.Run("SameRelay_Draft2_MultiProcess_ICE_IPv6_Loopback", func(t *testing.T) {
+		if !iceEnabled(t) {
+			t.Skip("peer binary compiled without ICE (-Dlibjuice-prefix not set); IceUnavailable verified")
+		}
+		relayBin, addr, port, crt, keyfile, allowed := setupRelayFixture(t)
+		relayCmd, err := startStandaloneRelayV2(ctx, relayBin, addr, crt, keyfile, allowed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if relayCmd != nil && relayCmd.ProcessState == nil {
+				_ = relayCmd.Process.Signal(os.Interrupt)
+				_ = relayCmd.Wait()
+			}
+		}()
+
+		srv := startPeerProc(t, ctx, "ice6-server", *peerExe, "relay-server", "0x41", port, crt, "ark/v1", "0x42", "0x43", "5000", "ip6")
+		srv.expectExact(t, "READY", 8*time.Second)
+
+		cliA := startPeerProc(t, ctx, "ice6-A", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "A6", "ip6")
+		cliB := startPeerProc(t, ctx, "ice6-B", *peerExe, "relay-dialer", "0x42", "0x41", port, crt, "ark/v1", "B6", "ip6")
+		cliA.expectExact(t, "CONNECTED", 8*time.Second)
+		cliB.expectExact(t, "CONNECTED", 8*time.Second)
+
+		// Upgrade A to IPv6 loopback `.direct` while B remains `.relay`.
+		cliA.send(t, "NEGOTIATE_ICE")
+		cliA.expectExact(t, "ICE_DIRECT 1", 8*time.Second)
+		cliA.send(t, "WAIT_SRV_PATH direct")
+		cliA.expectExact(t, "SRV_PATH direct direct_validated 1", 8*time.Second)
+		cliB.send(t, "CLI_PATH")
+		cliB.expectExact(t, "CLI_PATH relay initial 0", 5*time.Second)
+		cliB.send(t, "SRV_PATH")
+		cliB.expectExact(t, "SRV_PATH relay initial 0", 5*time.Second)
+
+		// Upgrade B to IPv6 loopback `.direct` concurrently.
+		cliB.send(t, "NEGOTIATE_ICE")
+		cliB.expectExact(t, "ICE_DIRECT 1", 8*time.Second)
+		cliB.send(t, "WAIT_SRV_PATH direct")
+		cliB.expectExact(t, "SRV_PATH direct direct_validated 1", 8*time.Second)
+
+		cliA.send(t, "ECHO a6-direct")
+		cliB.send(t, "ECHO b6-direct")
+		cliA.expectExact(t, "ECHO_OK a6-direct", 5*time.Second)
+		cliB.expectExact(t, "ECHO_OK b6-direct", 5*time.Second)
+
+		// Single-side networkChanged on A -> fallback to relay -> fresh IPv6 ICE back to direct while B stays direct!
+		cliA.send(t, "NET_CHANGE")
+		cliA.expectExact(t, "NET_CHANGED", 5*time.Second)
+		cliA.send(t, "WAIT_SRV_PATH relay")
+		cliA.expectExact(t, "SRV_PATH relay direct_timeout 2", 8*time.Second)
+		cliA.send(t, "ECHO a6-relay-mid")
+		cliA.expectExact(t, "ECHO_OK a6-relay-mid", 5*time.Second)
+		cliB.send(t, "SRV_PATH")
+		cliB.expectExact(t, "SRV_PATH direct direct_validated 1", 5*time.Second)
+
+		cliA.send(t, "NEGOTIATE_ICE")
+		cliA.expectExact(t, "ICE_DIRECT 3", 8*time.Second)
+		cliA.send(t, "WAIT_SRV_PATH direct")
+		cliA.expectExact(t, "SRV_PATH direct direct_validated 3", 8*time.Second)
+		cliA.send(t, "ECHO a6-repromoted")
+		cliA.expectExact(t, "ECHO_OK a6-repromoted", 5*time.Second)
+
+		cliA.send(t, "CLOSE_BARRIER")
+		cliA.expectExact(t, "CLOSED", 5*time.Second)
+		cliA.waitExit(t, 5*time.Second)
+		cliB.send(t, "CLOSE_BARRIER")
+		cliB.expectExact(t, "CLOSED", 5*time.Second)
+		cliB.waitExit(t, 5*time.Second)
+
+		srv.send(t, "QUIT")
+		finalBudget := srv.expectLine(t, 5*time.Second)
+		if finalBudget != "FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0" {
+			t.Fatalf("unexpected ice6-server final budget: %q", finalBudget)
+		}
+		t.Logf("ice6-server %s", finalBudget)
 		srv.waitExit(t, 5*time.Second)
 	})
 }
