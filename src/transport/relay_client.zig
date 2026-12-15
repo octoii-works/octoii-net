@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const openssl = @import("openssl.zig");
 const ws = @import("ws.zig");
@@ -49,6 +50,12 @@ pub const PollOutcome = union(enum) {
     timeout,
 };
 
+pub const StepRecvOutcome = union(enum) {
+    event: Event,
+    pong,
+    need_more,
+};
+
 pub const OpenError = ws.WsError || error{
     OutOfMemory,
     OpenSslError,
@@ -96,6 +103,10 @@ pub const Client = struct {
     parser: ws.Parser,
     tx_buf: [ws.max_tx_ws_frame_bytes]u8 = undefined,
     net_scratch: [16 * 1024]u8 = undefined,
+    /// Staged ciphertext buffer for zero-loss non-blocking Reactor TCP writes.
+    tx_out_buf: [16 * 1024]u8 = undefined,
+    tx_out_off: usize = 0,
+    tx_out_len: usize = 0,
 
     /// Synchronously connect TCP, perform TLS 1.3 mTLS with server cert chain &
     /// `server_name` verification, upgrade WebSocket (`octoii-relay.draft1`, no compression),
@@ -133,6 +144,7 @@ pub const Client = struct {
 
         const tcp = try connectTcpWithDeadline(io, config.address, deadline_ns, closing);
         errdefer tcp.close(io);
+        configureTcpSocket(tcp.socket.handle);
 
         const ssl_ctx = try createTlsClientCtx(bundle, config.ca_file);
         errdefer c.SSL_CTX_free(ssl_ctx);
@@ -236,6 +248,161 @@ pub const Client = struct {
 
     pub fn setWakeSignal(self: *Client, sig: ?*wake.WakeSignal) void {
         self.wake_sig = sig;
+    }
+
+    pub fn socketHandle(self: *const Client) std.Io.net.Socket.Handle {
+        return self.tcp.socket.handle;
+    }
+
+    /// Switch the underlying TCP socket to non-blocking mode on Windows before handing
+    /// steady-state I/O to the Reactor (POSIX uses per-call `MSG.DONTWAIT`).
+    pub fn prepareNonBlockForReactor(self: *Client) void {
+        if (wake.is_windows) {
+            const ws2 = std.os.windows.ws2_32;
+            const FIONBIO: c_long = @bitCast(@as(u32, 0x8004667e));
+            var nonblock: u32 = 1;
+            _ = ws2.ioctlsocket(self.tcp.socket.handle, FIONBIO, &nonblock);
+        }
+    }
+
+    /// True while staged ciphertext or OpenSSL `wbio` bytes await non-blocking TCP write.
+    pub fn wantsWrite(self: *const Client) bool {
+        return self.tx_out_off < self.tx_out_len or c.BIO_ctrl_pending(self.wbio) > 0;
+    }
+
+    /// True while decrypted WebSocket bytes, pending TLS application bytes, or unread
+    /// ciphertext remain buffered in memory (requiring an immediate Reactor step even
+    /// if the kernel TCP socket is not newly readable).
+    pub fn hasBufferedInput(self: *const Client) bool {
+        return self.parser.rawBufferedLen() > 0 or c.SSL_pending(self.ssl) > 0 or c.BIO_ctrl_pending(self.rbio) > 0;
+    }
+
+    /// Flush staged ciphertext and OpenSSL `wbio` via non-blocking TCP sends.
+    /// Returns `true` if at least 1 byte was accepted by the kernel TCP socket.
+    pub fn flushTxNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
+        try self.checkCanceled();
+        var progressed = false;
+        while (true) {
+            if (self.tx_out_off < self.tx_out_len) {
+                const slice = self.tx_out_buf[self.tx_out_off..self.tx_out_len];
+                const sent = try self.tryTcpSendNonBlock(slice);
+                if (sent == 0) return progressed;
+                self.tx_out_off += sent;
+                progressed = true;
+                if (self.tx_out_off == self.tx_out_len) {
+                    self.tx_out_off = 0;
+                    self.tx_out_len = 0;
+                }
+                continue;
+            }
+            if (c.BIO_ctrl_pending(self.wbio) <= 0) return progressed;
+            const n = c.BIO_read(self.wbio, &self.tx_out_buf, @intCast(self.tx_out_buf.len));
+            if (n <= 0) return progressed;
+            self.tx_out_off = 0;
+            self.tx_out_len = @intCast(n);
+        }
+    }
+
+    /// Encode one RFC 0002 `0x02` frame into OpenSSL `wbio` and flush non-blockingly.
+    /// Never blocks the Reactor; check `wantsWrite()` before queuing further frames so
+    /// in-memory `wbio` remains O(1) bounded under TCP backpressure.
+    pub fn queueSendToRouteNonBlock(self: *Client, dst: PeerId, dst_route_id: u64, data: []const u8) !void {
+        try self.checkCanceled();
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        const frame = switch (self.protocol) {
+            .draft1 => blk: {
+                if (dst_route_id != 0) return error.InvalidConfig;
+                break :blk try ws.encodeSendFrame(&self.tx_buf, dst, data, mask);
+            },
+            .draft2 => try ws.encodeSendFrameV2(&self.tx_buf, dst, dst_route_id, data, mask),
+        };
+        try self.tlsWriteNonBlock(frame);
+        _ = try self.flushTxNonBlock();
+    }
+
+    /// Enqueue a WebSocket Ping frame non-blockingly and arm `ping_token`.
+    pub fn queuePingNonBlock(self: *Client) !void {
+        try self.checkCanceled();
+        var token: [12]u8 = undefined;
+        self.io.random(&token);
+        try self.sendControlNonBlock(ws.opcode_ping, &token);
+        self.ping_token = token;
+    }
+
+    /// Single non-blocking Reactor RX step: drains buffered WS frames, decrypts TLS records
+    /// from `rbio`, and performs at most one non-blocking TCP read when `sock_readable` is set.
+    /// Automatically replies to server Ping frames via non-blocking `wbio` writes.
+    pub fn stepRecvNonBlock(self: *Client, sock_readable: bool) !StepRecvOutcome {
+        try self.checkCanceled();
+        var allow_tcp_read = sock_readable;
+
+        while (true) {
+            switch (try self.parser.nextItem()) {
+                .binary_message => |msg| {
+                    const rf = try ws.decodeRelayMessageForProtocol(self.protocol, msg);
+                    return .{ .event = switch (rf) {
+                        .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
+                        .unavailable => |u| if (u.route_id == 0)
+                            .{ .unavailable = u.peer }
+                        else
+                            .{ .unavailable_route = .{ .peer = u.peer, .route_id = u.route_id } },
+                        .registered => return error.ProtocolError,
+                    } };
+                },
+                .ping => |ping_payload| {
+                    var payload_copy: [125]u8 = undefined;
+                    @memcpy(payload_copy[0..ping_payload.len], ping_payload);
+                    try self.sendControlNonBlock(ws.opcode_pong, payload_copy[0..ping_payload.len]);
+                    continue;
+                },
+                .pong => |payload| {
+                    if (self.ping_token) |token| {
+                        if (std.mem.eql(u8, payload, &token)) {
+                            self.ping_token = null;
+                            return .pong;
+                        }
+                    }
+                    continue;
+                },
+                .close => return error.RelayClosed,
+                .need_more => {},
+            }
+
+            const dst = self.parser.writableSlice();
+            if (dst.len == 0) return error.ProtocolError;
+
+            var read_bytes: usize = 0;
+            const rc = c.SSL_read_ex(self.ssl, dst.ptr, dst.len, &read_bytes);
+            if (rc == 1 and read_bytes > 0) {
+                self.parser.advanceWrite(read_bytes);
+                _ = try self.flushTxNonBlock();
+                continue;
+            }
+
+            const err_code = c.SSL_get_error(self.ssl, rc);
+            if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.RelayClosed;
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                if (try self.flushTxNonBlock()) continue;
+                return .need_more;
+            }
+            if (err_code != c.SSL_ERROR_WANT_READ) {
+                openssl.drainOpenSslErrors();
+                return error.ConnectionLost;
+            }
+
+            _ = try self.flushTxNonBlock();
+
+            if (allow_tcp_read) {
+                allow_tcp_read = false;
+                switch (try self.pumpNetNonBlockToRbio()) {
+                    .read => continue,
+                    .eof => return error.RelayClosed,
+                    .would_block => return .need_more,
+                }
+            }
+            return .need_more;
+        }
     }
 
     /// Poll for the next RFC 0002 relay event (`packet`, `unavailable`, or `unavailable_route`)
@@ -367,18 +534,98 @@ pub const Client = struct {
 
     const NonBlockRead = enum { read, would_block, eof };
 
+    fn tryTcpSendNonBlock(self: *Client, slice: []const u8) error{ConnectionLost}!usize {
+        if (slice.len == 0) return 0;
+        if (wake.is_posix) {
+            const flags: u32 = std.c.MSG.DONTWAIT |
+                (if (@hasDecl(std.c.MSG, "NOSIGNAL")) std.c.MSG.NOSIGNAL else 0);
+            while (true) {
+                const rc = std.c.send(self.tcp.socket.handle, slice.ptr, slice.len, flags);
+                if (rc < 0) {
+                    const e = std.posix.errno(rc);
+                    if (e == .INTR) continue;
+                    if (e == .AGAIN) return 0;
+                    return error.ConnectionLost;
+                }
+                return @intCast(rc);
+            }
+        } else if (wake.is_windows) {
+            const ws2 = std.os.windows.ws2_32;
+            const rc = ws2.send(self.tcp.socket.handle, slice.ptr, @intCast(@min(slice.len, std.math.maxInt(c_int))), 0);
+            if (rc == ws2.SOCKET_ERROR) {
+                if (ws2.WSAGetLastError() == ws2.WSAEWOULDBLOCK) return 0;
+                return error.ConnectionLost;
+            }
+            return @intCast(rc);
+        } else {
+            return error.ConnectionLost;
+        }
+    }
+
+    fn tlsWriteNonBlock(self: *Client, data: []const u8) !void {
+        var offset: usize = 0;
+        while (offset < data.len) {
+            var written: usize = 0;
+            const rc = c.SSL_write_ex(self.ssl, data.ptr + offset, data.len - offset, &written);
+            if (rc == 1 and written > 0) {
+                offset += written;
+                continue;
+            }
+            const err_code = c.SSL_get_error(self.ssl, rc);
+            if (err_code == c.SSL_ERROR_WANT_WRITE) {
+                // `wbio` is an in-memory BIO; retry after attempting non-blocking flush.
+                _ = try self.flushTxNonBlock();
+                continue;
+            }
+            openssl.drainOpenSslErrors();
+            return error.ConnectionLost;
+        }
+    }
+
+    fn sendControlNonBlock(self: *Client, opcode: u4, payload: []const u8) !void {
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        var ctrl_buf: [14 + 125]u8 = undefined;
+        const frame = try ws.encodeClientFrame(&ctrl_buf, opcode, payload, mask);
+        try self.tlsWriteNonBlock(frame);
+        _ = try self.flushTxNonBlock();
+    }
+
     fn pumpNetNonBlockToRbio(self: *Client) !NonBlockRead {
-        while (true) {
-            const rc = std.c.recv(
+        if (wake.is_posix) {
+            while (true) {
+                const rc = std.c.recv(
+                    self.tcp.socket.handle,
+                    &self.net_scratch,
+                    self.net_scratch.len,
+                    std.c.MSG.DONTWAIT,
+                );
+                if (rc < 0) {
+                    const e = std.posix.errno(rc);
+                    if (e == .INTR) continue;
+                    if (e == .AGAIN) return .would_block;
+                    return error.ConnectionLost;
+                }
+                if (rc == 0) return .eof;
+                const data_len: usize = @intCast(rc);
+                var offset: usize = 0;
+                while (offset < data_len) {
+                    const w = c.BIO_write(self.rbio, &self.net_scratch[offset], @intCast(data_len - offset));
+                    if (w <= 0) return error.OpenSslError;
+                    offset += @intCast(w);
+                }
+                return .read;
+            }
+        } else if (wake.is_windows) {
+            const ws2 = std.os.windows.ws2_32;
+            const rc = ws2.recv(
                 self.tcp.socket.handle,
                 &self.net_scratch,
-                self.net_scratch.len,
-                std.c.MSG.DONTWAIT,
+                @intCast(@min(self.net_scratch.len, std.math.maxInt(c_int))),
+                0,
             );
-            if (rc < 0) {
-                const e = std.posix.errno(rc);
-                if (e == .INTR) continue;
-                if (e == .AGAIN) return .would_block;
+            if (rc == ws2.SOCKET_ERROR) {
+                if (ws2.WSAGetLastError() == ws2.WSAEWOULDBLOCK) return .would_block;
                 return error.ConnectionLost;
             }
             if (rc == 0) return .eof;
@@ -390,6 +637,8 @@ pub const Client = struct {
                 offset += @intCast(w);
             }
             return .read;
+        } else {
+            return error.ConnectionLost;
         }
     }
 
@@ -646,6 +895,23 @@ pub const Client = struct {
         }
     }
 };
+
+/// Enable `TCP_NODELAY` (prevent Nagle + delayed-ACK latency on small QUIC/control WSS
+/// frames) and `SO_NOSIGPIPE` where supported (macOS/BSD) so non-blocking `send()` never
+/// raises `SIGPIPE` on abrupt peer disconnect.
+fn configureTcpSocket(sock_fd: std.Io.net.Socket.Handle) void {
+    if (wake.is_posix) {
+        var one: c_int = 1;
+        _ = std.c.setsockopt(sock_fd, std.c.IPPROTO.TCP, std.c.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
+        if (@hasDecl(std.c.SO, "NOSIGPIPE")) {
+            _ = std.c.setsockopt(sock_fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+        }
+    } else if (wake.is_windows) {
+        const ws2 = std.os.windows.ws2_32;
+        var one: c_int = 1;
+        _ = ws2.setsockopt(sock_fd, ws2.IPPROTO.TCP, ws2.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
+    }
+}
 
 /// Connect TCP within `deadline_ns` using a single `io.concurrent` connect task
 /// paired with `std.Io.Event.waitTimeout`. Never falls back to an unbounded
@@ -1364,5 +1630,211 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .timeout_ms = 2000,
         }, &cli_bundle));
         try g.await(io);
+    }
+
+    // --- 9. Phase C: non-blocking Reactor TX/RX, coalesced multi-frame TLS record, ping/pong, close ---
+    {
+        var seen_client_pong = false;
+        var seen_client_msg = false;
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, peer: PeerId, got_pong: *bool, got_msg: *bool) void {
+                const conn = ts.accept(my_io) catch return;
+                defer conn.close(my_io);
+                const ssl = c.SSL_new(ctx) orelse return;
+                defer c.SSL_free(ssl);
+                const sock_fd: c_int = if (builtin.os.tag == .windows)
+                    @intCast(@intFromPtr(conn.socket.handle))
+                else
+                    conn.socket.handle;
+                if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
+                if (c.SSL_accept(ssl) != 1) return;
+
+                var req: [4096]u8 = undefined;
+                var req_len: usize = 0;
+                while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                    var r: usize = 0;
+                    if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                    req_len += r;
+                }
+                var ws_key: []const u8 = "";
+                var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+                while (lines.next()) |line| {
+                    if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                        ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                        break;
+                    }
+                }
+                const accept = ws.computeAcceptKey(ws_key);
+                var resp_buf: [512]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&resp_buf);
+                w.print(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    .{accept},
+                ) catch return;
+                mockTlsWrite(ssl, w.buffered()) catch return;
+
+                var fbuf: [256]u8 = undefined;
+                var reg: [9]u8 = undefined;
+                reg[0] = ws.frame_registered;
+                std.mem.writeInt(u64, reg[1..9], 77, .big);
+                mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
+
+                // Read client's non-blocking draft2 packet + client's Ping frame.
+                var got_ping_payload: [125]u8 = undefined;
+                var got_ping_len: usize = 0;
+                var rx_frames: usize = 0;
+                while (rx_frames < 2) : (rx_frames += 1) {
+                    var hdr: [2]u8 = undefined;
+                    mockTlsReadExact(ssl, &hdr) catch return;
+                    const op: u4 = @truncate(hdr[0] & 0x0F);
+                    const plen: usize = hdr[1] & 0x7F;
+                    var mask_k: [4]u8 = undefined;
+                    mockTlsReadExact(ssl, &mask_k) catch return;
+                    var pay: [128]u8 = undefined;
+                    mockTlsReadExact(ssl, pay[0..plen]) catch return;
+                    for (0..plen) |bi| pay[bi] ^= mask_k[bi & 3];
+                    if (op == ws.opcode_binary) {
+                        if (plen >= 41 and pay[0] == ws.frame_send and std.mem.eql(u8, pay[41..plen], "nb-hello")) {
+                            got_msg.* = true;
+                        }
+                    } else if (op == ws.opcode_ping) {
+                        @memcpy(got_ping_payload[0..plen], pay[0..plen]);
+                        got_ping_len = plen;
+                    }
+                }
+
+                // Coalesce 4 WS frames into ONE single TLS record:
+                // 1) Server Ping (client must auto-reply Pong non-blockingly)
+                // 2) Packet #1 ("f1")
+                // 3) Packet #2 ("f2")
+                // 4) Pong matching client's Ping
+                var coal: [512]u8 = undefined;
+                var pos: usize = 0;
+                const s_ping = buildMockServerWsFrame(&fbuf, true, ws.opcode_ping, "srv-ping");
+                @memcpy(coal[pos .. pos + s_ping.len], s_ping);
+                pos += s_ping.len;
+
+                var d1: [43]u8 = undefined;
+                d1[0] = ws.frame_deliver;
+                @memcpy(d1[1..33], &peer.bytes);
+                std.mem.writeInt(u64, d1[33..41], 11, .big);
+                @memcpy(d1[41..43], "f1");
+                const f1 = buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &d1);
+                @memcpy(coal[pos .. pos + f1.len], f1);
+                pos += f1.len;
+
+                var d2: [43]u8 = undefined;
+                d2[0] = ws.frame_deliver;
+                @memcpy(d2[1..33], &peer.bytes);
+                std.mem.writeInt(u64, d2[33..41], 12, .big);
+                @memcpy(d2[41..43], "f2");
+                const f2 = buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &d2);
+                @memcpy(coal[pos .. pos + f2.len], f2);
+                pos += f2.len;
+
+                const s_pong = buildMockServerWsFrame(&fbuf, true, ws.opcode_pong, got_ping_payload[0..got_ping_len]);
+                @memcpy(coal[pos .. pos + s_pong.len], s_pong);
+                pos += s_pong.len;
+
+                mockTlsWrite(ssl, coal[0..pos]) catch return;
+
+                // Verify client's automatic non-blocking Pong reply to our Server Ping!
+                var phdr: [2]u8 = undefined;
+                mockTlsReadExact(ssl, &phdr) catch return;
+                const pop: u4 = @truncate(phdr[0] & 0x0F);
+                const pplen: usize = phdr[1] & 0x7F;
+                var pmask: [4]u8 = undefined;
+                mockTlsReadExact(ssl, &pmask) catch return;
+                var ppay: [128]u8 = undefined;
+                mockTlsReadExact(ssl, ppay[0..pplen]) catch return;
+                for (0..pplen) |bi| ppay[bi] ^= pmask[bi & 3];
+                if (pop == ws.opcode_pong and std.mem.eql(u8, ppay[0..pplen], "srv-ping")) {
+                    got_pong.* = true;
+                }
+
+                // Send clean WS Close frame.
+                const cframe = buildMockServerWsFrame(&fbuf, true, ws.opcode_close, "");
+                mockTlsWrite(ssl, cframe) catch return;
+            }
+        }.run, .{ &tcp_srv, io, sctx, peer_b, &seen_client_pong, &seen_client_msg });
+
+        const cli = try Client.open(alloc, io, .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .protocol = .draft2,
+            .role = .dialer,
+            .timeout_ms = 3000,
+        }, &cli_bundle);
+        defer cli.close();
+        cli.prepareNonBlockForReactor();
+
+        try cli.queueSendToRouteNonBlock(peer_b, 88, "nb-hello");
+        try cli.queuePingNonBlock();
+        while (cli.wantsWrite()) {
+            _ = try cli.flushTxNonBlock();
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+
+        // Wait until the single coalesced TLS record arrives on the socket, then verify
+        // frame 1 arrives with `sock_readable = true`, `hasBufferedInput()` remains `true`,
+        // and frames 2 + pong drain with `sock_readable = false` (zero missed buffered frames!).
+        var wsig = try wake.WakeSignal.init();
+        defer wsig.deinit();
+        const dl_wait = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        var got_f1 = false;
+        while (!got_f1) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wait) return error.DeadlineExceeded;
+            const out = wsig.waitSocket(io, cli.socketHandle(), true, cli.wantsWrite(), 20);
+            if (out.socket_writable) _ = try cli.flushTxNonBlock();
+            if (out.socket_readable or cli.hasBufferedInput()) {
+                switch (try cli.stepRecvNonBlock(out.socket_readable)) {
+                    .event => |ev| {
+                        try std.testing.expectEqual(@as(u64, 11), ev.packet.route_id);
+                        try std.testing.expectEqualStrings("f1", ev.packet.data);
+                        got_f1 = true;
+                    },
+                    .need_more => {},
+                    .pong => return error.TestUnexpectedResult,
+                }
+            }
+        }
+        // Frame 2 + Pong MUST still be buffered in memory even without another socket read!
+        try std.testing.expect(cli.hasBufferedInput());
+        switch (try cli.stepRecvNonBlock(false)) {
+            .event => |ev| {
+                try std.testing.expectEqual(@as(u64, 12), ev.packet.route_id);
+                try std.testing.expectEqualStrings("f2", ev.packet.data);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(cli.hasBufferedInput());
+        switch (try cli.stepRecvNonBlock(false)) {
+            .pong => {},
+            else => return error.TestUnexpectedResult,
+        }
+        // Ensure automatic Pong reply flushes cleanly to server, then receive WS Close -> RelayClosed.
+        while (cli.wantsWrite()) {
+            _ = try cli.flushTxNonBlock();
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        var saw_close = false;
+        while (!saw_close) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wait) return error.DeadlineExceeded;
+            const out = wsig.waitSocket(io, cli.socketHandle(), true, cli.wantsWrite(), 20);
+            if (out.socket_readable or cli.hasBufferedInput()) {
+                const step_res = cli.stepRecvNonBlock(out.socket_readable);
+                if (step_res) |ok_out| {
+                    if (ok_out != .need_more) return error.TestUnexpectedResult;
+                } else |err| {
+                    try std.testing.expectEqual(error.RelayClosed, err);
+                    saw_close = true;
+                }
+            }
+        }
+        try g.await(io);
+        try std.testing.expect(seen_client_msg);
+        try std.testing.expect(seen_client_pong);
     }
 }
