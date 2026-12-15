@@ -9,7 +9,6 @@ const engines = @import("../core/engines.zig");
 const ephemeral = @import("../core/ephemeral.zig");
 const endpoint_state = @import("../core/endpoint_state.zig");
 const admission = @import("../core/admission.zig");
-const dial = @import("../core/dial.zig");
 const datapath = @import("../core/datapath.zig");
 const c = openssl.c;
 const Port = path.Port;
@@ -17,18 +16,55 @@ const AtomicEngineWakeStats = sync.AtomicEngineWakeStats;
 const ListenerEngine = engines.ListenerEngine;
 const ClientEngine = engines.ClientEngine;
 const TransportOwner = engines.TransportOwner;
+const InboundAdmissionSlot = engines.InboundAdmissionSlot;
 const closeAndFreeQuicSsl = engines.closeAndFreeQuicSsl;
+const classifySharedClientHandshakeFailure = engines.classifySharedClientHandshakeFailure;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
 const tickEphemeralRoutesLocked = ephemeral.tickEphemeralRoutesLocked;
 const tickEphemeralIceLocked = ephemeral.tickEphemeralIceLocked;
 const EndpointState = endpoint_state.EndpointState;
-const InboundAdmissionSlot = endpoint_state.InboundAdmissionSlot;
 const ReadyInbound = admission.ReadyInbound;
 const rejectUnspawnedInbound = admission.rejectUnspawnedInbound;
 const completeInboundAdmission = admission.completeInboundAdmission;
-const classifySharedClientHandshakeFailure = dial.classifySharedClientHandshakeFailure;
 const receiveUdp = datapath.receiveUdp;
 const tickPaths = datapath.tickPaths;
+
+/// Sole owner of per-Endpoint Reactor lifecycle (wake handle, task startup,
+/// worker budget accounting, and teardown).
+pub fn initWake() error{ResourceExhausted}!wake.WakeSignal {
+    return wake.WakeSignal.init() catch return error.ResourceExhausted;
+}
+
+/// Start the single per-Endpoint Reactor task on first listener or outbound bind.
+/// Caller MUST hold `ep.client_init_mutex`. Never spawns more than one Reactor task.
+pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnavailable }!void {
+    if (ep.reactor_started) {
+        ep.reactor_wake.signal();
+        return;
+    }
+    try ep.tracker.reserveWorker();
+    errdefer ep.tracker.releaseWorker();
+    ep.group.concurrent(ep.io, reactorLoop, .{ep}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+    };
+    ep.reactor_started = true;
+    ep.reactor_worker_reserved = true;
+    ep.reactor_wake.signal();
+}
+
+/// Reclaim Reactor worker budget after `ep.group.cancel(ep.io)` has joined all tasks.
+pub fn onGroupStopped(ep: *EndpointState) void {
+    if (ep.reactor_worker_reserved) {
+        ep.tracker.releaseWorker();
+        ep.reactor_worker_reserved = false;
+    }
+    ep.reactor_started = false;
+}
+
+/// Close the Reactor wake primitive after all engines and connections are destroyed.
+pub fn deinitWake(ep: *EndpointState) void {
+    ep.reactor_wake.deinit();
+}
 
 pub fn mergeDeadline(a: ?i96, b: ?i96) ?i96 {
     if (a == null) return b;
@@ -508,7 +544,7 @@ pub fn stepListenerLocked(
 /// Single per-Endpoint Reactor executor (RFC-0006): uniformly drives inbound listener,
 /// outbound IPv4 and IPv6 client domains, control wakeups, and nearest true deadline
 /// in one OS multiplexer loop with zero fixed-interval polling.
-pub fn reactorLoop(ep: *EndpointState) void {
+fn reactorLoop(ep: *EndpointState) void {
     var rx_buf: [2048]u8 = undefined;
     var next_deadline_ns: ?i96 = 0; // Run one immediate initial step on startup.
     var rr_turn: usize = 0;

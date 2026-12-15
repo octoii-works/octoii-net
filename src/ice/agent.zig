@@ -139,6 +139,7 @@ const Juice = struct {
         const self: *Juice = @ptrCast(@alignCast(ctx.?));
         if (self.invalidated.load(.acquire)) return;
         self.state_wake.signal();
+        if (self.rx_wake.load(.acquire)) |w| w.signal();
     }
 
     fn onGatheringDone(_: ?*c.juice_agent_t, ctx: ?*anyopaque) callconv(.c) void {
@@ -176,7 +177,7 @@ const Juice = struct {
     fn gatherLocalDescription(
         self: *Juice,
         io_opt: ?std.Io,
-        ch_opt: ?*control.Channel,
+        ch_opt: anytype,
         hook_opt: ?GatherPollHook,
         out_buf: *control.Buffer,
     ) ![:0]const u8 {
@@ -192,7 +193,9 @@ const Juice = struct {
                 const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
                 const gather_deadline_ns = start_ns + @as(i96, stun_cfg.gather_timeout_ms) * std.time.ns_per_ms;
                 while (!self.gathering_done.load(.acquire)) {
-                    if (ch_opt) |ch| _ = try ch.remaining();
+                    if (@TypeOf(ch_opt) != @TypeOf(null)) {
+                        if (ch_opt) |ch| _ = try ch.remaining();
+                    }
                     if (hook_opt) |hook| try hook.check(hook.ctx);
                     const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
                     if (now_ns >= gather_deadline_ns) break;
@@ -228,7 +231,7 @@ const Juice = struct {
         }
     }
 
-    pub fn exchange(self: *Juice, io: std.Io, ch: *control.Channel, dialer: bool, hook: ?GatherPollHook) !void {
+    pub fn exchange(self: *Juice, io: std.Io, ch: anytype, dialer: bool, hook: ?GatherPollHook) !void {
         var buf: control.Buffer = undefined;
         defer std.crypto.secureZero(u8, &buf);
         var sanitized_buf: control.Buffer = undefined;
@@ -238,7 +241,7 @@ const Juice = struct {
             _ = try ch.remaining();
             if (hook) |hk| try hk.check(hk.ctx);
             if (sending) {
-                const local = try self.gatherLocalDescription(io, ch, hook, &sanitized_buf);
+                const local = try self.gatherLocalDescription(io, @as(?@TypeOf(ch), ch), hook, &sanitized_buf);
                 try ch.writeDescription(local);
             } else {
                 const remote_raw = try ch.readDescription(&buf);
@@ -774,7 +777,7 @@ pub fn parseAndSanitizePolicy(
     std.mem.sort(PolicyCandidate, candidates[0..usable_count], {}, struct {
         fn lessThan(_: void, a: PolicyCandidate, b: PolicyCandidate) bool {
             if (a.priority != b.priority) return a.priority > b.priority;
-            if (a.typ != b.typ) return @intFromEnum(a.typ) < @intFromEnum(b.typ);
+            if (a.typ != b.typ) return @backingInt(a.typ) < @backingInt(b.typ);
             return a.addr.getPort() < b.addr.getPort();
         }
     }.lessThan);
@@ -1164,7 +1167,7 @@ pub fn parseAndSanitizeLoopbackPolicy(
     std.mem.sort(LoopbackCandidate, candidates[0..usable_count], {}, struct {
         fn lessThan(_: void, a: LoopbackCandidate, b: LoopbackCandidate) bool {
             if (a.priority != b.priority) return a.priority > b.priority;
-            if (a.family != b.family) return @intFromEnum(a.family) > @intFromEnum(b.family);
+            if (a.family != b.family) return @backingInt(a.family) > @backingInt(b.family);
             return a.port < b.port;
         }
     }.lessThan);

@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
 const sync = @import("../runtime/sync.zig");
+const reactor = @import("../runtime/reactor.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
@@ -20,9 +21,10 @@ const IoOptions = types.IoOptions;
 const ConnectError = types.ConnectError;
 const ClientEngine = engines.ClientEngine;
 const PendingDial = engines.PendingDial;
+const InFlightPeerOp = engines.InFlightPeerOp;
 const closeAndFreeQuicSsl = engines.closeAndFreeQuicSsl;
+const classifySharedClientHandshakeFailure = engines.classifySharedClientHandshakeFailure;
 const EndpointState = endpoint_state.EndpointState;
-const InFlightPeerOp = endpoint_state.InFlightPeerOp;
 const Connection = connection_mod.Connection;
 const ConnectionState = connection_mod.ConnectionState;
 
@@ -669,7 +671,7 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
         atomic_slot.store(null, .release);
     }
 
-    st.ensureReactorStartedLocked() catch {
+    reactor.startLocked(st) catch {
         return error.ResourceExhausted;
     };
 
@@ -1013,31 +1015,4 @@ pub fn dialSingleCandidateDualCancel(
     conn_budget_held = false;
 
     return .{ .state = conn };
-}
-
-pub fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
-    const verify_res = c.SSL_get_verify_result(ssl);
-    if (verify_res == c.X509_V_ERR_HOSTNAME_MISMATCH) return error.IdentityMismatch;
-    if (verify_res == c.X509_V_ERR_APPLICATION_VERIFICATION) return error.CertificateInvalid;
-
-    var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
-    if (c.SSL_get_conn_close_info(ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
-        // RFC 9001 §4.8: QUIC crypto error 0x0100 + TLS alert code.
-        // TLS alert 120 = no_application_protocol.
-        if (close_info.error_code == c.OSSL_QUIC_ERR_CRYPTO_ERR_BEGIN + 120) {
-            return error.ProtocolMismatch;
-        }
-        if ((close_info.flags & c.SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0) {
-            return error.AdmissionDenied;
-        }
-    }
-    while (true) {
-        const e = c.ERR_get_error();
-        if (e == 0) break;
-        const reason = c.ERR_GET_REASON(e);
-        if (reason == c.SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL) {
-            return error.ProtocolMismatch;
-        }
-    }
-    return error.ConnectionLost;
 }

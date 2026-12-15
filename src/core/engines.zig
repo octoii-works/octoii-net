@@ -8,7 +8,6 @@ const openssl = @import("../transport/openssl.zig");
 const identity = @import("../identity.zig");
 const types = @import("types.zig");
 const ephemeral = @import("ephemeral.zig");
-const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
 const c = openssl.c;
 const Port = path.Port;
@@ -16,11 +15,21 @@ const PeerId = identity.PeerId;
 const NotifyCond = sync.NotifyCond;
 const ConnectError = types.ConnectError;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
-const InboundAdmissionSlot = endpoint_state.InboundAdmissionSlot;
 const ConnectionState = connection_mod.ConnectionState;
 const default_ephemeral_liveness_quiet_ms = ephemeral.default_ephemeral_liveness_quiet_ms;
 const default_ephemeral_liveness_timeout_ms = ephemeral.default_ephemeral_liveness_timeout_ms;
 const default_ephemeral_idle_ttl_ms = ephemeral.default_ephemeral_idle_ttl_ms;
+
+pub const InFlightPeerOp = struct {
+    peer_id: PeerId,
+    revoked: bool = false,
+    next: ?*InFlightPeerOp = null,
+};
+
+pub const InboundAdmissionSlot = struct {
+    in_use: bool = false,
+    op: InFlightPeerOp = .{ .peer_id = .{ .bytes = @splat(0) } },
+};
 
 pub const PendingInbound = struct {
     ssl: *c.SSL,
@@ -161,4 +170,31 @@ pub fn closeAndFreeQuicSsl(ssl: *c.SSL, owner: TransportOwner, io: std.Io) void 
     _ = c.SSL_handle_events(ssl);
     _ = owner.flushOutgoingLocked(io);
     c.SSL_free(ssl);
+}
+
+pub fn classifySharedClientHandshakeFailure(ssl: *c.SSL) ConnectError {
+    const verify_res = c.SSL_get_verify_result(ssl);
+    if (verify_res == c.X509_V_ERR_HOSTNAME_MISMATCH) return error.IdentityMismatch;
+    if (verify_res == c.X509_V_ERR_APPLICATION_VERIFICATION) return error.CertificateInvalid;
+
+    var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+    if (c.SSL_get_conn_close_info(ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+        // RFC 9001 §4.8: QUIC crypto error 0x0100 + TLS alert code.
+        // TLS alert 120 = no_application_protocol.
+        if (close_info.error_code == c.OSSL_QUIC_ERR_CRYPTO_ERR_BEGIN + 120) {
+            return error.ProtocolMismatch;
+        }
+        if ((close_info.flags & c.SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0) {
+            return error.AdmissionDenied;
+        }
+    }
+    while (true) {
+        const e = c.ERR_get_error();
+        if (e == 0) break;
+        const reason = c.ERR_GET_REASON(e);
+        if (reason == c.SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL) {
+            return error.ProtocolMismatch;
+        }
+    }
+    return error.ConnectionLost;
 }

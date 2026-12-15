@@ -7,7 +7,6 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
-const datapath = @import("datapath.zig");
 const PeerId = identity.PeerId;
 const AddressCandidate = identity.AddressCandidate;
 const PeerAddress = peer_address.PeerAddress;
@@ -17,7 +16,6 @@ const closePendingForEphemeralLocked = ephemeral.closePendingForEphemeralLocked;
 const detachEphemeralIceLocked = ephemeral.detachEphemeralIceLocked;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
 const max_ephemeral_routes_cap = ephemeral.max_ephemeral_routes_cap;
-const detachRouteIceLocked = datapath.detachRouteIceLocked;
 
 pub fn exportAddress(st: *EndpointState) error{EndpointClosed}!PeerAddress {
     if (!st.beginOp()) return error.EndpointClosed;
@@ -278,7 +276,7 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
                         if (slot.listener_route) |lr| {
                             if (lr.ice_checks != null) {
                                 lr.ice_epoch +%= 1;
-                                detachRouteIceLocked(st, lr, .address_changed);
+                                st.detachRouteIceLocked(lr, .address_changed);
                             }
                             lr.stopProbing();
                             lr.revoked = true;
@@ -334,7 +332,7 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
                     if (apply) {
                         if (cr.ice_checks != null) {
                             cr.ice_epoch +%= 1;
-                            detachRouteIceLocked(st, cr, .address_changed);
+                            st.detachRouteIceLocked(cr, .address_changed);
                         }
                         cr.stopProbing();
                         cr.revoked = true;

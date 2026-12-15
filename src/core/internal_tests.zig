@@ -4,6 +4,7 @@ const endpoint = @import("../endpoint.zig");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
+const wake = @import("../runtime/wake.zig");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
@@ -31,7 +32,7 @@ const Limits = budget.Limits;
 const EndpointState = endpoint_state.EndpointState;
 const ListenerEngine = engines.ListenerEngine;
 const ClientEngine = engines.ClientEngine;
-const InFlightPeerOp = endpoint_state.InFlightPeerOp;
+const InFlightPeerOp = engines.InFlightPeerOp;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
 const default_ephemeral_liveness_quiet_ms = ephemeral.default_ephemeral_liveness_quiet_ms;
 const default_ephemeral_liveness_timeout_ms = ephemeral.default_ephemeral_liveness_timeout_ms;
@@ -46,8 +47,6 @@ const RelaySession = relay_session.RelaySession;
 const RelayPeerSlot = relay_session.RelayPeerSlot;
 const ensureClientEngine = dial.ensureClientEngine;
 const dialSingleCandidateMode = dial.dialSingleCandidateMode;
-const keysFor = datapath.keysFor;
-const detachRouteIceLocked = datapath.detachRouteIceLocked;
 const tickPaths = datapath.tickPaths;
 
 test "ICE binding rejects unavailable or conflicting policies before registration" {
@@ -1985,7 +1984,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
         }) |tup| {
             tup[0].relay_session = null;
             tup[1].mutex.lockUncancelable(io);
-            detachRouteIceLocked(tup[0], tup[2], .address_changed);
+            tup[0].detachRouteIceLocked(tup[2], .address_changed);
             tup[2].stopProbing();
             tup[2].clear();
             tup[1].port.routes = &.{};
@@ -2442,10 +2441,12 @@ test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, t
     cl.mutex.lockUncancelable(io);
     cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
     cr.auto = .{ .config = checks };
+    cl.reactor_wake.signal();
     cl.mutex.unlock(io);
     l.mutex.lockUncancelable(io);
     r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
     r.auto = .{ .config = checks };
+    l.reactor_wake.signal();
     l.mutex.unlock(io);
 
     for (0..150) |_| {
@@ -2618,11 +2619,14 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
             }
         };
         io: std.Io,
+        cli_wake: *wake.WakeSignal,
+        srv_wake: *wake.WakeSignal,
         c2s: Q = .{},
         s2c: Q = .{},
         fn cliSend(raw: *anyopaque, data: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.c2s.push(self.io, data);
+            self.srv_wake.signal();
         }
         fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2631,13 +2635,14 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
         fn srvSend(raw: *anyopaque, data: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.s2c.push(self.io, data);
+            self.cli_wake.signal();
         }
         fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.c2s.pop(self.io, out);
         }
     };
-    var pipe = BiPipe{ .io = io };
+    var pipe = BiPipe{ .io = io, .cli_wake = &st_cli.reactor_wake, .srv_wake = &st_srv.reactor_wake };
 
     var cr = path.Route{
         .logical = logical,
@@ -2734,10 +2739,12 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     cl.mutex.lockUncancelable(io);
     cr.carrier = .{ .context = &pipe, .send = BiPipe.cliSend, .receive = BiPipe.cliRecv };
     cr.auto = .{ .config = checks };
+    cl.reactor_wake.signal();
     cl.mutex.unlock(io);
     l.mutex.lockUncancelable(io);
     r.carrier = .{ .context = &pipe, .send = BiPipe.srvSend, .receive = BiPipe.srvRecv };
     r.auto = .{ .config = checks };
+    l.reactor_wake.signal();
     l.mutex.unlock(io);
 
     for (0..150) |_| {

@@ -13,7 +13,6 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const dial = @import("dial.zig");
-const datapath = @import("datapath.zig");
 const PeerId = identity.PeerId;
 const RelayBinding = types.RelayBinding;
 const RelayPeer = types.RelayPeer;
@@ -22,8 +21,6 @@ const ClientEngine = engines.ClientEngine;
 const TransportOwner = engines.TransportOwner;
 const EndpointState = endpoint_state.EndpointState;
 const ensureClientEngine = dial.ensureClientEngine;
-const keysFor = datapath.keysFor;
-const detachRouteIceLocked = datapath.detachRouteIceLocked;
 const findExistingEphemeralRouteLocked = ephemeral.findExistingEphemeralRouteLocked;
 const findOrCreateEphemeralRouteLocked = ephemeral.findOrCreateEphemeralRouteLocked;
 const closePendingForEphemeralLocked = ephemeral.closePendingForEphemeralLocked;
@@ -472,7 +469,7 @@ pub fn networkChanged(st: *EndpointState) void {
                     route.ice_epoch +%= 1;
                     engine.cond.broadcast(st.io);
                     if (!route.failed and !route.direct_relay_lost) {
-                        detachRouteIceLocked(st, route, .address_changed);
+                        st.detachRouteIceLocked(route, .address_changed);
                     }
                 }
                 if (route.auto) |*state| state.networkChanged(route.tracker);
@@ -587,7 +584,7 @@ pub const RelaySession = struct {
             }
             l.ephemeral_routes.clearRetainingCapacity();
             for (self.listener_routes) |r| {
-                if (r.ice_checks != null) detachRouteIceLocked(ep, r, .address_changed);
+                if (r.ice_checks != null) ep.detachRouteIceLocked(r, .address_changed);
                 r.stopProbing();
                 r.clear();
                 r.releaseControlBudget();
@@ -602,7 +599,7 @@ pub const RelaySession = struct {
             cl.mutex.lockUncancelable(ep.io);
             cl.port.relay_wake.store(null, .release);
             for (self.client_routes) |r| {
-                if (r.ice_checks != null) detachRouteIceLocked(ep, r, .address_changed);
+                if (r.ice_checks != null) ep.detachRouteIceLocked(r, .address_changed);
                 r.stopProbing();
                 r.clear();
                 r.releaseControlBudget();
@@ -625,7 +622,7 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
     if (cr.revoked or cr.opening or cr.failed) return;
     for (cl.connections.items) |conn| {
         if (conn.closed or !conn.peer_id.eql(peer)) continue;
-        const keys = keysFor(conn) orelse continue;
+        const keys = conn.probeKeys() orelse continue;
         const msg = probe.verify(data, keys.receive) orelse continue;
         if (msg.kind == .request) {
             var reply: [probe.size]u8 = undefined;
@@ -736,7 +733,7 @@ pub fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: P
             if (cr.active == .relay) {
                 if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
                     cr.ice_epoch +%= 1;
-                    detachRouteIceLocked(ep, cr, .address_changed);
+                    ep.detachRouteIceLocked(cr, .address_changed);
                 }
                 cr.clear();
                 for (cl.connections.items) |conn| {
@@ -1044,7 +1041,7 @@ pub fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerr
                 } else if (!ep.isClosing() and cr.active == .relay) {
                     if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
                         cr.ice_epoch +%= 1;
-                        detachRouteIceLocked(ep, cr, .address_changed);
+                        ep.detachRouteIceLocked(cr, .address_changed);
                     }
                     for (cl.connections.items) |conn| {
                         if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);

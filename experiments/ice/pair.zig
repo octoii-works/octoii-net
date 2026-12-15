@@ -106,6 +106,7 @@ export fn pairTest(side: u8) c_int {
 }
 
 const ice = @import("src/ice/control.zig");
+const conn_mod = @import("src/core/connection.zig");
 const carrier = @import("carrier.zig");
 extern fn createIce() c_int;
 extern fn gatherIce(local: [*]u8, len: usize) c_int;
@@ -115,7 +116,7 @@ extern fn stopIce() void;
 extern fn deliveries() c_uint;
 
 fn signalIce(conn: *net.Connection, stream: *net.Stream, client: bool) !void {
-    var channel = try ice.Channel.init(conn, stream, timeout);
+    var channel = try conn_mod.openIceControl(conn, stream, timeout);
     defer channel.deinit();
     try channel.request();
     var buf: ice.Buffer = undefined;

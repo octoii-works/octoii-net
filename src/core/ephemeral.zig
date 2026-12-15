@@ -9,7 +9,6 @@ const identity = @import("../identity.zig");
 const engines = @import("engines.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
-const datapath = @import("datapath.zig");
 const c = openssl.c;
 const PeerId = identity.PeerId;
 const ListenerEngine = engines.ListenerEngine;
@@ -18,7 +17,6 @@ const ProbeKeys = engines.ProbeKeys;
 const closeAndFreeQuicSsl = engines.closeAndFreeQuicSsl;
 const EndpointState = endpoint_state.EndpointState;
 const ConnectionState = connection_mod.ConnectionState;
-const keysFor = datapath.keysFor;
 
 pub const max_ephemeral_routes_cap: usize = 64;
 pub const default_ephemeral_liveness_quiet_ms: u32 = 5_000;
@@ -402,7 +400,7 @@ pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, d
     const expected_tx = r.liveness_tx;
     for (l.connections.items) |conn| {
         if (conn.closed or conn.ephemeral_route != r) continue;
-        const keys = keysFor(conn) orelse continue;
+        const keys = conn.probeKeys() orelse continue;
         const msg = probe.verify(data, keys.receive) orelse continue;
         if (msg.kind == .success and std.crypto.timing_safe.eql(probe.Tx, expected_tx, msg.tx)) {
             r.resetLivenessLocked();
@@ -437,7 +435,7 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
             var live_keys: ?*const ProbeKeys = null;
             if (r.liveness_conn) |preferred| {
                 if (!preferred.closed and preferred.ephemeral_route == r) {
-                    if (keysFor(preferred)) |k| {
+                    if (preferred.probeKeys()) |k| {
                         live_conn = preferred;
                         live_keys = k;
                     }
@@ -446,7 +444,7 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
             if (live_keys == null) {
                 for (l.connections.items) |conn| {
                     if (conn.closed or conn.ephemeral_route != r) continue;
-                    if (keysFor(conn)) |k| {
+                    if (conn.probeKeys()) |k| {
                         live_conn = conn;
                         live_keys = k;
                         break;
@@ -568,7 +566,7 @@ pub fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *
     const state = if (r.auto) |*a| a else return;
     for (l.connections.items) |conn| {
         if (conn.closed or conn.ephemeral_route != r) continue;
-        const keys = keysFor(conn) orelse continue;
+        const keys = conn.probeKeys() orelse continue;
         const message = probe.verify(data, keys.receive) orelse continue;
         switch (message.kind) {
             .request => {
@@ -641,7 +639,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                         const idx = (start_idx + offset) % conns.len;
                         const conn = conns[idx];
                         if (conn.closed or conn.ephemeral_route != r) continue;
-                        const keys = keysFor(conn) orelse continue;
+                        const keys = conn.probeKeys() orelse continue;
                         var tx: probe.Tx = undefined;
                         ep.io.random(&tx);
                         if (!state.start(now_ns, tx, &ep.tracker)) break;

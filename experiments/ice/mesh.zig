@@ -3,6 +3,7 @@
 const std = @import("std");
 const net = @import("src/root.zig");
 const ice = @import("src/ice/control.zig");
+const conn_mod = @import("src/core/connection.zig");
 const Queue = @import("carrier.zig").Queue;
 const pair = @import("pair.zig");
 const timeout = net.IoOptions{ .timeout_ms = 5000 };
@@ -65,7 +66,7 @@ const Leg = struct {
         self.ep.state.?.budget_alloc.allocator().destroy(self.queue);
     }
 
-    fn describe(self: Leg, tx: *ice.Channel, rx: *ice.Channel, other: Leg, existing: ?*anyopaque) !bool {
+    fn describe(self: Leg, tx: *ice.Channel(net.Stream), rx: *ice.Channel(net.Stream), other: Leg, existing: ?*anyopaque) !bool {
         var description: ice.Buffer = @splat(0);
         defer std.crypto.secureZero(u8, &description);
         const a = self.queue.agent.?;
@@ -117,12 +118,12 @@ const Edge = struct {
         try pair.receive(&rx, "over relay");
         var control_a = try out.openStream();
         defer control_a.close();
-        var dial = try ice.Channel.init(&out, &control_a, timeout);
+        var dial = try conn_mod.openIceControl(&out, &control_a, timeout);
         defer dial.deinit();
         try dial.request();
         var control_peer = try incoming.acceptStreamWithOptions(timeout);
         defer control_peer.close();
-        var listener = try ice.Channel.init(&incoming, &control_peer, timeout);
+        var listener = try conn_mod.openIceControl(&incoming, &control_peer, timeout);
         defer listener.deinit();
         try listener.request();
         const edge = Edge{ .left = left, .right = right, .out = out, .incoming = incoming, .tx = tx, .rx = rx };

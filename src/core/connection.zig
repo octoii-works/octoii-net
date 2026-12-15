@@ -12,7 +12,6 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const stream_mod = @import("stream.zig");
-const datapath = @import("datapath.zig");
 const c = openssl.c;
 const PeerId = identity.PeerId;
 const StreamClass = budget.StreamClass;
@@ -26,8 +25,6 @@ const TransportOwner = engines.TransportOwner;
 const ProbeKeys = engines.ProbeKeys;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
 const detachEphemeralIceLocked = ephemeral.detachEphemeralIceLocked;
-const detachRouteIceLocked = datapath.detachRouteIceLocked;
-const keysFor = datapath.keysFor;
 const EndpointState = endpoint_state.EndpointState;
 const StreamState = stream_mod.StreamState;
 const Stream = stream_mod.Stream;
@@ -74,6 +71,26 @@ pub const ConnectionState = struct {
 
     pub fn alpnSlice(self: *const ConnectionState) []const u8 {
         return self.alpn_buf[0..self.alpn_len];
+    }
+
+    pub fn probeKeys(self: *ConnectionState) ?*const ProbeKeys {
+        if (self.closed) return null;
+        if (self.probe_keys == null) {
+            const ssl = self.ssl orelse return null;
+            const label = "EXPORTER-octoii-net-direct-check-v1";
+            var material: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &material);
+            if (c.SSL_export_keying_material(ssl, &material, material.len, label, label.len, null, 0, 1) != 1) {
+                openssl.drainOpenSslErrors();
+                return null;
+            }
+            const client = self.owner == .client;
+            self.probe_keys = .{
+                .send = if (client) material[0..32].* else material[32..64].*,
+                .receive = if (client) material[32..64].* else material[0..32].*,
+            };
+        }
+        return &self.probe_keys.?;
     }
 
     pub fn closeLocked(self: *ConnectionState, terminal_err: ?anyerror, rapid_quic_close: bool) void {
@@ -151,7 +168,7 @@ pub const ConnectionState = struct {
                 for (connections) |other| {
                     if (other == self or other.closed or other.ephemeral_route != r) continue;
                     surviving += 1;
-                    if (keysFor(other) != null) surviving_with_keys += 1;
+                    if (other.probeKeys() != null) surviving_with_keys += 1;
                 }
                 if (surviving == 0) {
                     if (r.ice_checks != null) {
@@ -198,14 +215,14 @@ pub const ConnectionState = struct {
                 for (connections) |other| {
                     if (other == self or other.closed or other.ephemeral_route != null or !other.peer_id.eql(self.peer_id)) continue;
                     surviving += 1;
-                    if (keysFor(other) != null) surviving_with_keys += 1;
+                    if (other.probeKeys() != null) surviving_with_keys += 1;
                 }
                 if (surviving == 0) {
                     // Last-owner cleanup: no live connections remain on this route.
                     route.direct_relay_lost = false;
                     if (route.ice_checks != null) {
                         route.ice_epoch +%= 1;
-                        detachRouteIceLocked(self.endpoint, route, .address_changed);
+                        self.endpoint.detachRouteIceLocked(route, .address_changed);
                         route.active = .relay;
                         route.reason = .initial;
                     } else if (route.auto) |*state| {
@@ -220,7 +237,7 @@ pub const ConnectionState = struct {
                         // Cannot safely authenticate probes with any surviving connection:
                         // detach ICE and fall back to authenticated Relay for renegotiation.
                         route.ice_epoch +%= 1;
-                        detachRouteIceLocked(self.endpoint, route, .address_changed);
+                        self.endpoint.detachRouteIceLocked(route, .address_changed);
                         if (route.failed or route.direct_relay_lost) {
                             route.direct_relay_lost = false;
                             for (connections) |other| {
@@ -436,7 +453,7 @@ pub const Connection = struct {
             switch (self) {
                 .static => |r| {
                     r.ice_epoch +%= 1;
-                    detachRouteIceLocked(ep, r, .address_changed);
+                    ep.detachRouteIceLocked(r, .address_changed);
                 },
                 .ephemeral => |r| {
                     r.ice_epoch +%= 1;
@@ -445,7 +462,8 @@ pub const Connection = struct {
             }
         }
 
-        fn installIce(self: IceRouteHandle, agent: *ice.Agent) void {
+        fn installIce(self: IceRouteHandle, ep: *EndpointState, agent: *ice.Agent) void {
+            agent.setRxWake(&ep.reactor_wake);
             switch (self) {
                 .static => |r| {
                     r.ice_agent = agent;
@@ -458,6 +476,7 @@ pub const Connection = struct {
                     r.auto = .{ .config = r.ice_checks.? };
                 },
             }
+            ep.reactor_wake.signal();
         }
     };
 
@@ -473,7 +492,7 @@ pub const Connection = struct {
         defer ep.endOp();
         if (cs.ephemeral_route) |r| r.retain();
         defer if (cs.ephemeral_route) |r| r.release();
-        var ch = try control.Channel.init(self, stream, opts);
+        var ch = try openIceControl(self, stream, opts);
         defer ch.deinit();
         const mutex = cs.owner.mutex();
         var replaced_timed_out = false;
@@ -519,7 +538,7 @@ pub const Connection = struct {
         };
     }
 
-    pub fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel, epoch: u64, policy: path.IcePolicy) !void {
+    pub fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel(Stream), epoch: u64, policy: path.IcePolicy) !void {
         const ep = cs.endpoint;
         const mutex = cs.owner.mutex();
         _ = try ch.remaining();
@@ -574,7 +593,7 @@ pub const Connection = struct {
         if (ep.isClosing()) return error.EndpointClosed;
         if (ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq)) return error.PeerRevoked;
         if (!ep.isProtocolDirectIceAllowedLocked(cs.alpnSlice())) return error.InvalidRoute;
-        route.installIce(agent);
+        route.installIce(ep, agent);
     }
 
     pub fn iceRouteLocked(cs: *ConnectionState) !IceRouteHandle {
@@ -770,3 +789,17 @@ pub const Connection = struct {
         cs.release();
     }
 };
+
+pub fn openIceControl(conn: *Connection, stream: *Stream, opts: IoOptions) !control.Channel(Stream) {
+    const cs = conn.state orelse return error.ConnectionClosed;
+    const st = stream.state orelse return error.StreamClosed;
+    if (st.conn != cs) return error.WrongConnection;
+    if (st.unidirectional) return error.WrongDirection;
+    return control.Channel(Stream).init(
+        stream,
+        cs.endpoint.io,
+        if (cs.owner == .client) .dialer else .listener,
+        &cs.ice_busy,
+        opts,
+    );
+}

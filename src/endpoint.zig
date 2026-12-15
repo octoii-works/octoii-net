@@ -3,8 +3,8 @@ const std = @import("std");
 const identity = @import("identity.zig");
 const peer_address = @import("peer_address.zig");
 const budget = @import("runtime/budget.zig");
-const wake = @import("runtime/wake.zig");
 const sync = @import("runtime/sync.zig");
+const reactor = @import("runtime/reactor.zig");
 const path = @import("routing/path.zig");
 const recovery = @import("routing/recovery.zig");
 const relay = @import("transport/relay_client.zig");
@@ -12,6 +12,7 @@ const openssl = @import("transport/openssl.zig");
 
 const types = @import("core/types.zig");
 const endpoint_state = @import("core/endpoint_state.zig");
+const lifecycle = @import("core/lifecycle.zig");
 const peers = @import("core/peers.zig");
 const admission = @import("core/admission.zig");
 const dial = @import("core/dial.zig");
@@ -93,7 +94,7 @@ pub const Endpoint = struct {
         var cert_bundle = try openssl.createSelfSignedCert(id, config.cert_spec);
         errdefer cert_bundle.deinit();
 
-        var reactor_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
+        var reactor_wake = try reactor.initWake();
         errdefer reactor_wake.deinit();
 
         state.* = .{
@@ -119,20 +120,20 @@ pub const Endpoint = struct {
         errdefer state.tracker.deinit(runtime.allocator);
 
         if (config.listen_address) |listen_addr| {
-            try endpoint_state.startListener(state, listen_addr);
+            try lifecycle.startListener(state, listen_addr);
         }
 
         return .{ .state = state };
     }
 
     pub fn shutdown(self: *Endpoint) void {
-        if (self.state) |st| st.shutdownAll();
+        if (self.state) |st| lifecycle.shutdownAll(st);
     }
 
     pub fn deinit(self: *Endpoint) void {
         if (self.state) |st| {
             self.state = null;
-            st.destroy();
+            lifecycle.destroy(st);
         }
     }
 

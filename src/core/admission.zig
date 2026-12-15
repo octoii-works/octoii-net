@@ -1,6 +1,7 @@
 // Protocol ALPN registration, generation fencing, accept queue waiting, and off-Reactor admission.
 const std = @import("std");
 const identity = @import("../identity.zig");
+const path = @import("../routing/path.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
@@ -13,13 +14,104 @@ const IoOptions = types.IoOptions;
 const AcceptError = types.AcceptError;
 const ProtocolConfig = endpoint_state.ProtocolConfig;
 const ProtocolEntry = endpoint_state.ProtocolEntry;
-const InboundAdmissionSlot = endpoint_state.InboundAdmissionSlot;
+const InboundAdmissionSlot = engines.InboundAdmissionSlot;
 const EndpointState = endpoint_state.EndpointState;
 const ListenerEngine = engines.ListenerEngine;
 const closeAndFreeQuicSsl = engines.closeAndFreeQuicSsl;
 const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
+const max_ephemeral_routes_cap = ephemeral.max_ephemeral_routes_cap;
+const detachEphemeralIceLocked = ephemeral.detachEphemeralIceLocked;
 const Connection = connection_mod.Connection;
 const ConnectionState = connection_mod.ConnectionState;
+
+/// Atomically detach any active ICE carrier serving live connections of `alpn`
+/// back to authenticated Relay when policy forbids direct ICE for `alpn`.
+/// Strict lock order: `client_init_mutex -> engine.mutex -> st.mutex` (zero alloc).
+/// Already-established connections remain alive over authenticated Relay.
+fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) void {
+    defer self.drainIce();
+    self.client_init_mutex.lockUncancelable(self.io);
+    defer self.client_init_mutex.unlock(self.io);
+    const session = self.relay_session orelse return;
+    inline for (.{ session.listener, session.client }) |maybe_engine| {
+        if (maybe_engine) |engine| {
+            engine.mutex.lockUncancelable(self.io);
+            defer engine.mutex.unlock(self.io);
+            var close_static_routes: [64]*path.Route = undefined;
+            var close_static_len: usize = 0;
+            var close_eph_routes: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
+            var close_eph_len: usize = 0;
+
+            self.mutex.lockUncancelable(self.io);
+            const disallowed = !self.isProtocolDirectIceAllowedLocked(alpn);
+            if (disallowed) {
+                for (engine.port.routes) |route| {
+                    if (route.ice_checks == null) continue;
+                    var serves_alpn = false;
+                    for (engine.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer) and std.mem.eql(u8, conn.alpnSlice(), alpn)) {
+                            serves_alpn = true;
+                            break;
+                        }
+                    }
+                    if (serves_alpn) {
+                        route.ice_epoch +%= 1;
+                        self.detachRouteIceLocked(route, .address_changed);
+                        if (route.failed or route.direct_relay_lost) {
+                            route.direct_relay_lost = false;
+                            if (close_static_len < close_static_routes.len) {
+                                close_static_routes[close_static_len] = route;
+                                close_static_len += 1;
+                            }
+                        }
+                    }
+                }
+                if (@TypeOf(engine) == *ListenerEngine) {
+                    for (engine.ephemeral_routes.items) |r| {
+                        if (r.ice_checks == null or r.revoked or r.failed or r.detached) continue;
+                        var serves_alpn = false;
+                        for (engine.connections.items) |conn| {
+                            if (!conn.closed and conn.ephemeral_route == r and std.mem.eql(u8, conn.alpnSlice(), alpn)) {
+                                serves_alpn = true;
+                                break;
+                            }
+                        }
+                        if (serves_alpn) {
+                            r.ice_epoch +%= 1;
+                            detachEphemeralIceLocked(self, r, .address_changed);
+                            if (r.relay_failed) {
+                                r.failed = true;
+                                if (close_eph_len < close_eph_routes.len) {
+                                    close_eph_routes[close_eph_len] = r;
+                                    close_eph_len += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.mutex.unlock(self.io);
+
+            for (close_static_routes[0..close_static_len]) |route| {
+                for (engine.connections.items) |conn| {
+                    if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) {
+                        conn.closeLocked(error.ConnectionLost, false);
+                    }
+                }
+            }
+            if (@TypeOf(engine) == *ListenerEngine) {
+                for (close_eph_routes[0..close_eph_len]) |r| {
+                    for (engine.connections.items) |conn| {
+                        if (!conn.closed and conn.ephemeral_route == r) {
+                            conn.closeLocked(error.ConnectionLost, false);
+                        }
+                    }
+                }
+            }
+            if (disallowed) engine.cond.broadcast(self.io);
+        }
+    }
+}
 
 fn drainDetachedAcceptQueue(st: *EndpointState, detached: *std.ArrayListUnmanaged(*ConnectionState)) void {
     for (detached.items) |conn| {
@@ -79,7 +171,7 @@ pub fn registerProtocol(st: *EndpointState, alpn: []const u8, protocol: Protocol
 
     // An outbound-only ALPN can already have a direct route before first registration.
     if (!protocol.allow_direct_ice) {
-        st.detachActiveIceForDisallowedProtocol(alpn);
+        detachActiveIceForDisallowedProtocol(st, alpn);
     }
 }
 
@@ -107,7 +199,7 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
         drainDetachedAcceptQueue(st, &detached);
     }
     if (removed_any) {
-        st.detachActiveIceForDisallowedProtocol(alpn);
+        detachActiveIceForDisallowedProtocol(st, alpn);
     }
 }
 

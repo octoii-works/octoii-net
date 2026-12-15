@@ -1,37 +1,10 @@
-// UDP/direct datagram dispatch, TLS exporter probe keys, ICE route detach, and adaptive path ticks.
+// UDP/direct datagram dispatch and adaptive path ticks.
 const std = @import("std");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
-const adaptive = @import("../routing/adaptive.zig");
 const ice = @import("../ice/agent.zig");
-const openssl = @import("../transport/openssl.zig");
-const engines = @import("engines.zig");
 const endpoint_state = @import("endpoint_state.zig");
-const connection_mod = @import("connection.zig");
-const c = openssl.c;
-const ProbeKeys = engines.ProbeKeys;
 const EndpointState = endpoint_state.EndpointState;
-const ConnectionState = connection_mod.ConnectionState;
-
-pub fn keysFor(conn: *ConnectionState) ?*const ProbeKeys {
-    if (conn.closed) return null;
-    if (conn.probe_keys == null) {
-        const ssl = conn.ssl orelse return null;
-        const label = "EXPORTER-octoii-net-direct-check-v1";
-        var material: [64]u8 = undefined;
-        defer std.crypto.secureZero(u8, &material);
-        if (c.SSL_export_keying_material(ssl, &material, material.len, label, label.len, null, 0, 1) != 1) {
-            openssl.drainOpenSslErrors();
-            return null;
-        }
-        const client = conn.owner == .client;
-        conn.probe_keys = .{
-            .send = if (client) material[0..32].* else material[32..64].*,
-            .receive = if (client) material[32..64].* else material[0..32].*,
-        };
-    }
-    return &conn.probe_keys.?;
-}
 
 // Only an admitted connection may authenticate a check. Neither the UDP
 // source nor a relay's sender assertion authorizes a route change.
@@ -54,7 +27,7 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
     const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
     for (engine.connections.items) |conn| {
         if (conn.closed or conn.ephemeral_route != null or !conn.peer_id.eql(route.peer)) continue;
-        const keys = keysFor(conn) orelse continue;
+        const keys = conn.probeKeys() orelse continue;
         const message = probe.verify(msg.data, keys.receive) orelse continue;
         switch (message.kind) {
             .request => {
@@ -77,25 +50,6 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
     }
 }
 
-pub fn routeIceAgent(route: *const path.Route) ?*ice.Agent {
-    if (!ice.enabled) return null;
-    const raw = route.ice_agent orelse return null;
-    return @ptrCast(@alignCast(raw));
-}
-
-pub fn detachRouteIceLocked(ep: *EndpointState, route: *path.Route, reason: adaptive.Reason) void {
-    if (!ice.enabled) return;
-    const agent = routeIceAgent(route) orelse return;
-    agent.invalidate();
-    route.ice_agent = null;
-    route.carrier = null;
-    route.stopProbing();
-    route.choose(.relay, reason);
-    const retired = &ep.ice_retired;
-    agent.next = retired.load(.acquire);
-    while (retired.cmpxchgWeak(agent.next, agent, .acq_rel, .acquire)) |prev| agent.next = prev;
-}
-
 pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
     const port = &engine.port;
     if (port.routes.len == 0 or ep.isClosing()) return;
@@ -103,10 +57,10 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
     for (port.routes) |route| {
         if (route.revoked or route.opening) continue;
         if (ice.enabled and route.ice_checks != null and route.carrier != null) {
-            if (routeIceAgent(route)) |agent| {
+            if (ep.routeIceAgent(route)) |agent| {
                 if (!agent.isPolicyValid()) {
                     route.ice_epoch +%= 1;
-                    detachRouteIceLocked(ep, route, .address_changed);
+                    ep.detachRouteIceLocked(route, .address_changed);
                     if (route.failed or route.direct_relay_lost) {
                         route.direct_relay_lost = false;
                         for (engine.connections.items) |conn| {
@@ -138,7 +92,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
                     route.direct_relay_lost = false;
                     if (route.ice_checks != null) {
                         route.ice_epoch +%= 1;
-                        detachRouteIceLocked(ep, route, .direct_timeout);
+                        ep.detachRouteIceLocked(route, .direct_timeout);
                     }
                     for (engine.connections.items) |conn| {
                         if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
@@ -154,7 +108,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
                         const idx = (start_idx + offset) % conns.len;
                         const conn = conns[idx];
                         if (conn.closed or conn.ephemeral_route != null or !conn.peer_id.eql(route.peer)) continue;
-                        const keys = keysFor(conn) orelse continue;
+                        const keys = conn.probeKeys() orelse continue;
                         var tx: probe.Tx = undefined;
                         ep.io.random(&tx);
                         if (!state.start(now, tx, route.tracker)) break;
