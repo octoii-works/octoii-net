@@ -3251,9 +3251,11 @@ test "stream setClass wakes pre-submission bulk writer on upgrade and preserves 
         try drainAndVerifyPattern(&rx, pre_written, 0, 5000);
         try group.await(io);
         if (active_err) |err| return err;
-        // Because `.control` was pinned for the in-flight retry, OpenSSL received the exact 20 KiB
-        // retry (strictly larger than the 18 KiB `.bulk` ceiling) instead of stranding at 0.
-        try std.testing.expectEqual(@as(usize, 20 * 1024), active_written);
+        // Because `.control` was pinned for the in-flight retry, OpenSSL accepted strictly more
+        // than the 18 KiB `.bulk` ceiling (up to the full 20 KiB retry, allowing partial QUIC
+        // stream writes as peer MAX_STREAM_DATA opens) instead of stranding at 0.
+        try std.testing.expect(active_written > limits.queueCeilingForClass(.bulk));
+        try std.testing.expect(active_written <= payload.len);
         try drainAndVerifyPattern(&rx, active_written, pre_written, 4000);
 
         // Subsequent single writeWithOptions call starts unpinned and observes the 18 KiB `.bulk` ceiling.
