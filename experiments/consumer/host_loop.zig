@@ -308,7 +308,6 @@ pub fn main() !void {
     const srv_addr = try srv.address();
     const op_acc_1 = try srv.submitAcceptConnection(alpn);
     const op_acc_2 = try srv.submitAcceptConnection(alpn);
-    const op_acc_cancel = try srv.submitAcceptConnection(alpn);
     const op_dial_a = try cli_a.submitConnect(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
     const op_dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
 
@@ -331,6 +330,8 @@ pub fn main() !void {
     var srv_a = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c1 else srv_c2;
     var srv_b = if (srv_c1.peerId().eql(cli_a.peerId())) srv_c2 else srv_c1;
 
+    // Park a 3rd acceptConnection with no pending peer and cancel it via O(1) lock-free `cancelOp`.
+    const op_acc_cancel = try srv.submitAcceptConnection(alpn);
     srv.cancelOp(op_acc_cancel);
     switch (try host.awaitOp(ep_srv, op_acc_cancel, 2)) {
         .err => |e| if (e != error.Canceled) return error.ExpectedAcceptCanceled,
