@@ -288,8 +288,13 @@ pub const Endpoint = struct {
     }
 
     // --- Non-blocking SDK-driven Event-Loop Host Integration (RFC-0006) ---
+    // Offline setup/teardown barriers (may block): `init`, `initWithRuntime`, `setHostWaker`,
+    // `shutdown`, `deinit`.
+    // Hot-loop steps (bounded, non-blocking, retryable via `error.Busy` / `has_more` / `false`
+    // with automatic `HostWaker` notification on lock release): `drainEvents`, `rearmHostWaker`,
+    // `releaseEventBuffer`, `cancelOp`, and all `submit*` operations.
 
-    pub fn setHostWaker(self: *Endpoint, waker: ?HostWaker) error{ EndpointClosed, OutOfMemory, ResourceExhausted }!void {
+    pub fn setHostWaker(self: *Endpoint, waker: ?HostWaker) error{ EndpointClosed, OutOfMemory, ResourceExhausted, ConcurrencyUnavailable }!void {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.setHostWaker(st, waker);
     }

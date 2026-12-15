@@ -252,6 +252,72 @@ pub const CancelLink = struct {
     }
 };
 
+/// Callback invoked outside a `WakeableMutex` on `unlock()` when a non-blocking
+/// host contender previously observed lock contention and armed a retry wakeup.
+pub const RetryWakeFn = *const fn (ctx: ?*anyopaque, io: std.Io) void;
+
+/// `std.Io.Mutex` wrapper supporting bounded, retryable, wake-on-unlock host
+/// acquisition (`tryLockOrArmWake`) with Dekker `seq_cst` ordering so an unlock
+/// following a failed `tryLock` is guaranteed to trigger the registered `HostWaker`
+/// retry callback without lost wakeups.
+pub const WakeableMutex = struct {
+    inner: std.Io.Mutex = .init,
+    wake_on_unlock: std.atomic.Value(bool) = .init(false),
+    wake_ctx: std.atomic.Value(?*anyopaque) = .init(null),
+    wake_fn: std.atomic.Value(?RetryWakeFn) = .init(null),
+
+    pub fn setRetryWake(self: *WakeableMutex, ctx: ?*anyopaque, f: ?RetryWakeFn) void {
+        if (f == null) {
+            self.wake_fn.store(null, .release);
+            self.wake_ctx.store(null, .release);
+        } else {
+            self.wake_ctx.store(ctx, .release);
+            self.wake_fn.store(f, .release);
+        }
+    }
+
+    pub fn lockUncancelable(self: *WakeableMutex, io: std.Io) void {
+        self.inner.lockUncancelable(io);
+    }
+
+    pub fn tryLock(self: *WakeableMutex) bool {
+        return self.inner.tryLock();
+    }
+
+    pub fn tryLockOrArmWake(self: *WakeableMutex) bool {
+        if (self.inner.tryLock()) return true;
+        self.wake_on_unlock.store(true, .seq_cst);
+        if (self.inner.tryLock()) {
+            self.wake_on_unlock.store(false, .release);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn notifyPendingWaiters(self: *WakeableMutex, io: std.Io) void {
+        if (self.wake_on_unlock.swap(false, .seq_cst)) {
+            if (self.wake_fn.load(.acquire)) |f| {
+                f(self.wake_ctx.load(.acquire), io);
+            }
+        }
+    }
+
+    pub fn unlock(self: *WakeableMutex, io: std.Io) void {
+        self.inner.unlock(io);
+        self.notifyPendingWaiters(io);
+    }
+
+    pub fn waitTimeoutCond(
+        self: *WakeableMutex,
+        io: std.Io,
+        cond: *std.Io.Condition,
+        timeout: std.Io.Timeout,
+    ) error{ Canceled, Timeout }!void {
+        self.notifyPendingWaiters(io);
+        return cond.waitTimeout(io, &self.inner, timeout);
+    }
+};
+
 /// Event-driven condition primitive replacing periodic `std.Io.Condition.waitTimeout` loops.
 /// Supports zero-timeout idle waits, exact user deadlines, and per-token `CancelToken` wakes.
 pub const NotifyCond = struct {
@@ -261,7 +327,7 @@ pub const NotifyCond = struct {
         self.waiters.notifyAll();
     }
 
-    pub fn waitUncancelable(self: *NotifyCond, io: std.Io, mutex: *std.Io.Mutex) void {
+    pub fn waitUncancelable(self: *NotifyCond, io: std.Io, mutex: anytype) void {
         var waiter = SyncWaiter{ .io = io };
         self.waiters.push(&waiter);
         mutex.unlock(io);
@@ -276,7 +342,7 @@ pub const NotifyCond = struct {
     pub fn waitCancelable(
         self: *NotifyCond,
         io: std.Io,
-        mutex: *std.Io.Mutex,
+        mutex: anytype,
         deadline_ns: ?i96,
         cancel_a: ?*CancelToken,
         cancel_b: ?*CancelToken,

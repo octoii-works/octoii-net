@@ -3731,7 +3731,12 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     defer normal_ids.deinit(alloc);
     for (0..4) |_| {
         for (0..64) |_| {
-            const oid = try cli.submitWrite(&c_st, "w");
+            const oid = while (true) {
+                if (cli.submitWrite(&c_st, "w")) |id| break id else |err| switch (err) {
+                    error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                    else => return err,
+                }
+            };
             try normal_ids.append(alloc, oid.toInt());
         }
         try io.sleep(.fromMilliseconds(30), .awake);
@@ -3739,18 +3744,36 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     // Completed-but-undrained ops MUST hold their completion capacity so Wave 5 cannot
     // exceed the 256-slot normal cap and cause drops!
     try std.testing.expectEqual(@as(usize, 256), normal_ids.items.len);
-    try std.testing.expectError(error.ResourceExhausted, cli.submitWrite(&c_st, "overflow"));
+    while (true) {
+        if (cli.submitWrite(&c_st, "overflow")) |_| {
+            return error.ExpectedResourceExhausted;
+        } else |err| switch (err) {
+            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            error.ResourceExhausted => break,
+            else => return err,
+        }
+    }
 
     // Submit 20 (>16) lifecycle revokes with ZERO drain (even while all 256 normal slots are full!).
     var revoke_ids: [20]u128 = undefined;
     for (0..20) |i| {
         const dummy_peer = PeerId{ .bytes = @splat(@as(u8, @intCast(0xA0 + i))) };
-        const rid = try cli.submitRevokePeer(dummy_peer);
+        const rid = while (true) {
+            if (cli.submitRevokePeer(dummy_peer)) |id| break id else |err| switch (err) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                else => return err,
+            }
+        };
         revoke_ids[i] = rid.toInt();
     }
 
     // Submit non-blocking shutdown with ZERO drain!
-    const sd_id = (try cli.submitShutdown()).toInt();
+    const sd_id = (while (true) {
+        if (cli.submitShutdown()) |id| break id else |err| switch (err) {
+            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            else => return err,
+        }
+    }).toInt();
 
     // Drain EVERY completion in small batches (batch=7) and verify exact-once delivery of ALL
     // 256 normal ops + 20 revokes + 1 shutdown = 277 unique completions, zero drops, zero duplicates!
@@ -3888,15 +3911,24 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
 
     var filler_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer filler_ids.deinit(alloc);
-    while (srv.submitWrite(&s_st, "")) |fid| {
-        try filler_ids.append(alloc, fid.toInt());
-    } else |err| {
-        try std.testing.expectEqual(error.ResourceExhausted, err);
+    while (true) {
+        if (srv.submitWrite(&s_st, "")) |fid| {
+            try filler_ids.append(alloc, fid.toInt());
+        } else |err| switch (err) {
+            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            error.ResourceExhausted => break,
+            else => return err,
+        }
     }
     try std.testing.expectEqual(@as(usize, 254), filler_ids.items.len);
 
     // 1. `submitRevokePeer` MUST succeed even when ALL workers AND ALL normal op slots are exhausted!
-    const op_rev = try srv.submitRevokePeer(cli.peerId());
+    const op_rev = while (true) {
+        if (srv.submitRevokePeer(cli.peerId())) |id| break id else |err| switch (err) {
+            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            else => return err,
+        }
+    };
 
     // 2. BEFORE any drain or Reactor turn: logical fencing MUST ALREADY BE ACTIVE!
     try std.testing.expect(srv_st.isPeerRevoked(cli.peerId()));
@@ -4736,4 +4768,395 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     cl_r.mutex.unlock(io);
     try std.testing.expect(queued_on_relay);
     try std.testing.expect(try checkUdpTrapEmpty(io, &trap_logical));
+}
+
+test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lock contention while preserving revocation linearization" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-3-lock-contention/v1";
+    const AsyncStateType = @import("async_api.zig").AsyncState;
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    const WakeCounter = struct {
+        fires: std.atomic.Value(u32) = .init(0),
+        fn wakeFn(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.fires.fetchAdd(1, .acq_rel);
+        }
+    };
+    var srv_waker = WakeCounter{};
+    var cli_waker = WakeCounter{};
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA8)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    defer srv.setHostWaker(null) catch {};
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA9)),
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.setHostWaker(.{ .ctx = &cli_waker, .wake_fn = WakeCounter.wakeFn });
+    defer cli.setHostWaker(null) catch {};
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("m23", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+    var rx_init: [3]u8 = undefined;
+    _ = try s_st.readWithOptions(&rx_init, .{ .timeout_ms = 2000 });
+
+    const srv_st = srv.state.?;
+    const cli_st = cli.state.?;
+    const srv_as = srv_st.async_state_atomic.load(.acquire).?;
+    const cli_as = cli_st.async_state_atomic.load(.acquire).?;
+
+    var pa_srv = PeerAddress.fromPeerId(srv.peerId());
+    try pa_srv.addDirect(srv.listenAddress().?, null);
+
+    // 1. Hold `ep.mutex` on `srv` (80ms) and `cli` (80ms):
+    //    `submitAcceptConnection`, `submitRevokePeer`, `submitConnect`, `submitConnectAddress`
+    //    MUST return `error.Busy` in < 25ms with ZERO partial fence, AND unlock MUST fire HostWaker!
+    {
+        const before_srv_wakes = srv_waker.fires.load(.acquire);
+        const before_cli_wakes = cli_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.atomic.Value(bool)) void {
+                a.mutex.lockUncancelable(my_io);
+                defer a.mutex.unlock(my_io);
+                b.mutex.lockUncancelable(my_io);
+                defer b.mutex.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, srv_st, cli_st, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, srv.submitAcceptConnection(alpn));
+        try std.testing.expectError(error.Busy, srv.submitRevokePeer(cli.peerId()));
+        try std.testing.expectError(error.Busy, cli.submitConnect(srv.peerId(), alpn, .{}));
+        try std.testing.expectError(error.Busy, cli.submitConnectAddress(pa_srv, alpn, .{}));
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+
+        // Busy `submitRevokePeer` MUST NOT have partially fenced `s_conn`!
+        try std.testing.expect(!s_conn.state.?.revoked_atomic.load(.acquire));
+        try std.testing.expect(dt_us < 25_000);
+        try g.await(io);
+
+        // Unlocking `ep.mutex` MUST have fired BOTH HostWakers and made `rearmHostWaker()` report retry!
+        try std.testing.expect(srv_waker.fires.load(.acquire) > before_srv_wakes);
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_cli_wakes);
+        try std.testing.expect(!srv.rearmHostWaker());
+        try std.testing.expect(!cli.rearmHostWaker());
+    }
+
+    // 2. Hold `client_init_mutex` (80ms):
+    //    2a. On `cli` (which called `setHostWaker(waker)` setup barrier), Reactor is ALREADY started,
+    //        so `submitConnect` + `submitAcceptConnection` on `srv` MUST NOT stall and succeed immediately!
+    {
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.atomic.Value(bool)) void {
+                a.client_init_mutex.lockUncancelable(my_io);
+                defer a.client_init_mutex.unlock(my_io);
+                b.client_init_mutex.lockUncancelable(my_io);
+                defer b.client_init_mutex.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, srv_st, cli_st, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const op_acc = try srv.submitAcceptConnection(alpn);
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        srv.cancelOp(op_acc);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        var tmp_ev: [4]endpoint.EndpointEvent = undefined;
+        const dl_c = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (srv.drainEvents(&tmp_ev).count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_c) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    //    2b. On a fresh client WITHOUT `setHostWaker(non_null)` (Reactor not yet started),
+    //        holding `client_init_mutex` (80ms) MUST make `submitConnect` and `submitRevokePeer`
+    //        return `error.Busy` in < 25ms (never block!) and succeed cleanly after unlock.
+    {
+        var cold = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = try Identity.fromSeed(@splat(0xAA)),
+        });
+        defer cold.deinit();
+        try cold.setHostWaker(null);
+        const cold_st = cold.state.?;
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+                st.client_init_mutex.lockUncancelable(my_io);
+                defer st.client_init_mutex.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, cold_st, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, cold.submitConnectAddress(pa_srv, alpn, .{}));
+        try std.testing.expectError(error.Busy, cold.submitRevokePeer(srv.peerId()));
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+
+        // Retry after unlock succeeds!
+        const rev_op = try cold.submitRevokePeer(srv.peerId());
+        var evs: [4]endpoint.EndpointEvent = undefined;
+        const dr = cold.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 1), dr.count);
+        try std.testing.expect(evs[0].op_completed.op_id.eql(rev_op));
+    }
+
+    // 3. Hold `as.events.mu` (80ms): `drainEvents` returns `{0, true}`, `rearmHostWaker` returns `false`,
+    //    both in < 25ms, AND unlock fires HostWaker!
+    {
+        const before_wakes = cli_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.events.mu.lockUncancelable(my_io);
+                defer as_ptr.events.mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, cli_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        var ev_buf: [4]endpoint.EndpointEvent = undefined;
+        const dr = cli.drainEvents(&ev_buf);
+        const rearmed = cli.rearmHostWaker();
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expectEqual(@as(usize, 0), dr.count);
+        try std.testing.expect(dr.has_more);
+        try std.testing.expect(!rearmed);
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+    }
+
+    // 4. Hold `as.slots.mu` (80ms): `submitRead` returns `error.Busy` in < 25ms, `drainEvents`
+    //    STILL drains a completed event without blocking (lock-free `releaseSlot`), and unlock wakes!
+    {
+        const op_w = try cli.submitWrite(&c_st, "slot-drain");
+        const dl_w = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (cli_as.events.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_w) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+
+        const before_wakes = cli_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.slots.mu.lockUncancelable(my_io);
+                defer as_ptr.slots.mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, cli_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, cli.submitRead(&c_st, 64));
+        var ev_buf: [4]endpoint.EndpointEvent = undefined;
+        const dr = cli.drainEvents(&ev_buf);
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expectEqual(@as(usize, 1), dr.count);
+        try std.testing.expect(evsMatchOp(ev_buf[0], op_w));
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+    }
+
+    // 5. Hold `as.inbox_mu` (80ms) -> `submitWrite` returns `error.Busy` in < 25ms (0 leaked slots/pool bufs) & wakes!
+    {
+        const before_slots = cli_as.slots.active_count.load(.acquire);
+        const before_wakes = cli_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.inbox_mu.lockUncancelable(my_io);
+                defer as_ptr.inbox_mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, cli_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, cli.submitWrite(&c_st, "inbox-busy"));
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expectEqual(before_slots, cli_as.slots.active_count.load(.acquire));
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+    }
+
+    // 6. Hold `as.pool.mu` (80ms): `submitWrite("x")` returns `error.Busy`, AND `releaseEventBuffer`
+    //    returns in < 25ms via lock-free deferred return with ZERO leak; unlock fires HostWaker!
+    {
+        // Read the "slot-drain" bytes on `srv` to obtain a real pooled `EventBuffer`.
+        const op_rd = try srv.submitRead(&s_st, 64);
+        var ev_buf: [4]endpoint.EndpointEvent = undefined;
+        var held_buf: endpoint.EventBuffer = .{};
+        const dl_r = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (held_buf.isEmpty()) {
+            const dr = srv.drainEvents(&ev_buf);
+            for (ev_buf[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(op_rd)) {
+                    held_buf = ev.op_completed.result.stream_read.buf;
+                }
+            }
+            if (held_buf.isEmpty()) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_r) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+
+        const before_wakes = srv_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.pool.mu.lockUncancelable(my_io);
+                defer as_ptr.pool.mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, srv_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, srv.submitWrite(&s_st, "pool-busy"));
+        srv.releaseEventBuffer(held_buf);
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expect(srv_waker.fires.load(.acquire) > before_wakes);
+    }
+
+    // 7. Hold `as.revoke_inbox_mu` (80ms) -> `submitRevokePeer` returns `error.Busy` in < 25ms with
+    //    ZERO partial fence, unlock wakes, AND retry `submitRevokePeer` synchronously linearizes!
+    {
+        const before_wakes = srv_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.revoke_inbox_mu.lockUncancelable(my_io);
+                defer as_ptr.revoke_inbox_mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, srv_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, srv.submitRevokePeer(cli.peerId()));
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try std.testing.expect(!s_conn.state.?.revoked_atomic.load(.acquire));
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expect(srv_waker.fires.load(.acquire) > before_wakes);
+
+        // Pause Reactor step BEFORE retrying `submitRevokePeer` to prove synchronous linearization!
+        srv_as.test_pause_step.store(true, .release);
+        const rev_op = try srv.submitRevokePeer(cli.peerId());
+        try std.testing.expect(s_conn.state.?.revoked_atomic.load(.acquire));
+        try std.testing.expectError(error.PeerRevoked, srv.submitRead(&s_st, 16));
+        try std.testing.expectError(error.PeerRevoked, srv.submitWrite(&s_st, "x"));
+        srv_as.test_pause_step.store(false, .release);
+        srv_st.reactor_wake.signal();
+
+        var ev_buf: [4]endpoint.EndpointEvent = undefined;
+        var saw_rev = false;
+        const dl_rev = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (!saw_rev) {
+            const dr = srv.drainEvents(&ev_buf);
+            for (ev_buf[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(rev_op)) saw_rev = true;
+            }
+            if (!saw_rev) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_rev) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // 8. Hold `as.shutdown_mu` (80ms) -> `submitShutdown` returns `error.Busy` in < 25ms, unlock wakes, retry succeeds!
+    {
+        const before_wakes = cli_waker.fires.load(.acquire);
+        var held = std.atomic.Value(bool).init(false);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.shutdown_mu.lockUncancelable(my_io);
+                defer as_ptr.shutdown_mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.hold, .{ io, cli_as, &held });
+        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, cli.submitShutdown());
+        const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dt_us < 25_000);
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+
+        const sd_op = try cli.submitShutdown();
+        var ev_buf: [4]endpoint.EndpointEvent = undefined;
+        var saw_sd = false;
+        const dl_sd = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (!saw_sd) {
+            const dr = cli.drainEvents(&ev_buf);
+            for (ev_buf[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(sd_op)) saw_sd = true;
+            }
+            if (!saw_sd) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_sd) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+}
+
+fn evsMatchOp(ev: endpoint.EndpointEvent, id: endpoint.OpId) bool {
+    return ev.op_completed.op_id.eql(id);
 }

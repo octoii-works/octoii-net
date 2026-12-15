@@ -76,7 +76,7 @@ pub const EndpointState = struct {
     require_hybrid_kex: bool,
     limits: Limits,
 
-    mutex: std.Io.Mutex = .init,
+    mutex: sync.WakeableMutex = .{},
     cond: NotifyCond = .{},
     closing: std.atomic.Value(bool) = .init(false),
     shutdown_done: bool = false,
@@ -112,7 +112,7 @@ pub const EndpointState = struct {
     owned_streams: std.ArrayListUnmanaged(*StreamState) = .empty,
 
     listener: ?*ListenerEngine = null,
-    client_init_mutex: std.Io.Mutex = .init,
+    client_init_mutex: sync.WakeableMutex = .{},
     relay_session: ?*RelaySession = null,
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,

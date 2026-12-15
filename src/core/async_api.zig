@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
+const sync = @import("../runtime/sync.zig");
 const async_ops = @import("../runtime/async_ops.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
@@ -42,6 +43,7 @@ pub const SubmitError = error{
     InvalidAlpn,
     ProtocolNotRegistered,
     Canceled,
+    Busy,
     ResourceExhausted,
     OutOfMemory,
     ConcurrencyUnavailable,
@@ -134,32 +136,28 @@ pub const AsyncState = struct {
     events: async_ops.EventRing(QueuedEvent),
 
     /// Non-blocking bounded inbox of newly submitted normal slot indices.
-    inbox_mu: std.Io.Mutex = .init,
+    inbox_mu: sync.WakeableMutex = .{},
     inbox: []u16,
     inbox_head: usize = 0,
     inbox_count: usize = 0,
 
     /// Dedicated priority inbox for `submitRevokePeer` Reactor teardowns (never blocked by normal ops).
-    revoke_inbox_mu: std.Io.Mutex = .init,
+    revoke_inbox_mu: sync.WakeableMutex = .{},
     revoke_inbox: []u16,
     revoke_inbox_head: usize = 0,
     revoke_inbox_count: usize = 0,
 
-    /// Non-blocking deferred close queues handed off from host `drainEvents` (scrubbed
-    /// handles) to the single-writer Reactor so host threads NEVER block on `close()`.
-    deferred_close_mu: std.Io.Mutex = .init,
-    deferred_close_streams: []?*StreamState,
-    deferred_close_head: usize = 0,
-    deferred_close_count: usize = 0,
-    deferred_close_conns: []?*ConnectionState,
-    deferred_close_conn_head: usize = 0,
-    deferred_close_conn_count: usize = 0,
+    /// Lock-free deferred close slots handed off from host `drainEvents` (scrubbed
+    /// handles) to the single-writer Reactor so host threads NEVER block on `close()` or a mutex.
+    pending_deferred_closes: std.atomic.Value(usize) = .init(0),
+    deferred_close_streams: []std.atomic.Value(?*StreamState),
+    deferred_close_conns: []std.atomic.Value(?*ConnectionState),
 
     /// Round-robin cursor for fair per-turn stepping across active async ops.
     rr_cursor: usize = 0,
 
     /// Single optional shutdown helper thread spawned by `submitShutdown` (joined in `deinit`).
-    shutdown_mu: std.Io.Mutex = .init,
+    shutdown_mu: sync.WakeableMutex = .{},
     shutdown_thread: ?std.Thread = null,
     shutdown_requested: bool = false,
 
@@ -195,20 +193,20 @@ pub const AsyncState = struct {
         const revoke_inbox = try alloc.alloc(u16, revoke_cap);
         errdefer alloc.free(revoke_inbox);
 
-        const deferred_close_streams = try alloc.alloc(?*StreamState, total_cap);
+        const deferred_close_streams = try alloc.alloc(std.atomic.Value(?*StreamState), total_cap);
         errdefer alloc.free(deferred_close_streams);
-        @memset(deferred_close_streams, null);
+        for (deferred_close_streams) |*slot| slot.* = .init(null);
 
-        const deferred_close_conns = try alloc.alloc(?*ConnectionState, total_cap);
+        const deferred_close_conns = try alloc.alloc(std.atomic.Value(?*ConnectionState), total_cap);
         errdefer alloc.free(deferred_close_conns);
-        @memset(deferred_close_conns, null);
+        for (deferred_close_conns) |*slot| slot.* = .init(null);
 
         // Exact 1-to-1 completion ring capacity matching total disjoint op slots:
         // every accepted op owns its completion slot until drained or reclaimed in `deinit`.
         var events = try async_ops.EventRing(QueuedEvent).initExact(alloc, total_cap);
         errdefer events.deinit(alloc);
 
-        const max_pool_bufs = @max(@as(usize, 16), @min(@as(usize, 64), ep.limits.max_tracked_memory / (async_ops.default_pool_chunk_bytes * 4)));
+        const max_pool_bufs = @max(@as(usize, 16), @min(@as(usize, async_ops.BufferPool.max_pending_returns), ep.limits.max_tracked_memory / (async_ops.default_pool_chunk_bytes * 4)));
 
         self.* = .{
             .normal_cap = normal_cap,
@@ -222,30 +220,42 @@ pub const AsyncState = struct {
             .deferred_close_streams = deferred_close_streams,
             .deferred_close_conns = deferred_close_conns,
         };
+        self.events.mu.setRetryWake(self, retryWakeEvents);
+        self.slots.mu.setRetryWake(self, retryWakeEvents);
+        self.pool.mu.setRetryWake(self, retryWakeEvents);
+        self.inbox_mu.setRetryWake(self, retryWakeEvents);
+        self.revoke_inbox_mu.setRetryWake(self, retryWakeEvents);
+        self.shutdown_mu.setRetryWake(self, retryWakeEvents);
+        ep.mutex.setRetryWake(self, retryWakeEvents);
+        ep.client_init_mutex.setRetryWake(self, retryWakeEvents);
         return self;
     }
 
-    pub fn allocateNormalSlot(self: *AsyncState, io: std.Io) ?OpId {
-        return self.slots.allocateSlotInRange(io, 0, self.normal_cap);
+    fn retryWakeEvents(raw: ?*anyopaque, io: std.Io) void {
+        const self: *AsyncState = @ptrCast(@alignCast(raw orelse return));
+        self.events.triggerRetryWake(io);
     }
 
-    pub fn allocateRevokeSlot(self: *AsyncState, io: std.Io) ?OpId {
-        return self.slots.allocateSlotInRange(io, self.normal_cap, self.normal_cap + self.revoke_cap);
+    pub fn tryAllocateNormalSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, 0, self.normal_cap);
     }
 
-    pub fn allocateShutdownSlot(self: *AsyncState, io: std.Io) ?OpId {
+    pub fn tryAllocateRevokeSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.normal_cap, self.normal_cap + self.revoke_cap);
+    }
+
+    pub fn tryAllocateShutdownSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
         const start = self.normal_cap + self.revoke_cap;
-        return self.slots.allocateSlotInRange(io, start, start + async_ops.shutdown_async_ops_cap);
+        return self.slots.tryAllocateSlotInRange(io, start, start + async_ops.shutdown_async_ops_cap);
     }
 
-    fn pushInbox(self: *AsyncState, io: std.Io, slot_idx: u16) bool {
-        self.inbox_mu.lockUncancelable(io);
+    fn tryPushInbox(self: *AsyncState, io: std.Io, slot_idx: u16) error{ Busy, ResourceExhausted }!void {
+        if (!self.inbox_mu.tryLockOrArmWake()) return error.Busy;
         defer self.inbox_mu.unlock(io);
-        if (self.inbox_count >= self.inbox.len) return false;
+        if (self.inbox_count >= self.inbox.len) return error.ResourceExhausted;
         const tail = (self.inbox_head + self.inbox_count) % self.inbox.len;
         self.inbox[tail] = slot_idx;
         self.inbox_count += 1;
-        return true;
     }
 
     fn popInbox(self: *AsyncState, io: std.Io) ?u16 {
@@ -258,9 +268,7 @@ pub const AsyncState = struct {
         return idx;
     }
 
-    fn pushRevokeInbox(self: *AsyncState, io: std.Io, slot_idx: u16) bool {
-        self.revoke_inbox_mu.lockUncancelable(io);
-        defer self.revoke_inbox_mu.unlock(io);
+    fn pushRevokeInboxLocked(self: *AsyncState, slot_idx: u16) bool {
         if (self.revoke_inbox_count >= self.revoke_inbox.len) return false;
         const tail = (self.revoke_inbox_head + self.revoke_inbox_count) % self.revoke_inbox.len;
         self.revoke_inbox[tail] = slot_idx;
@@ -278,46 +286,50 @@ pub const AsyncState = struct {
         return idx;
     }
 
-    fn pushDeferredCloseStream(self: *AsyncState, io: std.Io, st: *StreamState) bool {
-        self.deferred_close_mu.lockUncancelable(io);
-        defer self.deferred_close_mu.unlock(io);
-        if (self.deferred_close_count >= self.deferred_close_streams.len) return false;
-        const tail = (self.deferred_close_head + self.deferred_close_count) % self.deferred_close_streams.len;
-        self.deferred_close_streams[tail] = st;
-        self.deferred_close_count += 1;
-        return true;
+    fn pushDeferredCloseStream(self: *AsyncState, st: *StreamState) bool {
+        for (self.deferred_close_streams) |*slot| {
+            if (slot.cmpxchgStrong(null, st, .acq_rel, .monotonic) == null) {
+                _ = self.pending_deferred_closes.fetchAdd(1, .acq_rel);
+                return true;
+            }
+        }
+        return false;
     }
 
-    fn popDeferredCloseStream(self: *AsyncState, io: std.Io) ?*StreamState {
-        self.deferred_close_mu.lockUncancelable(io);
-        defer self.deferred_close_mu.unlock(io);
-        if (self.deferred_close_count == 0) return null;
-        const st = self.deferred_close_streams[self.deferred_close_head];
-        self.deferred_close_streams[self.deferred_close_head] = null;
-        self.deferred_close_head = (self.deferred_close_head + 1) % self.deferred_close_streams.len;
-        self.deferred_close_count -= 1;
-        return st;
+    fn popDeferredCloseStream(self: *AsyncState) ?*StreamState {
+        if (self.pending_deferred_closes.load(.acquire) == 0) return null;
+        for (self.deferred_close_streams) |*slot| {
+            if (slot.load(.acquire) != null) {
+                if (slot.swap(null, .acq_rel)) |st| {
+                    _ = self.pending_deferred_closes.fetchSub(1, .acq_rel);
+                    return st;
+                }
+            }
+        }
+        return null;
     }
 
-    fn pushDeferredCloseConn(self: *AsyncState, io: std.Io, cs: *ConnectionState) bool {
-        self.deferred_close_mu.lockUncancelable(io);
-        defer self.deferred_close_mu.unlock(io);
-        if (self.deferred_close_conn_count >= self.deferred_close_conns.len) return false;
-        const tail = (self.deferred_close_conn_head + self.deferred_close_conn_count) % self.deferred_close_conns.len;
-        self.deferred_close_conns[tail] = cs;
-        self.deferred_close_conn_count += 1;
-        return true;
+    fn pushDeferredCloseConn(self: *AsyncState, cs: *ConnectionState) bool {
+        for (self.deferred_close_conns) |*slot| {
+            if (slot.cmpxchgStrong(null, cs, .acq_rel, .monotonic) == null) {
+                _ = self.pending_deferred_closes.fetchAdd(1, .acq_rel);
+                return true;
+            }
+        }
+        return false;
     }
 
-    fn popDeferredCloseConn(self: *AsyncState, io: std.Io) ?*ConnectionState {
-        self.deferred_close_mu.lockUncancelable(io);
-        defer self.deferred_close_mu.unlock(io);
-        if (self.deferred_close_conn_count == 0) return null;
-        const cs = self.deferred_close_conns[self.deferred_close_conn_head];
-        self.deferred_close_conns[self.deferred_close_conn_head] = null;
-        self.deferred_close_conn_head = (self.deferred_close_conn_head + 1) % self.deferred_close_conns.len;
-        self.deferred_close_conn_count -= 1;
-        return cs;
+    fn popDeferredCloseConn(self: *AsyncState) ?*ConnectionState {
+        if (self.pending_deferred_closes.load(.acquire) == 0) return null;
+        for (self.deferred_close_conns) |*slot| {
+            if (slot.load(.acquire) != null) {
+                if (slot.swap(null, .acq_rel)) |cs| {
+                    _ = self.pending_deferred_closes.fetchSub(1, .acq_rel);
+                    return cs;
+                }
+            }
+        }
+        return null;
     }
 };
 
@@ -337,10 +349,35 @@ pub fn ensureAsyncState(ep: *EndpointState) error{ EndpointClosed, OutOfMemory, 
     return created;
 }
 
-pub fn setHostWaker(ep: *EndpointState, waker: ?HostWaker) error{ EndpointClosed, OutOfMemory, ResourceExhausted }!void {
+/// Bounded, retryable host helper: lock-free once `AsyncState` is initialized (e.g. via
+/// `setHostWaker` setup barrier); returns `error.Busy` if another thread is initializing it.
+pub fn tryEnsureAsyncState(ep: *EndpointState) error{ Busy, EndpointClosed, OutOfMemory, ResourceExhausted }!*AsyncState {
+    if (ep.isClosing()) return error.EndpointClosed;
+    if (ep.async_state_atomic.load(.acquire)) |existing| return existing;
+
+    if (!ep.async_init_mu.tryLock()) return error.Busy;
+    defer ep.async_init_mu.unlock();
+    if (ep.isClosing()) return error.EndpointClosed;
+    if (ep.async_state) |existing| return existing;
+
+    const created = try AsyncState.create(ep);
+    ep.async_state = created;
+    ep.async_state_atomic.store(created, .release);
+    return created;
+}
+
+/// Explicit offline setup/teardown barrier for host event-loop integration:
+/// - Installing a non-null `HostWaker` eagerly initializes `AsyncState` and starts the
+///   single-writer Reactor so subsequent hot-loop `submit*` calls never touch init locks.
+/// - Passing `null` enforces a strict callback completion barrier (waiting for all in-flight
+///   `HostWaker.trigger()` invocations to finish before returning) without starting a Reactor.
+pub fn setHostWaker(ep: *EndpointState, waker: ?HostWaker) error{ EndpointClosed, OutOfMemory, ResourceExhausted, ConcurrencyUnavailable }!void {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
     const as = try ensureAsyncState(ep);
+    if (waker != null) {
+        try dial.ensureReactorStarted(ep);
+    }
     as.events.setWaker(ep.io, waker);
 }
 
@@ -353,7 +390,7 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
 
     while (total_drained < out.len) {
         const want = @min(tmp.len, out.len - total_drained);
-        const dr = as.events.drain(ep.io, tmp[0..want]);
+        const dr = as.events.tryDrainOrArmWake(ep.io, tmp[0..want]);
         for (tmp[0..dr.count]) |qev| {
             var ev = qev.event;
             // Single atomic linearization point on claim: if `cs.revoked_atomic` was set
@@ -365,12 +402,12 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                 if (cs.revoked_atomic.load(.acquire)) {
                     switch (ev.op_completed.result) {
                         .stream_read => |rd| {
-                            if (rd.buf.storage.len > 0) as.pool.release(ep.io, ep.allocator(), rd.buf.storage);
+                            if (rd.buf.storage.len > 0) as.pool.releaseNonBlocking(ep.io, ep.allocator(), rd.buf.storage);
                             ev.op_completed.result = .{ .err = error.PeerRevoked };
                         },
                         .stream_opened, .stream_accepted => |s_val| {
                             if (s_val.state) |st| {
-                                if (as.pushDeferredCloseStream(ep.io, st)) {
+                                if (as.pushDeferredCloseStream(st)) {
                                     wake_reactor = true;
                                 } else {
                                     var s = s_val;
@@ -381,7 +418,7 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                         },
                         .connected, .connection_accepted => |c_val| {
                             if (c_val.state) |c_st| {
-                                if (as.pushDeferredCloseConn(ep.io, c_st)) {
+                                if (as.pushDeferredCloseConn(c_st)) {
                                     wake_reactor = true;
                                 } else {
                                     var conn_h = c_val;
@@ -396,9 +433,8 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
             }
             out[total_drained] = ev;
             total_drained += 1;
-            // Release each drained operation's pre-reserved slot ONLY AFTER the host has
-            // claimed its completion event (prevents premature slot/completion reuse).
-            as.slots.releaseSlot(ep.io, ev.op_completed.op_id);
+            // Lock-free O(1) slot release ONLY AFTER the host has claimed its completion event.
+            as.slots.releaseSlot(ev.op_completed.op_id);
         }
         has_more = dr.has_more;
         if (dr.count == 0 or !has_more) break;
@@ -490,13 +526,13 @@ fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: Pee
 
 pub fn rearmHostWaker(ep: *EndpointState) bool {
     const as = ep.async_state_atomic.load(.acquire) orelse return true;
-    return as.events.rearm(ep.io);
+    return as.events.tryRearmOrArmWake(ep.io);
 }
 
 pub fn releaseEventBuffer(ep: *EndpointState, buf: EventBuffer) void {
     if (buf.storage.len == 0) return;
     const as = ep.async_state_atomic.load(.acquire) orelse return;
-    as.pool.release(ep.io, ep.allocator(), buf.storage);
+    as.pool.releaseNonBlocking(ep.io, ep.allocator(), buf.storage);
 }
 
 pub fn cancelOp(ep: *EndpointState, op_id: OpId) void {
@@ -534,13 +570,13 @@ fn submitConnectInner(
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
-    const as = try ensureAsyncState(ep);
-    try dial.ensureReactorStarted(ep);
+    const as = try tryEnsureAsyncState(ep);
+    try dial.tryEnsureReactorStarted(ep);
 
     // Bind revocation generation AT SUBMISSION TIME so a revoke + re-enroll occurring
     // before the Reactor's first step cannot revive this pre-revocation dial.
     const start_rev_seq: u64 = blk: {
-        ep.mutex.lockUncancelable(ep.io);
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
         defer ep.mutex.unlock(ep.io);
         if (ep.isClosing()) return error.EndpointClosed;
         if (ep.peers.get(peer_id.bytes)) |entry| {
@@ -565,7 +601,7 @@ fn submitConnectInner(
     );
     errdefer dm.cleanupAndDestroy(ep);
 
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = try as.tryAllocateNormalSlot(ep.io);
     as.ops[id.index] = .{
         .active = false,
         .id = id,
@@ -573,11 +609,11 @@ fn submitConnectInner(
         .dial_machine = dm,
         .deadline_ns = deadline_ns,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
-        return error.ResourceExhausted;
-    }
+        as.slots.releaseSlot(id);
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -589,13 +625,13 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
-    const as = try ensureAsyncState(ep);
-    try dial.ensureReactorStarted(ep);
+    const as = try tryEnsureAsyncState(ep);
+    try dial.tryEnsureReactorStarted(ep);
 
     // Bind ALPN registration generation AT SUBMISSION TIME so an `unregisterProtocol`
     // + `registerProtocol` occurring before the Reactor's first step fences this op.
     const bound_gen: u64 = blk: {
-        ep.mutex.lockUncancelable(ep.io);
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
         defer ep.mutex.unlock(ep.io);
         if (ep.isClosing()) return error.EndpointClosed;
         const entry = ep.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
@@ -603,7 +639,7 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
         break :blk entry.generation;
     };
 
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = try as.tryAllocateNormalSlot(ep.io);
     var rec = AsyncOpRecord{
         .active = false,
         .id = id,
@@ -613,11 +649,11 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
     };
     @memcpy(rec.alpn_buf[0..alpn.len], alpn);
     as.ops[id.index] = rec;
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
-        return error.ResourceExhausted;
-    }
+        as.slots.releaseSlot(id);
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -630,8 +666,8 @@ pub fn submitAcceptStream(ep: *EndpointState, conn: *Connection) SubmitError!OpI
     if (cs.endpoint != ep) return error.ConnectionClosed;
     if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     cs.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -639,12 +675,12 @@ pub fn submitAcceptStream(ep: *EndpointState, conn: *Connection) SubmitError!OpI
         .kind = .accept_stream,
         .conn = cs,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         cs.release();
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -656,8 +692,8 @@ pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
     const st = stream.state orelse return error.StreamClosed;
     if (st.conn.endpoint != ep) return error.StreamClosed;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     // Transfer caller handle's ref into the async close op.
     stream.state = null;
     as.ops[id.index] = .{
@@ -666,12 +702,12 @@ pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
         .kind = .close_stream,
         .stream = st,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         stream.state = st;
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -683,8 +719,8 @@ pub fn submitCloseConnection(ep: *EndpointState, conn: *Connection) SubmitError!
     const cs = conn.state orelse return error.ConnectionClosed;
     if (cs.endpoint != ep) return error.ConnectionClosed;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     // Transfer caller handle's ref into the async close op.
     conn.state = null;
     as.ops[id.index] = .{
@@ -693,12 +729,12 @@ pub fn submitCloseConnection(ep: *EndpointState, conn: *Connection) SubmitError!
         .kind = .close_connection,
         .conn = cs,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         conn.state = cs;
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -710,8 +746,8 @@ pub fn submitOpenStream(ep: *EndpointState, conn: *Connection, unidirectional: b
     if (cs.endpoint != ep) return error.ConnectionClosed;
     if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     cs.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -721,12 +757,12 @@ pub fn submitOpenStream(ep: *EndpointState, conn: *Connection, unidirectional: b
         .unidirectional = unidirectional,
         .class = opts.class,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         cs.release();
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -739,8 +775,8 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
     if (!st.can_read) return error.WrongDirection;
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -749,12 +785,12 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
         .stream = st,
         .max_read_bytes = @min(max_bytes, as.pool.chunk_bytes),
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         st.release();
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -767,12 +803,12 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
     if (!st.can_write) return error.WrongDirection;
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
-    const as = try ensureAsyncState(ep);
-    const buf: []u8 = if (data.len > 0) try as.pool.acquire(ep.io, ep.allocator(), data.len) else &.{};
-    errdefer if (buf.len > 0) as.pool.release(ep.io, ep.allocator(), buf);
+    const as = try tryEnsureAsyncState(ep);
+    const buf: []u8 = if (data.len > 0) try as.pool.tryAcquireOrArmWake(ep.io, ep.allocator(), data.len) else &.{};
+    errdefer if (buf.len > 0) as.pool.releaseNonBlocking(ep.io, ep.allocator(), buf);
     if (data.len > 0) @memcpy(buf[0..data.len], data);
 
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = try as.tryAllocateNormalSlot(ep.io);
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -782,12 +818,12 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
         .buf_storage = buf,
         .buf_len = data.len,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         st.release();
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -813,8 +849,8 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
     if (kind == .stop_read and !st.can_read) return error.WrongDirection;
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -823,12 +859,12 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
         .stream = st,
         .app_error_code = code,
     };
-    if (!as.pushInbox(ep.io, id.index)) {
+    as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.releaseSlot(id);
         st.release();
-        return error.ResourceExhausted;
-    }
+        return err;
+    };
     ep.reactor_wake.signal();
     return id;
 }
@@ -837,66 +873,105 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
 /// zero worker-pool dependency, dedicated revoke slot pool (unaffected by normal
 /// op saturation), queued read/handle scrubbing, and guaranteed terminal result
 /// delivery (`.peer_revoked: error{OutOfMemory}!void`).
+/// Returns `error.Busy` (and arms unlock wake) with ZERO partial state mutation
+/// if any required lock is currently contended.
 pub fn submitRevokePeer(ep: *EndpointState, peer_id: PeerId) SubmitError!OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
-    const as = try ensureAsyncState(ep);
-    const id = as.allocateRevokeSlot(ep.io) orelse return error.ResourceExhausted;
-    errdefer as.slots.releaseSlot(ep.io, id);
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateRevokeSlot(ep.io);
+    errdefer as.slots.releaseSlot(id);
 
-    // Phase 1 (synchronous logical fence BEFORE returning!):
-    // Advances revocation_seq, persists tombstone (or records OOM watermark), marks
-    // `conn.revoked_atomic = true` on every pre-revocation connection, invalidates all
-    // in-flight admissions/dials, and clears accept queues. Never scans `EventRing` or
-    // blocks on `s.close()` on the host thread; `drainEvents` linearizes against
-    // `conn.revoked_atomic` on claim and Reactor performs single-pass scrub + teardown.
-    const fence = peers.fencePeerRevocationSync(ep, peer_id);
-    if (fence.closing) return error.EndpointClosed;
-
-    const persist_failed = (fence.persist_err != null);
-    const result: error{OutOfMemory}!void = if (fence.persist_err) |e| e else {};
-
-    // Fast path: if Reactor is running, hand off zero-allocation teardown to Reactor
-    // via dedicated `revoke_inbox` (zero `client_init_mutex`, zero worker budget!).
+    // Fast path: Reactor is already permanently started -> never touch `client_init_mutex`!
+    // Acquire `ep.mutex` then `revoke_inbox_mu` non-blockingly BEFORE mutating any state so
+    // `error.Busy` leaves zero partial fence and `Ok(id)` strictly guarantees synchronous fencing.
     if (ep.reactor_started_atomic.load(.acquire)) {
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
+        if (!as.revoke_inbox_mu.tryLockOrArmWake()) {
+            ep.mutex.unlock(ep.io);
+            return error.Busy;
+        }
+        const fence = peers.fencePeerRevocationLocked(ep, peer_id);
+        if (fence.closing) {
+            as.revoke_inbox_mu.unlock(ep.io);
+            ep.mutex.unlock(ep.io);
+            return error.EndpointClosed;
+        }
         as.ops[id.index] = .{
             .active = false,
             .id = id,
             .kind = .revoke_peer,
             .peer_id = peer_id,
             .target_seq = fence.target_seq,
-            .persist_failed = persist_failed,
+            .persist_failed = (fence.persist_err != null),
         };
-        const queued = as.pushRevokeInbox(ep.io, id.index);
+        const queued = as.pushRevokeInboxLocked(id.index);
         std.debug.assert(queued);
+        as.revoke_inbox_mu.unlock(ep.io);
+        ep.mutex.unlock(ep.io);
         ep.reactor_wake.signal();
         return id;
     }
 
-    // Slow path: check under `client_init_mutex` if Reactor started concurrently.
-    ep.client_init_mutex.lockUncancelable(ep.io);
-    const started = ep.reactor_started;
-    if (started) {
+    // Slow path (Reactor not started yet): strictly respects global lock order
+    // `client_init_mutex -> ep.mutex -> leaf (revoke_inbox_mu / events.mu)`.
+    if (!ep.client_init_mutex.tryLockOrArmWake()) return error.Busy;
+    if (ep.reactor_started) {
+        if (!ep.mutex.tryLockOrArmWake()) {
+            ep.client_init_mutex.unlock(ep.io);
+            return error.Busy;
+        }
+        if (!as.revoke_inbox_mu.tryLockOrArmWake()) {
+            ep.mutex.unlock(ep.io);
+            ep.client_init_mutex.unlock(ep.io);
+            return error.Busy;
+        }
+        const fence = peers.fencePeerRevocationLocked(ep, peer_id);
+        if (fence.closing) {
+            as.revoke_inbox_mu.unlock(ep.io);
+            ep.mutex.unlock(ep.io);
+            ep.client_init_mutex.unlock(ep.io);
+            return error.EndpointClosed;
+        }
         as.ops[id.index] = .{
             .active = false,
             .id = id,
             .kind = .revoke_peer,
             .peer_id = peer_id,
             .target_seq = fence.target_seq,
-            .persist_failed = persist_failed,
+            .persist_failed = (fence.persist_err != null),
         };
-        const queued = as.pushRevokeInbox(ep.io, id.index);
+        const queued = as.pushRevokeInboxLocked(id.index);
         std.debug.assert(queued);
+        as.revoke_inbox_mu.unlock(ep.io);
+        ep.mutex.unlock(ep.io);
         ep.client_init_mutex.unlock(ep.io);
         ep.reactor_wake.signal();
         return id;
     }
-    ep.client_init_mutex.unlock(ep.io);
 
-    // No Reactor / listener / client engines exist yet -> no QUIC connections or routes to tear down.
+    // No Reactor / listener / client engines exist yet -> acquire `ep.mutex` + `events.mu`
+    // non-blockingly before fencing so `Busy` causes zero partial state mutation.
+    if (!ep.mutex.tryLockOrArmWake()) {
+        ep.client_init_mutex.unlock(ep.io);
+        return error.Busy;
+    }
+    if (!as.events.mu.tryLockOrArmWake()) {
+        ep.mutex.unlock(ep.io);
+        ep.client_init_mutex.unlock(ep.io);
+        return error.Busy;
+    }
+    const fence = peers.fencePeerRevocationLocked(ep, peer_id);
+    ep.mutex.unlock(ep.io);
+    if (fence.closing) {
+        as.events.mu.unlock(ep.io);
+        ep.client_init_mutex.unlock(ep.io);
+        return error.EndpointClosed;
+    }
+    const result: error{OutOfMemory}!void = if (fence.persist_err) |e| e else {};
     as.slots.markCompleted(id);
-    as.events.pushGuaranteed(ep.io, .{
+    const wake_now = as.events.pushGuaranteedLocked(.{
         .event = .{
             .op_completed = .{
                 .op_id = id,
@@ -904,6 +979,9 @@ pub fn submitRevokePeer(ep: *EndpointState, peer_id: PeerId) SubmitError!OpId {
             },
         },
     });
+    as.events.mu.unlock(ep.io);
+    ep.client_init_mutex.unlock(ep.io);
+    if (wake_now) |w| as.events.finishWakerTrigger(ep.io, w);
     return id;
 }
 
@@ -923,12 +1001,12 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     // 0a. Drain deferred non-blocking stream and connection closes handed off from host `drainEvents`.
     var drained_closes: usize = 0;
     while (drained_closes < max_batch) : (drained_closes += 1) {
-        if (as.popDeferredCloseStream(ep.io)) |st_close| {
+        if (as.popDeferredCloseStream()) |st_close| {
             Stream.closeStateOnWriter(ep, st_close);
             res.did_work = true;
             continue;
         }
-        if (as.popDeferredCloseConn(ep.io)) |cs_close| {
+        if (as.popDeferredCloseConn()) |cs_close| {
             Connection.closeStateOnWriter(ep, cs_close);
             res.did_work = true;
             continue;
@@ -1810,6 +1888,14 @@ pub fn deinit(ep: *EndpointState) void {
 
     // Enforce HostWaker callback completion barrier before destroying AsyncState.
     as.events.setWaker(ep.io, null);
+    ep.mutex.setRetryWake(null, null);
+    ep.client_init_mutex.setRetryWake(null, null);
+    as.events.mu.setRetryWake(null, null);
+    as.slots.mu.setRetryWake(null, null);
+    as.pool.mu.setRetryWake(null, null);
+    as.inbox_mu.setRetryWake(null, null);
+    as.revoke_inbox_mu.setRetryWake(null, null);
+    as.shutdown_mu.setRetryWake(null, null);
 
     // Join `submitShutdown` thread BEFORE freeing `AsyncState` (unless we are on it).
     as.shutdown_mu.lockUncancelable(ep.io);
@@ -1819,11 +1905,11 @@ pub fn deinit(ep: *EndpointState) void {
     if (maybe_th) |th| th.join();
 
     // Drain any deferred closes not yet stepped by Reactor before shutdown.
-    while (as.popDeferredCloseStream(ep.io)) |st| {
+    while (as.popDeferredCloseStream()) |st| {
         var s = Stream{ .state = st };
         s.close();
     }
-    while (as.popDeferredCloseConn(ep.io)) |cs| {
+    while (as.popDeferredCloseConn()) |cs| {
         var cn = Connection{ .state = cs };
         cn.close();
     }
@@ -1835,7 +1921,7 @@ pub fn deinit(ep: *EndpointState) void {
         if (dr.count == 0) break;
         for (tmp[0..dr.count]) |qev| {
             const ev = qev.event;
-            as.slots.releaseSlot(ep.io, ev.op_completed.op_id);
+            as.slots.releaseSlot(ev.op_completed.op_id);
             switch (ev) {
                 .op_completed => |c_ev| switch (c_ev.result) {
                     .stream_opened, .stream_accepted => |s_val| {

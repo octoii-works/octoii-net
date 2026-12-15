@@ -68,6 +68,16 @@ pub const OsMutex = struct {
         }
     }
 
+    pub fn tryLock(self: *OsMutex) bool {
+        if (is_posix) {
+            return std.c.pthread_mutex_trylock(&self.impl) == .SUCCESS;
+        } else if (is_windows) {
+            return std.os.windows.ntdll.RtlTryAcquireSRWLockExclusive(&self.impl) != .FALSE;
+        } else {
+            return self.impl.tryLock();
+        }
+    }
+
     pub fn unlock(self: *OsMutex) void {
         if (is_posix) {
             _ = std.c.pthread_mutex_unlock(&self.impl);

@@ -945,7 +945,7 @@ pub fn reconnectRelay(ep: *EndpointState, session: *RelaySession, cfg: relay.Con
                 const now = std.Io.Clock.awake.now(io).nanoseconds;
                 if (now >= deadline) break;
                 const wake_ns = @min(deadline, now + 100 * std.time.ns_per_ms);
-                session.wake.waitTimeout(io, &ep.client_init_mutex, .{
+                ep.client_init_mutex.waitTimeoutCond(io, &session.wake, .{
                     .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake_ns } },
                 }) catch |err| switch (err) {
                     error.Timeout => {},

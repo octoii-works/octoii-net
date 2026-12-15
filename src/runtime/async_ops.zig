@@ -93,22 +93,67 @@ pub const EventBuffer = struct {
 /// On-demand bounded buffer pool backed by `BudgetedAllocator` (tracked in
 /// `tracked_memory_bytes`, separate from `queued_bytes` so idle watches never
 /// pre-reserve megabytes of queue budget).
+/// Supports non-blocking `tryAcquireOrArmWake` and lock-free deferred `releaseNonBlocking`
+/// so host threads never stall on `pool.mu` contention.
 pub const BufferPool = struct {
-    mu: std.Io.Mutex = .init,
+    pub const max_pending_returns = 64;
+
+    const PendingReturn = struct {
+        state: std.atomic.Value(u8) = .init(0), // 0 = empty, 1 = writing, 2 = ready
+        ptr: ?[*]u8 = null,
+        len: usize = 0,
+    };
+
+    mu: sync.WakeableMutex = .{},
     free_list: [max_pool_cached_chunks][]u8 = undefined,
     free_count: usize = 0,
     live_buffers: usize = 0,
     peak_buffers: usize = 0,
-    max_live_buffers: usize = 64,
+    max_live_buffers: usize = max_pending_returns,
     chunk_bytes: usize = default_pool_chunk_bytes,
+    has_pending_returns: std.atomic.Value(bool) = .init(false),
+    pending_returns: [max_pending_returns]PendingReturn = @splat(.{}),
+
+    fn drainPendingReturnsLocked(self: *BufferPool, to_free: *[max_pending_returns][]u8) usize {
+        if (!self.has_pending_returns.swap(false, .acq_rel)) return 0;
+        var free_n: usize = 0;
+        var any_in_progress = false;
+        for (&self.pending_returns) |*slot| {
+            const st = slot.state.load(.acquire);
+            if (st == 1) {
+                any_in_progress = true;
+                continue;
+            }
+            if (st != 2) continue;
+            const slice = slot.ptr.?[0..slot.len];
+            slot.ptr = null;
+            slot.len = 0;
+            slot.state.store(0, .release);
+
+            std.debug.assert(self.live_buffers > 0);
+            self.live_buffers -= 1;
+            if (slice.len == self.chunk_bytes and self.free_count < max_pool_cached_chunks) {
+                self.free_list[self.free_count] = slice;
+                self.free_count += 1;
+            } else {
+                to_free[free_n] = slice;
+                free_n += 1;
+            }
+        }
+        if (any_in_progress) self.has_pending_returns.store(true, .release);
+        return free_n;
+    }
 
     pub fn acquire(self: *BufferPool, io: std.Io, alloc: std.mem.Allocator, requested_len: usize) error{ OutOfMemory, ResourceExhausted }![]u8 {
         if (requested_len == 0) return &.{};
         const size = if (requested_len <= self.chunk_bytes) self.chunk_bytes else requested_len;
+        var to_free: [max_pending_returns][]u8 = undefined;
 
         self.mu.lockUncancelable(io);
+        const free_n = self.drainPendingReturnsLocked(&to_free);
         if (self.live_buffers >= self.max_live_buffers) {
             self.mu.unlock(io);
+            for (to_free[0..free_n]) |b| alloc.free(b);
             return error.ResourceExhausted;
         }
         if (size == self.chunk_bytes and self.free_count > 0) {
@@ -117,11 +162,54 @@ pub const BufferPool = struct {
             self.live_buffers += 1;
             if (self.live_buffers > self.peak_buffers) self.peak_buffers = self.live_buffers;
             self.mu.unlock(io);
+            for (to_free[0..free_n]) |b| alloc.free(b);
             return buf;
         }
         self.live_buffers += 1;
         if (self.live_buffers > self.peak_buffers) self.peak_buffers = self.live_buffers;
         self.mu.unlock(io);
+        for (to_free[0..free_n]) |b| alloc.free(b);
+
+        return alloc.alloc(u8, size) catch |err| {
+            self.mu.lockUncancelable(io);
+            self.live_buffers -= 1;
+            self.mu.unlock(io);
+            return err;
+        };
+    }
+
+    /// Bounded, retryable host acquisition. Returns `error.Busy` (and arms unlock wake)
+    /// when `pool.mu` is contended instead of stalling the host event loop.
+    pub fn tryAcquireOrArmWake(
+        self: *BufferPool,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        requested_len: usize,
+    ) error{ Busy, OutOfMemory, ResourceExhausted }![]u8 {
+        if (requested_len == 0) return &.{};
+        const size = if (requested_len <= self.chunk_bytes) self.chunk_bytes else requested_len;
+        if (!self.mu.tryLockOrArmWake()) return error.Busy;
+
+        var to_free: [max_pending_returns][]u8 = undefined;
+        const free_n = self.drainPendingReturnsLocked(&to_free);
+        if (self.live_buffers >= self.max_live_buffers) {
+            self.mu.unlock(io);
+            for (to_free[0..free_n]) |b| alloc.free(b);
+            return error.ResourceExhausted;
+        }
+        if (size == self.chunk_bytes and self.free_count > 0) {
+            self.free_count -= 1;
+            const buf = self.free_list[self.free_count];
+            self.live_buffers += 1;
+            if (self.live_buffers > self.peak_buffers) self.peak_buffers = self.live_buffers;
+            self.mu.unlock(io);
+            for (to_free[0..free_n]) |b| alloc.free(b);
+            return buf;
+        }
+        self.live_buffers += 1;
+        if (self.live_buffers > self.peak_buffers) self.peak_buffers = self.live_buffers;
+        self.mu.unlock(io);
+        for (to_free[0..free_n]) |b| alloc.free(b);
 
         return alloc.alloc(u8, size) catch |err| {
             self.mu.lockUncancelable(io);
@@ -133,20 +221,70 @@ pub const BufferPool = struct {
 
     pub fn release(self: *BufferPool, io: std.Io, alloc: std.mem.Allocator, buf: []u8) void {
         if (buf.len == 0) return;
+        var to_free: [max_pending_returns][]u8 = undefined;
         self.mu.lockUncancelable(io);
+        const free_n = self.drainPendingReturnsLocked(&to_free);
         std.debug.assert(self.live_buffers > 0);
         self.live_buffers -= 1;
+        var free_self = false;
         if (buf.len == self.chunk_bytes and self.free_count < max_pool_cached_chunks) {
             self.free_list[self.free_count] = buf;
             self.free_count += 1;
-            self.mu.unlock(io);
-            return;
+        } else {
+            free_self = true;
         }
         self.mu.unlock(io);
-        alloc.free(buf);
+        for (to_free[0..free_n]) |b| alloc.free(b);
+        if (free_self) alloc.free(buf);
+    }
+
+    /// Non-blocking host buffer release. Uses fast-path `tryLock`, falling back to a bounded
+    /// lock-free return slot when `pool.mu` is contended so host threads never stall.
+    pub fn releaseNonBlocking(self: *BufferPool, io: std.Io, alloc: std.mem.Allocator, buf: []u8) void {
+        if (buf.len == 0) return;
+        var to_free: [max_pending_returns][]u8 = undefined;
+        if (self.mu.tryLock()) {
+            const free_n = self.drainPendingReturnsLocked(&to_free);
+            std.debug.assert(self.live_buffers > 0);
+            self.live_buffers -= 1;
+            var free_self = false;
+            if (buf.len == self.chunk_bytes and self.free_count < max_pool_cached_chunks) {
+                self.free_list[self.free_count] = buf;
+                self.free_count += 1;
+            } else {
+                free_self = true;
+            }
+            self.mu.unlock(io);
+            for (to_free[0..free_n]) |b| alloc.free(b);
+            if (free_self) alloc.free(buf);
+            return;
+        }
+
+        // Contended path: deposit into a bounded lock-free return slot (at most `max_live_buffers <= 64`
+        // buffers can ever be live simultaneously, so a free slot is guaranteed unless pool cap > 64).
+        for (&self.pending_returns) |*slot| {
+            if (slot.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+                slot.ptr = buf.ptr;
+                slot.len = buf.len;
+                slot.state.store(2, .release);
+                self.has_pending_returns.store(true, .seq_cst);
+                // Dekker double-check: if the holder just unlocked, reclaim immediately.
+                if (self.mu.tryLock()) {
+                    const free_n = self.drainPendingReturnsLocked(&to_free);
+                    self.mu.unlock(io);
+                    for (to_free[0..free_n]) |b| alloc.free(b);
+                }
+                return;
+            }
+        }
+        // Fallback only reachable if `max_live_buffers > max_pending_returns`.
+        self.release(io, alloc, buf);
     }
 
     pub fn deinit(self: *BufferPool, alloc: std.mem.Allocator) void {
+        var to_free: [max_pending_returns][]u8 = undefined;
+        const free_n = self.drainPendingReturnsLocked(&to_free);
+        for (to_free[0..free_n]) |b| alloc.free(b);
         var i: usize = 0;
         while (i < self.free_count) : (i += 1) {
             alloc.free(self.free_list[i]);
@@ -182,10 +320,10 @@ pub const OpSlotMeta = struct {
 };
 
 pub const OpSlotTable = struct {
-    mu: std.Io.Mutex = .init,
+    mu: sync.WakeableMutex = .{},
     endpoint_tag: u64 = 1,
     slots: []OpSlotMeta = &.{},
-    active_count: usize = 0,
+    active_count: std.atomic.Value(usize) = .init(0),
     cancel_signals: std.atomic.Value(u64) = .init(0),
 
     pub fn init(alloc: std.mem.Allocator, capacity: u16) error{ OutOfMemory, ResourceExhausted }!OpSlotTable {
@@ -203,16 +341,14 @@ pub const OpSlotTable = struct {
             alloc.free(self.slots);
             self.slots = &.{};
         }
-        self.active_count = 0;
+        self.active_count.store(0, .release);
     }
 
     pub fn allocateSlot(self: *OpSlotTable, io: std.Io) ?OpId {
         return self.allocateSlotInRange(io, 0, self.slots.len);
     }
 
-    pub fn allocateSlotInRange(self: *OpSlotTable, io: std.Io, start: usize, end: usize) ?OpId {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
+    fn allocateSlotLocked(self: *OpSlotTable, start: usize, end: usize) ?OpId {
         const hi = @min(end, self.slots.len);
         if (start >= hi) return null;
         for (self.slots[start..hi], start..) |*s, idx| {
@@ -224,7 +360,7 @@ pub const OpSlotTable = struct {
                     s.next_gen = g + 1;
                 }
                 s.state.store(OpSlotMeta.pack(g, OpSlotMeta.state_active), .release);
-                self.active_count += 1;
+                _ = self.active_count.fetchAdd(1, .monotonic);
                 return .{
                     .index = @intCast(idx),
                     .gen = g,
@@ -233,6 +369,25 @@ pub const OpSlotTable = struct {
             }
         }
         return null;
+    }
+
+    pub fn allocateSlotInRange(self: *OpSlotTable, io: std.Io, start: usize, end: usize) ?OpId {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.allocateSlotLocked(start, end);
+    }
+
+    /// Bounded, retryable host slot allocation. Returns `error.Busy` (and arms unlock wake)
+    /// when `slots.mu` is contended instead of stalling the host event loop.
+    pub fn tryAllocateSlotInRange(
+        self: *OpSlotTable,
+        io: std.Io,
+        start: usize,
+        end: usize,
+    ) error{ Busy, ResourceExhausted }!OpId {
+        if (!self.mu.tryLockOrArmWake()) return error.Busy;
+        defer self.mu.unlock(io);
+        return self.allocateSlotLocked(start, end) orelse error.ResourceExhausted;
     }
 
     /// Atomically transition an active (or canceled) slot into `.state_completed`.
@@ -253,14 +408,19 @@ pub const OpSlotTable = struct {
         }
     }
 
-    pub fn releaseSlot(self: *OpSlotTable, io: std.Io, id: OpId) void {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
+    /// Strictly O(1), lock-free slot release via atomic CAS on the slot state word.
+    /// Never acquires `slots.mu`, so `drainEvents` and submit rollbacks cannot block on slot allocation.
+    pub fn releaseSlot(self: *OpSlotTable, id: OpId) void {
         if (id.gen == 0 or id.endpoint_tag == 0 or id.endpoint_tag != self.endpoint_tag or id.index >= self.slots.len) return;
         const s = &self.slots[id.index];
-        if ((s.state.load(.acquire) >> 2) == id.gen) {
-            s.state.store(0, .release);
-            if (self.active_count > 0) self.active_count -= 1;
+        var cur = s.state.load(.acquire);
+        while (cur != 0 and (cur >> 2) == id.gen) {
+            if (s.state.cmpxchgWeak(cur, 0, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                _ = self.active_count.fetchSub(1, .monotonic);
+                return;
+            }
         }
     }
 
@@ -308,19 +468,22 @@ pub fn EventRing(comptime EventType: type) type {
     return struct {
         const Self = @This();
 
-        mu: std.Io.Mutex = .init,
+        mu: sync.WakeableMutex = .{},
         buf: []EventType = &.{},
         reserved_headroom: usize = reserved_lifecycle_events,
         head: usize = 0,
         count: usize = 0,
         waker: ?HostWaker = null,
         waker_armed: bool = true,
+        /// Set when a contended host lock unlocks and triggers a retry wakeup; forces
+        /// the next `rearm` to return `false` once so a host cannot sleep past a retry.
+        retry_wake_pending: bool = false,
         /// Number of `HostWaker.trigger()` invocations currently executing outside `self.mu`.
         /// `setWaker` waits for this count to reach 0 after replacing `self.waker` so host
         /// unregister (`setHostWaker(null)`) is a strict callback barrier before freeing `ctx`.
         in_flight_wakes: usize = 0,
         waker_owner_tid: std.atomic.Value(u64) = .init(0),
-        waker_barrier_cond: std.Io.Condition = .init,
+        waker_barrier_cond: sync.NotifyCond = .{},
         waker_fires: std.atomic.Value(u64) = .init(0),
 
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Self {
@@ -354,13 +517,57 @@ pub fn EventRing(comptime EventType: type) type {
             w.trigger();
             self.waker_owner_tid.store(prev_tid, .release);
 
-            self.mu.lockUncancelable(io);
+            self.mu.inner.lockUncancelable(io);
             std.debug.assert(self.in_flight_wakes > 0);
             self.in_flight_wakes -= 1;
             if (self.in_flight_wakes == 0) {
                 self.waker_barrier_cond.broadcast(io);
             }
-            self.mu.unlock(io);
+            self.mu.inner.unlock(io);
+        }
+
+        /// Trigger the installed `HostWaker` (under the `in_flight_wakes` callback barrier)
+        /// when a contended SDK lock releases after a host returned `error.Busy` / contended drain.
+        /// Uses `mu.inner` directly to guarantee zero unlock-callback recursion.
+        pub fn triggerRetryWake(self: *Self, io: std.Io) void {
+            var wake_now: ?HostWaker = null;
+            self.mu.inner.lockUncancelable(io);
+            self.retry_wake_pending = true;
+            if (self.waker) |w| {
+                self.waker_armed = false;
+                self.in_flight_wakes += 1;
+                wake_now = w;
+            }
+            self.mu.inner.unlock(io);
+
+            if (wake_now) |w| {
+                _ = self.waker_fires.fetchAdd(1, .monotonic);
+                self.invokeWakerWithBarrier(io, w);
+            }
+        }
+
+        /// Complete a waker trigger previously claimed under `self.mu` (via `pushGuaranteedLocked`).
+        pub fn finishWakerTrigger(self: *Self, io: std.Io, w: HostWaker) void {
+            _ = self.waker_fires.fetchAdd(1, .monotonic);
+            self.invokeWakerWithBarrier(io, w);
+        }
+
+        /// Push an event while the caller ALREADY holds `self.mu`. Returns the `HostWaker`
+        /// to invoke via `finishWakerTrigger` strictly AFTER releasing `self.mu`.
+        pub fn pushGuaranteedLocked(self: *Self, event: EventType) ?HostWaker {
+            const cap = self.buf.len;
+            std.debug.assert(self.count < cap);
+            const tail = (self.head + self.count) % cap;
+            self.buf[tail] = event;
+            self.count += 1;
+            if (self.waker_armed) {
+                if (self.waker) |w| {
+                    self.waker_armed = false;
+                    self.in_flight_wakes += 1;
+                    return w;
+                }
+            }
+            return null;
         }
 
         /// Install or unregister (`null`) the `HostWaker`.
@@ -446,6 +653,20 @@ pub fn EventRing(comptime EventType: type) type {
         pub fn drain(self: *Self, io: std.Io, out: []EventType) DrainResult {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            return self.drainLocked(out);
+        }
+
+        /// Bounded, non-blocking host drain. If `events.mu` is contended, arms a wake-on-unlock
+        /// and returns `{ .count = 0, .has_more = true }` immediately without blocking.
+        pub fn tryDrainOrArmWake(self: *Self, io: std.Io, out: []EventType) DrainResult {
+            if (!self.mu.tryLockOrArmWake()) {
+                return .{ .count = 0, .has_more = true };
+            }
+            defer self.mu.unlock(io);
+            return self.drainLocked(out);
+        }
+
+        fn drainLocked(self: *Self, out: []EventType) DrainResult {
             const n = @min(out.len, self.count);
             var i: usize = 0;
             while (i < n) : (i += 1) {
@@ -462,11 +683,25 @@ pub fn EventRing(comptime EventType: type) type {
 
         /// Explicitly rearm `HostWaker` after a budgeted partial drain.
         /// Returns `true` if the queue was empty and the waker is now armed (safe to sleep
-        /// in `kqueue`/`epoll`); returns `false` if events are already pending (caller should
-        /// drain before sleeping, or wait for the immediately-triggered wake).
+        /// in `kqueue`/`epoll`); returns `false` if events are pending, a retry wake fired,
+        /// or `events.mu` is contended (caller should retry rather than sleep).
         pub fn rearm(self: *Self, io: std.Io) bool {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
+            return self.rearmLocked();
+        }
+
+        pub fn tryRearmOrArmWake(self: *Self, io: std.Io) bool {
+            if (!self.mu.tryLockOrArmWake()) return false;
+            defer self.mu.unlock(io);
+            return self.rearmLocked();
+        }
+
+        fn rearmLocked(self: *Self) bool {
+            if (self.retry_wake_pending) {
+                self.retry_wake_pending = false;
+                return false;
+            }
             if (self.count == 0) {
                 self.waker_armed = true;
                 return true;
@@ -598,7 +833,7 @@ test "O(1) lock-free async cancelOp vs sync CancelToken same-token lock and many
 
     // Stale-generation cancel after release+reuse must be ignored (no ABA).
     const old_id = ids[0];
-    table.releaseSlot(io, old_id);
+    table.releaseSlot(old_id);
     const reused_id = table.allocateSlot(io).?;
     try std.testing.expectEqual(old_id.index, reused_id.index);
     try std.testing.expect(reused_id.gen != old_id.gen);
@@ -650,7 +885,7 @@ test "P0-1: cancelOpLockFree single-word CAS defeats recycle interleaving, cross
         new_id: ?OpId = null,
         fn recycle(raw: ?*anyopaque) void {
             const c: *@This() = @ptrCast(@alignCast(raw.?));
-            c.tbl.releaseSlot(c.io, c.old_id);
+            c.tbl.releaseSlot(c.old_id);
             c.new_id = c.tbl.allocateSlot(c.io);
         }
     };
@@ -659,7 +894,7 @@ test "P0-1: cancelOpLockFree single-word CAS defeats recycle interleaving, cross
     const new_id = hctx.new_id.?;
     try std.testing.expect(!stale_res);
     try std.testing.expect(!tbl.isCanceled(new_id));
-    tbl.releaseSlot(io, new_id);
+    tbl.releaseSlot(new_id);
 
     // 2. Cross-Endpoint OpId misdelivery: cancelling table B with an OpId from table A must fail.
     var tbl_a = try OpSlotTable.init(std.testing.allocator, 4);
@@ -676,7 +911,7 @@ test "P0-1: cancelOpLockFree single-word CAS defeats recycle interleaving, cross
     defer tbl_ex.deinit(std.testing.allocator);
     tbl_ex.slots[0].next_gen = std.math.maxInt(@TypeOf(tbl_ex.slots[0].next_gen));
     const last_id = tbl_ex.allocateSlot(io).?;
-    tbl_ex.releaseSlot(io, last_id);
+    tbl_ex.releaseSlot(last_id);
     try std.testing.expect(tbl_ex.allocateSlot(io) == null);
 }
 

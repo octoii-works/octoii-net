@@ -691,10 +691,20 @@ pub fn dialSingleCandidateMode(
     return dialSingleCandidateDualCancel(st, peer_id, alpn, remote_addr, deadline_ns, start_rev_seq, inflight, cancel_a, null, route_mode);
 }
 
-/// Fast-path check + lazy Reactor startup for non-blocking host operations on client-only Endpoints.
+/// Fast-path check + Reactor startup (offline setup barrier; blocks on `client_init_mutex`).
 pub fn ensureReactorStarted(st: *EndpointState) error{ EndpointClosed, ResourceExhausted, ConcurrencyUnavailable }!void {
     if (st.reactor_started_atomic.load(.acquire)) return;
     st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    try reactor.startLocked(st);
+}
+
+/// Bounded, retryable host Reactor check/start: lock-free once started (e.g. after `setHostWaker`),
+/// returns `error.Busy` (and arms unlock wake) if `client_init_mutex` is contended before startup.
+pub fn tryEnsureReactorStarted(st: *EndpointState) error{ Busy, EndpointClosed, ResourceExhausted, ConcurrencyUnavailable }!void {
+    if (st.reactor_started_atomic.load(.acquire)) return;
+    if (!st.client_init_mutex.tryLockOrArmWake()) return error.Busy;
     defer st.client_init_mutex.unlock(st.io);
     if (st.isClosing()) return error.EndpointClosed;
     try reactor.startLocked(st);

@@ -238,14 +238,14 @@ pub fn shutdownAll(self: *EndpointState) void {
 }
 
 pub fn submitShutdown(ep: *EndpointState) async_api.SubmitError!async_api.OpId {
-    const as = ep.async_state_atomic.load(.acquire) orelse (try async_api.ensureAsyncState(ep));
+    const as = try async_api.tryEnsureAsyncState(ep);
 
-    as.shutdown_mu.lockUncancelable(ep.io);
+    if (!as.shutdown_mu.tryLockOrArmWake()) return error.Busy;
     defer as.shutdown_mu.unlock(ep.io);
     if (as.shutdown_requested) return error.EndpointClosed;
 
-    const id = as.allocateShutdownSlot(ep.io) orelse return error.ResourceExhausted;
-    errdefer as.slots.releaseSlot(ep.io, id);
+    const id = try as.tryAllocateShutdownSlot(ep.io);
+    errdefer as.slots.releaseSlot(id);
 
     const thread = std.Thread.spawn(.{}, struct {
         fn run(e: *EndpointState, state: *async_api.AsyncState, op_id: async_api.OpId) void {

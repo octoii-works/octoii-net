@@ -156,6 +156,11 @@ pub const RevokeFenceResult = struct {
 pub fn fencePeerRevocationSync(st: *EndpointState, peer_id: PeerId) RevokeFenceResult {
     st.mutex.lockUncancelable(st.io);
     defer st.mutex.unlock(st.io);
+    return fencePeerRevocationLocked(st, peer_id);
+}
+
+/// Same as `fencePeerRevocationSync`, with caller ALREADY holding `st.mutex`.
+pub fn fencePeerRevocationLocked(st: *EndpointState, peer_id: PeerId) RevokeFenceResult {
     if (st.isClosing()) return .{ .closing = true };
 
     const target_seq = st.revocation_seq.fetchAdd(1, .acq_rel) + 1;
