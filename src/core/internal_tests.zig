@@ -5577,17 +5577,49 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
         cli_b.deinit();
     }
 
+    const submitAcceptRetry = struct {
+        fn call(ep: *Endpoint, proto: []const u8, my_io: std.Io) !endpoint.OpId {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                return ep.submitAcceptConnection(proto) catch |err| switch (err) {
+                    error.Busy => {
+                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                        try my_io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+        }
+    }.call;
+
+    const submitDialRetry = struct {
+        fn call(ep: *Endpoint, addr: anytype, proto: []const u8, my_io: std.Io) !endpoint.OpId {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                return ep.submitConnectAddress(addr, proto, .{ .timeout_ms = 3000 }) catch |err| switch (err) {
+                    error.Busy => {
+                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                        try my_io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+        }
+    }.call;
+
     // Run 6 rounds canceling waiter 0, 1, and 2 in rotation while two peers connect concurrently.
     // Every connection MUST be delivered exact-once to some valid waiter, zero connections dropped.
     for (0..6) |round| {
         const cancel_idx = round % 3;
         const acc_ops = [3]endpoint.OpId{
-            try srv.submitAcceptConnection(alpn),
-            try srv.submitAcceptConnection(alpn),
-            try srv.submitAcceptConnection(alpn),
+            try submitAcceptRetry(&srv, alpn, io),
+            try submitAcceptRetry(&srv, alpn, io),
+            try submitAcceptRetry(&srv, alpn, io),
         };
-        const dial_a = try cli_a.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
-        const dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
+        const dial_a = try submitDialRetry(&cli_a, srv_addr, alpn, io);
+        const dial_b = try submitDialRetry(&cli_b, srv_addr, alpn, io);
         srv.cancelOp(acc_ops[cancel_idx]);
 
         var ca: ?endpoint.Connection = null;
@@ -5608,15 +5640,39 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 4 * std.time.ns_per_s;
         var ev_buf: [8]endpoint.EndpointEvent = undefined;
         while (ca == null or cb == null or accepted_n < 2 or (accepted_n + canceled_n) < 3) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) {
+                std.debug.print(
+                    "multi-accept timeout: round={d} cancel_idx={d} ca={} cb={} accepted={d} canceled={d} done={any}\n",
+                    .{ round, cancel_idx, ca != null, cb != null, accepted_n, canceled_n, acc_done },
+                );
+                return error.DeadlineExceeded;
+            }
 
             const dra = cli_a.drainEvents(&ev_buf);
             for (ev_buf[0..dra.count]) |ev| {
-                if (ev.op_completed.op_id.eql(dial_a)) ca = ev.op_completed.result.connected;
+                if (ev.op_completed.op_id.eql(dial_a)) {
+                    switch (ev.op_completed.result) {
+                        .connected => |conn| ca = conn,
+                        .err => |e| {
+                            std.debug.print("multi-accept dial_a err round={d}: {s}\n", .{ round, @errorName(e) });
+                            return e;
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+                }
             }
             const drb = cli_b.drainEvents(&ev_buf);
             for (ev_buf[0..drb.count]) |ev| {
-                if (ev.op_completed.op_id.eql(dial_b)) cb = ev.op_completed.result.connected;
+                if (ev.op_completed.op_id.eql(dial_b)) {
+                    switch (ev.op_completed.result) {
+                        .connected => |conn| cb = conn,
+                        .err => |e| {
+                            std.debug.print("multi-accept dial_b err round={d}: {s}\n", .{ round, @errorName(e) });
+                            return e;
+                        },
+                        else => return error.TestUnexpectedResult,
+                    }
+                }
             }
             const drs = srv.drainEvents(&ev_buf);
             for (ev_buf[0..drs.count]) |ev| {
