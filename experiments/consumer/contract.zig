@@ -303,26 +303,36 @@ fn checkProtocolIdentityRevokeAndRace(io: std.Io, rt: net.Runtime) !void {
     }});
     try expectErr(error.NoRoute, cli.connectWithOptions(srv.peerId(), alpn, dial_opts));
 
-    // Silent UDP socket for deterministic timeout candidate in multi-candidate fallback
-    const dead_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
-        .mode = .dgram,
-        .protocol = .udp,
-    });
-    defer dead_sock.close(io);
+    // Failed handshakes can remain pending until the listener's own deadline.
+    // Isolate them so they cannot affect the accept-queue budget assertion below.
+    {
+        var mismatch_srv = try net.Endpoint.initWithRuntime(rt, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer mismatch_srv.deinit();
+        try mismatch_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+        // Silent UDP socket for deterministic timeout candidate in multi-candidate fallback
+        const dead_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
+            .mode = .dgram,
+            .protocol = .udp,
+        });
+        defer dead_sock.close(io);
 
-    // IdentityMismatch preserved over timeout in sequential fallback
-    try cli.enrollPeer(wrong_id.peerId(), &.{
-        .{ .address = srv.listenAddress().? },
-        .{ .address = dead_sock.address },
-    });
-    try expectErr(error.IdentityMismatch, cli.connectWithOptions(wrong_id.peerId(), alpn, .{ .timeout_ms = 400 }));
+        // IdentityMismatch preserved over timeout in sequential fallback
+        try cli.enrollPeer(wrong_id.peerId(), &.{
+            .{ .address = mismatch_srv.listenAddress().? },
+            .{ .address = dead_sock.address },
+        });
+        try expectErr(error.IdentityMismatch, cli.connectWithOptions(wrong_id.peerId(), alpn, .{ .timeout_ms = 400 }));
 
-    // ProtocolMismatch preserved over timeout in sequential fallback
-    try cli.updatePeerCandidates(srv.peerId(), &.{
-        .{ .address = srv.listenAddress().? },
-        .{ .address = dead_sock.address },
-    });
-    try expectErr(error.ProtocolMismatch, cli.connectWithOptions(srv.peerId(), "contract.unknown/v1", .{ .timeout_ms = 400 }));
+        // ProtocolMismatch preserved over timeout in sequential fallback
+        try cli.updatePeerCandidates(srv.peerId(), &.{
+            .{ .address = mismatch_srv.listenAddress().? },
+            .{ .address = dead_sock.address },
+        });
+        try expectErr(error.ProtocolMismatch, cli.connectWithOptions(srv.peerId(), "contract.unknown/v1", .{ .timeout_ms = 400 }));
+    }
 
     // unregisterProtocol drains queued unaccepted connections and releases budget
     try cli.updatePeerCandidates(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});

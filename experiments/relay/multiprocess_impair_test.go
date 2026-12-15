@@ -313,8 +313,8 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 		proxy.expectExact(t, "SPEC_OK", 5*time.Second)
 		p2Before := queryProxyStats(t, proxy)
 		cliA.send(t, "ECHO_RTT 20 3000")
-		aImp := cliA.expectLine(t, 12*time.Second)
 		cliB.send(t, "ECHO_RTT 20 2000")
+		aImp := cliA.expectLine(t, 12*time.Second)
 		bImp := cliB.expectLine(t, 8*time.Second)
 		p2 := queryProxyStats(t, proxy).delta(p2Before)
 		aP50 := parseKVUint64(t, aImp, "p50")
@@ -334,6 +334,22 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 		checkBothPathStable(t, cliA, "direct", 1, 1)
 		checkBothPathStable(t, cliB, "direct", 1, 1)
 		t.Logf("[W2 delay+loss A-only] A=(%s, quic=%d/%d delayed=%d loss=%d) B=(%s, switches=1/1)", aImp, p2.c2sQuic, p2.s2cQuic, p2.delayed, p2.loss, bImp)
+
+		// Verify pacing independently of MTU fallback, including a full receiver acknowledgement.
+		proxy.send(t, "SPEC 10 0 1500000 1500 0")
+		proxy.expectExact(t, "SPEC_OK", 5*time.Second)
+		rateBefore := queryProxyStats(t, proxy)
+		cliA.send(t, "THROUGHPUT 262144")
+		rateLine := cliA.expectLine(t, 15*time.Second)
+		rate := queryProxyStats(t, proxy).delta(rateBefore)
+		if !strings.HasPrefix(rateLine, "THRU_OK ") || parseKVUint64(t, rateLine, "bytes") != 262144 ||
+			parseKVUint64(t, rateLine, "kbps") > 1500 || rate.paced == 0 || rate.sendErr != 0 ||
+			rate.c2sQuic == 0 || rate.s2cQuic == 0 || rate.mtuDrop != 0 {
+			t.Fatalf("invalid rate measurement: %s %+v", rateLine, rate)
+		}
+		checkBothPathStable(t, cliA, "direct", 1, 1)
+		checkBothPathStable(t, cliB, "direct", 1, 1)
+		t.Logf("[rate only] %s paced=%d quic=%d/%d", rateLine, rate.paced, rate.c2sQuic, rate.s2cQuic)
 
 		// Window 3: Inject Rate (1.5 Mbps) + MTU (900 B < 1200 B probe) on A ONLY ->
 		// A falls back to `.relay`, original stream continuous, B stays `.direct` (1/1) ->
@@ -431,7 +447,32 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 		proxy.send(t, "SPEC 0 0 0 1500 1")
 		proxy.expectExact(t, "SPEC_OK", 5*time.Second)
 		cliA.send(t, "WAIT_CLOSED")
-		cliA.expectExact(t, "OBSERVED_CLOSED", 10*time.Second)
+		deadline := time.After(10 * time.Second)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		echoes := 0
+	waitClose:
+		for {
+			select {
+			case result := <-cliA.lines:
+				if result != "OBSERVED_CLOSED" {
+					t.Fatalf("A closure: %q", result)
+				}
+				break waitClose
+			case <-ticker.C:
+				msg := fmt.Sprintf("b-while-a-down-%d", echoes)
+				cliB.send(t, "ECHO "+msg)
+				cliB.expectExact(t, "ECHO_OK "+msg, 2*time.Second)
+				echoes++
+			case <-deadline:
+				t.Fatal("A did not close after losing both paths")
+			}
+		}
+		if echoes == 0 {
+			t.Fatal("B never echoed during A outage")
+		}
+		t.Logf("[W5] A observed closed after %v, B delivered %d echoes", time.Since(bhDownStart), echoes)
+		checkBothPathStable(t, cliB, "direct", 1, 1)
 		cliA.send(t, "ECHO a-must-be-lost")
 		cliA.expectExact(t, "ECHO_ERR ConnectionLost", 5*time.Second)
 
@@ -510,11 +551,24 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 		//    cleanly without evicting L, A, B, or C!
 		cliD := startPeerProc(t, ctx, "stress-D-quota", *impairPeerExe, "relay-dialer-impair", "0x42", "0x41", port, crt, "ark/v1", "D", "0", "expect-quota")
 		qLine := cliD.expectLine(t, 8*time.Second)
-		if !strings.HasPrefix(qLine, "QUOTA_REJECTED ") {
+		if qLine != "QUOTA_REJECTED RelayUnavailable" {
 			t.Fatalf("expected aggregate quota rejection for 5th session, got %q", qLine)
 		}
 		cliD.waitExit(t, 5*time.Second)
 		t.Logf("[quota 4/4] 5th same-PeerId session cleanly rejected: %s", qLine)
+
+		// Release the stable lease, then retry the same fifth identity on the same relay.
+		devL.send(t, "QUIT")
+		devL.waitExit(t, 5*time.Second)
+		cliD = startPeerProc(t, ctx, "stress-D-retry", *impairPeerExe, "relay-dialer-impair", "0x42", "0x41", port, crt, "ark/v1", "D", "0")
+		cliD.expectExact(t, "CONNECTED", 8*time.Second)
+		cliD.send(t, "ECHO quota-retry")
+		cliD.expectExact(t, "ECHO_OK quota-retry", 5*time.Second)
+		cliD.send(t, "CLOSE_BARRIER")
+		cliD.expectExact(t, "CLOSED", 5*time.Second)
+		cliD.waitExit(t, 5*time.Second)
+		devL = startPeerProc(t, ctx, "stress-L-rebind", *impairPeerExe, "relay-listener-hold", "0x42", "0x41", port, crt)
+		devL.expectExact(t, "LISTENER_READY", 8*time.Second)
 
 		// Upgrade A and B to `.direct`, keep C on `.relay`.
 		cliA.send(t, "NEGOTIATE_DIRECT")
@@ -550,7 +604,7 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 				}
 			}
 		}
-		if ovTotal < 20 || ovHits < 10 {
+		if ovTotal != 20 || ovHits < 10 || parseKVUint64(t, ovLine, "srv_rx_start") == 0 || parseKVUint64(t, ovLine, "srv_rx_delta") == 0 || parseKVUint64(t, ovLine, "rx_adv") == 0 {
 			t.Fatalf("expected active bulk overlap >= 10/20, got %d/%d (%q)", ovHits, ovTotal, ovLine)
 		}
 		t.Logf("[bulk active overlap] %s", ovLine)

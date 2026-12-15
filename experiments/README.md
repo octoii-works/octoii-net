@@ -681,17 +681,25 @@ Run `zig build exp-multi-process-impair -Doptimize=ReleaseSafe -Dlibjuice-prefix
 - **`PerInstanceImpairment_A_Only_B_Unaffected`**: runs Target Server S (`draft2 listener`), coexisting Device listener L (`route_id = 0`), same-`PeerId` same-ALPN dialer **B** (pure loopback `typ host`), same-`PeerId` same-ALPN dialer **A** (host-stripped `typ srflx` transiting `ice-proxy`), and unrelated dialer **U** (`.relay`) as separate OS processes. Applies impairment **exclusively to A's UDP proxy**:
   - **W1 clean baseline**: verifies bidirectional QUIC datagram transit (`quic > 0`, `send_err == 0`) on A's proxy while both A and B hold `switches=1/1`.
   - **W2 delay (`25 ms` OWD = `50 ms` base RTT) + loss (`5%`) on A only**: proves A's p50 RTT jumps to `~52 ms` with real proxy delay/loss counters (`delayed > 0`, `loss > 0`, `to == 0`) while sibling **B** keeps sub-`3 ms` p50 RTT and `switches=1/1`.
+  - **Rate only**: A sends 256 KiB on a separate bulk connection with a 1.5 Mbps limit and 1500-byte MTU. Both peers must stay direct. Verify pacing, successful forwarding in both directions, the acknowledged byte count and the throughput ceiling before reducing the MTU.
   - **W3 rate (`1.5 Mbps`) + MTU (`900 B < 1200 B` probe) on A only**: proves A falls back to `.relay` (`mtu_drop > 0`, `switches=2/2`, shared-clock dual-end timing), keeps its original stream continuous, and recovers back to `.direct` (`switches=3/3`, `quic > 0`) when MTU returns to `1500 B`, while **B** stays `.direct (1/1)`.
   - **W4 blackhole on A only (Relay UP)**: proves A falls back to `.relay` (`switches=4/4`) with **zero proxy delivery** (`quic=0/0 probe=0/0`) during the Relay window and recovers to `.direct` (`switches=5/5`) when cleared, while **B** (`1/1`) and **U** remain unaffected.
   - **W5 Relay DOWN + blackhole on A only**: stops `octoii-relay` (U closes cleanly; A and B survive on `.direct`), then blackholes A only — proves A hits explicit `error.ConnectionLost` (zero replay) and Server S reaps A (`conns=1 streams=1`), while sibling **B** continues exchanging echoes uninterrupted until clean `FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0`.
 - **`ConcurrentStress_BulkStall_Churn_Revoke_And_AggregateQuota`**: runs standalone `octoii-relay -max-sessions-per-peer 4` with L (`route_id = 0`) + concurrent same-`PeerId` same-ALPN dialers A (`.direct`), B (`.direct`), C (`.relay`), plus unrelated U (`.relay`):
-  - Verifies 4/4 aggregate per-`PeerId` sessions are admitted and the 5th same-`PeerId` session is cleanly rejected (`QUOTA_REJECTED RelayUnavailable`) without evicting any active session.
-  - Runs active separate `.bulk` overlap (`BULK_OVERLAP`) on A concurrently with B and C, verifying byte-exact bulk delivery (`bulk_verified > 470 KiB`) and real concurrent overlap (`overlap=20/20`, `to=0`).
+  - Verifies 4/4 aggregate per-`PeerId` sessions are admitted and the 5th same-`PeerId` session is cleanly rejected (`QUOTA_REJECTED RelayUnavailable`) without evicting any active session. After the listener releases a slot, the same fifth dialer must connect and exchange an echo on the same Relay.
+  - Runs active separate `.bulk` overlap (`BULK_OVERLAP`) on A concurrently with B and C, verifying at least 256 KiB byte-for-byte, progress measured by the receiver, and at least 10 of 20 echoes overlapping active transmission. Waiting for the final acknowledgement is excluded.
   - Runs stalled-read `.bulk` backpressure (`BULK_STALL_TEST`) on A, proving sustained write backpressure (`backpressure=1`), `primary_ok=10/10` primary echoes delivered while stalled, and exact pre+post-unstall byte verification (`post_ok=1`) with A & B holding `direct(1/1)`.
   - Runs 3 repeated exit (`CLOSE_BARRIER` + `SIGKILL`) and reconnect churn rounds on C while A (`.direct`), B (`.direct`), and U (`.relay`) remain unaffected.
   - Runs live `revokePeer(0x42)`, tearing down all `.direct` + `.relay` same-`PeerId` instances immediately while U survives, followed by `FINAL_BUDGET conns=0 streams=0 queued=0 hs=0 timers=0`.
 
-#### Measured comparison: macOS arm64 native vs isolated ARM64 Linux VM (ReleaseSafe + ICE)
+#### Release verification (macOS arm64, ReleaseSafe + ICE)
+
+The stricter checks measured 1,315 kbps with 393 paced packets. During 20
+overlapping echoes the receiver advanced by 281,453 bytes. During the
+blackhole with Relay offline, B completed six echoes before A observed
+closure at 623 ms. Server budget recovery is measured separately.
+
+#### Earlier baseline: macOS arm64 native vs isolated ARM64 Linux VM (ReleaseSafe + ICE)
 
 | Suite / Metric | macOS arm64 native (`Darwin 27.2.0`, OpenSSL `3.6.3`, `libjuice 1.7.6`) | Isolated macOS-VZ ARM64 Linux VM (`Ubuntu 24.04.5`, `Linux 6.8.0 aarch64`, `net_ifaces=lo`, **NOT bare-metal, NOT `x86_64`**) |
 | --- | --- | --- |

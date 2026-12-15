@@ -906,7 +906,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
     });
     if (expect_quota_fail) {
         if (attach_res) |_| return error.ExpectedQuotaRejection else |err| {
-            // Strictly require RelayUnavailable (HTTP 429 session quota exceeded);
+            // Strictly require RelayUnavailable (HTTP 503 session quota exceeded);
             // TLS/auth/connect failures must NOT pass as quota rejection!
             if (err != error.RelayUnavailable) return err;
             try printStdout(io, "QUOTA_REJECTED RelayUnavailable\n", .{});
