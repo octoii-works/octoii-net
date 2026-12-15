@@ -68,7 +68,8 @@ Capabilities below are **not yet shipped** in the current baseline and remain ga
 
 ### 4.1 Single-Loop Non-Blocking Event-Loop Integration (**In Progress**)
 
-- **Goal**: Replace fixed-interval polling wakes with exact-deadline event-driven scheduling and non-blocking host wake handoffs so idle endpoints consume negligible CPU while preserving tail latency and thread safety.
+- **Specification**: See [RFC-0006](0006-endpoint-reactor.md) for the per-Endpoint single-Reactor design, callback isolation, non-blocking cancellation, and quantitative acceptance gates.
+- **Goal**: Replace fixed-interval polling wakes with a unified per-Endpoint Reactor using exact-deadline event-driven scheduling and non-blocking host wake handoffs so idle endpoints consume negligible CPU while preserving tail latency and thread safety.
 - **Acceptance Gates**:
   - Separate accounting for scheduled turns, real timer expirations, spurious wakeups, and host wake signals across long idle windows spanning Relay keepalive intervals.
   - Exact nearest-deadline calculation covering both primary listeners and dynamic `draft2` ephemeral routes.

@@ -25,7 +25,7 @@ Applications can use the Zig library in their own process. When a direct path is
 | **Standalone Go Relay** (`octoii-relay`) | **Available on main** | Zero-CGO TLS 1.3 WSS blind datagram forwarder with client Ed25519 leaf allowlisting; `octoii-relay.draft1` (single session per peer) and `octoii-relay.draft2` (one stable listener + multiple ephemeral dialers with contact-authorized return routes). |
 | **SDK Relay Attachment & Path Probing** | **Experimental** | `attachRelay`, `attachRelayPeers`, `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. API and wire profiles may evolve. |
 | **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
-| **Single-Loop Non-Blocking Event Loop** | **In Progress** | Not yet shipped in the current release baseline; see [RFC-0005](rfcs/0005-verification-and-roadmap.md) for acceptance criteria. |
+| **Single-Reactor Event Loop** | **In Progress** | Per-Endpoint unified Reactor replacing legacy per-direction polling loops; see [RFC-0006](rfcs/0006-endpoint-reactor.md) and [RFC-0005](rfcs/0005-verification-and-roadmap.md). |
 | **Daemon / Forwarder & Control Plane** | **Planned** | Process-isolated forwarder mode, strict interface/VPN-aware binding, UDP-blocked first-contact transport, and optional advisory Control Plane. |
 
 ---
@@ -161,6 +161,7 @@ All design specifications, wire formats, operational guides, and verification co
 | [RFC-0003](rfcs/0003-zig-sdk-contract.md) | Zig SDK Public Contract, Resources, and Error Semantics | Active | Build options, runtime ownership, ALPN generation fencing, directional stream semantics, `StreamClass`, `Limits`, and error recovery. |
 | [RFC-0004](rfcs/0004-relay-and-path-selection.md) | Blind WSS Relay Protocol, Operations, and Path Selection | Active / Experimental | `octoii-relay.draft1` & `draft2` wire formats, self-hosting CLI flags & Go embedding, authenticated direct probes, and opt-in `libjuice` ICE. |
 | [RFC-0005](rfcs/0005-verification-and-roadmap.md) | Verification Methodology, Release Hygiene, and Evolution Roadmap | Living | Measurement rules, pinned dependencies, verification targets, release hygiene, and upcoming capability gates. |
+| [RFC-0006](rfcs/0006-endpoint-reactor.md) | Per-Endpoint Single-Reactor Execution Model | Active (In Implementation) | Single-writer per-Endpoint Reactor, multi-socket nearest-deadline wait, strict callback isolation, non-blocking cancel, and quantitative gates. |
 
 ---
 

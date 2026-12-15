@@ -1348,12 +1348,13 @@ test "outbound pumps are shared within each IP family and released on shutdown" 
         try client.enrollPeer(server.peerId(), &.{.{ .address = server.listenAddress().? }});
     }
     try std.testing.expectEqual(0, client.budgetSnapshot().active_workers);
-    for ([_]*net.Endpoint{ &v4, &v6, &v4, &v6 }, 0..) |server, i| {
+    // Single per-Endpoint Reactor drives BOTH IPv4 and IPv6 outbound sockets on 1 worker.
+    for ([_]*net.Endpoint{ &v4, &v6, &v4, &v6 }) |server| {
         var conn = try client.connect(server.peerId(), "dual/v1");
         defer conn.close();
         var other = try server.acceptConnectionWithOptions("dual/v1", .{ .timeout_ms = 3000 });
         defer other.close();
-        try std.testing.expectEqual(@as(u32, if (i == 0) 1 else 2), client.budgetSnapshot().active_workers);
+        try std.testing.expectEqual(@as(u32, 1), client.budgetSnapshot().active_workers);
     }
     client.shutdown();
     try std.testing.expectEqual(0, client.budgetSnapshot().active_workers);
@@ -1444,7 +1445,8 @@ test "multi-peer relay rejects ambiguous bindings before registration" {
 }
 
 test "multi-peer registration rolls back both port bindings when worker budget is exhausted" {
-    const config = net.Config{ .listen_address = .{ .ip4 = .loopback(0) }, .limits = .{ .max_workers = 3 } };
+    // Listener + outbound share 1 unified Reactor worker; max_workers=2 leaves 1 for relay link and 0 for connect.
+    const config = net.Config{ .listen_address = .{ .ip4 = .loopback(0) }, .limits = .{ .max_workers = 2 } };
     var ep = try initEndpoint(.borrowed, config);
     defer ep.deinit();
     _ = try ep.prepareOutbound(.ip4);
@@ -5564,4 +5566,398 @@ test "Stage 6A: revoked peer with fresh ticket, re-enrollment, all-expired overr
     }
     try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_connections);
     try std.testing.expectEqual(@as(u32, 0), host.budgetSnapshot().active_connections);
+}
+
+test "RFC-0006 M1: slow AdmissionFn and exhausted worker quota fail closed without stalling Reactor, and late admission is reclaimed by generation" {
+    const io = std.testing.io;
+    const alpn_fast = "m1-fast/v1";
+    const alpn_slow = "m1-slow/v1";
+
+    const Gate = struct {
+        io: std.Io,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.Io.Event = .unset,
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn slowAdmit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered.store(true, .release);
+            self.release.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(2000) } }) catch {};
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+
+    // max_workers = 2 => 1 unified Reactor + 1 admission worker.
+    // Once `alpn_slow` occupies that 1 admission worker, worker budget is 2/2 FULL.
+    var srv = try initEndpoint(.borrowed, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_workers = 2,
+            .max_connections = 8,
+            .max_connections_per_peer = 8,
+            .admission_timeout_ms = 2000,
+        },
+    });
+    defer {
+        gate.release.set(io);
+        srv.shutdown();
+        srv.deinit();
+    }
+    try srv.registerProtocol(alpn_fast, .{ .admission_fn = admitAll });
+    try srv.registerProtocol(alpn_slow, .{
+        .admission_fn = Gate.slowAdmit,
+        .admission_ctx = &gate,
+    });
+
+    var cli_ok = try initEndpoint(.borrowed, .{});
+    defer {
+        cli_ok.shutdown();
+        cli_ok.deinit();
+    }
+    var cli_slow = try initEndpoint(.borrowed, .{});
+    defer {
+        cli_slow.shutdown();
+        cli_slow.deinit();
+    }
+    var cli_overflow = try initEndpoint(.borrowed, .{});
+    defer {
+        cli_overflow.shutdown();
+        cli_overflow.deinit();
+    }
+
+    const srv_addr = try srv.address();
+
+    // 1. Establish a healthy sibling connection & stream BEFORE saturating workers.
+    var conn_ok = try cli_ok.connectAddressWithOptions(srv_addr, alpn_fast, .{ .timeout_ms = 3000 });
+    defer conn_ok.close();
+    var srv_ok = try srv.acceptConnectionWithOptions(alpn_fast, .{ .timeout_ms = 3000 });
+    defer srv_ok.close();
+    var st_cli = try conn_ok.openStream();
+    defer st_cli.close();
+    try st_cli.writeAllWithOptions("warm", .{ .timeout_ms = 2000 });
+    var st_srv = try srv_ok.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer st_srv.close();
+    var wbuf: [4]u8 = undefined;
+    try readExact(&st_srv, &wbuf, 2000);
+
+    // 2. Dial `alpn_slow` so the 1 admission worker blocks inside `slowAdmit` (workers = 2/2).
+    var g: std.Io.Group = .init;
+    defer {
+        gate.release.set(io);
+        g.cancel(io);
+    }
+    var slow_conn_opt: ?net.Connection = null;
+    try g.concurrent(io, struct {
+        fn dialSlow(ep: *net.Endpoint, addr: net.PeerAddress, out: *?net.Connection) void {
+            if (ep.connectAddressWithOptions(addr, alpn_slow, .{ .timeout_ms = 3000 })) |c| {
+                out.* = c;
+            } else |_| {}
+        }
+    }.dialSlow, .{ &cli_slow, srv_addr, &slow_conn_opt });
+
+    const wait_enter = std.Io.Clock.awake.now(io).nanoseconds;
+    while (!gate.entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).nanoseconds - wait_enter > 2000 * std.time.ns_per_ms) {
+            return error.SlowAdmissionNeverEntered;
+        }
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 2), srv.budgetSnapshot().active_workers);
+
+    // 3. While worker quota is 2/2 FULL:
+    //    (a) Overflow dial to `alpn_slow` MUST fail closed immediately WITHOUT running inline in Reactor!
+    var overflow_done = std.atomic.Value(bool).init(false);
+    try g.concurrent(io, struct {
+        fn dialOverflow(ep: *net.Endpoint, addr: net.PeerAddress, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            if (ep.connectAddressWithOptions(addr, alpn_slow, .{ .timeout_ms = 1000 })) |c| {
+                var cc = c;
+                cc.close();
+            } else |_| {}
+        }
+    }.dialOverflow, .{ &cli_overflow, srv_addr, &overflow_done });
+
+    // Wait briefly for overflow handshake to hit worker exhaustion; `gate.calls` MUST stay 1!
+    try io.sleep(.fromMilliseconds(40), .awake);
+    try std.testing.expectEqual(@as(u32, 1), gate.calls.load(.acquire));
+
+    //    (b) Healthy sibling stream MUST progress immediately with low latency!
+    for (0..10) |round| {
+        const msg = [_]u8{ 'R', @truncate(round) };
+        try st_cli.writeAllWithOptions(&msg, .{ .timeout_ms = 500 });
+        var rx: [2]u8 = undefined;
+        try readExact(&st_srv, &rx, 1000);
+        try std.testing.expectEqualSlices(u8, &msg, &rx);
+        try st_srv.writeAllWithOptions(&rx, .{ .timeout_ms = 500 });
+        var echo: [2]u8 = undefined;
+        try readExact(&st_cli, &echo, 1000);
+        try std.testing.expectEqualSlices(u8, &msg, &echo);
+    }
+
+    //    (c) Host cancellation and short timer on Reactor MUST complete promptly while slowAdmit is blocked!
+    var cancel_tok = net.CancelToken{};
+    var cancel_res: ?net.StreamReadError = null;
+    try g.concurrent(io, struct {
+        fn waitRead(st: *net.Stream, tok: *const net.CancelToken, out: *?net.StreamReadError) void {
+            var b: [16]u8 = undefined;
+            _ = st.readWithOptions(&b, .{ .cancel = tok }) catch |err| {
+                out.* = err;
+            };
+        }
+    }.waitRead, .{ &st_srv, &cancel_tok, &cancel_res });
+    try io.sleep(.fromMilliseconds(10), .awake);
+    const c0 = std.Io.Clock.awake.now(io).nanoseconds;
+    cancel_tok.cancel();
+    while (cancel_res == null) try io.sleep(.fromMilliseconds(1), .awake);
+    const cancel_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - c0, std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?net.StreamReadError, error.Canceled), cancel_res);
+    try std.testing.expect(cancel_ms < 50);
+
+    var tb: [16]u8 = undefined;
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.DeadlineExceeded, st_cli.readWithOptions(&tb, .{ .timeout_ms = 35 }));
+    const timer_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(timer_ms >= 30 and timer_ms < 150);
+
+    // 4. Generational reclamation of late admission: unregister `alpn_slow` BEFORE releasing `gate`,
+    //    then release `gate` -> late `.admit` MUST be discarded and never published!
+    srv.unregisterProtocol(alpn_slow);
+    gate.release.set(io);
+    try g.await(io);
+
+    if (slow_conn_opt) |*sc| {
+        sc.close();
+    }
+    // Wait briefly for the server's detached late-admission worker to finish reclaiming its slot.
+    const reclaim_start = std.Io.Clock.awake.now(io).nanoseconds;
+    while (srv.budgetSnapshot().active_handshakes != 0 or srv.budgetSnapshot().active_workers != 1) {
+        if (std.Io.Clock.awake.now(io).nanoseconds - reclaim_start > 1000 * std.time.ns_per_ms) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectError(error.ProtocolNotRegistered, srv.acceptConnectionWithOptions(alpn_slow, .{ .timeout_ms = 50 }));
+    try std.testing.expectEqual(@as(u32, 1), srv.budgetSnapshot().active_connections);
+    try std.testing.expectEqual(@as(u32, 0), srv.budgetSnapshot().active_handshakes);
+    try std.testing.expectEqual(@as(u32, 1), srv.budgetSnapshot().active_workers);
+}
+
+test "RFC-0006 M1: unified single-Reactor Endpoint drives inbound+outbound under bulk load and command burst without starving ready streams, cancel, or timers" {
+    const io = std.testing.io;
+    const alpn_bulk = "m1-bulk/v1";
+    const alpn_ctrl = "m1-ctrl/v1";
+
+    // `hub` BOTH listens (inbound bulk + command burst) AND dials outbound (interactive echo),
+    // all driven by ONE single Reactor worker (`active_workers == 1`).
+    var hub = try initEndpoint(.borrowed, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 4, .max_connections = 16, .max_connections_per_peer = 16 },
+    });
+    defer {
+        hub.shutdown();
+        hub.deinit();
+    }
+    try hub.registerProtocol(alpn_bulk, .{ .admission_fn = admitAll });
+    try hub.registerProtocol(alpn_ctrl, .{ .admission_fn = admitAll });
+
+    var peer_in = try initEndpoint(.borrowed, .{});
+    defer {
+        peer_in.shutdown();
+        peer_in.deinit();
+    }
+    var peer_out = try initEndpoint(.borrowed, .{
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        peer_out.shutdown();
+        peer_out.deinit();
+    }
+    try peer_out.registerProtocol(alpn_ctrl, .{ .admission_fn = admitAll });
+
+    const hub_addr = try hub.address();
+    const out_addr = try peer_out.address();
+
+    // Establish inbound bulk + inbound command burst connections into `hub`,
+    // AND outbound interactive connection FROM `hub` to `peer_out`.
+    var bulk_cli = try peer_in.connectAddressWithOptions(hub_addr, alpn_bulk, .{ .timeout_ms = 3000 });
+    defer bulk_cli.close();
+    var bulk_srv = try hub.acceptConnectionWithOptions(alpn_bulk, .{ .timeout_ms = 3000 });
+    defer bulk_srv.close();
+
+    var burst_cli = try peer_in.connectAddressWithOptions(hub_addr, alpn_ctrl, .{ .timeout_ms = 3000 });
+    defer burst_cli.close();
+    var burst_srv = try hub.acceptConnectionWithOptions(alpn_ctrl, .{ .timeout_ms = 3000 });
+    defer burst_srv.close();
+
+    var out_cli = try hub.connectAddressWithOptions(out_addr, alpn_ctrl, .{ .timeout_ms = 3000 });
+    defer out_cli.close();
+    var out_srv = try peer_out.acceptConnectionWithOptions(alpn_ctrl, .{ .timeout_ms = 3000 });
+    defer out_srv.close();
+
+    // Wait briefly for admission workers to exit -> `hub` runs BOTH inbound and outbound on 1 Reactor!
+    const w_start = std.Io.Clock.awake.now(io).nanoseconds;
+    while (hub.budgetSnapshot().active_workers != 1) {
+        if (std.Io.Clock.awake.now(io).nanoseconds - w_start > 1000 * std.time.ns_per_ms) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 1), hub.budgetSnapshot().active_workers);
+
+    var bulk_tx = try bulk_cli.openStreamWithOptions(.{ .class = .bulk });
+    defer bulk_tx.close();
+    try bulk_tx.writeAllWithOptions("B", .{ .timeout_ms = 2000 });
+    var bulk_rx = try bulk_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer bulk_rx.close();
+    var b0: [1]u8 = undefined;
+    try readExact(&bulk_rx, &b0, 2000);
+
+    var out_tx = try out_cli.openStreamWithOptions(.{ .class = .control });
+    defer out_tx.close();
+    try out_tx.writeAllWithOptions("C", .{ .timeout_ms = 2000 });
+    var out_rx = try out_srv.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer out_rx.close();
+    try readExact(&out_rx, &b0, 2000);
+
+    // Launch sustained 2 MiB inbound bulk stream + 32-stream inbound command burst concurrently
+    // while driving outbound interactive echo, cancel, and timer through the same `hub` Reactor.
+    const bulk_total: usize = 2 * 1024 * 1024;
+    var bulk_bytes_rx = std.atomic.Value(usize).init(0);
+    var bulk_done = std.atomic.Value(bool).init(false);
+    var err_bulk_w: ?anyerror = null;
+    var err_bulk_r: ?anyerror = null;
+    var err_burst_w: ?anyerror = null;
+    var err_burst_r: ?anyerror = null;
+    var err_out_echo: ?anyerror = null;
+
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+
+    try g.concurrent(io, struct {
+        fn writeBulk(st: *net.Stream, total: usize, err_out: *?anyerror) void {
+            var chunk: [16 * 1024]u8 = @splat(0x5A);
+            var sent: usize = 0;
+            while (sent < total) {
+                const n = @min(chunk.len, total - sent);
+                st.writeAllWithOptions(chunk[0..n], .{ .timeout_ms = 8000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                sent += n;
+            }
+            st.finishWrite() catch |err| {
+                err_out.* = err;
+            };
+        }
+    }.writeBulk, .{ &bulk_tx, bulk_total, &err_bulk_w });
+
+    try g.concurrent(io, struct {
+        fn readBulk(st: *net.Stream, total: usize, rx_cnt: *std.atomic.Value(usize), done: *std.atomic.Value(bool), err_out: *?anyerror) void {
+            defer done.store(true, .release);
+            var buf: [16 * 1024]u8 = undefined;
+            var got: usize = 0;
+            while (got < total) {
+                const n = st.readWithOptions(&buf, .{ .timeout_ms = 8000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                if (n == 0) {
+                    err_out.* = error.UnexpectedEof;
+                    return;
+                }
+                got += n;
+                rx_cnt.store(got, .release);
+            }
+        }
+    }.readBulk, .{ &bulk_rx, bulk_total, &bulk_bytes_rx, &bulk_done, &err_bulk_r });
+
+    try g.concurrent(io, struct {
+        fn sendBurst(conn: *net.Connection, err_out: *?anyerror) void {
+            for (0..24) |i| {
+                var s = conn.openStream() catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                defer s.close();
+                const cmd = [_]u8{ 'K', @truncate(i) };
+                s.writeAllWithOptions(&cmd, .{ .timeout_ms = 5000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                s.finishWrite() catch {};
+                var ack: [2]u8 = undefined;
+                readExact(&s, &ack, 5000) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+            }
+        }
+    }.sendBurst, .{ &burst_cli, &err_burst_w });
+
+    try g.concurrent(io, struct {
+        fn serveBurst(conn: *net.Connection, err_out: *?anyerror) void {
+            for (0..24) |_| {
+                var s = conn.acceptStreamWithOptions(.{ .timeout_ms = 5000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                defer s.close();
+                var cmd: [2]u8 = undefined;
+                readExact(&s, &cmd, 5000) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                s.writeAllWithOptions(&cmd, .{ .timeout_ms = 5000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                s.finishWrite() catch {};
+            }
+        }
+    }.serveBurst, .{ &burst_srv, &err_burst_r });
+
+    try g.concurrent(io, struct {
+        fn echoOut(st: *net.Stream, err_out: *?anyerror) void {
+            var buf: [64]u8 = undefined;
+            for (0..30) |_| {
+                readExact(st, &buf, 5000) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                st.writeAllWithOptions(&buf, .{ .timeout_ms = 5000 }) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+            }
+        }
+    }.echoOut, .{ &out_rx, &err_out_echo });
+
+    // Perform 30 interactive outbound echo rounds + 1 cancel + 1 timer while bulk & burst run on `hub`!
+    var tx: [64]u8 = @splat(0x33);
+    var rx: [64]u8 = undefined;
+    var overlap_samples: usize = 0;
+    for (0..30) |i| {
+        tx[0] = @truncate(i);
+        const active_before = !bulk_done.load(.acquire);
+        try out_tx.writeAllWithOptions(&tx, .{ .timeout_ms = 2000 });
+        try readExact(&out_tx, &rx, 2000);
+        try std.testing.expectEqualSlices(u8, &tx, &rx);
+        if (active_before and bulk_bytes_rx.load(.acquire) > 0) overlap_samples += 1;
+    }
+
+    var tbuf: [16]u8 = undefined;
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.DeadlineExceeded, out_tx.readWithOptions(&tbuf, .{ .timeout_ms = 30 }));
+    const timer_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(timer_ms >= 25 and timer_ms < 200);
+
+    try g.await(io);
+    if (err_bulk_w) |e| return e;
+    if (err_bulk_r) |e| return e;
+    if (err_burst_w) |e| return e;
+    if (err_burst_r) |e| return e;
+    if (err_out_echo) |e| return e;
+
+    try std.testing.expectEqual(bulk_total, bulk_bytes_rx.load(.acquire));
+    try std.testing.expect(overlap_samples > 0);
+    // Hub stayed strictly on 1 single Reactor worker throughout!
+    try std.testing.expectEqual(@as(u32, 1), hub.budgetSnapshot().active_workers);
 }

@@ -64,6 +64,7 @@ pub const endpoint = @import("endpoint.zig");
 
 test {
     _ = @import("path.zig");
+    _ = @import("wake.zig");
     _ = @import("ice_control.zig");
     _ = @import("ice_packets.zig");
     @import("std").testing.refAllDecls(@This());

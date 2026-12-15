@@ -1,0 +1,109 @@
+# RFC-0006: Per-Endpoint Single-Reactor Execution Model
+
+- **RFC**: 0006
+- **Status**: Active (In Implementation)
+- **Applies To**: `octoii_net` Zig SDK core scheduling, synchronous and single-loop host integration, cancellation, callback isolation, and path/transport unification
+
+---
+
+## 1. Decision Summary
+
+Each `Endpoint` is driven by **one logical Reactor** executed by a single active driver at a time:
+
+- **Not a process-global singleton**: Separate `Endpoint` instances remain isolated in fate, resource `Limits`, identity, and shutdown lifecycle.
+- **Not per-connection or per-stream threads**: A single per-Endpoint executor uniformly drives all transport directions (inbound listener and outbound dialers), all address families (IPv4 and IPv6), all QUIC connections and streams, path state machines, control wakeups, and the nearest true monotonic deadline.
+- **No dual legacy engine**: Breaking Zig SDK structural changes are permitted where necessary; consumers migrate directly onto the unified Reactor rather than preserving a legacy fixed-interval polling engine alongside it.
+- **Preserved protocol and trust invariants**: All verified Ed25519 `PeerId` leaf pinning, `PeerAddress` validation, revocation tombstone/generation semantics, finite `Limits`, `octoii-relay.draft1` / `draft2` wire rules, and opt-in `libjuice` ICE fail-closed checks remain intact with full regression rigor.
+
+---
+
+## 2. Single-Writer State Ownership
+
+Within an `Endpoint`, all mutable transport and QUIC state—UDP sockets, QUIC listener/client domains, pending handshakes, active connections, stream state machines, path timers, and outbound datagram queues—has a **single writer**: the Endpoint's Reactor executor.
+
+### 2.1 Why Single-Writer Eliminates Polling and Contention
+
+Previously, separate inbound and outbound loops competed over coarse mutexes and slept on fixed `2 ms`–`20 ms` intervals, causing:
+
+- Hundreds of empty wakeups per second on idle endpoints even when QUIC reported timers well beyond `20 ms` or infinite idle time.
+- Extra background threads per direction and address family.
+- Spurious timeout wakeups in synchronous callers waiting on condition variables.
+- Head-of-line stalls when slow user callbacks fell back inline onto a transport loop.
+
+Under the single-Reactor model, the executor performs one deterministic cycle:
+
+1. **Wait in the OS multiplexer** on the exact set of active endpoint descriptors (listener UDP socket, outbound IPv4/IPv6 UDP sockets, and in later phases Relay/ICE descriptors) plus one coalescing **control wake signal**, with timeout set strictly to the **nearest true monotonic deadline** across all active QUIC domains, handshakes, path checks, and timers (`infinite` kernel sleep when no deadline is armed). Fixed-interval polling sleeps are prohibited.
+2. **Drain control submissions and ready sockets** in bounded per-turn batches (fairness cap) using non-blocking socket I/O so no single burst starves timers, cancellations, or sibling sockets.
+3. **Advance QUIC state and timers** across inbound and outbound domains in round-robin order, flushing pending datagrams immediately.
+4. **Dispatch blocking side effects off-Reactor** to bounded worker tasks (Section 4) and publish ready notifications to host waiters or single-loop event consumers.
+5. **Recompute the nearest true deadline** (including any newly armed handshake, stream, or keepalive deadlines) before re-entering the OS wait.
+
+---
+
+## 3. Shared Operations for Sync and Single-Loop Hosts
+
+Both synchronous callers (`Endpoint.connect`, `acceptConnection`, `openStream`, `read`, `write`, `finishWrite`, `resetWrite`, `stopRead`) and single-loop asynchronous hosts operate on the **same underlying Reactor state machine**:
+
+| Operation Class | Reactor Execution | Sync Host Behavior | Single-Loop Host Behavior |
+| --- | --- | --- | --- |
+| Connection/stream I/O (`openStream`, `write`, `read`, half-close) | Executed/advanced by the single Reactor writer under finite `Limits`. | Submits command or awaits completion on a per-operation waiter woken directly by the Reactor (zero periodic polling). | Submits non-blocking operation and receives bounded readiness/completion notifications on host loop turns. |
+| Lifecycle (`enrollPeer`, `updatePeerCandidates`, `revokePeer`, `registerProtocol`, `unregisterProtocol`, `shutdown`) | Control state updated atomically and signaled to Reactor via lock-free coalescing wake. | Returns synchronously with deterministic result (`revokePeer` remains `error{OutOfMemory}!void`). | Non-blocking command submission with reliable terminal result and bounded notification delivery. |
+| Wakeup integration | Single coalescing control wake descriptor per Endpoint. | Endpoint-owned Reactor task blocks in OS multiplexer. | Host polls the Endpoint's readiness / next deadline and calls Reactor step without spawning a hidden polling loop. |
+
+### 3.1 Cross-Thread Ownership Rules
+
+- `Endpoint`, `Connection`, and `Stream` handles remain safe for concurrent calls from host threads.
+- Host threads **never** execute QUIC packet receive loops or hold Reactor transport locks while waiting on slow application callbacks, DNS, or blocking OS calls.
+- Shutdown (`Endpoint.shutdown()`) sets the atomic closing state, fires the coalescing control wake signal to interrupt the OS multiplexer immediately, drains bounded workers within `Limits.drain_timeout_ms`, and completes teardown without spinning.
+
+---
+
+## 4. Callback Isolation, Fairness, and Linearization
+
+### 4.1 Strict Worker Isolation for Blocking Callbacks (No Inline Fallback)
+
+- Slow `AdmissionFn`, user `ConnectionHandlerFn`, and any blocking external library calls must execute **only** inside bounded worker tasks governed by `Limits.max_workers`.
+- **No inline fallback**: When the worker budget (`Limits.max_workers`) is exhausted, the Reactor **must never** execute `AdmissionFn` or `ConnectionHandlerFn` inline on the Reactor thread. Instead, the Reactor fails closed immediately (rejecting/closing the incoming connection cleanly and releasing handshake accounting) so already-established streams, timers, and cancellations continue unimpeded.
+- **Generational reclamation of late results**: Every offloaded admission or handler task captures the monotonic protocol registration generation, revocation generation, and endpoint closing state. If a callback finishes after `unregisterProtocol`, `revokePeer`, `admission_timeout_ms`, or `shutdown`, its result is discarded safely and all reserved slots and QUIC objects are reclaimed without reviving stale trust or corrupting newer generations.
+
+### 4.2 Non-Blocking Host Cancellation
+
+- Calling `CancelToken.cancel()` **must never** acquire Endpoint, listener, or Reactor transport locks (eliminating lock-and-wait contention and lock-order inversion).
+- Cancellation sets an atomic flag (`seq_cst`), triggers lock-free/non-blocking wakeups on registered lightweight waiter signals and the Reactor's coalescing control wake, and returns immediately in bounded time—even while the Reactor is busy servicing bulk traffic or holding internal state.
+- Canceled operations observe `error.Canceled` deterministically on the next wake without waiting for any periodic timer tick.
+
+### 4.3 Linearization of Revocation, Cancellation, and Protocol Unregistration
+
+All trust and control mutations linearize against monotonic counters:
+
+1. **Revocation (`revokePeer`)**: Advances `revocation_seq`, marks active peer tombstones and in-flight operation trackers, signals the Reactor to tear down active connections/routes immediately, and wakes blocked waiters. Stale handshakes or delayed admissions started before `revocation_seq` cannot publish even after a later `enrollPeer`.
+2. **Protocol unregistration (`unregisterProtocol`)**: Advances the ALPN's generation, detaches queued connections from prior generations, wakes waiting `acceptConnection` callers with `error.ProtocolNotRegistered`, and fences late admission workers.
+3. **Active stream-open and write quotas**: Stream creation (`max_streams_per_connection`, `max_total_streams`) and queued-byte admission (`StreamClass` ceilings within `max_queued_bytes`) are enforced atomically before committing transport work, using bounded pooled buffers rather than fixed large per-watch reservations.
+4. **Fairness under load**: Round-robin scheduling across pending handshakes, connections, and directions plus bounded per-turn socket receive batches ensure that sustained bulk transfers, command bursts, or slow admissions cannot starve sibling ready streams, timer expirations, or cancellations.
+
+---
+
+## 5. Migration Plan and API Impact
+
+The refactor proceeds incrementally without retaining a parallel legacy polling engine:
+
+1. **Phase 1 — Unified Direct Reactor**: Consolidate direct inbound listener and outbound IPv4/IPv6 client loops into one per-Endpoint Reactor driven by a multi-socket + control + nearest-deadline OS wait; enforce strict non-fallback worker isolation for callbacks; replace lock-holding cancellation broadcast with non-blocking wakeups.
+2. **Phase 2 — Public Single-Loop Host Integration**: Expose direct single-loop driving and non-blocking lifecycle/readiness contracts (including active stream-open quotas, half-close semantics, and reliable bounded notifications) alongside the synchronous wrapper, migrating in-repo consumers directly where public signatures change.
+3. **Phase 3 — Relay and ICE Unification**: Integrate `octoii-relay` (`draft1`/`draft2`, including dynamic ephemeral listeners) and optional `libjuice` ICE into the same per-Endpoint Reactor and nearest-deadline calculation.
+
+Where public Zig SDK signatures evolve during Phase 2, [RFC-0003](0003-zig-sdk-contract.md) and [README.md](../README.md) are updated in lockstep and in-repo consumers are migrated directly.
+
+---
+
+## 6. Quantitative Acceptance Thresholds
+
+Every phase is measured serially against the pre-refactor baseline on real QUIC traffic (never by relaxing existing regression assertions):
+
+| Dimension | Pre-Refactor Direct Baseline (2s Idle / 100×1KiB Active) | Target Gate |
+| --- | --- | --- |
+| **Idle empty wakeups (no waiters)** | ~96–98 empty turns per loop in 2s (`20 ms` cap); ~0.8% CPU | **0** spurious fixed-interval empty turns; OS wait honors true nearest deadline or infinite sleep; near-zero idle CPU. |
+| **Idle sync-waiter timeouts** | ~936 spurious timeouts in 2s (`sync_cancel_wake` ~6 ms); ~2.2% CPU | **0** periodic sync-waiter timeouts while idle; sub-millisecond median cancel wakeup. |
+| **Executor & FD footprint** | Separate threads per direction/family (listener + v4 + v6 client) | **1** Reactor executor per Endpoint serving both inbound and outbound IPv4/IPv6; zero FD/thread leaks after `deinit()`. |
+| **Isolation under slow admission / bulk / command burst** | Slow admission could fall back inline under worker exhaustion | Sibling ready streams, cancellations, and timers progress cleanly with bounded latency; full worker quota fails closed without stalling Reactor. |
+| **Active RTT & throughput** | Direct 1 KiB echo: `p50` ~184 µs, `p95` ~386 µs, `p99` ~562 µs | Active `p50`/`p95`/`p99` RTT and sustained throughput match or improve on baseline without regression. |
+| **Existing regressions & cross-platform hygiene** | Full unit, Relay race, pairing, ICE, consumer, and release checks | 100% pass rate retained with unchanged assertion strength. |

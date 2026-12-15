@@ -60,6 +60,7 @@ WORKTREE_OVERLAY_ALLOWLIST=(
     "rfcs/0003-zig-sdk-contract.md"
     "rfcs/0004-relay-and-path-selection.md"
     "rfcs/0005-verification-and-roadmap.md"
+    "rfcs/0006-endpoint-reactor.md"
     "experiments/consumer/matrix.sh"
     "experiments/consumer/run.sh"
     "experiments/ice/upstream.sh"

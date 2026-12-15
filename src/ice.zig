@@ -14,6 +14,7 @@ const c = @import("c_openssl");
 const path = @import("path.zig");
 const control = @import("ice_control.zig");
 const probe = @import("probe.zig");
+const wake = @import("wake.zig");
 pub const enabled = @hasDecl(c, "juice_create");
 
 const Address = std.Io.net.IpAddress;
@@ -82,6 +83,8 @@ const Juice = struct {
     allowed_remote_count: usize = 0,
     gathering_done: std.atomic.Value(bool) = .init(false),
     invalidated: std.atomic.Value(bool) = .init(false),
+    rx_wake: std.atomic.Value(?*wake.WakeSignal) = .init(null),
+    state_wake: wake.WakeSignal = .{},
 
     pub fn create(storage: *@import("budget.zig").BudgetedAllocator, family: LoopbackFamily) !*Juice {
         return createWithPolicy(storage, IcePolicy.loopback(family));
@@ -90,7 +93,9 @@ const Juice = struct {
     pub fn createWithPolicy(storage: *@import("budget.zig").BudgetedAllocator, policy: IcePolicy) !*Juice {
         const self = try storage.createTracked(Juice);
         errdefer storage.allocator().destroy(self);
-        self.* = .{ .policy = policy };
+        const sw = wake.WakeSignal.init() catch return error.IceUnavailable;
+        self.* = .{ .policy = policy, .state_wake = sw };
+        errdefer self.state_wake.deinit();
 
         var bind_buf: [64]u8 = @splat(0);
         const bind_z = formatIpOnlyZ(policy.bind_address, &bind_buf) catch return error.InvalidRoute;
@@ -122,6 +127,7 @@ const Juice = struct {
             .local_port_range_begin = port,
             .local_port_range_end = port,
             .concurrency_mode = c.JUICE_CONCURRENCY_MODE_POLL,
+            .cb_state_changed = onStateChanged,
             .cb_gathering_done = onGatheringDone,
             .cb_recv = enqueue,
             .user_ptr = self,
@@ -129,22 +135,41 @@ const Juice = struct {
         return c.juice_create(&cfg);
     }
 
+    fn onStateChanged(_: ?*c.juice_agent_t, _: c.juice_state_t, ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Juice = @ptrCast(@alignCast(ctx.?));
+        if (self.invalidated.load(.acquire)) return;
+        self.state_wake.signal();
+    }
+
     fn onGatheringDone(_: ?*c.juice_agent_t, ctx: ?*anyopaque) callconv(.c) void {
         const self: *Juice = @ptrCast(@alignCast(ctx.?));
         if (self.invalidated.load(.acquire)) return;
         self.gathering_done.store(true, .release);
+        self.state_wake.signal();
+    }
+
+    pub fn setRxWake(self: *Juice, w: ?*wake.WakeSignal) void {
+        self.rx_wake.store(w, .release);
+    }
+
+    pub fn waitStateChange(self: *Juice, io: std.Io, wait_ms: u32) void {
+        _ = self.state_wake.waitControl(io, wait_ms);
     }
 
     pub fn invalidate(self: *Juice) void {
         self.invalidated.store(true, .release);
+        self.rx_wake.store(null, .release);
+        self.state_wake.signal();
     }
 
     pub fn destroy(self: *Juice, alloc: std.mem.Allocator) void {
         self.invalidated.store(true, .release);
+        self.rx_wake.store(null, .release);
         if (self.handle) |h| {
             c.juice_destroy(h);
             self.handle = null;
         }
+        self.state_wake.deinit();
         alloc.destroy(self);
     }
 
@@ -169,8 +194,13 @@ const Juice = struct {
                 while (!self.gathering_done.load(.acquire)) {
                     if (ch_opt) |ch| _ = try ch.remaining();
                     if (hook_opt) |hook| try hook.check(hook.ctx);
-                    if (std.Io.Clock.awake.now(io).nanoseconds >= gather_deadline_ns) break;
-                    try io.sleep(.fromMilliseconds(2), .awake);
+                    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                    if (now_ns >= gather_deadline_ns) break;
+                    const rem_ms: u32 = @intCast(@min(
+                        @as(i96, 50),
+                        @divTrunc((gather_deadline_ns - now_ns) + (std.time.ns_per_ms - 1), std.time.ns_per_ms),
+                    ));
+                    _ = self.state_wake.waitControl(io, @max(rem_ms, 1));
                 }
             }
         }
@@ -296,7 +326,10 @@ const Juice = struct {
     fn enqueue(_: ?*c.juice_agent_t, data: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void {
         const self: *Juice = @ptrCast(@alignCast(ctx.?));
         if (self.invalidated.load(.acquire)) return;
-        if (data != null) _ = self.inbox.push(data[0..len]);
+        if (data != null) {
+            _ = self.inbox.push(data[0..len]);
+            if (self.rx_wake.load(.acquire)) |w| w.signal();
+        }
     }
 
     fn receive(ctx: *anyopaque, buf: []u8) ?usize {

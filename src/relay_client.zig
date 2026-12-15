@@ -2,6 +2,7 @@ const std = @import("std");
 const identity = @import("identity.zig");
 const openssl = @import("openssl.zig");
 const ws = @import("ws.zig");
+const wake = @import("wake.zig");
 const c = openssl.c;
 
 const PeerId = identity.PeerId;
@@ -41,6 +42,13 @@ pub const Event = union(enum) {
     },
 };
 
+pub const PollOutcome = union(enum) {
+    event: Event,
+    pong,
+    control_wake,
+    timeout,
+};
+
 pub const OpenError = ws.WsError || error{
     OutOfMemory,
     OpenSslError,
@@ -74,6 +82,7 @@ pub const Client = struct {
     role: ?Role,
     assigned_route_id: u64 = 0,
     closing: ?*const std.atomic.Value(bool),
+    wake_sig: ?*wake.WakeSignal = null,
 
     tcp: std.Io.net.Stream,
     ssl_ctx: *c.SSL_CTX,
@@ -225,29 +234,46 @@ pub const Client = struct {
         try self.tlsWriteAll(frame, deadline_ns);
     }
 
+    pub fn setWakeSignal(self: *Client, sig: ?*wake.WakeSignal) void {
+        self.wake_sig = sig;
+    }
+
     /// Poll for the next RFC 0002 relay event (`packet`, `unavailable`, or `unavailable_route`)
     /// for up to `timeout_ms`.
     /// Returns `null` if no complete message arrives before `timeout_ms`, preserving all
     /// incomplete TLS/WebSocket bytes. Any returned `packet.data` slice stays valid only
     /// until the next call on `self`.
     pub fn poll(self: *Client, timeout_ms: u32) !?Event {
+        return switch (try self.pollWait(timeout_ms)) {
+            .event => |ev| ev,
+            .pong, .control_wake, .timeout => null,
+        };
+    }
+
+    /// Event-driven poll distinguishing real relay events, matching PONG, control-signal
+    /// wakeup (when `wake_sig` is attached), and genuine timeout. `timeout_ms == null` sleeps
+    /// indefinitely in the kernel until TCP readiness or `wake_sig.signal()` fires.
+    pub fn pollWait(self: *Client, timeout_ms: ?u32) !PollOutcome {
         try self.checkCanceled();
-        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
-        const deadline_ns = now_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+        const deadline_ns: ?i96 = if (timeout_ms) |ms|
+            std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
+        else
+            null;
+        const io_flush_dl_ms: i96 = @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
 
         while (true) {
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
                     const rf = try ws.decodeRelayMessageForProtocol(self.protocol, msg);
-                    return switch (rf) {
+                    return .{ .event = switch (rf) {
                         .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
                         .unavailable => |u| if (u.route_id == 0)
                             .{ .unavailable = u.peer }
                         else
                             .{ .unavailable_route = .{ .peer = u.peer, .route_id = u.route_id } },
                         // Duplicate 0x01 after registration violates RFC 0002 §4.
-                        .registered => error.ProtocolError,
-                    };
+                        .registered => return error.ProtocolError,
+                    } };
                 },
                 .ping => |ping_payload| {
                     var payload_copy: [125]u8 = undefined;
@@ -259,7 +285,7 @@ pub const Client = struct {
                     if (self.ping_token) |token| {
                         if (std.mem.eql(u8, payload, &token)) {
                             self.ping_token = null;
-                            return null;
+                            return .pong;
                         }
                     }
                     continue;
@@ -271,19 +297,20 @@ pub const Client = struct {
             const dst = self.parser.writableSlice();
             if (dst.len == 0) return error.ProtocolError;
 
+            const flush_dl = std.Io.Clock.awake.now(self.io).nanoseconds + io_flush_dl_ms;
             var read_bytes: usize = 0;
             const rc = c.SSL_read_ex(self.ssl, dst.ptr, dst.len, &read_bytes);
             if (rc == 1 and read_bytes > 0) {
                 self.parser.advanceWrite(read_bytes);
                 // Flush any TLS protocol responses (e.g., key update / alert) if generated.
-                try self.flushWbio(deadline_ns);
+                try self.flushWbio(flush_dl);
                 continue;
             }
 
             const err_code = c.SSL_get_error(self.ssl, rc);
             if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.RelayClosed;
             if (err_code == c.SSL_ERROR_WANT_WRITE) {
-                try self.flushWbio(deadline_ns);
+                try self.flushWbio(flush_dl);
                 continue;
             }
             if (err_code != c.SSL_ERROR_WANT_READ) {
@@ -292,16 +319,77 @@ pub const Client = struct {
             }
 
             // Flush any pending ciphertext before waiting for incoming TLS records.
-            try self.flushWbio(deadline_ns);
+            try self.flushWbio(flush_dl);
 
-            if (timeout_ms == 0) return null;
-            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) return null;
+            if (timeout_ms) |ms| {
+                if (ms == 0) return .timeout;
+            }
+            if (deadline_ns) |dl| {
+                if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return .timeout;
+            }
 
-            const got_net = self.pumpNetToRbio(deadline_ns) catch |err| switch (err) {
-                error.DeadlineExceeded => return null,
+            if (self.wake_sig) |wsig| {
+                if (wake.is_posix) {
+                    const rem_ms: ?u32 = if (deadline_ns) |dl| blk: {
+                        const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+                        if (now_ns >= dl) break :blk 0;
+                        const ms = @divTrunc((dl - now_ns) + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+                        break :blk @intCast(@min(ms, std.math.maxInt(u32)));
+                    } else null;
+                    const out = wsig.waitSocket(self.io, self.tcp.socket.handle, true, false, rem_ms);
+                    try self.checkCanceled();
+                    if (out.socket_readable) {
+                        const got = try self.pumpNetNonBlockToRbio();
+                        switch (got) {
+                            .read => continue,
+                            .eof => return error.RelayClosed,
+                            .would_block => {
+                                if (out.control_ready) return .control_wake;
+                                continue;
+                            },
+                        }
+                    }
+                    if (out.control_ready) return .control_wake;
+                    if (out.timed_out) return .timeout;
+                    if (out.socket_err) return error.ConnectionLost;
+                    continue;
+                }
+            }
+
+            const fallback_dl = deadline_ns orelse (std.Io.Clock.awake.now(self.io).nanoseconds + 20 * std.time.ns_per_ms);
+            const got_net = self.pumpNetToRbio(fallback_dl) catch |err| switch (err) {
+                error.DeadlineExceeded => return .timeout,
                 else => return err,
             };
             if (!got_net) return error.RelayClosed;
+        }
+    }
+
+    const NonBlockRead = enum { read, would_block, eof };
+
+    fn pumpNetNonBlockToRbio(self: *Client) !NonBlockRead {
+        while (true) {
+            const rc = std.c.recv(
+                self.tcp.socket.handle,
+                &self.net_scratch,
+                self.net_scratch.len,
+                std.c.MSG.DONTWAIT,
+            );
+            if (rc < 0) {
+                const e = std.posix.errno(rc);
+                if (e == .INTR) continue;
+                if (e == .AGAIN) return .would_block;
+                return error.ConnectionLost;
+            }
+            if (rc == 0) return .eof;
+            const data_len: usize = @intCast(rc);
+            var offset: usize = 0;
+            while (offset < data_len) {
+                const w = c.BIO_write(self.rbio, &self.net_scratch[offset], @intCast(data_len - offset));
+                if (w <= 0) return error.OpenSslError;
+                offset += @intCast(w);
+            }
+            return .read;
         }
     }
 
@@ -587,8 +675,8 @@ fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns
             if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
             return if (stopping) error.Canceled else error.DeadlineExceeded;
         }
-        const wake = @min(deadline_ns, now + 20 * std.time.ns_per_ms);
-        done.waitTimeout(io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake } } }) catch |err| switch (err) {
+        const wake_ns = @min(deadline_ns, now + 20 * std.time.ns_per_ms);
+        done.waitTimeout(io, .{ .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake_ns } } }) catch |err| switch (err) {
             error.Timeout => continue,
             error.Canceled => {
                 if (fut.cancel(io)) |sock| sock.close(io) else |_| {}

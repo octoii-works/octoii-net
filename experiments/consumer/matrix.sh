@@ -268,7 +268,8 @@ run_zon_paths_package_test() {
         rfcs/0002-addressing-and-pairing.md \
         rfcs/0003-zig-sdk-contract.md \
         rfcs/0004-relay-and-path-selection.md \
-        rfcs/0005-verification-and-roadmap.md
+        rfcs/0005-verification-and-roadmap.md \
+        rfcs/0006-endpoint-reactor.md
     do
         if ! grep -qx "$req_doc" <<< "$pkg_files"; then
             echo "FAIL: build.zig.zon .paths did not include distributable doc: $req_doc" >&2

@@ -5,6 +5,7 @@ const control = @import("ice_control.zig");
 const recovery = @import("recovery.zig");
 const adaptive = @import("adaptive.zig");
 const probe = @import("probe.zig");
+const wake = @import("wake.zig");
 const Port = path.Port;
 const relay = @import("relay_client.zig");
 const identity = @import("identity.zig");
@@ -23,6 +24,119 @@ pub const RelayHint = peer_address.RelayHint;
 pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
 pub const StreamClass = budget.StreamClass;
+
+/// Per-engine scheduling & wake diagnostics snapshot (internal/experimental observability).
+pub const EngineWakeStats = struct {
+    turns: u64 = 0,
+    empty_turns: u64 = 0,
+    udp_rx_wakes: u64 = 0,
+    control_wakes: u64 = 0,
+    pong_wakes: u64 = 0,
+    timeout_empty_wakes: u64 = 0,
+    timeout_work_wakes: u64 = 0,
+    cancel_wakes: u64 = 0,
+    infinite_waits: u64 = 0,
+    min_wait_ms: u32 = 0,
+    max_wait_ms: u32 = 0,
+    last_wait_ms: u32 = 0,
+    ssl_timeout_infinite: u64 = 0,
+    ssl_timeout_gt20ms: u64 = 0,
+};
+
+/// Endpoint-wide scheduling & wake diagnostics snapshot across all internal loops.
+pub const ScheduleSnapshot = struct {
+    reactor: EngineWakeStats = .{},
+    client: EngineWakeStats = .{},
+    listener: EngineWakeStats = .{},
+    relay_link: EngineWakeStats = .{},
+    sync_wait_timeouts: u64 = 0,
+};
+
+const AtomicEngineWakeStats = struct {
+    turns: std.atomic.Value(u64) = .init(0),
+    empty_turns: std.atomic.Value(u64) = .init(0),
+    udp_rx_wakes: std.atomic.Value(u64) = .init(0),
+    control_wakes: std.atomic.Value(u64) = .init(0),
+    pong_wakes: std.atomic.Value(u64) = .init(0),
+    timeout_empty_wakes: std.atomic.Value(u64) = .init(0),
+    timeout_work_wakes: std.atomic.Value(u64) = .init(0),
+    cancel_wakes: std.atomic.Value(u64) = .init(0),
+    infinite_waits: std.atomic.Value(u64) = .init(0),
+    min_wait_ms: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    max_wait_ms: std.atomic.Value(u32) = .init(0),
+    last_wait_ms: std.atomic.Value(u32) = .init(0),
+    ssl_timeout_infinite: std.atomic.Value(u64) = .init(0),
+    ssl_timeout_gt20ms: std.atomic.Value(u64) = .init(0),
+
+    fn recordWait(self: *AtomicEngineWakeStats, maybe_wait_ms: ?u32) void {
+        const wait_ms = maybe_wait_ms orelse {
+            _ = self.infinite_waits.fetchAdd(1, .monotonic);
+            return;
+        };
+        self.last_wait_ms.store(wait_ms, .monotonic);
+        var cur_min = self.min_wait_ms.load(.monotonic);
+        while (wait_ms < cur_min) {
+            if (self.min_wait_ms.cmpxchgWeak(cur_min, wait_ms, .monotonic, .monotonic)) |actual| {
+                cur_min = actual;
+            } else break;
+        }
+        var cur_max = self.max_wait_ms.load(.monotonic);
+        while (wait_ms > cur_max) {
+            if (self.max_wait_ms.cmpxchgWeak(cur_max, wait_ms, .monotonic, .monotonic)) |actual| {
+                cur_max = actual;
+            } else break;
+        }
+    }
+
+    fn recordSslRawTimeout(self: *AtomicEngineWakeStats, domain: *c.SSL) void {
+        var tv: c.struct_timeval = undefined;
+        var infinite: c_int = 0;
+        if (c.SSL_get_event_timeout(domain, &tv, &infinite) == 1) {
+            if (infinite != 0) {
+                _ = self.ssl_timeout_infinite.fetchAdd(1, .monotonic);
+            } else if (tv.tv_sec > 0 or tv.tv_usec > 20_000) {
+                _ = self.ssl_timeout_gt20ms.fetchAdd(1, .monotonic);
+            }
+        }
+    }
+
+    fn snapshot(self: *const AtomicEngineWakeStats) EngineWakeStats {
+        const min_v = self.min_wait_ms.load(.monotonic);
+        return .{
+            .turns = self.turns.load(.monotonic),
+            .empty_turns = self.empty_turns.load(.monotonic),
+            .udp_rx_wakes = self.udp_rx_wakes.load(.monotonic),
+            .control_wakes = self.control_wakes.load(.monotonic),
+            .pong_wakes = self.pong_wakes.load(.monotonic),
+            .timeout_empty_wakes = self.timeout_empty_wakes.load(.monotonic),
+            .timeout_work_wakes = self.timeout_work_wakes.load(.monotonic),
+            .cancel_wakes = self.cancel_wakes.load(.monotonic),
+            .infinite_waits = self.infinite_waits.load(.monotonic),
+            .min_wait_ms = if (min_v == std.math.maxInt(u32)) 0 else min_v,
+            .max_wait_ms = self.max_wait_ms.load(.monotonic),
+            .last_wait_ms = self.last_wait_ms.load(.monotonic),
+            .ssl_timeout_infinite = self.ssl_timeout_infinite.load(.monotonic),
+            .ssl_timeout_gt20ms = self.ssl_timeout_gt20ms.load(.monotonic),
+        };
+    }
+
+    fn reset(self: *AtomicEngineWakeStats) void {
+        self.turns.store(0, .monotonic);
+        self.empty_turns.store(0, .monotonic);
+        self.udp_rx_wakes.store(0, .monotonic);
+        self.control_wakes.store(0, .monotonic);
+        self.pong_wakes.store(0, .monotonic);
+        self.timeout_empty_wakes.store(0, .monotonic);
+        self.timeout_work_wakes.store(0, .monotonic);
+        self.cancel_wakes.store(0, .monotonic);
+        self.infinite_waits.store(0, .monotonic);
+        self.min_wait_ms.store(std.math.maxInt(u32), .monotonic);
+        self.max_wait_ms.store(0, .monotonic);
+        self.last_wait_ms.store(0, .monotonic);
+        self.ssl_timeout_infinite.store(0, .monotonic);
+        self.ssl_timeout_gt20ms.store(0, .monotonic);
+    }
+};
 
 /// ADR 0001: Host-provided runtime facilities for `Endpoint.initWithRuntime`.
 /// Borrowed until `Endpoint.deinit()` returns; never destroyed by the SDK.
@@ -98,12 +212,221 @@ pub const Config = struct {
     cert_spec: openssl.CertSpec = .{},
 };
 
+/// Stack-allocated per-operation waiter backed by a sticky `std.Io.Event`.
+/// Woken lock-free (`ev.set`) without acquiring any Endpoint, listener, or client mutex,
+/// eliminating both periodic timeout polling and lock-holding cancellation broadcasts.
+const SyncWaiter = struct {
+    io: std.Io,
+    ev: std.Io.Event = .unset,
+    next: ?*SyncWaiter = null,
+    in_list: bool = false,
+};
+
+/// Intrusive waiter list protected strictly by a tiny leaf `OsMutex` (never held across
+/// OpenSSL, I/O, allocators, or any Endpoint/Reactor mutex).
+const WaitList = struct {
+    mu: wake.OsMutex = .{},
+    head: ?*SyncWaiter = null,
+
+    fn push(self: *WaitList, w: *SyncWaiter) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (w.in_list) return;
+        w.next = self.head;
+        self.head = w;
+        w.in_list = true;
+    }
+
+    fn remove(self: *WaitList, w: *SyncWaiter) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!w.in_list) return;
+        var link = &self.head;
+        while (link.*) |node| {
+            if (node == w) {
+                link.* = node.next;
+                w.next = null;
+                w.in_list = false;
+                return;
+            }
+            link = &node.next;
+        }
+        w.in_list = false;
+    }
+
+    fn notifyAll(self: *WaitList) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var cur = self.head;
+        while (cur) |w| : (cur = w.next) {
+            w.ev.set(w.io);
+        }
+    }
+};
+
+/// Non-blocking registration linking a `CancelToken` to a stack-allocated `SyncWaiter`
+/// and optional Reactor `WakeSignal`. `CancelToken.cancel()` ONLY acquires the 50ns leaf
+/// bucket lock and calls lock-free `ev.set` / `wake.signal` — NEVER Endpoint/Reactor locks.
+const CancelLink = struct {
+    token_ptr: usize = 0,
+    waiter: *SyncWaiter = undefined,
+    reactor_wake: ?*wake.WakeSignal = null,
+    next: ?*CancelLink = null,
+    registered: bool = false,
+
+    const Bucket = struct {
+        mu: wake.OsMutex = .{},
+        head: ?*CancelLink = null,
+    };
+
+    var buckets: [16]Bucket = @splat(.{});
+
+    fn bucketFor(ptr: usize) *Bucket {
+        return &buckets[(ptr >> 3) & 15];
+    }
+
+    fn register(
+        self: *CancelLink,
+        tok_opt: ?*const CancelToken,
+        waiter: *SyncWaiter,
+        reactor_wake: ?*wake.WakeSignal,
+    ) void {
+        const tok = tok_opt orelse return;
+        const ptr = @intFromPtr(tok);
+        self.* = .{
+            .token_ptr = ptr,
+            .waiter = waiter,
+            .reactor_wake = reactor_wake,
+            .next = null,
+            .registered = true,
+        };
+        const b = bucketFor(ptr);
+        b.mu.lock();
+        self.next = b.head;
+        b.head = self;
+        b.mu.unlock();
+        // Close register-vs-cancel race with zero lost wakeups.
+        if (tok.isCanceled()) {
+            waiter.ev.set(waiter.io);
+            if (reactor_wake) |rw| rw.signal();
+        }
+    }
+
+    fn unregister(self: *CancelLink) void {
+        if (!self.registered) return;
+        const b = bucketFor(self.token_ptr);
+        b.mu.lock();
+        var link = &b.head;
+        while (link.*) |node| {
+            if (node == self) {
+                link.* = node.next;
+                self.next = null;
+                break;
+            }
+            link = &node.next;
+        }
+        b.mu.unlock();
+        self.registered = false;
+    }
+
+    fn notifyToken(tok: *const CancelToken) void {
+        const ptr = @intFromPtr(tok);
+        const b = bucketFor(ptr);
+        b.mu.lock();
+        defer b.mu.unlock();
+        var cur = b.head;
+        while (cur) |item| : (cur = item.next) {
+            if (item.token_ptr == ptr) {
+                item.waiter.ev.set(item.waiter.io);
+                if (item.reactor_wake) |rw| rw.signal();
+            }
+        }
+    }
+};
+
+/// Event-driven condition primitive replacing periodic `std.Io.Condition.waitTimeout` loops.
+/// Supports zero-timeout idle waits, exact user deadlines, and non-blocking `CancelToken` wakes.
+const NotifyCond = struct {
+    waiters: WaitList = .{},
+
+    fn broadcast(self: *NotifyCond, _: std.Io) void {
+        self.waiters.notifyAll();
+    }
+
+    fn waitUncancelable(self: *NotifyCond, io: std.Io, mutex: *std.Io.Mutex) void {
+        var waiter = SyncWaiter{ .io = io };
+        self.waiters.push(&waiter);
+        mutex.unlock(io);
+        waiter.ev.waitUncancelable(io);
+        self.waiters.remove(&waiter);
+        mutex.lockUncancelable(io);
+    }
+
+    /// Release `mutex`, sleep until `broadcast()`, `cancel_a`/`cancel_b`, `std.Io` cancel,
+    /// or exact monotonic `deadline_ns` (`null` = infinite kernel wait), then re-acquire `mutex`.
+    /// Returns `true` if the wait ended due to `deadline_ns` expiring.
+    fn waitCancelable(
+        self: *NotifyCond,
+        io: std.Io,
+        mutex: *std.Io.Mutex,
+        deadline_ns: ?i96,
+        cancel_a: ?*const CancelToken,
+        cancel_b: ?*const CancelToken,
+        reactor_wake: ?*wake.WakeSignal,
+        timeout_counter: ?*std.atomic.Value(u64),
+    ) error{Canceled}!bool {
+        var waiter = SyncWaiter{ .io = io };
+        var link_a: CancelLink = .{};
+        var link_b: CancelLink = .{};
+
+        self.waiters.push(&waiter);
+        link_a.register(cancel_a, &waiter, reactor_wake);
+        link_b.register(cancel_b, &waiter, reactor_wake);
+
+        mutex.unlock(io);
+
+        var timed_out = false;
+        var io_canceled = false;
+        if (deadline_ns) |dl| {
+            waiter.ev.waitTimeout(io, .{
+                .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = dl } },
+            }) catch |err| switch (err) {
+                error.Timeout => {
+                    timed_out = true;
+                    if (timeout_counter) |ctr| _ = ctr.fetchAdd(1, .monotonic);
+                },
+                error.Canceled => {
+                    io_canceled = true;
+                },
+            };
+        } else {
+            waiter.ev.wait(io) catch |err| switch (err) {
+                error.Canceled => {
+                    io_canceled = true;
+                },
+            };
+        }
+
+        // Unlink under leaf locks BEFORE stack frame unwinds so any concurrent
+        // `ev.set()` finishes cleanly before `waiter` is destroyed.
+        link_b.unregister();
+        link_a.unregister();
+        self.waiters.remove(&waiter);
+
+        mutex.lockUncancelable(io);
+        if (io_canceled) return error.Canceled;
+        return timed_out;
+    }
+};
+
 /// Lightweight cooperative cancellation token usable alongside native `std.Io` cancellation.
+/// `cancel()` is strictly non-blocking and never acquires Endpoint or Reactor transport locks.
 pub const CancelToken = struct {
     canceled: std.atomic.Value(bool) = .init(false),
 
     pub fn cancel(self: *CancelToken) void {
-        self.canceled.store(true, .release);
+        self.canceled.store(true, .seq_cst);
+        CancelLink.notifyToken(self);
     }
 
     pub fn isCanceled(self: *const CancelToken) bool {
@@ -447,6 +770,7 @@ const EphemeralRelayRoute = struct {
             };
             @memcpy(p.bytes[0..bytes.len], bytes);
             self.liveness_pending_pkt = p;
+            self.endpoint.signalRelayWake();
             return true;
         }
         self.clearControlPacket();
@@ -457,6 +781,7 @@ const EphemeralRelayRoute = struct {
         };
         @memcpy(p.bytes[0..bytes.len], bytes);
         self.liveness_pending_pkt = p;
+        self.endpoint.signalRelayWake();
         return true;
     }
 
@@ -512,6 +837,7 @@ const EphemeralRelayRoute = struct {
         p.len = bytes.len;
         p.expires = std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s;
         self.count += 1;
+        self.endpoint.signalRelayWake();
     }
 
     fn popPacket(self: *EphemeralRelayRoute) ?path.Packet {
@@ -528,9 +854,11 @@ const EphemeralRelayRoute = struct {
         while (self.popPacket()) |_| {}
     }
 
-    fn flushOutgoingLocked(self: *EphemeralRelayRoute, io: std.Io) void {
+    fn flushOutgoingLocked(self: *EphemeralRelayRoute, io: std.Io) usize {
         var buf: [2048]u8 = undefined;
+        var count: usize = 0;
         while (self.dgram_pair.drainDatagram(&buf)) |pkt| {
+            count += 1;
             // Ephemeral routes NEVER send on `l.port.socket` (zero UDP leakage).
             if (self.failed or self.revoked or self.detached) continue;
             if (self.active == .direct) {
@@ -542,6 +870,7 @@ const EphemeralRelayRoute = struct {
             if (self.relay_failed) continue;
             self.enqueuePacket(io, buf[0..pkt.len]);
         }
+        return count;
     }
 };
 
@@ -560,7 +889,7 @@ const ListenerEngine = struct {
     listener_ssl: ?*c.SSL,
     dgram_pair: openssl.DgramPair,
     mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
+    cond: NotifyCond = .{},
     pending: std.ArrayListUnmanaged(PendingInbound) = .empty,
     connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
     /// Dynamic per-instance `draft2` ephemeral routes `(peer, route_id != 0)`,
@@ -575,9 +904,10 @@ const ListenerEngine = struct {
     ephemeral_idle_ttl_ms: u32 = default_ephemeral_idle_ttl_ms,
     /// Pre-allocated pool (sized to `limits.max_handshakes`, protected by `ep.mutex`)
     /// so every inbound handshake gets a stable, non-evictable `InFlightPeerOp` the
-    /// instant its peer identity is authenticated in `listenerLoop` (zero runtime alloc).
+    /// instant its peer identity is authenticated in the Reactor (zero runtime alloc).
     admission_slots: []InboundAdmissionSlot = &.{},
-    worker_reserved: bool = false,
+    reactor_wake: *wake.WakeSignal = undefined,
+    rr_cursor: usize = 0,
 };
 
 const PendingDial = struct {
@@ -604,10 +934,10 @@ const ClientEngine = struct {
     domain_ssl: ?*c.SSL,
     dgram_pair: openssl.DgramPair,
     mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
+    cond: NotifyCond = .{},
     pending_dials: std.ArrayListUnmanaged(*PendingDial) = .empty,
     connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
-    worker_reserved: bool = false,
+    reactor_wake: *wake.WakeSignal = undefined,
     rr_cursor: usize = 0,
 };
 
@@ -628,23 +958,38 @@ const TransportOwner = union(enum) {
         };
     }
 
-    fn cond(self: TransportOwner) *std.Io.Condition {
+    fn cond(self: TransportOwner) *NotifyCond {
         return switch (self) {
             .listener => |l| &l.cond,
             .client => |cl| &cl.cond,
         };
     }
 
-    fn flushOutgoingLocked(self: TransportOwner, io: std.Io) void {
-        switch (self) {
-            .listener => |l| {
-                l.port.flush(io, &l.dgram_pair);
+    fn wakeSignal(self: TransportOwner) *wake.WakeSignal {
+        return switch (self) {
+            .listener => |l| l.reactor_wake,
+            .client => |cl| cl.reactor_wake,
+        };
+    }
+
+    fn flushOutgoingLocked(self: TransportOwner, io: std.Io) usize {
+        return switch (self) {
+            .listener => |l| blk: {
+                var n = l.port.flush(io, &l.dgram_pair);
                 for (l.ephemeral_routes.items) |r| {
-                    r.flushOutgoingLocked(io);
+                    n += r.flushOutgoingLocked(io);
                 }
+                break :blk n;
             },
             .client => |cl| cl.port.flush(io, &cl.dgram_pair),
-        }
+        };
+    }
+
+    /// Flush outgoing QUIC datagrams from a host/caller API call and signal the owning
+    /// engine loop so any newly installed OpenSSL timer is picked up immediately.
+    fn flushAndWakeLocked(self: TransportOwner, io: std.Io) void {
+        _ = self.flushOutgoingLocked(io);
+        self.wakeSignal().signal();
     }
 };
 
@@ -788,7 +1133,7 @@ const ConnectionState = struct {
                     @sizeOf(c.SSL_SHUTDOWN_EX_ARGS),
                 );
                 _ = c.SSL_handle_events(s);
-                self.owner.flushOutgoingLocked(self.endpoint.io);
+                self.owner.flushAndWakeLocked(self.endpoint.io);
             }
             c.SSL_free(s);
             self.ssl = null;
@@ -1049,7 +1394,7 @@ const EndpointState = struct {
     limits: Limits,
 
     mutex: std.Io.Mutex = .init,
-    cond: std.Io.Condition = .init,
+    cond: NotifyCond = .{},
     closing: std.atomic.Value(bool) = .init(false),
     shutdown_done: bool = false,
     revocation_seq: std.atomic.Value(u64) = .init(0),
@@ -1088,10 +1433,50 @@ const EndpointState = struct {
     relay_session: ?*RelaySession = null,
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,
+    listener_atomic: std.atomic.Value(?*ListenerEngine) = .init(null),
+    client_v4_atomic: std.atomic.Value(?*ClientEngine) = .init(null),
+    client_v6_atomic: std.atomic.Value(?*ClientEngine) = .init(null),
+    reactor_wake: wake.WakeSignal = .{},
+    reactor_started: bool = false,
+    reactor_worker_reserved: bool = false,
     group: std.Io.Group = .init,
 
     // Detach under the route's engine lock. Join callbacks only outside it.
     ice_retired: std.atomic.Value(?*ice.Agent) = .init(null),
+    relay_wake_sig: std.atomic.Value(?*wake.WakeSignal) = .init(null),
+
+    // Zero-allocation per-engine scheduling diagnostics counters.
+    reactor_sched: AtomicEngineWakeStats = .{},
+    client_sched: AtomicEngineWakeStats = .{},
+    listener_sched: AtomicEngineWakeStats = .{},
+    relay_sched: AtomicEngineWakeStats = .{},
+    sync_wait_timeouts: std.atomic.Value(u64) = .init(0),
+
+    fn signalRelayWake(self: *const EndpointState) void {
+        if (self.relay_wake_sig.load(.acquire)) |w| w.signal();
+    }
+
+    fn signalAllEngines(self: *EndpointState) void {
+        self.reactor_wake.signal();
+        self.signalRelayWake();
+    }
+
+    /// Start the single per-Endpoint Reactor executor on first listener or outbound bind.
+    /// Caller MUST hold `self.client_init_mutex`. Never spawns more than one Reactor task.
+    fn ensureReactorStartedLocked(self: *EndpointState) error{ ResourceExhausted, ConcurrencyUnavailable }!void {
+        if (self.reactor_started) {
+            self.reactor_wake.signal();
+            return;
+        }
+        try self.tracker.reserveWorker();
+        errdefer self.tracker.releaseWorker();
+        self.group.concurrent(self.io, reactorLoop, .{self}) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+        };
+        self.reactor_started = true;
+        self.reactor_worker_reserved = true;
+        self.reactor_wake.signal();
+    }
 
     fn drainIce(self: *EndpointState) void {
         if (!ice.enabled or self.ice_retired.load(.acquire) == null) return;
@@ -1445,7 +1830,9 @@ const EndpointState = struct {
         }
         self.mutex.unlock(self.io);
 
-        // Broadcast listener and shared client engine conditions so blocked waiters wake immediately.
+        // Broadcast listener and shared client engine conditions and wake signals so blocked
+        // waiters and sleeping engine/relay loops exit immediately.
+        self.signalAllEngines();
         if (self.listener) |l| {
             l.mutex.lockUncancelable(self.io);
             l.cond.broadcast(self.io);
@@ -1546,11 +1933,6 @@ const EndpointState = struct {
             l.port.close(self.io);
             l.mutex.unlock(self.io);
             self.drainIce();
-
-            if (l.worker_reserved) {
-                self.tracker.releaseWorker();
-                l.worker_reserved = false;
-            }
         }
 
         // Stop shared outbound client engines' sockets & domains, keeping structs alive until `destroy()`.
@@ -1573,13 +1955,14 @@ const EndpointState = struct {
                 cl.port.close(self.io);
                 cl.cond.broadcast(self.io);
                 cl.mutex.unlock(self.io);
-
-                if (cl.worker_reserved) {
-                    self.tracker.releaseWorker();
-                    cl.worker_reserved = false;
-                }
             }
         }
+
+        if (self.reactor_worker_reserved) {
+            self.tracker.releaseWorker();
+            self.reactor_worker_reserved = false;
+        }
+        self.reactor_started = false;
 
         self.mutex.lockUncancelable(self.io);
         self.shutdown_done = true;
@@ -1628,7 +2011,7 @@ const EndpointState = struct {
         }
         self.owned_connections.deinit(alloc);
 
-        // Now all `ConnectionState`s are gone; destroy `ListenerEngine` and shared `ClientEngine`s.
+        // Now all `ConnectionState`s are gone; destroy `ListenerEngine`, `ClientEngine`s, and Reactor wake.
         if (self.listener) |l| {
             l.ephemeral_routes.deinit(alloc);
             l.pending.deinit(alloc);
@@ -1640,10 +2023,11 @@ const EndpointState = struct {
             c.SSL_CTX_free(l.server_ctx);
             alloc.destroy(l);
             self.listener = null;
+            self.listener_atomic.store(null, .release);
         }
 
         const client_slots = [_]*?*ClientEngine{ &self.client_v4, &self.client_v6 };
-        for (client_slots) |slot| {
+        for (client_slots, 0..) |slot, sidx| {
             if (slot.*) |cl| {
                 cl.pending_dials.deinit(alloc);
                 cl.connections.deinit(alloc);
@@ -1653,8 +2037,14 @@ const EndpointState = struct {
                 c.SSL_CTX_free(cl.client_ctx);
                 alloc.destroy(cl);
                 slot.* = null;
+                if (sidx == 0) {
+                    self.client_v4_atomic.store(null, .release);
+                } else {
+                    self.client_v6_atomic.store(null, .release);
+                }
             }
         }
+        self.reactor_wake.deinit();
 
         var peer_it = self.peers.valueIterator();
         while (peer_it.next()) |entry| {
@@ -1718,6 +2108,9 @@ pub const Endpoint = struct {
         var cert_bundle = try openssl.createSelfSignedCert(id, config.cert_spec);
         errdefer cert_bundle.deinit();
 
+        var reactor_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
+        errdefer reactor_wake.deinit();
+
         state.* = .{
             .owned_runtime = owned_rt,
             .backing_allocator = runtime.allocator,
@@ -1731,6 +2124,7 @@ pub const Endpoint = struct {
             .cert_bundle = cert_bundle,
             .require_hybrid_kex = config.require_hybrid_kex,
             .limits = config.limits,
+            .reactor_wake = reactor_wake,
         };
         state.budget_alloc.tracker = &state.tracker;
         if (!state.tracker.tryReserveMemory(@sizeOf(EndpointState))) {
@@ -1748,9 +2142,6 @@ pub const Endpoint = struct {
 
     fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) InitError!void {
         const alloc = state.allocator();
-
-        try state.tracker.reserveWorker();
-        errdefer state.tracker.releaseWorker();
 
         const eng = try alloc.create(ListenerEngine);
         errdefer alloc.destroy(eng);
@@ -1775,7 +2166,7 @@ pub const Endpoint = struct {
             .listener_ssl = undefined,
             .dgram_pair = undefined,
             .admission_slots = admission_slots,
-            .worker_reserved = true,
+            .reactor_wake = &state.reactor_wake,
         };
 
         eng.server_ctx = try openssl.createServerCtx(
@@ -1796,10 +2187,16 @@ pub const Endpoint = struct {
         if (c.SSL_listen(lssl) != 1) return error.OpenSslError;
         eng.listener_ssl = lssl;
 
+        state.client_init_mutex.lockUncancelable(state.io);
+        defer state.client_init_mutex.unlock(state.io);
         state.listener = eng;
-        errdefer state.listener = null;
+        state.listener_atomic.store(eng, .release);
+        errdefer {
+            state.listener = null;
+            state.listener_atomic.store(null, .release);
+        }
 
-        try state.group.concurrent(state.io, listenerLoop, .{state});
+        try state.ensureReactorStartedLocked();
     }
 
     /// Stop admission and new work, wake all pending operations, and join endpoint tasks/callbacks.
@@ -1942,8 +2339,12 @@ pub const Endpoint = struct {
                 .client_route = if (binding.role == .dialer) &route_storage[0] else null,
             };
 
+            var sess_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
+            errdefer sess_wake.deinit();
+
             session.* = .{
                 .service_address = relay_cfg.address,
+                .wake_sig = sess_wake,
                 .protocol = relay_cfg.protocol,
                 .role = relay_cfg.role,
                 .listener = if (owner == .listener) owner.listener else null,
@@ -1965,13 +2366,18 @@ pub const Endpoint = struct {
 
             owner.port().routes = ptrs;
             owner.port().strict_routes = true;
+            owner.port().relay_wake.store(&session.wake_sig, .release);
+            st.relay_wake_sig.store(&session.wake_sig, .release);
             errdefer {
+                st.relay_wake_sig.store(null, .release);
+                owner.port().relay_wake.store(null, .release);
                 owner.port().routes = &.{};
                 owner.port().strict_routes = false;
             }
 
             try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
             st.relay_session = session;
+            owner.wakeSignal().signal();
         }
         registration.ready.waitUncancelable(st.io);
         if (st.isClosing()) return error.EndpointClosed;
@@ -2101,8 +2507,12 @@ pub const Endpoint = struct {
                 };
             }
 
+            var sess_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
+            errdefer sess_wake.deinit();
+
             session.* = .{
                 .service_address = relay_cfg.address,
+                .wake_sig = sess_wake,
                 .protocol = relay_cfg.protocol,
                 .role = relay_cfg.role,
                 .listener = listener_eng,
@@ -2129,9 +2539,11 @@ pub const Endpoint = struct {
                 if (listener_eng.connections.items.len != 0 or listener_eng.pending.items.len != 0) return error.PortBusy;
                 listener_eng.port.routes = listener_ptrs;
                 listener_eng.port.strict_routes = false;
+                listener_eng.port.relay_wake.store(&session.wake_sig, .release);
             }
             errdefer {
                 listener_eng.mutex.lockUncancelable(st.io);
+                listener_eng.port.relay_wake.store(null, .release);
                 listener_eng.port.routes = &.{};
                 listener_eng.port.strict_routes = false;
                 listener_eng.mutex.unlock(st.io);
@@ -2142,16 +2554,21 @@ pub const Endpoint = struct {
                 if (client_eng.connections.items.len != 0 or client_eng.pending_dials.items.len != 0) return error.PortBusy;
                 client_eng.port.routes = client_ptrs;
                 client_eng.port.strict_routes = false;
+                client_eng.port.relay_wake.store(&session.wake_sig, .release);
             }
             errdefer {
                 client_eng.mutex.lockUncancelable(st.io);
+                client_eng.port.relay_wake.store(null, .release);
                 client_eng.port.routes = &.{};
                 client_eng.port.strict_routes = false;
                 client_eng.mutex.unlock(st.io);
             }
+            st.relay_wake_sig.store(&session.wake_sig, .release);
+            errdefer st.relay_wake_sig.store(null, .release);
 
             try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
             st.relay_session = session;
+            st.reactor_wake.signal();
         }
         registration.ready.waitUncancelable(st.io);
         if (st.isClosing()) return error.EndpointClosed;
@@ -2252,10 +2669,12 @@ pub const Endpoint = struct {
         const session = st.relay_session orelse return;
         _ = session.network_epoch.fetchAdd(1, .release);
         session.wake.broadcast(st.io);
+        session.wake_sig.signal();
         inline for (.{ session.listener, session.client }) |maybe_engine| {
             if (maybe_engine) |engine| {
                 engine.mutex.lockUncancelable(st.io);
                 defer engine.mutex.unlock(st.io);
+                engine.reactor_wake.signal();
                 for (engine.port.routes) |route| {
                     if (route.ice_checks != null) {
                         route.ice_epoch +%= 1;
@@ -2354,6 +2773,28 @@ pub const Endpoint = struct {
 
     pub fn budgetSnapshot(self: *const Endpoint) BudgetSnapshot {
         return self.state.?.tracker.snapshot();
+    }
+
+    /// Snapshot per-engine scheduling wake causes and actual deadlines (zero allocation).
+    pub fn scheduleSnapshot(self: *const Endpoint) ScheduleSnapshot {
+        const st = self.state orelse return .{};
+        return .{
+            .reactor = st.reactor_sched.snapshot(),
+            .client = st.client_sched.snapshot(),
+            .listener = st.listener_sched.snapshot(),
+            .relay_link = st.relay_sched.snapshot(),
+            .sync_wait_timeouts = st.sync_wait_timeouts.load(.monotonic),
+        };
+    }
+
+    /// Reset per-engine scheduling counters before starting a measurement window.
+    pub fn resetScheduleStats(self: *Endpoint) void {
+        const st = self.state orelse return;
+        st.reactor_sched.reset();
+        st.client_sched.reset();
+        st.listener_sched.reset();
+        st.relay_sched.reset();
+        st.sync_wait_timeouts.store(0, .monotonic);
     }
 
     /// Provision/enroll a peer key and its address candidates (RFC 0003 §2 minimum direct profile).
@@ -3072,21 +3513,8 @@ pub const Endpoint = struct {
             if (deadline_ns) |dl| {
                 const now = std.Io.Clock.awake.now(st.io).nanoseconds;
                 if (now >= dl) return error.DeadlineExceeded;
-                const rem_ns = @min(dl - now, 10 * std.time.ns_per_ms);
-                st.cond.waitTimeout(st.io, &st.mutex, .{
-                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            } else {
-                st.cond.waitTimeout(st.io, &st.mutex, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
             }
+            _ = try st.cond.waitCancelable(st.io, &st.mutex, deadline_ns, opts.cancel, null, &st.reactor_wake, &st.sync_wait_timeouts);
         }
     }
 };
@@ -3203,7 +3631,7 @@ fn dialRaceCandidatesMode(
 ) ConnectError!Connection {
     const RaceShared = struct {
         mutex: std.Io.Mutex = .init,
-        done_cond: std.Io.Condition = .init,
+        done_cond: NotifyCond = .{},
         winner: ?Connection = null,
         last_err: ConnectError = error.NoRoute,
         next_idx: usize = 0,
@@ -3379,15 +3807,19 @@ fn dialRaceCandidatesMode(
             shared.race_cancel.cancel();
             break;
         }
-        shared.done_cond.waitTimeout(st.io, &shared.mutex, .{
-            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
-        }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => {
-                shared.race_cancel.cancel();
-                break;
-            },
-        };
+        const race_wait_res = shared.done_cond.waitCancelable(
+            st.io,
+            &shared.mutex,
+            deadline_ns,
+            caller_cancel,
+            &shared.race_cancel,
+            &st.reactor_wake,
+            null,
+        );
+        if (race_wait_res) |_| {} else |_| {
+            shared.race_cancel.cancel();
+            break;
+        }
     }
     // Seal the result under the same lock used by publishers. A second successful
     // dial may already be waiting for this lock and must close its own connection.
@@ -3462,9 +3894,6 @@ fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) C
     if (slot.*) |existing| return existing;
 
     const alloc = st.allocator();
-    st.tracker.reserveWorker() catch return error.ResourceExhausted;
-    errdefer st.tracker.releaseWorker();
-
     const eng = alloc.create(ClientEngine) catch return error.OutOfMemory;
     errdefer alloc.destroy(eng);
 
@@ -3500,13 +3929,21 @@ fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Family) C
         .client_ctx = client_ctx,
         .domain_ssl = domain_ssl,
         .dgram_pair = dgram_pair,
-        .worker_reserved = true,
+        .reactor_wake = &st.reactor_wake,
     };
 
+    const atomic_slot = switch (family) {
+        .ip4 => &st.client_v4_atomic,
+        .ip6 => &st.client_v6_atomic,
+    };
     slot.* = eng;
-    errdefer slot.* = null;
+    atomic_slot.store(eng, .release);
+    errdefer {
+        slot.* = null;
+        atomic_slot.store(null, .release);
+    }
 
-    st.group.concurrent(st.io, clientEngineLoop, .{ st, eng }) catch {
+    st.ensureReactorStartedLocked() catch {
         return error.ResourceExhausted;
     };
 
@@ -3693,7 +4130,7 @@ fn dialSingleCandidateDualCancel(
 
         // Drain any already-queued packets from sibling connections/dials first, then kick off
         // this dial's ClientHello and capture its fresh Initial SCID atomically under `eng.mutex`.
-        eng.port.flush(st.io, &eng.dgram_pair);
+        _ = eng.port.flush(st.io, &eng.dgram_pair);
         const init_rc = c.SSL_connect(ssl);
         if (init_rc == 1) {
             dial.state = .connected;
@@ -3721,7 +4158,8 @@ fn dialSingleCandidateDualCancel(
             }
         };
         const cid_ctx = OwnedCidCtx{ .eng = eng, .self_dial = &dial };
-        eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
+        _ = eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
+        eng.reactor_wake.signal();
         eng.cond.broadcast(st.io);
 
         while (dial.state == .handshaking) {
@@ -3745,13 +4183,7 @@ fn dialSingleCandidateDualCancel(
             const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
             if (now_ns >= deadline_ns) return error.DeadlineExceeded;
 
-            const rem_ns = @min(deadline_ns - now_ns, 5 * std.time.ns_per_ms);
-            eng.cond.waitTimeout(st.io, &eng.mutex, .{
-                .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-            }) catch |err| switch (err) {
-                error.Timeout => {},
-                error.Canceled => return error.Canceled,
-            };
+            _ = try eng.cond.waitCancelable(st.io, &eng.mutex, deadline_ns, cancel_a, cancel_b, eng.reactor_wake, &st.sync_wait_timeouts);
         }
 
         if (dial.state == .failed) {
@@ -3897,6 +4329,7 @@ const RelaySession = struct {
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     status: recovery.Status = .{},
     wake: std.Io.Condition = .init,
+    wake_sig: wake.WakeSignal = .{},
     network_epoch: std.atomic.Value(u64) = .init(0),
     protocol: relay.Protocol = .draft1,
     role: ?relay.Role = null,
@@ -3917,12 +4350,14 @@ const RelaySession = struct {
 
     fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
         const alloc = ep.allocator();
+        ep.relay_wake_sig.store(null, .release);
         if (self.listener) |l| {
             var detached_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
             var detached_len: usize = 0;
 
             l.mutex.lockUncancelable(ep.io);
             l.active_relay_gen = 0;
+            l.port.relay_wake.store(null, .release);
             for (l.ephemeral_routes.items) |r| {
                 if (r.ice_checks != null) detachEphemeralIceLocked(ep, r, .address_changed);
                 r.stopProbing();
@@ -3953,6 +4388,7 @@ const RelaySession = struct {
         }
         if (self.client) |cl| {
             cl.mutex.lockUncancelable(ep.io);
+            cl.port.relay_wake.store(null, .release);
             for (self.client_routes) |r| {
                 if (r.ice_checks != null) detachRouteIceLocked(ep, r, .address_changed);
                 r.stopProbing();
@@ -3964,6 +4400,7 @@ const RelaySession = struct {
             cl.mutex.unlock(ep.io);
         }
         ep.drainIce();
+        self.wake_sig.deinit();
         if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
         if (self.client_routes.len > 0) alloc.free(self.client_routes);
         if (self.route_storage.len > 0) alloc.free(self.route_storage);
@@ -4112,7 +4549,9 @@ fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: PeerId
             probe.success(&reply, msg.tx, keys.send, cr.logical);
             // Dedicated bounded 1-slot control queue strictly accounted in BudgetTracker;
             // never bypasses `max_queued_bytes`, drained ahead of data packets.
-            _ = cr.enqueueControl(io, &reply);
+            if (cr.enqueueControl(io, &reply)) {
+                if (cl.port.relay_wake.load(.acquire)) |w| w.signal();
+            }
             return;
         }
     }
@@ -4126,10 +4565,11 @@ fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: PeerId
 ///   and `ephemeral_liveness_timeout_ms` (decoupled from `dial_timeout_ms`), starting the
 ///   reply timeout ONLY after `runRelayLink` confirms actual WSS transmission so local
 ///   budget pressure or queue expiry never causes false disconnects of healthy idle streams.
-fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) void {
+fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) bool {
     const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
     const max_unconnected_ns: i96 = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
     const quiet_before_probe_ns: i96 = @as(i96, l.ephemeral_liveness_quiet_ms) * std.time.ns_per_ms;
+    var did_work = false;
 
     var i: usize = 0;
     while (i < l.ephemeral_routes.items.len) {
@@ -4180,6 +4620,7 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
                                 r.liveness_attempts = 0;
                                 r.liveness_deadline_ns = 0;
                                 r.liveness_next_ns = 0;
+                                did_work = true;
                             }
                         }
                     },
@@ -4189,6 +4630,7 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
                         if (r.liveness_pending_pkt) |p| {
                             if (now_ns >= p.expires) {
                                 r.resetLivenessLocked();
+                                did_work = true;
                             }
                         } else {
                             // Control packet was popped by `runRelayLink` and is currently in-flight to WSS;
@@ -4199,12 +4641,14 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
                         if (now_ns >= r.liveness_deadline_ns) {
                             r.failed = true;
                             stale_or_bad = true;
+                            did_work = true;
                         } else if (r.liveness_attempts < 2 and now_ns >= r.liveness_next_ns and r.liveness_pending_pkt == null) {
                             var pkt: [probe.size]u8 = undefined;
                             probe.request(&pkt, r.liveness_tx, keys.send);
                             if (r.enqueueControlPacket(ep.io, &pkt)) {
                                 r.liveness_attempts += 1;
                                 r.liveness_next_ns = r.liveness_deadline_ns;
+                                did_work = true;
                             }
                         }
                     },
@@ -4213,6 +4657,7 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
         }
 
         if (stale_or_bad or idle_expired or unconnected_expired) {
+            did_work = true;
             _ = l.ephemeral_routes.swapRemove(i);
             if (r.ice_checks != null) {
                 r.ice_epoch +%= 1;
@@ -4238,6 +4683,7 @@ fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96
             i += 1;
         }
     }
+    return did_work;
 }
 
 const RelayRegistration = struct {
@@ -4483,9 +4929,9 @@ fn reconnectRelay(ep: *EndpointState, session: *RelaySession, cfg: relay.Config)
             while (!ep.isClosing() and epoch == session.network_epoch.load(.acquire)) {
                 const now = std.Io.Clock.awake.now(io).nanoseconds;
                 if (now >= deadline) break;
-                const wake = @min(deadline, now + 100 * std.time.ns_per_ms);
+                const wake_ns = @min(deadline, now + 100 * std.time.ns_per_ms);
                 session.wake.waitTimeout(io, &ep.client_init_mutex, .{
-                    .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake } },
+                    .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake_ns } },
                 }) catch |err| switch (err) {
                     error.Timeout => {},
                     error.Canceled => return error.Canceled,
@@ -4661,6 +5107,9 @@ fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, 
 
 fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Client, initial_epoch: u64, wss_gen: u64) !void {
     const io = ep.io;
+    client.setWakeSignal(&session.wake_sig);
+    defer client.setWakeSignal(null);
+
     var epoch = initial_epoch;
     var ping_deadline: i96 = 0;
     defer if (ping_deadline != 0) ep.tracker.releaseTimer();
@@ -4675,12 +5124,14 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                 ep.tracker.releaseTimer();
             } else if (std.Io.Clock.awake.now(io).nanoseconds >= ping_deadline) return error.DeadlineExceeded;
         }
+        var ping_sent = false;
         if (latest != epoch and ping_deadline == 0) {
             // Coalesce interface changes. A reachable link need not be torn down.
             if (ep.tracker.reserveTimer()) |_| {
                 epoch = latest;
                 ping_deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
                 try client.ping();
+                ping_sent = true;
             } else |_| {}
         }
         // Fair round-robin outbound drain across all static peers & directions (up to 8 packets/tick).
@@ -4724,9 +5175,9 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
         // Fair round-robin outbound drain across dynamic draft2 ephemeral routes (up to 8 packets/tick).
         // Dedicated control packets drain ahead of data packets and backfill `.sent` ONLY after
         // `client.sendToRoute` actually completes outside `l.mutex`.
+        var eph_sent: usize = 0;
         if (session.protocol == .draft2 and session.role == .listener) {
             if (session.listener) |l| {
-                var eph_sent: usize = 0;
                 while (eph_sent < 8) {
                     const Popped = struct {
                         peer: PeerId,
@@ -4794,14 +5245,55 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                             }
                         }
                         l.mutex.unlock(io);
+                        // Wake listener so it schedules the newly armed liveness retry/deadline timer.
+                        l.reactor_wake.signal();
                     }
                     eph_sent += 1;
                 }
             }
         }
 
-        const event = (try client.poll(2)) orelse continue;
-        if (ep.isClosing()) break;
+        // Compute exact nearest wait deadline for the relay TCP poll (null = infinite kernel sleep!).
+        const poll_wait_ms: ?u32 = blk_w: {
+            if (sent_this_tick >= 8 or eph_sent >= 8) break :blk_w 0;
+            if (ping_deadline != 0) {
+                const now_w = std.Io.Clock.awake.now(io).nanoseconds;
+                if (now_w >= ping_deadline) break :blk_w 0;
+                const rem = @divTrunc((ping_deadline - now_w) + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+                break :blk_w @intCast(@min(rem, std.math.maxInt(u32)));
+            }
+            break :blk_w null;
+        };
+        ep.relay_sched.recordWait(poll_wait_ms);
+        const outcome = try client.pollWait(poll_wait_ms);
+        _ = ep.relay_sched.turns.fetchAdd(1, .monotonic);
+        if (ep.isClosing()) {
+            _ = ep.relay_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            break;
+        }
+        const event: relay.Event = switch (outcome) {
+            .event => |ev| blk_ev: {
+                _ = ep.relay_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
+                break :blk_ev ev;
+            },
+            .pong => {
+                _ = ep.relay_sched.pong_wakes.fetchAdd(1, .monotonic);
+                continue;
+            },
+            .control_wake => {
+                _ = ep.relay_sched.control_wakes.fetchAdd(1, .monotonic);
+                continue;
+            },
+            .timeout => {
+                if (sent_this_tick > 0 or eph_sent > 0 or ping_sent) {
+                    _ = ep.relay_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
+                } else {
+                    _ = ep.relay_sched.timeout_empty_wakes.fetchAdd(1, .monotonic);
+                    _ = ep.relay_sched.empty_turns.fetchAdd(1, .monotonic);
+                }
+                continue;
+            },
+        };
 
         switch (event) {
             .packet => |pkt| {
@@ -4815,21 +5307,25 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                     const lr = slot.listener_route orelse continue;
                     const l = session.listener orelse continue;
                     const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                    var wake_listener = false;
                     l.mutex.lockUncancelable(io);
                     if (!ep.isClosing() and l.active_relay_gen == wss_gen and !lr.revoked and !lr.opening and !lr.failed) {
                         if (probe.isProbe(pkt.data)) {
                             if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |r| {
                                 handleEphemeralProbeLocked(l, r, pkt.data, now_ns);
+                                wake_listener = true;
                             }
                         } else if (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, lr.logical, now_ns)) |r| {
                             if (r.receiveRelay()) {
                                 if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
                                 _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
                                 l.cond.broadcast(io);
+                                wake_listener = true;
                             }
                         } else |_| {}
                     }
                     l.mutex.unlock(io);
+                    if (wake_listener) l.reactor_wake.signal();
                     continue;
                 }
 
@@ -4837,26 +5333,32 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                 if (slot.client_route == null) {
                     if (slot.listener_route) |lr| {
                         const l = session.listener.?;
+                        var wake_l = false;
                         l.mutex.lockUncancelable(io);
                         if (lr.receiveRelay() and !ep.isClosing()) {
                             _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
+                            wake_l = true;
                         }
                         l.mutex.unlock(io);
+                        if (wake_l) l.reactor_wake.signal();
                     }
                     continue;
                 }
                 if (slot.listener_route == null) {
                     const cr = slot.client_route.?;
                     const cl = session.client.?;
+                    var wake_c = false;
                     cl.mutex.lockUncancelable(io);
                     if (cr.receiveRelay() and !ep.isClosing()) {
                         if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
                             handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
                         } else {
                             _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                            wake_c = true;
                         }
                     }
                     cl.mutex.unlock(io);
+                    if (wake_c) cl.reactor_wake.signal();
                     continue;
                 }
 
@@ -4877,33 +5379,41 @@ fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Clien
                 const cr = slot.client_route.?;
                 const cl = session.client.?;
                 var handled_by_client = false;
+                var wake_c = false;
                 {
                     cl.mutex.lockUncancelable(io);
                     if (matchesActiveClientCidLocked(cl, slot.peer, hdr)) {
                         handled_by_client = true;
                         if (cr.receiveRelay() and !ep.isClosing()) {
                             _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                            wake_c = true;
                         }
                     }
                     cl.mutex.unlock(io);
                 }
+                if (wake_c) cl.reactor_wake.signal();
                 if (!handled_by_client) {
                     const lr = slot.listener_route.?;
                     const l = session.listener.?;
+                    var wake_l = false;
                     l.mutex.lockUncancelable(io);
                     if (lr.receiveRelay() and !ep.isClosing()) {
                         _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
+                        wake_l = true;
                     }
                     l.mutex.unlock(io);
+                    if (wake_l) l.reactor_wake.signal();
                 }
             },
             .unavailable => |peer| {
                 // Only affect the unreachable peer's stable route; keep WSS session alive for all other peers!
                 handlePeerUnavailable(ep, session, peer, 0, wss_gen);
+                ep.signalAllEngines();
             },
             .unavailable_route => |u| {
                 // Only affect the specific unreachable ephemeral dialer route; sibling instances stay alive!
                 handlePeerUnavailable(ep, session, u.peer, u.route_id, wss_gen);
+                ep.signalAllEngines();
             },
         }
     }
@@ -5203,160 +5713,303 @@ fn tickPaths(ep: *EndpointState, engine: anytype) void {
     }
 }
 
-// UDP readiness wakes the engine immediately. Cap an idle sleep because
-// another task may install an earlier timer while the socket is waiting.
-// Relay packets arrive through a separate BIO and cannot wake this socket.
-fn receiveWaitMs(domain: *c.SSL, busy: bool) u32 {
-    if (busy) return 2;
+fn mergeDeadline(a: ?i96, b: ?i96) ?i96 {
+    if (a == null) return b;
+    if (b == null) return a;
+    return @min(a.?, b.?);
+}
+
+/// Query OpenSSL's exact next QUIC timer event without artificial 20ms caps.
+/// Returns `null` when OpenSSL reports `is_infinite != 0` (true infinite OS sleep).
+fn sslNextDeadlineNs(domain: *c.SSL, now_ns: i96, sched: *AtomicEngineWakeStats) ?i96 {
     var tv: c.struct_timeval = undefined;
     var infinite: c_int = 0;
-    if (c.SSL_get_event_timeout(domain, &tv, &infinite) != 1) return 2;
-    if (infinite != 0 or tv.tv_sec > 0) return 20;
-    if (tv.tv_usec <= 0) return 1;
-    return @intCast(@min(20, @divTrunc(tv.tv_usec + 999, 1000)));
-}
-
-fn clientEngineLoop(ep: *EndpointState, eng: *ClientEngine) void {
-    var rx_buf: [2048]u8 = undefined;
-
-    var wait_ms: u32 = 2;
-    while (!ep.isClosing()) {
-        const recv_res = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
-        });
-
-        eng.mutex.lockUncancelable(ep.io);
-        if (ep.isClosing()) {
-            eng.mutex.unlock(ep.io);
-            break;
-        }
-        const domain_ssl = eng.domain_ssl orelse {
-            eng.mutex.unlock(ep.io);
-            break;
-        };
-
-        if (recv_res) |msg| {
-            receiveUdp(ep, eng, msg);
-            // Drain a bounded burst of queued datagrams (fairness cap: 32 packets/tick).
-            var burst: usize = 0;
-            while (burst < 32) : (burst += 1) {
-                const extra = eng.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
-                }) catch break;
-                receiveUdp(ep, eng, extra);
-            }
-        } else |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => {
-                eng.mutex.unlock(ep.io);
-                break;
-            },
-            else => {
-                eng.mutex.unlock(ep.io);
-                break;
-            },
-        }
-
-        _ = c.SSL_handle_events(domain_ssl);
-
-        // Advance pending outbound handshakes in round-robin order.
-        const dial_len = eng.pending_dials.items.len;
-        if (dial_len > 0) {
-            const start = eng.rr_cursor % dial_len;
-            var offset: usize = 0;
-            while (offset < dial_len) : (offset += 1) {
-                const d = eng.pending_dials.items[(start + offset) % dial_len];
-                if (d.state != .handshaking) continue;
-                const s = d.ssl orelse continue;
-                const rc = c.SSL_connect(s);
-                if (rc == 1) {
-                    d.state = .connected;
-                } else {
-                    const ec = c.SSL_get_error(s, rc);
-                    if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
-                        d.state = .failed;
-                        d.err = classifySharedClientHandshakeFailure(s);
-                    }
-                }
-            }
-        }
-
-        // Advance active outbound connections in round-robin order for fairness.
-        const conn_len = eng.connections.items.len;
-        if (conn_len > 0) {
-            const start = eng.rr_cursor % conn_len;
-            var offset: usize = 0;
-            while (offset < conn_len) : (offset += 1) {
-                const conn = eng.connections.items[(start + offset) % conn_len];
-                if (conn.closed) continue;
-                if (conn.ssl != null) {
-                    conn.checkRemoteCloseLocked();
-                    if (!conn.closed) {
-                        conn.pollIncomingStreamsLocked();
-                        for (conn.streams.items) |st| {
-                            conn.syncStreamWriteUsageLocked(st);
-                        }
-                    }
-                }
-            }
-        }
-
-        eng.rr_cursor +%= 1;
-        tickPaths(ep, eng);
-        (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
-        wait_ms = receiveWaitMs(domain_ssl, eng.pending_dials.items.len != 0 or eng.port.routes.len != 0);
-        eng.cond.broadcast(ep.io);
-        eng.mutex.unlock(ep.io);
-        ep.drainIce();
+    if (c.SSL_get_event_timeout(domain, &tv, &infinite) != 1) {
+        return now_ns + 5 * std.time.ns_per_ms;
     }
+    if (infinite != 0) {
+        _ = sched.ssl_timeout_infinite.fetchAdd(1, .monotonic);
+        return null;
+    }
+    if (tv.tv_sec > 0 or tv.tv_usec > 20_000) {
+        _ = sched.ssl_timeout_gt20ms.fetchAdd(1, .monotonic);
+    }
+    const sec_ns: i128 = @as(i128, @max(tv.tv_sec, 0)) * std.time.ns_per_s;
+    const usec_ns: i128 = @as(i128, @max(tv.tv_usec, 0)) * std.time.ns_per_us;
+    const span_ns: i96 = @intCast(@min(sec_ns + usec_ns, std.math.maxInt(i64)));
+    return now_ns +| span_ns;
 }
 
-fn listenerLoop(ep: *EndpointState) void {
-    const l = ep.listener orelse return;
-    var rx_buf: [2048]u8 = undefined;
+fn nextAutoDeadlineNs(state: *const adaptive.State) i96 {
+    if (state.challenge) |ch| return ch.expires;
+    return state.next;
+}
 
-    var wait_ms: u32 = 2;
-    while (!ep.isClosing()) {
-        const recv_res = l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-            .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
-        });
-
-        l.mutex.lockUncancelable(ep.io);
-        if (ep.isClosing()) {
-            l.mutex.unlock(ep.io);
-            break;
+fn nextPortDeadlineNs(port: *const Port, now_ns: i96) ?i96 {
+    var next_dl: ?i96 = null;
+    for (port.routes) |route| {
+        if (route.revoked or route.opening) continue;
+        if (route.auto) |*a| {
+            next_dl = mergeDeadline(next_dl, nextAutoDeadlineNs(a));
         }
+        // ICE agents wake the Reactor directly via `rx_wake`/`state_wake` callbacks;
+        // keep a coarse safety poll only if a custom non-wake carrier is active.
+        if (route.carrier != null and route.ice_agent == null) {
+            next_dl = mergeDeadline(next_dl, now_ns + 10 * std.time.ns_per_ms);
+        }
+    }
+    return next_dl;
+}
 
-        if (recv_res) |msg| {
-            receiveUdp(ep, l, msg);
-            // Service timers and queued relay packets even under sustained UDP.
-            for (0..32) |_| {
-                const extra = l.port.socket.receiveTimeout(ep.io, &rx_buf, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMicroseconds(20) },
-                }) catch break;
-                receiveUdp(ep, l, extra);
+fn nextEphemeralRouteDeadlineNs(
+    ep: *EndpointState,
+    l: *const ListenerEngine,
+    r: *const EphemeralRelayRoute,
+    now_ns: i96,
+) ?i96 {
+    var next_dl: ?i96 = null;
+    if (r.isAliveForGen(l.active_relay_gen)) {
+        if (r.listener_ssl) |rssl| {
+            next_dl = mergeDeadline(next_dl, sslNextDeadlineNs(rssl, now_ns, &ep.reactor_sched));
+        }
+    }
+    if (!r.revoked and !r.failed and !r.detached) {
+        if (r.auto) |*a| {
+            next_dl = mergeDeadline(next_dl, nextAutoDeadlineNs(a));
+        }
+        if (r.carrier != null and r.ice_agent == null) {
+            next_dl = mergeDeadline(next_dl, now_ns + 5 * std.time.ns_per_ms);
+        }
+        const quiet_ns: i96 = @as(i96, l.ephemeral_liveness_quiet_ms) * std.time.ns_per_ms;
+        const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
+        if (r.active_refs > 0 and r.ever_connected and !r.relay_failed and r.active == .relay) {
+            switch (r.liveness_state) {
+                .idle => {
+                    const quiet_at = r.last_activity_ns +| quiet_ns;
+                    const probe_at = @max(quiet_at, r.liveness_next_ns);
+                    next_dl = mergeDeadline(next_dl, probe_at);
+                },
+                .queued => {
+                    if (r.liveness_pending_pkt) |cp| {
+                        next_dl = mergeDeadline(next_dl, cp.expires);
+                    }
+                },
+                .sent => {
+                    next_dl = mergeDeadline(next_dl, r.liveness_deadline_ns);
+                },
             }
-        } else |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => {
-                l.mutex.unlock(ep.io);
-                break;
-            },
-            else => {
-                l.mutex.unlock(ep.io);
-                break;
-            },
+        } else if (r.active_refs == 0) {
+            if (!r.ever_connected) {
+                const hs_ttl = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
+                next_dl = mergeDeadline(next_dl, r.created_ns +| hs_ttl);
+            } else {
+                next_dl = mergeDeadline(next_dl, r.last_activity_ns +| idle_ttl_ns);
+            }
         }
+    }
+    return next_dl;
+}
 
-        const lssl = l.listener_ssl orelse {
-            l.mutex.unlock(ep.io);
-            break;
+const ReadyInbound = struct {
+    started_at_ns: i96,
+    started_rev_seq: u64,
+    ssl: *c.SSL,
+    peer_id: PeerId,
+    slot: *InboundAdmissionSlot,
+    ephemeral_route: ?*EphemeralRelayRoute,
+    alpn_buf: [255]u8,
+    alpn_len: u8,
+};
+
+const StepResult = struct {
+    did_work: bool = false,
+    udp_packets: usize = 0,
+    next_deadline_ns: ?i96 = null,
+};
+
+/// Reject an authenticated inbound handshake immediately without ever falling back to
+/// inline `AdmissionFn` or `ConnectionHandlerFn` execution inside the Reactor (RFC-0006 §4.1).
+fn rejectUnspawnedInbound(ep: *EndpointState, l: *ListenerEngine, item: ReadyInbound) void {
+    ep.mutex.lockUncancelable(ep.io);
+    ep.releaseInboundSlotLocked(item.slot);
+    ep.mutex.unlock(ep.io);
+
+    l.mutex.lockUncancelable(ep.io);
+    closeAndFreeQuicSsl(item.ssl, .{ .listener = l }, ep.io);
+    if (item.ephemeral_route) |r| {
+        if (r.active_refs > 0) r.active_refs -= 1;
+    }
+    l.mutex.unlock(ep.io);
+
+    ep.tracker.releaseHandshake(null);
+    if (item.ephemeral_route) |r| r.release();
+}
+
+fn stepClientLocked(
+    ep: *EndpointState,
+    eng: *ClientEngine,
+    sock_readable: bool,
+    control_ready: bool,
+    now_ns: i96,
+    rx_buf: []u8,
+) StepResult {
+    var res: StepResult = .{};
+    eng.mutex.lockUncancelable(ep.io);
+    defer eng.mutex.unlock(ep.io);
+
+    if (ep.isClosing()) return res;
+    const domain_ssl = eng.domain_ssl orelse return res;
+
+    if (sock_readable) {
+        // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
+        var burst: usize = 0;
+        while (burst < 32) : (burst += 1) {
+            const msg = wake.tryRecvUdpNonBlock(eng.port.socket.handle, rx_buf) orelse break;
+            res.did_work = true;
+            res.udp_packets += 1;
+            receiveUdp(ep, eng, msg);
+        }
+        // If we hit the fairness cap, schedule an immediate continuation without sleeping.
+        if (burst == 32) res.next_deadline_ns = now_ns;
+    }
+
+    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    _ = c.SSL_handle_events(domain_ssl);
+    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+
+    // Advance pending outbound handshakes in round-robin order.
+    const dial_len = eng.pending_dials.items.len;
+    if (dial_len > 0) {
+        const start = eng.rr_cursor % dial_len;
+        var offset: usize = 0;
+        while (offset < dial_len) : (offset += 1) {
+            const d = eng.pending_dials.items[(start + offset) % dial_len];
+            if (d.state != .handshaking) continue;
+            const s = d.ssl orelse continue;
+            const rc = c.SSL_connect(s);
+            if (rc == 1) {
+                d.state = .connected;
+                res.did_work = true;
+            } else {
+                const ec = c.SSL_get_error(s, rc);
+                if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
+                    d.state = .failed;
+                    d.err = classifySharedClientHandshakeFailure(s);
+                    res.did_work = true;
+                }
+            }
+        }
+    }
+
+    // Advance active outbound connections in round-robin order for fairness.
+    const conn_len = eng.connections.items.len;
+    if (conn_len > 0) {
+        const start = eng.rr_cursor % conn_len;
+        var offset: usize = 0;
+        while (offset < conn_len) : (offset += 1) {
+            const conn = eng.connections.items[(start + offset) % conn_len];
+            if (conn.closed) continue;
+            if (conn.ssl != null) {
+                const before_in = conn.incoming_streams.items.len;
+                conn.checkRemoteCloseLocked();
+                if (conn.closed) {
+                    res.did_work = true;
+                } else {
+                    conn.pollIncomingStreamsLocked();
+                    if (conn.incoming_streams.items.len != before_in) res.did_work = true;
+                    for (conn.streams.items) |st| {
+                        const before_q = st.tracked_queued_bytes;
+                        conn.syncStreamWriteUsageLocked(st);
+                        if (st.tracked_queued_bytes != before_q) res.did_work = true;
+                    }
+                }
+            }
+        }
+    }
+
+    eng.rr_cursor +%= 1;
+    tickPaths(ep, eng);
+    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    const flushed = (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
+    if (flushed > 0) res.did_work = true;
+
+    const ssl_dl = sslNextDeadlineNs(domain_ssl, now_ns, &ep.client_sched);
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, ssl_dl);
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextPortDeadlineNs(&eng.port, now_ns));
+
+    if (res.did_work or control_ready) {
+        eng.cond.broadcast(ep.io);
+    }
+    return res;
+}
+
+fn stepListenerLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    sock_readable: bool,
+    control_ready: bool,
+    now_ns: i96,
+    rx_buf: []u8,
+    newly_ready: *[16]ReadyInbound,
+    newly_ready_count: *usize,
+) StepResult {
+    var res: StepResult = .{};
+    l.mutex.lockUncancelable(ep.io);
+    defer l.mutex.unlock(ep.io);
+
+    if (ep.isClosing()) return res;
+    const lssl = l.listener_ssl orelse return res;
+
+    if (sock_readable) {
+        // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
+        var burst: usize = 0;
+        while (burst < 32) : (burst += 1) {
+            const msg = wake.tryRecvUdpNonBlock(l.port.socket.handle, rx_buf) orelse break;
+            res.did_work = true;
+            res.udp_packets += 1;
+            receiveUdp(ep, l, msg);
+        }
+        if (burst == 32) res.next_deadline_ns = now_ns;
+    }
+
+    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    _ = c.SSL_handle_events(lssl);
+    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+
+    // Accept any new inbound QUIC connections from the main listener.
+    while (c.SSL_accept_connection(lssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
+        res.did_work = true;
+        _ = c.SSL_set_blocking_mode(accepted, 0);
+        _ = c.SSL_set_default_stream_mode(accepted, c.SSL_DEFAULT_STREAM_MODE_NONE);
+
+        ep.tracker.reserveHandshake(ep.backing_allocator, null) catch {
+            closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
+            continue;
         };
-        _ = c.SSL_handle_events(lssl);
+        l.pending.append(ep.allocator(), .{
+            .ssl = accepted,
+            .started_at_ns = now_ns,
+            .started_rev_seq = ep.revocation_seq.load(.acquire),
+            .ephemeral_route = null,
+        }) catch {
+            ep.tracker.releaseHandshake(null);
+            closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
+            continue;
+        };
+    }
+    openssl.drainOpenSslErrors();
 
-        // Accept any new inbound QUIC connections from the main listener.
-        const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
-        while (c.SSL_accept_connection(lssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
+    // Drive each isolated `draft2` ephemeral route listener and bind accepted
+    // QUIC handshakes directly to their owning `EphemeralRelayRoute`.
+    for (l.ephemeral_routes.items) |r| {
+        if (!r.isAliveForGen(l.active_relay_gen)) continue;
+        const rssl = r.listener_ssl orelse continue;
+        if (c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
+        _ = c.SSL_handle_events(rssl);
+        if (c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
+        if (r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen) continue;
+        while (c.SSL_accept_connection(rssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
+            res.did_work = true;
             _ = c.SSL_set_blocking_mode(accepted, 0);
             _ = c.SSL_set_default_stream_mode(accepted, c.SSL_DEFAULT_STREAM_MODE_NONE);
 
@@ -5364,75 +6017,140 @@ fn listenerLoop(ep: *EndpointState) void {
                 closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
                 continue;
             };
+            r.retain();
+            r.active_refs += 1;
             l.pending.append(ep.allocator(), .{
                 .ssl = accepted,
                 .started_at_ns = now_ns,
                 .started_rev_seq = ep.revocation_seq.load(.acquire),
-                .ephemeral_route = null,
+                .ephemeral_route = r,
             }) catch {
                 ep.tracker.releaseHandshake(null);
                 closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
+                if (r.active_refs > 0) r.active_refs -= 1;
+                r.release();
                 continue;
             };
         }
         openssl.drainOpenSslErrors();
+    }
 
-        // Drive each isolated `draft2` ephemeral route listener and bind accepted
-        // QUIC handshakes directly to their owning `EphemeralRelayRoute` (Ruling 2).
-        for (l.ephemeral_routes.items) |r| {
-            if (!r.isAliveForGen(l.active_relay_gen)) continue;
-            const rssl = r.listener_ssl orelse continue;
-            _ = c.SSL_handle_events(rssl);
-            if (r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen) continue;
-            while (c.SSL_accept_connection(rssl, c.SSL_ACCEPT_CONNECTION_NO_BLOCK)) |accepted| {
-                _ = c.SSL_set_blocking_mode(accepted, 0);
-                _ = c.SSL_set_default_stream_mode(accepted, c.SSL_DEFAULT_STREAM_MODE_NONE);
-
-                ep.tracker.reserveHandshake(ep.backing_allocator, null) catch {
-                    closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
-                    continue;
-                };
-                r.retain();
-                r.active_refs += 1;
-                l.pending.append(ep.allocator(), .{
-                    .ssl = accepted,
-                    .started_at_ns = now_ns,
-                    .started_rev_seq = ep.revocation_seq.load(.acquire),
-                    .ephemeral_route = r,
-                }) catch {
-                    ep.tracker.releaseHandshake(null);
-                    closeAndFreeQuicSsl(accepted, .{ .listener = l }, ep.io);
-                    if (r.active_refs > 0) r.active_refs -= 1;
-                    r.release();
-                    continue;
-                };
+    // Advance pending inbound handshakes.
+    const dial_timeout_ns: i96 = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
+    var pi: usize = 0;
+    while (pi < l.pending.items.len) {
+        const p = l.pending.items[pi];
+        const elapsed_ms = @divTrunc(now_ns - p.started_at_ns, std.time.ns_per_ms);
+        const eph_invalid = if (p.ephemeral_route) |r|
+            (r.revoked or r.failed or r.detached or r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen)
+        else
+            false;
+        if (elapsed_ms > ep.limits.dial_timeout_ms or eph_invalid) {
+            res.did_work = true;
+            _ = l.pending.swapRemove(pi);
+            ep.tracker.releaseHandshake(null);
+            closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+            if (p.ephemeral_route) |r| {
+                if (r.active_refs > 0) r.active_refs -= 1;
+                r.release();
             }
-            openssl.drainOpenSslErrors();
+            continue;
         }
 
-        // Advance pending inbound handshakes.
-        const ReadyInbound = struct {
-            started_at_ns: i96,
-            started_rev_seq: u64,
-            ssl: *c.SSL,
-            peer_id: PeerId,
-            slot: *InboundAdmissionSlot,
-            ephemeral_route: ?*EphemeralRelayRoute,
-            alpn_buf: [255]u8,
-            alpn_len: u8,
-        };
-        var newly_ready: [16]ReadyInbound = undefined;
-        var newly_ready_count: usize = 0;
+        const rc = c.SSL_accept(p.ssl);
+        if (rc == 1) {
+            res.did_work = true;
+            _ = l.pending.swapRemove(pi);
+            var keep_eph_ref = false;
+            defer if (!keep_eph_ref) {
+                if (p.ephemeral_route) |r| {
+                    if (r.active_refs > 0) r.active_refs -= 1;
+                    r.release();
+                }
+            };
+            const peer_cert = c.SSL_get1_peer_certificate(p.ssl);
+            if (peer_cert == null) {
+                ep.tracker.releaseHandshake(null);
+                closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                continue;
+            }
+            defer c.X509_free(peer_cert.?);
 
-        var pi: usize = 0;
-        while (pi < l.pending.items.len) {
-            const p = l.pending.items[pi];
-            const elapsed_ms = @divTrunc(now_ns - p.started_at_ns, std.time.ns_per_ms);
-            const eph_invalid = if (p.ephemeral_route) |r|
-                (r.revoked or r.failed or r.detached or r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen)
-            else
-                false;
-            if (elapsed_ms > ep.limits.dial_timeout_ms or eph_invalid) {
+            const peer_id = switch (openssl.validatePeerCert(peer_cert.?, .client, null)) {
+                .ok => |pid| pid,
+                .err => {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                },
+            };
+
+            if (p.ephemeral_route) |r| {
+                const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and !r.relay_failed and l.active_relay_gen != 0 and r.wss_gen == l.active_relay_gen;
+                const port_ok = if (l.port.routes.len > 0) blk: {
+                    if (l.port.findRouteByPeer(peer_id)) |route| {
+                        break :blk !route.revoked and !route.opening and !route.failed;
+                    }
+                    break :blk !l.port.strict_routes;
+                } else true;
+                if (!outer_ok or !port_ok) {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                }
+            } else if (l.port.routes.len > 0) {
+                const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
+                    route.admitsHandshake(peer_id, p.started_at_ns)
+                else
+                    !l.port.strict_routes;
+                if (!allowed_on_port) {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                }
+            }
+            const sel_alpn = openssl.getSelectedAlpn(p.ssl) orelse {
+                ep.tracker.releaseHandshake(null);
+                closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                continue;
+            };
+
+            if (newly_ready_count.* < newly_ready.len) {
+                const maybe_slot: ?*InboundAdmissionSlot = blk: {
+                    ep.mutex.lockUncancelable(ep.io);
+                    defer ep.mutex.unlock(ep.io);
+                    if (ep.isClosing() or ep.isPreLinkInboundRevokedLocked(peer_id, p.started_rev_seq)) {
+                        break :blk null;
+                    }
+                    break :blk ep.acquireInboundSlotLocked(l, peer_id);
+                };
+                const slot = maybe_slot orelse {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                };
+                var item = ReadyInbound{
+                    .started_at_ns = p.started_at_ns,
+                    .started_rev_seq = p.started_rev_seq,
+                    .ssl = p.ssl,
+                    .peer_id = peer_id,
+                    .slot = slot,
+                    .ephemeral_route = p.ephemeral_route,
+                    .alpn_buf = undefined,
+                    .alpn_len = @intCast(sel_alpn.len),
+                };
+                @memcpy(item.alpn_buf[0..sel_alpn.len], sel_alpn);
+                newly_ready[newly_ready_count.*] = item;
+                newly_ready_count.* += 1;
+                keep_eph_ref = true;
+            } else {
+                ep.tracker.releaseHandshake(null);
+                closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+            }
+        } else {
+            const err_code = c.SSL_get_error(p.ssl, rc);
+            if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
+                res.did_work = true;
                 _ = l.pending.swapRemove(pi);
                 ep.tracker.releaseHandshake(null);
                 closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
@@ -5442,162 +6160,237 @@ fn listenerLoop(ep: *EndpointState) void {
                 }
                 continue;
             }
-
-            const rc = c.SSL_accept(p.ssl);
-            if (rc == 1) {
-                _ = l.pending.swapRemove(pi);
-                var keep_eph_ref = false;
-                defer if (!keep_eph_ref) {
-                    if (p.ephemeral_route) |r| {
-                        if (r.active_refs > 0) r.active_refs -= 1;
-                        r.release();
-                    }
-                };
-                // Extract authenticated client PeerId & ALPN.
-                const peer_cert = c.SSL_get1_peer_certificate(p.ssl);
-                if (peer_cert == null) {
-                    ep.tracker.releaseHandshake(null);
-                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                    continue;
-                }
-                defer c.X509_free(peer_cert.?);
-
-                const peer_id = switch (openssl.validatePeerCert(peer_cert.?, .client, null)) {
-                    .ok => |pid| pid,
-                    .err => {
-                        ep.tracker.releaseHandshake(null);
-                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                        continue;
-                    },
-                };
-
-                if (p.ephemeral_route) |r| {
-                    // Ruling 2: inner authenticated QUIC PeerId MUST match outer Relay sender
-                    // lease, active WSS generation, and non-revoked listener peer policy.
-                    const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and !r.relay_failed and l.active_relay_gen != 0 and r.wss_gen == l.active_relay_gen;
-                    const port_ok = if (l.port.routes.len > 0) blk: {
-                        if (l.port.findRouteByPeer(peer_id)) |route| {
-                            break :blk !route.revoked and !route.opening and !route.failed;
-                        }
-                        break :blk !l.port.strict_routes;
-                    } else true;
-                    if (!outer_ok or !port_ok) {
-                        ep.tracker.releaseHandshake(null);
-                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                        continue;
-                    }
-                } else if (l.port.routes.len > 0) {
-                    const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
-                        route.admitsHandshake(peer_id, p.started_at_ns)
-                    else
-                        !l.port.strict_routes;
-                    if (!allowed_on_port) {
-                        ep.tracker.releaseHandshake(null);
-                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                        continue;
-                    }
-                }
-                const sel_alpn = openssl.getSelectedAlpn(p.ssl) orelse {
-                    ep.tracker.releaseHandshake(null);
-                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                    continue;
-                };
-
-                if (newly_ready_count < newly_ready.len) {
-                    // The instant peer identity is authenticated, check pre-link revocation
-                    // (including any evicted unknown-identity OOM window) and register a stable
-                    // non-evictable `InboundAdmissionSlot` atomically under `l.mutex -> ep.mutex`.
-                    const maybe_slot: ?*InboundAdmissionSlot = blk: {
-                        ep.mutex.lockUncancelable(ep.io);
-                        defer ep.mutex.unlock(ep.io);
-                        if (ep.isClosing() or ep.isPreLinkInboundRevokedLocked(peer_id, p.started_rev_seq)) {
-                            break :blk null;
-                        }
-                        break :blk ep.acquireInboundSlotLocked(l, peer_id);
-                    };
-                    const slot = maybe_slot orelse {
-                        ep.tracker.releaseHandshake(null);
-                        closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                        continue;
-                    };
-                    var item = ReadyInbound{
-                        .started_at_ns = p.started_at_ns,
-                        .started_rev_seq = p.started_rev_seq,
-                        .ssl = p.ssl,
-                        .peer_id = peer_id,
-                        .slot = slot,
-                        .ephemeral_route = p.ephemeral_route,
-                        .alpn_buf = undefined,
-                        .alpn_len = @intCast(sel_alpn.len),
-                    };
-                    @memcpy(item.alpn_buf[0..sel_alpn.len], sel_alpn);
-                    newly_ready[newly_ready_count] = item;
-                    newly_ready_count += 1;
-                    keep_eph_ref = true;
-                } else {
-                    ep.tracker.releaseHandshake(null);
-                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                }
-            } else {
-                const err_code = c.SSL_get_error(p.ssl, rc);
-                if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
-                    _ = l.pending.swapRemove(pi);
-                    ep.tracker.releaseHandshake(null);
-                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
-                    if (p.ephemeral_route) |r| {
-                        if (r.active_refs > 0) r.active_refs -= 1;
-                        r.release();
-                    }
-                    continue;
-                }
-                pi += 1;
-            }
+            // Exact handshake deadline for this pending connection.
+            res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, p.started_at_ns +| dial_timeout_ns);
+            pi += 1;
         }
+    }
 
-        // Advance active server connections.
-        for (l.connections.items) |conn| {
+    // Advance active server connections in round-robin order for fairness.
+    const conn_len = l.connections.items.len;
+    if (conn_len > 0) {
+        const start = l.rr_cursor % conn_len;
+        var offset: usize = 0;
+        while (offset < conn_len) : (offset += 1) {
+            const conn = l.connections.items[(start + offset) % conn_len];
             if (conn.closed) continue;
             if (conn.ssl != null) {
+                const before_in = conn.incoming_streams.items.len;
                 conn.checkRemoteCloseLocked();
-                if (!conn.closed) {
+                if (conn.closed) {
+                    res.did_work = true;
+                } else {
                     conn.pollIncomingStreamsLocked();
+                    if (conn.incoming_streams.items.len != before_in) res.did_work = true;
                     for (conn.streams.items) |st| {
+                        const before_q = st.tracked_queued_bytes;
                         conn.syncStreamWriteUsageLocked(st);
+                        if (st.tracked_queued_bytes != before_q) res.did_work = true;
                     }
                 }
             }
         }
+        l.rr_cursor +%= 1;
+    }
 
-        tickPaths(ep, l);
-        tickEphemeralIceLocked(ep, l, now_ns);
-        const owner = TransportOwner{ .listener = l };
-        owner.flushOutgoingLocked(ep.io);
-        tickEphemeralRoutesLocked(ep, l, now_ns);
-        wait_ms = receiveWaitMs(lssl, l.pending.items.len != 0 or l.port.routes.len != 0 or l.ephemeral_routes.items.len != 0);
+    tickPaths(ep, l);
+    tickEphemeralIceLocked(ep, l, now_ns);
+    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    const owner = TransportOwner{ .listener = l };
+    if (owner.flushOutgoingLocked(ep.io) > 0) res.did_work = true;
+    if (tickEphemeralRoutesLocked(ep, l, now_ns)) res.did_work = true;
+
+    // Exact nearest monotonic deadline across main listener, pending handshakes,
+    // all active ephemeral route listeners/liveness timers, and path probes.
+    const lssl_dl = sslNextDeadlineNs(lssl, now_ns, &ep.listener_sched);
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, lssl_dl);
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextPortDeadlineNs(&l.port, now_ns));
+    for (l.ephemeral_routes.items) |r| {
+        res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextEphemeralRouteDeadlineNs(ep, l, r, now_ns));
+    }
+
+    if (res.did_work or control_ready) {
         l.cond.broadcast(ep.io);
-        l.mutex.unlock(ep.io);
+    }
+    return res;
+}
 
-        ep.drainIce();
-        // Evaluate admission OUTSIDE listener lock so callbacks can block or inspect
-        // endpoint state without stalling other peers or deadlocking `deinit()`.
-        for (newly_ready[0..newly_ready_count]) |item| {
-            // Spawn admission evaluation asynchronously if worker available; else inline.
-            // Using a dedicated task allows `deinit()` to cancel/join cleanly and prevents
-            // a slow admission callback from blocking other connections on the listener!
-            const Args = struct { ep: *EndpointState, ready: ReadyInbound };
-            const args = Args{ .ep = ep, .ready = item };
-            if (ep.tracker.reserveWorker()) |_| {
-                ep.group.concurrent(ep.io, struct {
-                    fn run(a: Args) void {
-                        defer a.ep.tracker.releaseWorker();
-                        completeInboundAdmission(a.ep, a.ready.ssl, a.ready.peer_id, a.ready.alpn_buf[0..a.ready.alpn_len], a.ready.started_at_ns, a.ready.started_rev_seq, a.ready.slot, a.ready.ephemeral_route);
+/// Single per-Endpoint Reactor executor (RFC-0006): uniformly drives inbound listener,
+/// outbound IPv4 and IPv6 client domains, control wakeups, and nearest true deadline
+/// in one OS multiplexer loop with zero fixed-interval polling.
+fn reactorLoop(ep: *EndpointState) void {
+    var rx_buf: [2048]u8 = undefined;
+    var next_deadline_ns: ?i96 = 0; // Run one immediate initial step on startup.
+    var rr_turn: usize = 0;
+
+    while (!ep.isClosing()) {
+        const l_opt = ep.listener_atomic.load(.acquire);
+        const cv4_opt = ep.client_v4_atomic.load(.acquire);
+        const cv6_opt = ep.client_v6_atomic.load(.acquire);
+
+        var interests: [wake.max_wait_sockets]wake.SocketInterest = undefined;
+        var n_socks: usize = 0;
+        var l_idx: ?usize = null;
+        var cv4_idx: ?usize = null;
+        var cv6_idx: ?usize = null;
+
+        if (l_opt) |l| {
+            l_idx = n_socks;
+            interests[n_socks] = .{ .fd = l.port.socket.handle, .want_read = true };
+            n_socks += 1;
+        }
+        if (cv4_opt) |cl| {
+            cv4_idx = n_socks;
+            interests[n_socks] = .{ .fd = cl.port.socket.handle, .want_read = true };
+            n_socks += 1;
+        }
+        if (cv6_opt) |cl| {
+            cv6_idx = n_socks;
+            interests[n_socks] = .{ .fd = cl.port.socket.handle, .want_read = true };
+            n_socks += 1;
+        }
+
+        const wait_start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+        const wait_ms_opt: ?u32 = if (next_deadline_ns) |dl| blk: {
+            if (dl <= wait_start_ns) break :blk 0;
+            const rem = @divTrunc((dl - wait_start_ns) + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+            break :blk @intCast(@min(rem, std.math.maxInt(u32)));
+        } else null;
+        ep.reactor_sched.recordWait(wait_ms_opt);
+        if (l_opt != null) ep.listener_sched.recordWait(wait_ms_opt);
+        if (cv4_opt != null or cv6_opt != null) ep.client_sched.recordWait(wait_ms_opt);
+
+        const wait_out = ep.reactor_wake.waitMulti(ep.io, interests[0..n_socks], next_deadline_ns);
+        _ = ep.reactor_sched.turns.fetchAdd(1, .monotonic);
+        if (l_opt != null) _ = ep.listener_sched.turns.fetchAdd(1, .monotonic);
+        if (cv4_opt != null or cv6_opt != null) _ = ep.client_sched.turns.fetchAdd(1, .monotonic);
+
+        if (ep.isClosing()) {
+            _ = ep.reactor_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            if (l_opt != null) _ = ep.listener_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            if (cv4_opt != null or cv6_opt != null) _ = ep.client_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            break;
+        }
+
+        if (wait_out.control_ready) {
+            _ = ep.reactor_sched.control_wakes.fetchAdd(1, .monotonic);
+            if (l_opt != null) _ = ep.listener_sched.control_wakes.fetchAdd(1, .monotonic);
+            if (cv4_opt != null or cv6_opt != null) _ = ep.client_sched.control_wakes.fetchAdd(1, .monotonic);
+        }
+        if (wait_out.anySocketReady()) {
+            _ = ep.reactor_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
+        }
+
+        const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+        var newly_ready: [16]ReadyInbound = undefined;
+        var newly_ready_count: usize = 0;
+
+        // Re-load domain pointers after wait so a newly attached outbound/listener domain
+        // signaled via `reactor_wake` is stepped immediately on this very turn.
+        const l_cur = ep.listener_atomic.load(.acquire);
+        const cv4_cur = ep.client_v4_atomic.load(.acquire);
+        const cv6_cur = ep.client_v6_atomic.load(.acquire);
+
+        const l_readable = if (l_idx) |idx| wait_out.isReadable(idx) else false;
+        const cv4_readable = if (cv4_idx) |idx| wait_out.isReadable(idx) else false;
+        const cv6_readable = if (cv6_idx) |idx| wait_out.isReadable(idx) else false;
+        if (l_readable) _ = ep.listener_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
+        if (cv4_readable or cv6_readable) _ = ep.client_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
+
+        var any_work = false;
+        var l_work = false;
+        var c_work = false;
+        var merged_dl: ?i96 = null;
+
+        // Service inbound listener, outbound IPv4, and outbound IPv6 in round-robin order.
+        for (0..3) |slot_off| {
+            switch ((rr_turn + slot_off) % 3) {
+                0 => if (l_cur) |l| {
+                    const r = stepListenerLocked(ep, l, l_readable, wait_out.control_ready, now_ns, &rx_buf, &newly_ready, &newly_ready_count);
+                    if (r.did_work) {
+                        any_work = true;
+                        l_work = true;
                     }
-                }.run, .{args}) catch {
-                    ep.tracker.releaseWorker();
-                    completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns, item.started_rev_seq, item.slot, item.ephemeral_route);
-                };
-            } else |_| {
-                completeInboundAdmission(ep, item.ssl, item.peer_id, item.alpn_buf[0..item.alpn_len], item.started_at_ns, item.started_rev_seq, item.slot, item.ephemeral_route);
+                    merged_dl = mergeDeadline(merged_dl, r.next_deadline_ns);
+                },
+                1 => if (cv4_cur) |cl| {
+                    const r = stepClientLocked(ep, cl, cv4_readable, wait_out.control_ready, now_ns, &rx_buf);
+                    if (r.did_work) {
+                        any_work = true;
+                        c_work = true;
+                    }
+                    merged_dl = mergeDeadline(merged_dl, r.next_deadline_ns);
+                },
+                2 => if (cv6_cur) |cl| {
+                    const r = stepClientLocked(ep, cl, cv6_readable, wait_out.control_ready, now_ns, &rx_buf);
+                    if (r.did_work) {
+                        any_work = true;
+                        c_work = true;
+                    }
+                    merged_dl = mergeDeadline(merged_dl, r.next_deadline_ns);
+                },
+                else => unreachable,
+            }
+        }
+        rr_turn +%= 1;
+
+        if (wait_out.timed_out) {
+            if (any_work) {
+                _ = ep.reactor_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
+            } else {
+                _ = ep.reactor_sched.timeout_empty_wakes.fetchAdd(1, .monotonic);
+                _ = ep.reactor_sched.empty_turns.fetchAdd(1, .monotonic);
+            }
+            if (l_cur != null) {
+                if (l_work) {
+                    _ = ep.listener_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
+                } else {
+                    _ = ep.listener_sched.timeout_empty_wakes.fetchAdd(1, .monotonic);
+                    _ = ep.listener_sched.empty_turns.fetchAdd(1, .monotonic);
+                }
+            }
+            if (cv4_cur != null or cv6_cur != null) {
+                if (c_work) {
+                    _ = ep.client_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
+                } else {
+                    _ = ep.client_sched.timeout_empty_wakes.fetchAdd(1, .monotonic);
+                    _ = ep.client_sched.empty_turns.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+
+        next_deadline_ns = merged_dl;
+        ep.drainIce();
+
+        // Dispatch authenticated inbound handshakes strictly to bounded worker tasks.
+        // RFC-0006 §4.1: NEVER fall back to inline execution inside the Reactor on worker
+        // quota exhaustion; fail closed cleanly so sibling streams and timers never stall.
+        if (l_cur) |l| {
+            for (newly_ready[0..newly_ready_count]) |item| {
+                const Args = struct { ep: *EndpointState, ready: ReadyInbound };
+                const args = Args{ .ep = ep, .ready = item };
+                if (ep.tracker.reserveWorker()) |_| {
+                    ep.group.concurrent(ep.io, struct {
+                        fn run(a: Args) void {
+                            defer a.ep.tracker.releaseWorker();
+                            completeInboundAdmission(
+                                a.ep,
+                                a.ready.ssl,
+                                a.ready.peer_id,
+                                a.ready.alpn_buf[0..a.ready.alpn_len],
+                                a.ready.started_at_ns,
+                                a.ready.started_rev_seq,
+                                a.ready.slot,
+                                a.ready.ephemeral_route,
+                            );
+                        }
+                    }.run, .{args}) catch {
+                        ep.tracker.releaseWorker();
+                        rejectUnspawnedInbound(ep, l, item);
+                    };
+                } else |_| {
+                    rejectUnspawnedInbound(ep, l, item);
+                }
             }
         }
     }
@@ -5882,7 +6675,7 @@ fn closeAndFreeQuicSsl(ssl: *c.SSL, owner: TransportOwner, io: std.Io) void {
         @sizeOf(c.SSL_SHUTDOWN_EX_ARGS),
     );
     _ = c.SSL_handle_events(ssl);
-    owner.flushOutgoingLocked(io);
+    _ = owner.flushOutgoingLocked(io);
     c.SSL_free(ssl);
 }
 
@@ -6200,7 +6993,7 @@ pub const Connection = struct {
             return error.OutOfMemory;
         };
         _ = c.SSL_handle_events(conn_ssl);
-        cs.owner.flushOutgoingLocked(ep.io);
+        cs.owner.flushAndWakeLocked(ep.io);
 
         return .{ .state = st };
     }
@@ -6244,21 +7037,8 @@ pub const Connection = struct {
             if (deadline_ns) |dl| {
                 const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
                 if (now >= dl) return error.DeadlineExceeded;
-                const rem_ns = @min(dl - now, 5 * std.time.ns_per_ms);
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            } else {
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(5) },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
             }
+            _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, opts.cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
         }
     }
 
@@ -6422,26 +7202,13 @@ pub const Stream = struct {
         cs: *ConnectionState,
         m: *std.Io.Mutex,
         deadline_ns: ?i96,
-        wait_ms: i64,
+        cancel: ?*const CancelToken,
     ) StreamWriteError!void {
         if (deadline_ns) |dl| {
             const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
             if (now >= dl) return error.DeadlineExceeded;
-            const rem_ns = @min(dl - now, wait_ms * std.time.ns_per_ms);
-            cs.owner.cond().waitTimeout(ep.io, m, .{
-                .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-            }) catch |err| switch (err) {
-                error.Timeout => {},
-                error.Canceled => return error.Canceled,
-            };
-        } else {
-            cs.owner.cond().waitTimeout(ep.io, m, .{
-                .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
-            }) catch |err| switch (err) {
-                error.Timeout => {},
-                error.Canceled => return error.Canceled,
-            };
         }
+        _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
     }
 
     const max_quic_app_error_code: u64 = (@as(u64, 1) << 62) - 1;
@@ -6488,10 +7255,6 @@ pub const Stream = struct {
         const ep = cs.endpoint;
         if (!st.can_write) return error.WrongDirection;
 
-        // Engine notifications wake ordinary I/O. Atomic cancel tokens
-        // need a shorter check interval only while a caller uses one.
-        const wait_ms: i64 = if (cancel != null) 2 else 20;
-
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
         defer m.unlock(ep.io);
@@ -6525,7 +7288,7 @@ pub const Stream = struct {
             if (st.closed_local) return error.StreamClosed;
             if (st.write_reset_local) return error.StreamReset;
             if (st.write_concluded) return error.StreamClosed;
-            try waitWriteCondLocked(ep, cs, m, deadline_ns, wait_ms);
+            try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
         }
         st.write_in_progress = true;
         defer {
@@ -6578,7 +7341,7 @@ pub const Stream = struct {
                 if (rc == 1 and written > 0) {
                     _ = c.SSL_handle_events(cs.ssl.?);
                     cs.syncStreamWriteUsageLocked(st);
-                    cs.owner.flushOutgoingLocked(ep.io);
+                    cs.owner.flushAndWakeLocked(ep.io);
                     cs.owner.cond().broadcast(ep.io);
                     return written;
                 }
@@ -6586,7 +7349,7 @@ pub const Stream = struct {
                     openssl.drainOpenSslErrors();
                     _ = c.SSL_handle_events(cs.ssl.?);
                     cs.syncStreamWriteUsageLocked(st);
-                    cs.owner.flushOutgoingLocked(ep.io);
+                    cs.owner.flushAndWakeLocked(ep.io);
                     if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
                         return term_err;
                     }
@@ -6596,11 +7359,11 @@ pub const Stream = struct {
                 retry_len = chunk_cap;
                 _ = c.SSL_handle_events(cs.ssl.?);
                 cs.syncStreamWriteUsageLocked(st);
-                cs.owner.flushOutgoingLocked(ep.io);
+                cs.owner.flushAndWakeLocked(ep.io);
             }
 
             // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
-            try waitWriteCondLocked(ep, cs, m, deadline_ns, wait_ms);
+            try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
         }
     }
 
@@ -6660,9 +7423,6 @@ pub const Stream = struct {
         st.retain();
         defer st.release();
 
-        // Engine notifications wake ordinary I/O. Atomic cancel tokens
-        // need a shorter check interval only while a caller uses one.
-        const wait_ms: i64 = if (opts.cancel != null) 2 else 20;
         const deadline_ns: ?i96 = if (opts.timeout_ms) |ms|
             std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, ms) * std.time.ns_per_ms
         else
@@ -6700,7 +7460,7 @@ pub const Stream = struct {
                 // Reading advances QUIC flow-control window: flush MAX_STREAM_DATA immediately.
                 _ = c.SSL_handle_events(cs.ssl.?);
                 cs.syncStreamWriteUsageLocked(st);
-                cs.owner.flushOutgoingLocked(ep.io);
+                cs.owner.flushAndWakeLocked(ep.io);
                 return read_bytes;
             }
 
@@ -6734,21 +7494,8 @@ pub const Stream = struct {
             if (deadline_ns) |dl| {
                 const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
                 if (now >= dl) return error.DeadlineExceeded;
-                const rem_ns = @min(dl - now, wait_ms * std.time.ns_per_ms);
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = rem_ns } },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            } else {
-                cs.owner.cond().waitTimeout(ep.io, m, .{
-                    .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
             }
+            _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, opts.cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
         }
     }
 
@@ -6789,7 +7536,7 @@ pub const Stream = struct {
         releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
         if (cs.ssl) |conn_ssl| {
             _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushOutgoingLocked(ep.io);
+            cs.owner.flushAndWakeLocked(ep.io);
         }
         cs.owner.cond().broadcast(ep.io);
     }
@@ -6836,7 +7583,7 @@ pub const Stream = struct {
                 releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
                 if (cs.ssl) |conn_ssl| {
                     _ = c.SSL_handle_events(conn_ssl);
-                    cs.owner.flushOutgoingLocked(ep.io);
+                    cs.owner.flushAndWakeLocked(ep.io);
                 }
                 cs.owner.cond().broadcast(ep.io);
                 return;
@@ -6848,7 +7595,7 @@ pub const Stream = struct {
         releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
         if (cs.ssl) |conn_ssl| {
             _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushOutgoingLocked(ep.io);
+            cs.owner.flushAndWakeLocked(ep.io);
         }
         cs.owner.cond().broadcast(ep.io);
     }
@@ -6891,7 +7638,7 @@ pub const Stream = struct {
         releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
         if (cs.ssl) |conn_ssl| {
             _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushOutgoingLocked(ep.io);
+            cs.owner.flushAndWakeLocked(ep.io);
         }
         cs.owner.cond().broadcast(ep.io);
     }
@@ -6923,7 +7670,7 @@ pub const Stream = struct {
             if (!cs.closed) {
                 if (cs.ssl) |conn_ssl| {
                     _ = c.SSL_handle_events(conn_ssl);
-                    cs.owner.flushOutgoingLocked(ep.io);
+                    cs.owner.flushAndWakeLocked(ep.io);
                 }
             }
         }
@@ -7557,6 +8304,7 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
                     route.last_activity_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
                     _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                     eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
                 }
                 eng.mutex.unlock(my_io);
             }
@@ -7939,6 +8687,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
                     if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
                     _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                     eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
                 }
                 eng.mutex.unlock(my_io);
             }
@@ -7963,6 +8712,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
                     } else {
                         route.confirmLivenessSentLocked(ctrl_tx, now_send, timeout_ns);
                     }
+                    eng.reactor_wake.signal();
                     eng.mutex.unlock(my_io);
                     if (now_send >= p.expires) continue;
                 }
@@ -7977,6 +8727,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
                                     const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
                                     eng.mutex.lockUncancelable(my_io);
                                     handleEphemeralProbeLocked(eng, route, &reply, now_ns);
+                                    eng.reactor_wake.signal();
                                     eng.mutex.unlock(my_io);
                                     self.probe_replies += 1;
                                 }
@@ -8078,6 +8829,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
         l.mutex.lockUncancelable(io);
         if (r_idle.liveness_state == .queued and r_idle.liveness_pending_pkt != null) {
             r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
+            l.reactor_wake.signal();
             saw_queued = true;
             l.mutex.unlock(io);
             break;
@@ -8108,6 +8860,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
             const now_s = std.Io.Clock.awake.now(io).nanoseconds;
             if (now_s < cp.expires) {
                 r_dead.confirmLivenessSentLocked(r_dead.liveness_tx, now_s, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
+                l.reactor_wake.signal();
             }
         }
         if (!injected_forged and r_dead.liveness_state == .sent) {
@@ -8255,6 +9008,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
                     if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
                     _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                     eng.cond.broadcast(my_io);
+                    eng.reactor_wake.signal();
                 }
                 eng.mutex.unlock(my_io);
             }
@@ -8529,6 +9283,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
                         if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
                         _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                         eng.cond.broadcast(my_io);
+                        eng.reactor_wake.signal();
                     }
                     eng.mutex.unlock(my_io);
                 }
@@ -8975,6 +9730,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
                         if (link.r.receiveRelay()) {
                             _ = link.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.r.logical) catch {};
                             self.l.cond.broadcast(self.io);
+                            self.l.reactor_wake.signal();
                         }
                         self.l.mutex.unlock(self.io);
                     }
@@ -8989,6 +9745,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
                         if (link.cr.receiveRelay()) {
                             _ = link.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], link.cr.logical) catch {};
                             link.cl.cond.broadcast(self.io);
+                            link.cl.reactor_wake.signal();
                         }
                         link.cl.mutex.unlock(self.io);
                     }
@@ -9331,6 +10088,7 @@ test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, t
                     if (cur_r.receiveRelay()) {
                         _ = cur_r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], cur_r.logical) catch {};
                         self.l.cond.broadcast(self.io);
+                        self.l.reactor_wake.signal();
                     }
                     self.l.mutex.unlock(self.io);
                 }
@@ -9344,6 +10102,7 @@ test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, t
                     if (self.cr.receiveRelay()) {
                         _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
                         self.cl.cond.broadcast(self.io);
+                        self.cl.reactor_wake.signal();
                     }
                     self.cl.mutex.unlock(self.io);
                 }
@@ -9620,6 +10379,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
                     if (self.r.receiveRelay()) {
                         _ = self.r.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.r.logical) catch {};
                         self.l.cond.broadcast(self.io);
+                        self.l.reactor_wake.signal();
                     }
                     self.l.mutex.unlock(self.io);
                 }
@@ -9633,6 +10393,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
                     if (self.cr.receiveRelay()) {
                         _ = self.cl.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], self.cr.logical) catch {};
                         self.cl.cond.broadcast(self.io);
+                        self.cl.reactor_wake.signal();
                     }
                     self.cl.mutex.unlock(self.io);
                 }
@@ -10002,4 +10763,75 @@ test "Stage 6A: synthetic relay listener privacy, service-swap rejection, and de
     try std.testing.expectEqual(@as(u32, 0), csnap.active_connections);
     try std.testing.expectEqual(@as(u32, 0), csnap.active_handshakes);
     try std.testing.expectEqual(@as(usize, 0), csnap.queued_bytes);
+}
+
+test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint and Listener locks are held" {
+    const io = std.testing.io;
+    const srv_id = try Identity.fromSeed(@splat(0x71));
+    const alpn = "m1-cancel-noblock/v1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = std.testing.allocator, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    try srv.registerProtocol(alpn, .{ .admission_fn = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f });
+
+    var tok = CancelToken{};
+    var waiter_err: ?AcceptError = null;
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+
+    try g.concurrent(io, struct {
+        fn run(ep: *Endpoint, t: *const CancelToken, out: *?AcceptError) void {
+            if (ep.acceptConnectionWithOptions(alpn, .{ .cancel = t })) |conn_ok| {
+                var cc = conn_ok;
+                cc.close();
+            } else |err| {
+                out.* = err;
+            }
+        }
+    }.run, .{ &srv, &tok, &waiter_err });
+
+    // Let acceptConnection enter its event-driven wait.
+    try io.sleep(.fromMilliseconds(25), .awake);
+
+    // Hold BOTH `l.mutex` and `st.mutex` on another task for 150ms (strict lock order `l.mutex -> st.mutex`).
+    // Under the old `CancelWaiter.broadcastToken` path that acquired `w.mutex`, `tok.cancel()` would block 150ms!
+    const st = srv.state.?;
+    const l = st.listener.?;
+    var lock_acquired = std.atomic.Value(bool).init(false);
+    try g.concurrent(io, struct {
+        fn hold(my_io: std.Io, listener: *ListenerEngine, ep_st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            listener.mutex.lockUncancelable(my_io);
+            defer listener.mutex.unlock(my_io);
+            ep_st.mutex.lockUncancelable(my_io);
+            defer ep_st.mutex.unlock(my_io);
+            ready.store(true, .release);
+            my_io.sleep(.fromMilliseconds(150), .awake) catch {};
+        }
+    }.hold, .{ io, l, st, &lock_acquired });
+
+    while (!lock_acquired.load(.acquire)) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    const c0 = std.Io.Clock.awake.now(io).nanoseconds;
+    tok.cancel();
+    const c1 = std.Io.Clock.awake.now(io).nanoseconds;
+    const cancel_us = @divTrunc(c1 - c0, std.time.ns_per_us);
+
+    try g.await(io);
+
+    // Cancel call MUST return immediately without waiting on the 150ms held mutexes.
+    try std.testing.expect(cancel_us < 20_000);
+    try std.testing.expectEqual(@as(?AcceptError, error.Canceled), waiter_err);
+    try std.testing.expectEqual(@as(u64, 0), srv.scheduleSnapshot().sync_wait_timeouts);
 }

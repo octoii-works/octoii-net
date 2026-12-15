@@ -4,6 +4,7 @@
 const std = @import("std");
 const openssl = @import("openssl.zig");
 const adaptive = @import("adaptive.zig");
+const wake = @import("wake.zig");
 const Address = std.Io.net.IpAddress;
 const PeerId = @import("identity.zig").PeerId;
 const Tracker = @import("budget.zig").BudgetTracker;
@@ -326,6 +327,8 @@ pub const Port = struct {
     /// When true (legacy dedicated single-peer `attachRelay`), packets whose address
     /// does not match any bound route are dropped instead of falling through to UDP.
     strict_routes: bool = false,
+    /// Optional relay link wakeup signaled whenever a datagram is enqueued onto a relay route.
+    relay_wake: std.atomic.Value(?*wake.WakeSignal) = .init(null),
 
     pub fn close(self: *Port, io: std.Io) void {
         if (!self.closed) self.socket.close(io);
@@ -353,8 +356,8 @@ pub const Port = struct {
         return null;
     }
 
-    pub fn flush(self: *const Port, io: std.Io, pair: *openssl.DgramPair) void {
-        self.flushCaptureCid(io, pair, null, null, null, null);
+    pub fn flush(self: *const Port, io: std.Io, pair: *openssl.DgramPair) usize {
+        return self.flushCaptureCid(io, pair, null, null, null, null);
     }
 
     /// Drain outgoing QUIC datagrams from `pair` to either the matching relay
@@ -362,6 +365,7 @@ pub const Port = struct {
     /// provided, captures the first outgoing Long Header Initial SCID sent to
     /// `capture_addr` that is not already owned (`is_owned`), so concurrent
     /// dials to the same peer never steal another dial's SCID.
+    /// Returns the number of outgoing datagrams processed.
     pub fn flushCaptureCid(
         self: *const Port,
         io: std.Io,
@@ -370,10 +374,13 @@ pub const Port = struct {
         capture_scid: ?*Cid,
         is_owned: ?*const fn (?*const anyopaque, *const Cid) bool,
         owned_ctx: ?*const anyopaque,
-    ) void {
-        if (self.closed) return;
+    ) usize {
+        if (self.closed) return 0;
         var buf: [2048]u8 = undefined;
+        var count: usize = 0;
+        var relay_enqueued = false;
         while (pair.drainDatagram(&buf)) |packet| {
+            count += 1;
             const dst = packet.dest orelse continue;
             const data = buf[0..packet.len];
 
@@ -401,6 +408,7 @@ pub const Port = struct {
                     if (route.revoked) continue;
                     if (route.active == .relay) {
                         route.enqueue(io, data);
+                        relay_enqueued = true;
                         continue;
                     }
                     route.sendDirect(&self.socket, io, data);
@@ -411,6 +419,10 @@ pub const Port = struct {
             }
             self.socket.send(io, &dst, data) catch {};
         }
+        if (relay_enqueued) {
+            if (self.relay_wake.load(.acquire)) |w| w.signal();
+        }
+        return count;
     }
 
     pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage, source: ?*Route) void {
@@ -566,7 +578,7 @@ test "flushCaptureCid skips non-Initial Long Headers and already-owned SCIDs" {
     } };
 
     var captured = Cid{};
-    port.flushCaptureCid(io, &pair, dst, &captured, OwnedCheck.check, &checker);
+    _ = port.flushCaptureCid(io, &pair, dst, &captured, OwnedCheck.check, &checker);
     try std.testing.expectEqualSlices(u8, &.{ 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22 }, captured.slice());
     // All three packets must still be forwarded to the relay queue in order.
     try std.testing.expectEqual(@as(usize, 3), route.count);

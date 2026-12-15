@@ -255,6 +255,39 @@ pub fn build(b: *std.Build) void {
         "exp-pairing-isolation",
         "Run Stage 6B dual-ALPN first-pairing, invitation closure, and same-identity re-pairing isolation suite",
     ).dependOn(&run_pairing.step);
+
+    const el_bench_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/eventloop/baseline.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+        },
+    });
+    el_bench_mod.addCSourceFile(.{ .file = b.path("experiments/eventloop/metrics.c") });
+    const el_bench_exe = b.addExecutable(.{
+        .name = "exp-eventloop-baseline",
+        .root_module = el_bench_mod,
+    });
+    const run_el_bench = b.addRunArtifact(el_bench_exe);
+    b.step(
+        "exp-eventloop-baseline",
+        "Measure Stage 6B.5 direct scheduling baseline (wakes, empty turns, deadlines, CPU, RSS, FD, threads)",
+    ).dependOn(&run_el_bench.step);
+
+    const el_relay_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestEventLoopRelayBaseline$", ".", "-args", "-el-bench",
+    });
+    el_relay_run.setCwd(b.path("experiments/relay"));
+    el_relay_run.addArtifactArg(el_bench_exe);
+    if (juice_prefix != null) {
+        el_relay_run.addArg("-el-ice");
+    }
+    b.step(
+        "exp-eventloop-baseline-relay",
+        "Measure Stage 6B.5 Relay (and optional ICE) scheduling baseline against standalone octoii-relay",
+    ).dependOn(&el_relay_run.step);
 }
 
 fn configureOpenSslLink(
