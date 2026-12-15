@@ -1,7 +1,7 @@
 # RFC-0006: Per-Endpoint Single-Reactor Execution Model
 
 - **RFC**: 0006
-- **Status**: Active (In Implementation)
+- **Status**: Active
 - **Applies To**: `octoii_net` Zig SDK core scheduling, synchronous and single-loop host integration, cancellation, callback isolation, and path/transport unification
 
 ---
@@ -32,7 +32,7 @@ Previously, separate inbound and outbound loops competed over coarse mutexes and
 
 Under the single-Reactor model, the executor performs one deterministic cycle:
 
-1. **Wait in the OS multiplexer** on the exact set of active endpoint descriptors (listener UDP socket, outbound IPv4/IPv6 UDP sockets, and in later phases Relay/ICE descriptors) plus one coalescing **control wake signal**, with timeout set strictly to the **nearest true monotonic deadline** across all active QUIC domains, handshakes, path checks, and timers (`infinite` kernel sleep when no deadline is armed). Fixed-interval polling sleeps are prohibited.
+1. **Wait in the OS multiplexer** on the exact set of active endpoint descriptors (listener UDP socket, outbound IPv4/IPv6 UDP sockets, and any active steady-state Relay WSS TCP socket with read and conditional write interest) plus one coalescing **control wake signal**, with timeout set strictly to the **nearest true monotonic deadline** across all active QUIC domains, ephemeral Relay listeners, liveness probes, WSS ping/backpressure timers, handshakes, and path checks (`infinite` kernel sleep when no deadline is armed). Fixed-interval polling sleeps are prohibited.
 2. **Drain control submissions and ready sockets** in bounded per-turn batches (fairness cap) using non-blocking socket I/O so no single burst starves timers, cancellations, or sibling sockets.
 3. **Advance QUIC state and timers** across inbound and outbound domains in round-robin order, flushing pending datagrams immediately.
 4. **Dispatch blocking side effects off-Reactor** to bounded worker tasks (Section 4) and publish ready notifications to host waiters or single-loop event consumers.
@@ -98,9 +98,12 @@ The refactor proceeds incrementally without retaining a parallel legacy polling 
    - All Direct QUIC and TLS state mutations execute exclusively on the per-Endpoint Reactor thread via a bounded per-turn command drain, enforced in `Debug` and `ReleaseSafe` builds by a phase-aware writer guard distinguishing pre-init, active Reactor ownership, and post-stop teardown.
    - Blocking third-party ICE teardown (`juice_destroy`) is scheduled strictly off-Reactor after an atomic callback barrier.
    - Single-loop hosts integrate via the SDK-driven non-blocking surface on `Endpoint`: offline setup/teardown barriers (`setHostWaker` eagerly initializing async state and the Reactor on install, and enforcing a strict callback completion barrier on unregister/replace), and bounded, retryable, wake-on-unlock hot-loop steps (`drainEvents` separating `has_more` ready work from `contended` unlock-wake armed, `rearmHostWaker` returning safe-to-sleep when empty or contended, lock-free `releaseEventBuffer` / slot release / deferred handle close / final reference handoff, zero-spawn Reactor-driven `submitShutdown`, O(1) lock-free `cancelOp`, and all `submit*` operations returning `error.Busy` with zero partial state mutation on lock contention while automatically waking `HostWaker` on unlock). Every accepted operation pre-reserves a 1-to-1 completion slot across disjoint normal, revocation, and shutdown pools, binds protocol/revocation generation at submission time, shares full candidate/Relay-hint/expiry/cancel parity across sync and async dialers, distinguishes genuine remote QUIC `MAX_STREAMS` credit exhaustion from connection-close/OOM/TLS errors, and is verified by an independent both-ends single-loop `kqueue`/`epoll` consumer. A host-driven dual execution mode is intentionally deferred so hosts never drive OpenSSL timers directly.
-3. **Phase 3 — Relay and ICE Unification (Next)**: Integrate `octoii-relay` (`draft1`/`draft2`, including dynamic ephemeral listeners) and optional `libjuice` ICE into the same per-Endpoint Reactor and nearest-deadline calculation. Until Phase 3 completes, Relay link I/O and optional ICE agents still run on their own bounded background tasks while routing QUIC/SSL state mutations through the single-writer Reactor.
+3. **Phase 3 — Steady-State Relay and ICE Unification (Shipped)**:
+   - Steady-state `octoii-relay` (`draft1` and `draft2`, including dynamic ephemeral listeners, liveness probes, `0x04` route invalidation, and `networkChanged` WebSocket pings) executes directly inside the single per-Endpoint Reactor via non-blocking TLS/WebSocket I/O (`TCP_NODELAY`, `SO_NOSIGPIPE`/`MSG_NOSIGNAL`, bounded per-turn RX/TX batches, conditional `POLLOUT` backpressure with bounded in-memory TLS write buffering, and immediate continuation whenever coalesced TLS/WebSocket input remains buffered). No dedicated steady-state Relay pump thread or separate Relay wake descriptor is allocated (`active_workers == 1` in steady state).
+   - Blocking initial WSS TCP/TLS/HTTP upgrade handshakes and reconnect backoff execute strictly off-Reactor on short-lived bounded worker tasks that release their worker and timer budgets immediately upon handing the registered session to the Reactor.
+   - Optional `libjuice` ICE receive and state-change callbacks wake the Reactor directly via its lock-free coalescing wake signal, ICE carrier packets and path probes drain inline ahead of QUIC event stepping on the same turn, and blocking `juice_destroy` teardown remains isolated strictly off-Reactor.
 
-Where public Zig SDK signatures evolve during Phase 2, [RFC-0003](0003-zig-sdk-contract.md) and [README.md](../README.md) are updated in lockstep and in-repo consumers are migrated directly.
+Where public Zig SDK signatures evolve, [RFC-0003](0003-zig-sdk-contract.md) and [README.md](../README.md) are updated in lockstep and in-repo consumers are migrated directly.
 
 ---
 

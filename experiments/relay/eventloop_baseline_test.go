@@ -113,8 +113,10 @@ func TestEventLoopRelayBaseline(t *testing.T) {
 		}
 	}
 
-	runProbe()
+	// Cross-keepalive idle window (6000ms > 5000ms draft2 liveness quiet period) proves exact
+	// liveness timer firing with zero empty polling turns and intact post-idle echo.
+	runProbe("--idle-ms", "6000")
 	if *elIce {
-		runProbe("--ice")
+		runProbe("--ice", "--idle-ms", "2000")
 	}
 }

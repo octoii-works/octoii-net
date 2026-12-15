@@ -662,6 +662,13 @@ fn runRelayBaseline(
 
     try io.sleep(.fromMilliseconds(150), .awake);
 
+    // Phase C invariant: steady-state WSS Relay + ICE run on the single per-Endpoint Reactor
+    // with zero dedicated steady-state Relay pump worker (`active_workers == 1` on both ends).
+    const srv_workers = srv.budgetSnapshot().active_workers;
+    const cli_workers = cli.budgetSnapshot().active_workers;
+    std.debug.print("  steady_active_workers: srv={d} cli={d}\n", .{ srv_workers, cli_workers });
+    if (srv_workers != 1 or cli_workers != 1) return error.UnexpectedRelayWorkerCount;
+
     {
         srv.resetScheduleStats();
         cli.resetScheduleStats();
@@ -671,14 +678,19 @@ fn runRelayBaseline(
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
+        const srv_idle = srv.scheduleSnapshot();
+        const cli_idle = cli.scheduleSnapshot();
         printWindowReport(
             if (use_ice) "relay_ice_direct_idle" else "relay_draft2_idle",
             wall_ms,
             p0,
             p1,
-            srv.scheduleSnapshot(),
-            cli.scheduleSnapshot(),
+            srv_idle,
+            cli_idle,
         );
+        if (!use_ice and (srv_idle.reactor.empty_turns != 0 or cli_idle.reactor.empty_turns != 0)) {
+            return error.UnexpectedIdleEmptyTurns;
+        }
     }
 
     try runActiveEchoWindow(
