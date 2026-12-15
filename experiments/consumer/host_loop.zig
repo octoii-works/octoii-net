@@ -80,7 +80,7 @@ const HostMux = struct {
         _ = self.waker_calls.fetchAdd(1, .acq_rel);
         if (is_linux) {
             var one: u64 = 1;
-            _ = std.c.write(self.wake_wr, &one, @sizeOf(u64));
+            _ = std.c.write(self.wake_wr, std.mem.asBytes(&one).ptr, @sizeOf(u64));
         } else {
             var b: [1]u8 = .{1};
             _ = std.c.write(self.wake_wr, &b, 1);
@@ -98,7 +98,7 @@ const HostMux = struct {
             const rc = std.c.epoll_wait(self.mux_fd, &evs, evs.len, timeout_ms);
             if (rc <= 0) return false;
             var cnt: u64 = 0;
-            while (std.c.read(self.wake_rd, &cnt, @sizeOf(u64)) > 0) {}
+            while (std.c.read(self.wake_rd, std.mem.asBytes(&cnt).ptr, @sizeOf(u64)) > 0) {}
             return true;
         } else if (is_darwin_or_bsd) {
             var ts = std.c.timespec{
