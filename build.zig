@@ -236,6 +236,25 @@ pub fn build(b: *std.Build) void {
         "exp-multi-process-impair",
         "Run Stage 5F Batch 3 multi-process controlled weak-network impairment & concurrent stress suite (requires -Dlibjuice-prefix)",
     ).dependOn(&multi_proc_impair_run.step);
+
+    const pairing_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/pairing/isolation.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "octoii_net", .module = mod },
+        },
+    });
+    const pairing_exe = b.addExecutable(.{
+        .name = "exp-pairing-isolation",
+        .root_module = pairing_mod,
+    });
+    const run_pairing = b.addRunArtifact(pairing_exe);
+    b.step(
+        "exp-pairing-isolation",
+        "Run Stage 6B dual-ALPN first-pairing, invitation closure, and same-identity re-pairing isolation suite",
+    ).dependOn(&run_pairing.step);
 }
 
 fn configureOpenSslLink(
