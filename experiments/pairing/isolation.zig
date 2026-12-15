@@ -1322,7 +1322,7 @@ fn execEchoOnce(io: std.Io, stream: *net.Stream, seq: u64, payload: []const u8) 
 }
 
 /// Verify an unauthorized client CANNOT execute on `exec_alpn` — never relies solely on
-/// `connectAddress` returning an error, because per `docs/api.md` §5 local QUIC handshake
+/// `connectAddress` returning an error, because a local QUIC handshake
 /// completion can race with server-side `AdmissionDenied` `CONNECTION_CLOSE`!
 fn assertExecBlocked(io: std.Io, client: *net.Endpoint, peer_addr: net.PeerAddress, host: *const DemoHost) !void {
     const entries_before = host.exec_handler_entries.load(.acquire);

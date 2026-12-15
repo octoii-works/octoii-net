@@ -1,5 +1,5 @@
 // Public entry point for the `octoii_net` Zig SDK.
-// See `docs/api.md` (distributed with the package) for stability tiers,
+// See `HANDBOOK.md` (distributed with the package) for usage,
 // ownership/concurrency rules, error semantics, and retryability contracts.
 
 // --- Core stable API (Endpoint -> Connection -> Stream, default zero-allocator) ---

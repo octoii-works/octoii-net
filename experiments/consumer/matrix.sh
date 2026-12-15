@@ -259,15 +259,15 @@ run_zon_paths_package_test() {
         exit 1
     fi
 
-    # Verify distributable consumer API doc (`docs/api.md`) IS packaged while
-    # dev/RFC/ADR/experiment/relay trees remain excluded by build.zig.zon `.paths`.
-    if ! grep -qx 'docs/api.md' <<< "$pkg_files"; then
-        echo "FAIL: build.zig.zon .paths did not include distributable docs/api.md" >&2
+    # Verify distributable consumer API doc (`HANDBOOK.md`) IS packaged while
+    # development/experiment/relay trees remain excluded by build.zig.zon `.paths`.
+    if ! grep -qx 'HANDBOOK.md' <<< "$pkg_files"; then
+        echo "FAIL: build.zig.zon .paths did not include distributable HANDBOOK.md" >&2
         printf '%s\n' "$pkg_files" >&2
         rm -rf "$tmp_root"
         exit 1
     fi
-    if grep -Eq '^(tests|experiments|relay|docs/rfcs|docs/adr)/' <<< "$pkg_files"; then
+    if grep -Eq '^(tests|experiments|relay|docs)/' <<< "$pkg_files"; then
         echo "FAIL: build.zig.zon .paths unexpectedly included dev/experiment/internal-doc files" >&2
         printf '%s\n' "$pkg_files" >&2
         rm -rf "$tmp_root"

@@ -8,7 +8,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "docs/api.md",
+        "HANDBOOK.md",
         "LICENSE",
         "README.md",
     },

@@ -6,7 +6,7 @@ set -euo pipefail
 # Builds and verifies TWO cleanly separated deliverables from an explicit git commit:
 #   1. Zig SDK source package (`octoii-net-<ver>-<sha>-sdk.tar.gz`) containing ONLY
 #      `build.zig.zon` `.paths` (verified by Zig's own `zig fetch --debug-hash`),
-#      including `docs/api.md` and `LICENSE`, excluding dev/experiment/RFC/ADR/relay
+#      including `HANDBOOK.md` and `LICENSE`, excluding development and relay
 #      trees, private keys, and build-host paths.
 #   2. Standalone Go Relay binary (`octoii-relay-<ver>-<sha>-<goos>-<goarch>`)
 #      built with `CGO_ENABLED=0 -trimpath -buildvcs=false` and verified with
@@ -100,7 +100,7 @@ verify_sdk_tree_hygiene() {
     local file_list="$1"
     local root_dir="$2"
 
-    for req in build.zig build.zig.zon src/root.zig docs/api.md LICENSE README.md; do
+    for req in build.zig build.zig.zon src/root.zig HANDBOOK.md LICENSE README.md; do
         if ! grep -qx "$req" "$file_list"; then
             echo "HYGIENE FAIL: required package file missing: $req" >&2
             return 1
@@ -111,9 +111,9 @@ verify_sdk_tree_hygiene() {
         fi
     done
 
-    if grep -Eq '^(tests|experiments|relay|docs/rfcs|docs/adr|\.github|\.git)/' "$file_list"; then
+    if grep -Eq '^(tests|experiments|relay|docs|\.github|\.git)/' "$file_list"; then
         echo "HYGIENE FAIL: disallowed development/internal directory in package:" >&2
-        grep -E '^(tests|experiments|relay|docs/rfcs|docs/adr|\.github|\.git)/' "$file_list" >&2
+        grep -E '^(tests|experiments|relay|docs|\.github|\.git)/' "$file_list" >&2
         return 1
     fi
 
@@ -1092,7 +1092,7 @@ PY
         exit 1
     fi
 
-    # Negative 9a-9d: Hygiene checks (experiments/, private key, host path leak, missing docs/api.md).
+    # Negative 9a-9d: Hygiene checks (experiments/, private key, host path leak, missing HANDBOOK.md).
     NEG9="$WORK_DIR_PHYS/neg_hygiene"
     mkdir -p "$NEG9/pkg"
     tar -xzf "$OUT_DIR_PHYS/$SDK_NAME" --strip-components=1 -C "$NEG9/pkg"
@@ -1122,9 +1122,9 @@ PY
         exit 1
     fi
 
-    grep -vx 'docs/api.md' "$WORK_DIR_PHYS/sdk_b1/files.txt" > "$NEG9/files_nodoc.txt"
+    grep -vx 'HANDBOOK.md' "$WORK_DIR_PHYS/sdk_b1/files.txt" > "$NEG9/files_nodoc.txt"
     if verify_sdk_tree_hygiene "$NEG9/files_nodoc.txt" "$NEG9/pkg" 2>/dev/null; then
-        echo "ERROR: Negative 9d (missing docs/api.md) unexpectedly passed!" >&2
+        echo "ERROR: Negative 9d (missing HANDBOOK.md) unexpectedly passed!" >&2
         exit 1
     fi
     echo "[ok] Negatives 1-9: corrupt tarball, manifest version=9.9.9, dropped Relay SHA256SUMS, zig hash mismatch, --ref mismatch, symlink/extra-root/traversal tar, Relay repro mismatch, non-empty --out, and hygiene leaks all rejected"
