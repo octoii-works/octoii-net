@@ -6,6 +6,7 @@ const types = @import("types.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
+const relay_session = @import("relay_session.zig");
 const connection_mod = @import("connection.zig");
 const async_api = @import("async_api.zig");
 const c = openssl.c;
@@ -106,6 +107,7 @@ pub fn shutdownAll(self: *EndpointState) void {
     self.reactor_group.cancel(self.io);
     reactor.onGroupStopped(self);
     self.group.cancel(self.io);
+    relay_session.abortPendingRegistrationOnShutdown(self);
 
     // Wait for all active API calls and user callbacks to exit cleanly before freeing SSL state.
     self.waitForActiveOps();
@@ -155,6 +157,7 @@ pub fn shutdownFromReactor(self: *EndpointState) void {
     // Safe to cancel & join `self.group` directly from the Reactor because the Reactor
     // lives in its own dedicated `self.reactor_group`!
     self.group.cancel(self.io);
+    relay_session.abortPendingRegistrationOnShutdown(self);
 
     self.waitForActiveOps();
     async_api.abortAllOnShutdown(self);
@@ -170,9 +173,14 @@ pub fn shutdownFromReactor(self: *EndpointState) void {
 }
 
 fn signalEnginesForShutdown(self: *EndpointState) void {
-    // Broadcast listener and shared client engine conditions and wake signals so blocked
-    // waiters and sleeping engine/relay loops exit immediately.
+    // Broadcast listener, shared client engine, and relay reconnect backoff conditions
+    // so blocked waiters and sleeping workers exit immediately.
     self.signalAllEngines();
+    self.client_init_mutex.lockUncancelable(self.io);
+    if (self.relay_session) |session| {
+        session.wake.broadcast(self.io);
+    }
+    self.client_init_mutex.unlock(self.io);
     if (self.listener) |l| {
         l.mutex.lockUncancelable(self.io);
         l.cond.broadcast(self.io);
@@ -200,6 +208,7 @@ fn teardownResources(self: *EndpointState, snapshot: *std.ArrayListUnmanaged(*Co
     snapshot.deinit(self.backing_allocator);
 
     self.drainIce();
+    self.relay_session_atomic.store(null, .release);
     if (self.relay_session) |session| {
         self.relay_session = null;
         session.detachAndFree(self);

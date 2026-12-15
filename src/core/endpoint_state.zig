@@ -113,7 +113,10 @@ pub const EndpointState = struct {
 
     listener: ?*ListenerEngine = null,
     client_init_mutex: sync.WakeableMutex = .{},
+    // Protected by `client_init_mutex`; published atomically once initial connect succeeds
+    // so the single per-Endpoint Reactor can multiplex steady-state WSS I/O lock-free.
     relay_session: ?*RelaySession = null,
+    relay_session_atomic: std.atomic.Value(?*RelaySession) = .init(null),
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,
     listener_atomic: std.atomic.Value(?*ListenerEngine) = .init(null),

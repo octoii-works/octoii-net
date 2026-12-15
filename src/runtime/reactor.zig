@@ -11,6 +11,7 @@ const ephemeral = @import("../core/ephemeral.zig");
 const endpoint_state = @import("../core/endpoint_state.zig");
 const admission = @import("../core/admission.zig");
 const datapath = @import("../core/datapath.zig");
+const relay_session = @import("../core/relay_session.zig");
 const async_api = @import("../core/async_api.zig");
 const c = openssl.c;
 const Port = path.Port;
@@ -613,12 +614,19 @@ fn reactorLoop(ep: *EndpointState) void {
         const l_opt = ep.listener_atomic.load(.acquire);
         const cv4_opt = ep.client_v4_atomic.load(.acquire);
         const cv6_opt = ep.client_v6_atomic.load(.acquire);
+        const relay_opt = ep.relay_session_atomic.load(.acquire);
+        if (relay_opt) |rs| {
+            if (relay_session.adoptPendingClientOnReactor(ep, rs)) {
+                next_deadline_ns = 0;
+            }
+        }
 
         var interests: [wake.max_wait_sockets]wake.SocketInterest = undefined;
         var n_socks: usize = 0;
         var l_idx: ?usize = null;
         var cv4_idx: ?usize = null;
         var cv6_idx: ?usize = null;
+        var relay_idx: ?usize = null;
 
         if (l_opt) |l| {
             l_idx = n_socks;
@@ -635,6 +643,18 @@ fn reactorLoop(ep: *EndpointState) void {
             interests[n_socks] = .{ .fd = cl.port.socket.handle, .want_read = true };
             n_socks += 1;
         }
+        if (relay_opt) |rs| {
+            if (rs.active_client) |rc| {
+                relay_idx = n_socks;
+                interests[n_socks] = .{
+                    .fd = rc.socketHandle(),
+                    .want_read = true,
+                    .want_write = rc.wantsWrite(),
+                };
+                n_socks += 1;
+                if (rc.hasBufferedInput()) next_deadline_ns = 0;
+            }
+        }
 
         const wait_start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
         const wait_ms_opt: ?u32 = if (next_deadline_ns) |dl| blk: {
@@ -645,6 +665,7 @@ fn reactorLoop(ep: *EndpointState) void {
         ep.reactor_sched.recordWait(wait_ms_opt);
         if (l_opt != null) ep.listener_sched.recordWait(wait_ms_opt);
         if (cv4_opt != null or cv6_opt != null) ep.client_sched.recordWait(wait_ms_opt);
+        if (relay_idx != null) ep.relay_sched.recordWait(wait_ms_opt);
 
         const wait_out = ep.reactor_wake.waitMulti(ep.io, interests[0..n_socks], next_deadline_ns);
         _ = ep.reactor_sched.turns.fetchAdd(1, .monotonic);
@@ -655,6 +676,7 @@ fn reactorLoop(ep: *EndpointState) void {
             _ = ep.reactor_sched.cancel_wakes.fetchAdd(1, .monotonic);
             if (l_opt != null) _ = ep.listener_sched.cancel_wakes.fetchAdd(1, .monotonic);
             if (cv4_opt != null or cv6_opt != null) _ = ep.client_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            if (relay_idx != null) _ = ep.relay_sched.cancel_wakes.fetchAdd(1, .monotonic);
             break;
         }
         if (async_api.isShutdownPending(ep)) {
@@ -680,22 +702,45 @@ fn reactorLoop(ep: *EndpointState) void {
         var newly_ready: [16]ReadyInbound = undefined;
         var newly_ready_count: usize = 0;
 
-        // Re-load domain pointers after wait so a newly attached outbound/listener domain
-        // signaled via `reactor_wake` is stepped immediately on this very turn.
+        // Re-load domain & relay pointers after wait so newly attached domains or
+        // newly handshook Relay clients signaled via `reactor_wake` activate immediately.
         const l_cur = ep.listener_atomic.load(.acquire);
         const cv4_cur = ep.client_v4_atomic.load(.acquire);
         const cv6_cur = ep.client_v6_atomic.load(.acquire);
+        const relay_cur = ep.relay_session_atomic.load(.acquire);
+
+        var relay_adopted = false;
+        if (relay_cur) |rs| {
+            relay_adopted = relay_session.adoptPendingClientOnReactor(ep, rs);
+        }
 
         const l_readable = if (l_idx) |idx| wait_out.isReadable(idx) else false;
         const cv4_readable = if (cv4_idx) |idx| wait_out.isReadable(idx) else false;
         const cv6_readable = if (cv6_idx) |idx| wait_out.isReadable(idx) else false;
+        const relay_readable = if (relay_idx) |idx| wait_out.isReadable(idx) else false;
+        const relay_writable = if (relay_idx) |idx| wait_out.isWritable(idx) else false;
+        const relay_err = if (relay_idx) |idx| wait_out.hasError(idx) else false;
         if (l_readable) _ = ep.listener_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         if (cv4_readable or cv6_readable) _ = ep.client_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
 
-        var any_work = drained_pre.drained > 0;
+        var any_work = drained_pre.drained > 0 or relay_adopted;
         var l_work = false;
         var c_work = false;
+        var relay_work = relay_adopted;
+        var relay_needs_immediate = false;
         var merged_dl: ?i96 = null;
+
+        // Step steady-state WSS Relay ingress BEFORE QUIC stepping so incoming Relay
+        // QUIC datagrams advance streams & ACKs on this exact same Reactor turn.
+        if (relay_cur) |rs| {
+            const r_in = relay_session.stepRelayIngressOnReactor(ep, rs, relay_readable, relay_writable, relay_err, now_ns);
+            if (r_in.did_work) {
+                any_work = true;
+                relay_work = true;
+            }
+            if (r_in.needs_immediate_next) relay_needs_immediate = true;
+            merged_dl = mergeDeadline(merged_dl, r_in.next_deadline_ns);
+        }
 
         // Service inbound listener, outbound IPv4, and outbound IPv6 in round-robin order.
         for (0..3) |slot_off| {
@@ -733,6 +778,28 @@ fn reactorLoop(ep: *EndpointState) void {
         if (async_step.did_work) any_work = true;
         merged_dl = mergeDeadline(merged_dl, async_api.nextDeadlineNs(ep));
 
+        const drained_post = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
+        if (drained_post.drained > 0) any_work = true;
+
+        // Flush outgoing Relay QUIC/control packets generated by QUIC stepping and
+        // `drained_post` commands on this very same Reactor turn!
+        if (relay_cur) |rs| {
+            const r_out = relay_session.flushRelayEgressOnReactor(ep, rs, now_ns);
+            if (r_out.did_work) {
+                any_work = true;
+                relay_work = true;
+            }
+            if (r_out.needs_immediate_next) relay_needs_immediate = true;
+            merged_dl = mergeDeadline(merged_dl, r_out.next_deadline_ns);
+        }
+
+        if (relay_readable or relay_writable or relay_err or relay_work) {
+            _ = ep.relay_sched.turns.fetchAdd(1, .monotonic);
+            if (wait_out.control_ready and !relay_readable and !relay_writable and !relay_err) {
+                _ = ep.relay_sched.control_wakes.fetchAdd(1, .monotonic);
+            }
+        }
+
         if (wait_out.timed_out) {
             if (any_work) {
                 _ = ep.reactor_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
@@ -756,10 +823,12 @@ fn reactorLoop(ep: *EndpointState) void {
                     _ = ep.client_sched.empty_turns.fetchAdd(1, .monotonic);
                 }
             }
+            if (relay_idx != null and relay_work) {
+                _ = ep.relay_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
+            }
         }
 
-        const drained_post = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
-        next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0 or async_step.has_more or async_step.did_work) 0 else merged_dl;
+        next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0 or async_step.has_more or async_step.did_work or relay_needs_immediate) 0 else merged_dl;
         ep.scheduleDrainIceOffReactor();
 
         // Dispatch authenticated inbound handshakes strictly to bounded worker tasks.

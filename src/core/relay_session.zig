@@ -5,7 +5,6 @@ const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const recovery = @import("../routing/recovery.zig");
-const wake = @import("../runtime/wake.zig");
 const cmd = @import("../runtime/cmd.zig");
 const relay = @import("../transport/relay_client.zig");
 const ice = @import("../ice/agent.zig");
@@ -134,12 +133,8 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             .client_route = if (binding.role == .dialer) &route_storage[0] else null,
         };
 
-        var sess_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
-        errdefer sess_wake.deinit();
-
         session.* = .{
             .service_address = relay_cfg.address,
-            .wake_sig = sess_wake,
             .protocol = relay_cfg.protocol,
             .role = relay_cfg.role,
             .listener = if (owner == .listener) owner.listener else null,
@@ -151,9 +146,10 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             .peers = peer_slots,
         };
 
+        // Transient off-Reactor initial connect worker + TCP connect helper + handshake timer.
+        // All three are released immediately upon handoff to the single per-Endpoint Reactor.
         try st.tracker.reserveWorker();
         errdefer st.tracker.releaseWorker();
-        // One temporary TCP connect task, joined before open returns.
         try st.tracker.reserveWorker();
         errdefer st.tracker.releaseWorker();
         try st.tracker.reserveTimer();
@@ -161,8 +157,8 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
 
         owner.port().routes = ptrs;
         owner.port().strict_routes = true;
-        owner.port().relay_wake.store(&session.wake_sig, .release);
-        st.relay_wake_sig.store(&session.wake_sig, .release);
+        owner.port().relay_wake.store(&st.reactor_wake, .release);
+        st.relay_wake_sig.store(&st.reactor_wake, .release);
         errdefer {
             st.relay_wake_sig.store(null, .release);
             owner.port().relay_wake.store(null, .release);
@@ -170,7 +166,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             owner.port().strict_routes = false;
         }
 
-        try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
+        try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
         st.relay_session = session;
         owner.wakeSignal().signal();
     }
@@ -301,12 +297,8 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             };
         }
 
-        var sess_wake = wake.WakeSignal.init() catch return error.ResourceExhausted;
-        errdefer sess_wake.deinit();
-
         session.* = .{
             .service_address = relay_cfg.address,
-            .wake_sig = sess_wake,
             .protocol = relay_cfg.protocol,
             .role = relay_cfg.role,
             .listener = listener_eng,
@@ -318,9 +310,10 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             .peers = peer_slots,
         };
 
+        // Transient off-Reactor initial connect worker + TCP connect helper + handshake timer.
+        // All three are released immediately upon handoff to the single per-Endpoint Reactor.
         try st.tracker.reserveWorker();
         errdefer st.tracker.releaseWorker();
-        // One temporary TCP connect task, joined before open returns.
         try st.tracker.reserveWorker();
         errdefer st.tracker.releaseWorker();
         try st.tracker.reserveTimer();
@@ -333,7 +326,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             if (listener_eng.connections.items.len != 0 or listener_eng.pending.items.len != 0) return error.PortBusy;
             listener_eng.port.routes = listener_ptrs;
             listener_eng.port.strict_routes = false;
-            listener_eng.port.relay_wake.store(&session.wake_sig, .release);
+            listener_eng.port.relay_wake.store(&st.reactor_wake, .release);
         }
         errdefer {
             listener_eng.mutex.lockUncancelable(st.io);
@@ -348,7 +341,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             if (client_eng.connections.items.len != 0 or client_eng.pending_dials.items.len != 0) return error.PortBusy;
             client_eng.port.routes = client_ptrs;
             client_eng.port.strict_routes = false;
-            client_eng.port.relay_wake.store(&session.wake_sig, .release);
+            client_eng.port.relay_wake.store(&st.reactor_wake, .release);
         }
         errdefer {
             client_eng.mutex.lockUncancelable(st.io);
@@ -357,10 +350,10 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             client_eng.port.strict_routes = false;
             client_eng.mutex.unlock(st.io);
         }
-        st.relay_wake_sig.store(&session.wake_sig, .release);
+        st.relay_wake_sig.store(&st.reactor_wake, .release);
         errdefer st.relay_wake_sig.store(null, .release);
 
-        try st.group.concurrent(st.io, relayPump, .{ st, session, &registration });
+        try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
         st.relay_session = session;
         st.reactor_wake.signal();
     }
@@ -459,7 +452,7 @@ pub fn networkChanged(st: *EndpointState) void {
     const session = st.relay_session orelse return;
     _ = session.network_epoch.fetchAdd(1, .release);
     session.wake.broadcast(st.io);
-    session.wake_sig.signal();
+    st.reactor_wake.signal();
     inline for (.{ session.listener, session.client }) |maybe_engine| {
         if (maybe_engine) |engine| {
             engine.mutex.lockUncancelable(st.io);
@@ -535,11 +528,10 @@ pub const RelayPeerSlot = struct {
 };
 
 pub const RelaySession = struct {
-    // Protected by client_init_mutex, except for the epoch read by the link pump.
+    // Protected by client_init_mutex, except for atomics & Reactor-owned steady-state fields.
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     status: recovery.Status = .{},
     wake: std.Io.Condition = .init,
-    wake_sig: wake.WakeSignal = .{},
     network_epoch: std.atomic.Value(u64) = .init(0),
     protocol: relay.Protocol = .draft1,
     role: ?relay.Role = null,
@@ -551,6 +543,22 @@ pub const RelaySession = struct {
     route_storage: []path.Route = &.{},
     peers: []RelayPeerSlot = &.{},
 
+    // Off-Reactor handshake/reconnect handoff (protected by `ep.client_init_mutex`):
+    saved: ?SavedRelay = null,
+    has_pending_client: std.atomic.Value(bool) = .init(false),
+    pending_client: ?*relay.Client = null,
+    pending_initial: bool = false,
+    pending_registration: ?*RelayRegistration = null,
+
+    // Reactor-exclusive steady-state WSS link fields (accessed ONLY on the Reactor
+    // thread while running, and torn down in `detachAndFree` after Reactor stops):
+    active_client: ?*relay.Client = null,
+    reactor_wss_gen: u64 = 0,
+    reactor_epoch: u64 = 0,
+    ping_deadline_ns: i96 = 0,
+    tx_stall_deadline_ns: i96 = 0,
+    rr_cursor: usize = 0,
+
     pub fn findPeerSlot(self: *const RelaySession, peer: PeerId) ?*const RelayPeerSlot {
         for (self.peers) |*slot| {
             if (slot.peer.eql(peer)) return slot;
@@ -560,7 +568,30 @@ pub const RelaySession = struct {
 
     pub fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
         const alloc = ep.allocator();
+        ep.relay_session_atomic.store(null, .release);
         ep.relay_wake_sig.store(null, .release);
+        if (self.ping_deadline_ns != 0) {
+            self.ping_deadline_ns = 0;
+            ep.tracker.releaseTimer();
+        }
+        if (self.active_client) |cli| {
+            self.active_client = null;
+            cli.close();
+        }
+        if (self.pending_client) |cli| {
+            self.pending_client = null;
+            self.has_pending_client.store(false, .release);
+            cli.close();
+        }
+        if (self.pending_registration) |reg| {
+            self.pending_registration = null;
+            reg.failure = error.EndpointClosed;
+            reg.ready.set(ep.io);
+        }
+        if (self.saved) |copy| {
+            self.saved = null;
+            copy.deinit(alloc);
+        }
         if (self.listener) |l| {
             var detached_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
             var detached_len: usize = 0;
@@ -610,7 +641,6 @@ pub const RelaySession = struct {
             cl.mutex.unlock(ep.io);
         }
         ep.drainIce();
-        self.wake_sig.deinit();
         if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
         if (self.client_routes.len > 0) alloc.free(self.client_routes);
         if (self.route_storage.len > 0) alloc.free(self.route_storage);
@@ -636,35 +666,6 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
             return;
         }
     }
-}
-
-fn handleClientRelayProbeViaReactor(ep: *EndpointState, cl: *ClientEngine, cr: *path.Route, peer: PeerId, data: []const u8) void {
-    const ClientProbeOp = struct {
-        node: cmd.CmdNode,
-        ep: *EndpointState,
-        cl: *ClientEngine,
-        cr: *path.Route,
-        peer: PeerId,
-        data: []const u8,
-        fn exec(node: *cmd.CmdNode) void {
-            const op: *@This() = @fieldParentPtr("node", node);
-            op.ep.assertReactorWriter();
-            op.cl.mutex.lockUncancelable(op.ep.io);
-            defer op.cl.mutex.unlock(op.ep.io);
-            if (op.cr.receiveRelay() and !op.ep.isClosing()) {
-                handleClientRelayProbeLocked(op.cl, op.cr, op.peer, op.data, op.ep.io);
-            }
-        }
-    };
-    var op = ClientProbeOp{
-        .node = .{ .exec = ClientProbeOp.exec },
-        .ep = ep,
-        .cl = cl,
-        .cr = cr,
-        .peer = peer,
-        .data = data,
-    };
-    _ = ep.submitReactorCmd(&op.node);
 }
 
 /// Bounded reclamation of dynamic `draft2` ephemeral routes without relying on `0x04`:
@@ -876,52 +877,100 @@ pub fn openFirstRelay(ep: *EndpointState, config: relay.Config, saved: *?SavedRe
     return relay.Client.openCancelable(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing);
 }
 
-pub fn relayPump(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
+/// Wake any caller blocked in `attachRelay`/`attachRelayPeers` waiting for the Reactor to
+/// adopt `pending_client` if shutdown stopped the Reactor before adoption ran.
+/// Must be called after `reactor_group.cancel` and `group.cancel` have joined.
+pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
+    ep.client_init_mutex.lockUncancelable(ep.io);
+    defer ep.client_init_mutex.unlock(ep.io);
+    const session = ep.relay_session orelse return;
+    if (session.pending_client) |cli| {
+        session.pending_client = null;
+        session.has_pending_client.store(false, .release);
+        cli.close();
+    }
+    if (session.pending_registration) |reg| {
+        session.pending_registration = null;
+        reg.failure = error.EndpointClosed;
+        reg.ready.set(ep.io);
+    }
+}
+
+/// Short-lived off-Reactor worker for the initial WSS TCP+TLS+WS handshake & `0x01`
+/// registration. Hands the registered `*relay.Client` to the single per-Endpoint Reactor
+/// and exits immediately (zero steady-state relay worker thread).
+pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
     const io = ep.io;
+    defer ep.tracker.releaseWorker();
+
     var saved: ?SavedRelay = null;
-    var client = openFirstRelay(ep, registration.config, &saved) catch |err| {
+    const client = openFirstRelay(ep, registration.config, &saved) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (ep.relay_session == session) ep.relay_session = null;
         session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
         if (saved) |copy| copy.deinit(ep.allocator());
-        ep.tracker.releaseWorker();
         registration.failure = err;
         registration.ready.set(io);
         return;
     };
-    defer ep.tracker.releaseWorker();
-    defer if (saved) |copy| copy.deinit(ep.allocator());
 
-    var initial = true;
-    while (true) {
-        ep.client_init_mutex.lockUncancelable(io);
-        const wss_gen = session.status.generation +| 1;
-        activateRelay(ep, session, initial, wss_gen);
-        const epoch = session.network_epoch.load(.acquire);
-        session.status = .{ .phase = .online, .generation = wss_gen };
+    ep.client_init_mutex.lockUncancelable(io);
+    if (ep.isClosing()) {
+        if (ep.relay_session == session) ep.relay_session = null;
+        session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
-        if (initial) {
-            initial = false;
-            registration.ready.set(io);
-        }
-        const failure: anyerror = blk: {
-            runRelayLink(ep, session, client, epoch, wss_gen) catch |err| break :blk err;
-            break :blk error.Canceled;
-        };
         client.close();
-        const retry = saved != null and !ep.isClosing() and recovery.retryable(failure);
-        markRelayLost(ep, session, failure, retry);
-        if (!retry) return;
-        const cfg = saved.?.config;
-        client = reconnectRelay(ep, session, cfg) catch |err| {
-            ep.client_init_mutex.lockUncancelable(io);
-            session.status.phase = .offline;
-            session.status.last_error = err;
-            ep.client_init_mutex.unlock(io);
-            return;
-        };
+        if (saved) |copy| copy.deinit(ep.allocator());
+        registration.failure = error.EndpointClosed;
+        registration.ready.set(io);
+        return;
     }
+    session.saved = saved;
+    session.pending_client = client;
+    session.pending_initial = true;
+    session.pending_registration = registration;
+    session.has_pending_client.store(true, .release);
+    // Publish `relay_session_atomic` ONLY after initial handshake succeeds so `session`
+    // is never concurrently freed while visible to the Reactor.
+    ep.relay_session_atomic.store(session, .release);
+    ep.client_init_mutex.unlock(io);
+    ep.reactor_wake.signal();
+}
+
+/// Short-lived off-Reactor worker for reconnect backoff + TCP+TLS+WS handshake after
+/// steady-state WSS loss. Hands the new `*relay.Client` back to the Reactor and exits.
+fn relayReconnectWorker(ep: *EndpointState, session: *RelaySession) void {
+    const io = ep.io;
+    defer ep.tracker.releaseWorker();
+
+    const cfg: relay.Config = blk: {
+        ep.client_init_mutex.lockUncancelable(io);
+        defer ep.client_init_mutex.unlock(io);
+        const s = session.saved orelse return;
+        break :blk s.config;
+    };
+
+    const client = reconnectRelay(ep, session, cfg) catch |err| {
+        ep.client_init_mutex.lockUncancelable(io);
+        session.status.phase = .offline;
+        session.status.last_error = err;
+        ep.client_init_mutex.unlock(io);
+        return;
+    };
+
+    ep.client_init_mutex.lockUncancelable(io);
+    if (ep.isClosing()) {
+        ep.client_init_mutex.unlock(io);
+        client.close();
+        return;
+    }
+    if (session.pending_client) |old| old.close();
+    session.pending_client = client;
+    session.pending_initial = false;
+    session.has_pending_client.store(true, .release);
+    ep.client_init_mutex.unlock(io);
+    ep.reactor_wake.signal();
 }
 
 pub fn reconnectRelay(ep: *EndpointState, session: *RelaySession, cfg: relay.Config) !*relay.Client {
@@ -1147,43 +1196,275 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
     }
 }
 
-pub fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.Client, initial_epoch: u64, wss_gen: u64) !void {
-    const io = ep.io;
-    client.setWakeSignal(&session.wake_sig);
-    defer client.setWakeSignal(null);
+pub const ReactorRelayStep = struct {
+    did_work: bool = false,
+    needs_immediate_next: bool = false,
+    next_deadline_ns: ?i96 = null,
+};
 
-    var epoch = initial_epoch;
-    var ping_deadline: i96 = 0;
-    defer if (ping_deadline != 0) ep.tracker.releaseTimer();
-    var rr_cursor: usize = 0;
+fn mergeDeadlineOpt(a: ?i96, b: ?i96) ?i96 {
+    if (a == null) return b;
+    if (b == null) return a;
+    return @min(a.?, b.?);
+}
+
+/// Adopt a newly registered `*relay.Client` handed off by an off-Reactor connect/reconnect
+/// worker. Runs strictly on the single per-Endpoint Reactor writer before building `interests[]`.
+pub fn adoptPendingClientOnReactor(ep: *EndpointState, session: *RelaySession) bool {
+    ep.assertReactorWriter();
+    if (!session.has_pending_client.load(.acquire)) return false;
+
+    const io = ep.io;
+    ep.client_init_mutex.lockUncancelable(io);
+    const maybe_cli = session.pending_client;
+    session.pending_client = null;
+    session.has_pending_client.store(false, .release);
+    const is_initial = session.pending_initial;
+    session.pending_initial = false;
+    const maybe_reg = session.pending_registration;
+    session.pending_registration = null;
+
+    if (maybe_cli) |cli| {
+        if (ep.isClosing()) {
+            ep.client_init_mutex.unlock(io);
+            cli.close();
+            if (maybe_reg) |reg| {
+                reg.failure = error.EndpointClosed;
+                reg.ready.set(io);
+            }
+            return false;
+        }
+        if (session.active_client) |old| old.close();
+        if (session.ping_deadline_ns != 0) {
+            session.ping_deadline_ns = 0;
+            ep.tracker.releaseTimer();
+        }
+        cli.prepareNonBlockForReactor();
+        const wss_gen = session.status.generation +| 1;
+        activateRelay(ep, session, is_initial, wss_gen);
+        const epoch = session.network_epoch.load(.acquire);
+        session.status = .{ .phase = .online, .generation = wss_gen };
+        session.active_client = cli;
+        session.reactor_wss_gen = wss_gen;
+        session.reactor_epoch = epoch;
+        session.tx_stall_deadline_ns = 0;
+        ep.client_init_mutex.unlock(io);
+        if (maybe_reg) |reg| reg.ready.set(io);
+        return true;
+    }
+
+    ep.client_init_mutex.unlock(io);
+    if (maybe_reg) |reg| {
+        reg.failure = error.EndpointClosed;
+        reg.ready.set(io);
+    }
+    return false;
+}
+
+/// Handle steady-state WSS link failure directly on the Reactor writer: close the failed
+/// client, release any active ping timer, fence/fail routes, schedule off-Reactor ICE
+/// cleanup, and spawn a short-lived off-Reactor reconnect worker when policy permits.
+pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySession, failure: anyerror) void {
+    ep.assertReactorWriter();
+    if (session.active_client) |cli| {
+        session.active_client = null;
+        cli.close();
+    }
+    if (session.ping_deadline_ns != 0) {
+        session.ping_deadline_ns = 0;
+        ep.tracker.releaseTimer();
+    }
+    session.tx_stall_deadline_ns = 0;
+
+    const retry = blk: {
+        ep.client_init_mutex.lockUncancelable(ep.io);
+        defer ep.client_init_mutex.unlock(ep.io);
+        break :blk session.saved != null and !ep.isClosing() and recovery.retryable(failure);
+    };
+
+    markRelayLostOnWriter(ep, session, failure, retry);
+    ep.scheduleDrainIceOffReactor();
+
+    if (!retry) return;
+
+    if (ep.tracker.reserveWorker()) |_| {
+        ep.group.concurrent(ep.io, relayReconnectWorker, .{ ep, session }) catch {
+            ep.tracker.releaseWorker();
+            ep.client_init_mutex.lockUncancelable(ep.io);
+            session.status.phase = .offline;
+            session.status.last_error = error.ConcurrencyUnavailable;
+            ep.client_init_mutex.unlock(ep.io);
+        };
+    } else |err| {
+        ep.client_init_mutex.lockUncancelable(ep.io);
+        session.status.phase = .offline;
+        session.status.last_error = err;
+        ep.client_init_mutex.unlock(ep.io);
+    }
+}
+
+fn updateTxStallDeadline(session: *RelaySession, client: *const relay.Client, now_ns: i96) error{DeadlineExceeded}!void {
+    if (client.wantsWrite()) {
+        if (session.tx_stall_deadline_ns == 0) {
+            session.tx_stall_deadline_ns = now_ns + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
+        } else if (now_ns >= session.tx_stall_deadline_ns) {
+            return error.DeadlineExceeded;
+        }
+    } else {
+        session.tx_stall_deadline_ns = 0;
+    }
+}
+
+/// Steady-state Reactor ingress step for an active WSS Relay link:
+/// 1) Flush any staged non-blocking TLS ciphertext on `POLLOUT`.
+/// 2) Check `networkChanged` ping / timeout deadline.
+/// 3) Drain up to 16 incoming RFC 0002 WebSocket events inline directly into QUIC `DgramPair`s
+///    BEFORE `stepListenerLocked`/`stepClientLocked` run on this very same Reactor turn!
+pub fn stepRelayIngressOnReactor(
+    ep: *EndpointState,
+    session: *RelaySession,
+    sock_readable: bool,
+    sock_writable: bool,
+    sock_err: bool,
+    now_ns: i96,
+) ReactorRelayStep {
+    ep.assertReactorWriter();
+    var out: ReactorRelayStep = .{};
+    const client = session.active_client orelse return out;
+    if (ep.isClosing()) return out;
+
+    if (sock_err) {
+        out.did_work = true;
+        handleRelayLinkFailureOnReactor(ep, session, error.ConnectionLost);
+        return out;
+    }
+
+    if (sock_writable or client.wantsWrite()) {
+        const progressed = client.flushTxNonBlock() catch |err| {
+            out.did_work = true;
+            handleRelayLinkFailureOnReactor(ep, session, err);
+            return out;
+        };
+        if (progressed) {
+            out.did_work = true;
+            session.tx_stall_deadline_ns = 0;
+        }
+        updateTxStallDeadline(session, client, now_ns) catch |err| {
+            out.did_work = true;
+            handleRelayLinkFailureOnReactor(ep, session, err);
+            return out;
+        };
+    }
+
+    const latest = session.network_epoch.load(.acquire);
+    if (session.ping_deadline_ns != 0) {
+        if (client.ping_token == null) {
+            session.ping_deadline_ns = 0;
+            ep.tracker.releaseTimer();
+        } else if (now_ns >= session.ping_deadline_ns) {
+            out.did_work = true;
+            handleRelayLinkFailureOnReactor(ep, session, error.DeadlineExceeded);
+            return out;
+        }
+    }
+    if (latest != session.reactor_epoch and session.ping_deadline_ns == 0) {
+        // Coalesce interface changes. A reachable link need not be torn down.
+        if (ep.tracker.reserveTimer()) |_| {
+            session.reactor_epoch = latest;
+            session.ping_deadline_ns = now_ns + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
+            client.queuePingNonBlock() catch |err| {
+                out.did_work = true;
+                handleRelayLinkFailureOnReactor(ep, session, err);
+                return out;
+            };
+            out.did_work = true;
+            updateTxStallDeadline(session, client, now_ns) catch |err| {
+                handleRelayLinkFailureOnReactor(ep, session, err);
+                return out;
+            };
+        } else |_| {}
+    }
+
+    // Bounded non-blocking RX drain (16 WebSocket events/turn fairness cap).
+    var allow_sock_read = sock_readable;
+    var rx_count: usize = 0;
+    while (rx_count < 16) : (rx_count += 1) {
+        if (!allow_sock_read and !client.hasBufferedInput()) break;
+        const step = client.stepRecvNonBlock(allow_sock_read) catch |err| {
+            out.did_work = true;
+            handleRelayLinkFailureOnReactor(ep, session, err);
+            return out;
+        };
+        allow_sock_read = false;
+        switch (step) {
+            .event => |ev| {
+                out.did_work = true;
+                _ = ep.relay_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
+                dispatchRelayEventOnReactor(ep, session, ev, session.reactor_wss_gen, now_ns);
+            },
+            .pong => {
+                out.did_work = true;
+                _ = ep.relay_sched.pong_wakes.fetchAdd(1, .monotonic);
+                if (session.ping_deadline_ns != 0) {
+                    session.ping_deadline_ns = 0;
+                    ep.tracker.releaseTimer();
+                }
+            },
+            .need_more => break,
+        }
+    }
+
+    if (rx_count == 16 or client.hasBufferedInput()) {
+        out.needs_immediate_next = true;
+    }
+    updateTxStallDeadline(session, client, now_ns) catch |err| {
+        out.did_work = true;
+        handleRelayLinkFailureOnReactor(ep, session, err);
+        return out;
+    };
+    if (session.ping_deadline_ns != 0) {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, session.ping_deadline_ns);
+    }
+    if (session.tx_stall_deadline_ns != 0) {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, session.tx_stall_deadline_ns);
+    }
+    return out;
+}
+
+/// Steady-state Reactor egress step for an active WSS Relay link: drains up to 8 static +
+/// 8 ephemeral queued packets into `client`'s non-blocking TLS `wbio` right after QUIC
+/// stepping & command execution on the same turn (keeping `wbio` O(1) bounded under TCP
+/// backpressure via `client.wantsWrite()`).
+pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now_ns: i96) ReactorRelayStep {
+    ep.assertReactorWriter();
+    var out: ReactorRelayStep = .{};
+    const client = session.active_client orelse return out;
+    if (ep.isClosing()) return out;
+
+    const io = ep.io;
+    const wss_gen = session.reactor_wss_gen;
     const peer_count = session.peers.len;
 
-    while (!ep.isClosing()) {
-        const latest = session.network_epoch.load(.acquire);
-        if (ping_deadline != 0) {
-            if (client.ping_token == null) {
-                ping_deadline = 0;
-                ep.tracker.releaseTimer();
-            } else if (std.Io.Clock.awake.now(io).nanoseconds >= ping_deadline) return error.DeadlineExceeded;
+    if (client.wantsWrite()) {
+        const progressed = client.flushTxNonBlock() catch |err| {
+            out.did_work = true;
+            handleRelayLinkFailureOnReactor(ep, session, err);
+            return out;
+        };
+        if (progressed) {
+            out.did_work = true;
+            session.tx_stall_deadline_ns = 0;
         }
-        var ping_sent = false;
-        if (latest != epoch and ping_deadline == 0) {
-            // Coalesce interface changes. A reachable link need not be torn down.
-            if (ep.tracker.reserveTimer()) |_| {
-                epoch = latest;
-                ping_deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
-                try client.ping();
-                ping_sent = true;
-            } else |_| {}
-        }
-        // Fair round-robin outbound drain across all static peers & directions (up to 8 packets/tick).
-        // All WebSocket I/O runs outside engine locks.
+    }
+
+    // Fair round-robin outbound drain across all static peers & directions (up to 8 packets/turn).
+    var sent_static: usize = 0;
+    if (peer_count > 0 and !client.wantsWrite()) {
         const max_slots = peer_count * 2;
-        var sent_this_tick: usize = 0;
         var empty_streak: usize = 0;
-        while (sent_this_tick < 8 and empty_streak < max_slots) {
-            const idx = rr_cursor;
-            rr_cursor = (rr_cursor + 1) % max_slots;
+        while (sent_static < 8 and empty_streak < max_slots and !client.wantsWrite()) {
+            const idx = session.rr_cursor % max_slots;
+            session.rr_cursor = (idx + 1) % max_slots;
             const slot = &session.peers[idx / 2];
             const is_client_dir = (idx % 2) == 1;
 
@@ -1209,296 +1490,236 @@ pub fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.C
                 continue;
             };
             empty_streak = 0;
-            if (std.Io.Clock.awake.now(io).nanoseconds >= pkt.expires) continue;
-            try client.sendToRoute(slot.peer, 0, pkt.bytes[0..pkt.len]);
-            sent_this_tick += 1;
+            if (now_ns >= pkt.expires) continue;
+            client.queueSendToRouteNonBlock(slot.peer, 0, pkt.bytes[0..pkt.len]) catch |err| {
+                out.did_work = true;
+                handleRelayLinkFailureOnReactor(ep, session, err);
+                return out;
+            };
+            out.did_work = true;
+            sent_static += 1;
         }
+    }
 
-        // Fair round-robin outbound drain across dynamic draft2 ephemeral routes (up to 8 packets/tick).
-        // Dedicated control packets drain ahead of data packets and backfill `.sent` ONLY after
-        // `client.sendToRoute` actually completes outside `l.mutex`.
-        var eph_sent: usize = 0;
-        if (session.protocol == .draft2 and session.role == .listener) {
-            if (session.listener) |l| {
-                while (eph_sent < 8) {
-                    const Popped = struct {
-                        peer: PeerId,
-                        route_id: u64,
-                        is_liveness: bool,
-                        liveness_tx: probe.Tx,
-                        liveness_timeout_ns: i96,
-                        pkt: path.Packet,
-                    };
-                    const maybe_popped: ?Popped = blk: {
-                        l.mutex.lockUncancelable(io);
-                        defer l.mutex.unlock(io);
-                        const n = l.ephemeral_routes.items.len;
-                        if (n == 0) break :blk null;
-                        const timeout_ns: i96 = @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
-                        var scanned: usize = 0;
-                        while (scanned < n) : (scanned += 1) {
-                            const r = l.ephemeral_routes.items[l.eph_rr_cursor % n];
-                            l.eph_rr_cursor = (l.eph_rr_cursor + 1) % n;
-                            if (r.wss_gen != wss_gen or r.relay_failed or r.revoked or r.failed or r.detached) continue;
-                            if (r.popControlPacket()) |cp| {
-                                break :blk .{
-                                    .peer = r.peer,
-                                    .route_id = r.route_id,
-                                    .is_liveness = true,
-                                    .liveness_tx = r.liveness_tx,
-                                    .liveness_timeout_ns = timeout_ns,
-                                    .pkt = cp,
-                                };
-                            }
-                            if (r.popPacket()) |p| {
-                                break :blk .{
-                                    .peer = r.peer,
-                                    .route_id = r.route_id,
-                                    .is_liveness = false,
-                                    .liveness_tx = @splat(0),
-                                    .liveness_timeout_ns = 0,
-                                    .pkt = p,
-                                };
-                            }
+    // Fair round-robin outbound drain across dynamic draft2 ephemeral routes (up to 8 packets/turn).
+    // Dedicated control packets drain ahead of data packets and backfill `.sent` ONLY after
+    // `queueSendToRouteNonBlock` succeeds outside `l.mutex`.
+    var eph_sent: usize = 0;
+    if (session.protocol == .draft2 and session.role == .listener and !client.wantsWrite()) {
+        if (session.listener) |l| {
+            while (eph_sent < 8 and !client.wantsWrite()) {
+                const Popped = struct {
+                    peer: PeerId,
+                    route_id: u64,
+                    is_liveness: bool,
+                    liveness_tx: probe.Tx,
+                    liveness_timeout_ns: i96,
+                    pkt: path.Packet,
+                };
+                const maybe_popped: ?Popped = blk: {
+                    l.mutex.lockUncancelable(io);
+                    defer l.mutex.unlock(io);
+                    const n = l.ephemeral_routes.items.len;
+                    if (n == 0) break :blk null;
+                    const timeout_ns: i96 = @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                    var scanned: usize = 0;
+                    while (scanned < n) : (scanned += 1) {
+                        const r = l.ephemeral_routes.items[l.eph_rr_cursor % n];
+                        l.eph_rr_cursor = (l.eph_rr_cursor + 1) % n;
+                        if (r.wss_gen != wss_gen or r.relay_failed or r.revoked or r.failed or r.detached) continue;
+                        if (r.popControlPacket()) |cp| {
+                            break :blk .{
+                                .peer = r.peer,
+                                .route_id = r.route_id,
+                                .is_liveness = true,
+                                .liveness_tx = r.liveness_tx,
+                                .liveness_timeout_ns = timeout_ns,
+                                .pkt = cp,
+                            };
                         }
-                        break :blk null;
-                    };
-                    const item = maybe_popped orelse break;
-                    const now_send = std.Io.Clock.awake.now(io).nanoseconds;
-                    if (now_send >= item.pkt.expires) {
-                        if (item.is_liveness) {
-                            l.mutex.lockUncancelable(io);
-                            if (l.active_relay_gen == wss_gen) {
-                                if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
-                                    r.cancelQueuedLivenessLocked(item.liveness_tx);
-                                }
-                            }
-                            l.mutex.unlock(io);
+                        if (r.popPacket()) |p| {
+                            break :blk .{
+                                .peer = r.peer,
+                                .route_id = r.route_id,
+                                .is_liveness = false,
+                                .liveness_tx = @splat(0),
+                                .liveness_timeout_ns = 0,
+                                .pkt = p,
+                            };
                         }
-                        continue;
                     }
-                    try client.sendToRoute(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]);
+                    break :blk null;
+                };
+                const item = maybe_popped orelse break;
+                if (now_ns >= item.pkt.expires) {
                     if (item.is_liveness) {
-                        const sent_ns = std.Io.Clock.awake.now(io).nanoseconds;
                         l.mutex.lockUncancelable(io);
                         if (l.active_relay_gen == wss_gen) {
                             if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
-                                r.confirmLivenessSentLocked(item.liveness_tx, sent_ns, item.liveness_timeout_ns);
+                                r.cancelQueuedLivenessLocked(item.liveness_tx);
                             }
                         }
                         l.mutex.unlock(io);
-                        // Wake listener so it schedules the newly armed liveness retry/deadline timer.
-                        l.reactor_wake.signal();
                     }
-                    eph_sent += 1;
+                    continue;
                 }
+                client.queueSendToRouteNonBlock(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]) catch |err| {
+                    out.did_work = true;
+                    handleRelayLinkFailureOnReactor(ep, session, err);
+                    return out;
+                };
+                out.did_work = true;
+                if (item.is_liveness) {
+                    const sent_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                    l.mutex.lockUncancelable(io);
+                    if (l.active_relay_gen == wss_gen) {
+                        if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
+                            r.confirmLivenessSentLocked(item.liveness_tx, sent_ns, item.liveness_timeout_ns);
+                            out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, r.liveness_deadline_ns);
+                        }
+                    }
+                    l.mutex.unlock(io);
+                }
+                eph_sent += 1;
             }
         }
+    }
 
-        // Compute exact nearest wait deadline for the relay TCP poll (null = infinite kernel sleep!).
-        const poll_wait_ms: ?u32 = blk_w: {
-            if (sent_this_tick >= 8 or eph_sent >= 8) break :blk_w 0;
-            if (ping_deadline != 0) {
-                const now_w = std.Io.Clock.awake.now(io).nanoseconds;
-                if (now_w >= ping_deadline) break :blk_w 0;
-                const rem = @divTrunc((ping_deadline - now_w) + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-                break :blk_w @intCast(@min(rem, std.math.maxInt(u32)));
+    updateTxStallDeadline(session, client, now_ns) catch |err| {
+        out.did_work = true;
+        handleRelayLinkFailureOnReactor(ep, session, err);
+        return out;
+    };
+    if ((sent_static >= 8 or eph_sent >= 8) and !client.wantsWrite()) {
+        out.needs_immediate_next = true;
+    }
+    if (client.hasBufferedInput()) {
+        out.needs_immediate_next = true;
+    }
+    if (session.ping_deadline_ns != 0) {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, session.ping_deadline_ns);
+    }
+    if (session.tx_stall_deadline_ns != 0) {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, session.tx_stall_deadline_ns);
+    }
+    return out;
+}
+
+/// Dispatch one decoded RFC 0002 event inline on the single per-Endpoint Reactor writer.
+fn dispatchRelayEventOnReactor(
+    ep: *EndpointState,
+    session: *RelaySession,
+    event: relay.Event,
+    wss_gen: u64,
+    now_ns: i96,
+) void {
+    ep.assertReactorWriter();
+    const io = ep.io;
+    switch (event) {
+        .packet => |pkt| {
+            if (pkt.data.len > 2048) return;
+            const slot = session.findPeerSlot(pkt.peer) orelse return;
+
+            // Dynamic draft2 ephemeral dialer route (`src_route_id != 0`):
+            // isolated per-instance ListenerEngine receive context; never allowed on dialer sessions.
+            if (pkt.route_id != 0) {
+                if (session.protocol != .draft2 or session.role != .listener) return;
+                const lr = slot.listener_route orelse return;
+                const l = session.listener orelse return;
+                l.mutex.lockUncancelable(io);
+                defer l.mutex.unlock(io);
+                if (ep.isClosing() or l.active_relay_gen != wss_gen or lr.revoked or lr.opening or lr.failed) return;
+                if (probe.isProbe(pkt.data)) {
+                    if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |r| {
+                        handleEphemeralProbeLocked(l, r, pkt.data, now_ns);
+                    }
+                    return;
+                }
+                const maybe_r: ?*EphemeralRelayRoute = findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen) orelse
+                    (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, lr.logical, now_ns) catch null);
+                if (maybe_r) |r| {
+                    if (r.receiveRelay()) {
+                        if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
+                        _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
+                        l.io_progress_seq +%= 1;
+                        l.cond.broadcast(io);
+                    }
+                }
+                return;
             }
-            break :blk_w null;
-        };
-        ep.relay_sched.recordWait(poll_wait_ms);
-        const outcome = try client.pollWait(poll_wait_ms);
-        _ = ep.relay_sched.turns.fetchAdd(1, .monotonic);
-        if (ep.isClosing()) {
-            _ = ep.relay_sched.cancel_wakes.fetchAdd(1, .monotonic);
-            break;
-        }
-        const event: relay.Event = switch (outcome) {
-            .event => |ev| blk_ev: {
-                _ = ep.relay_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
-                break :blk_ev ev;
-            },
-            .pong => {
-                _ = ep.relay_sched.pong_wakes.fetchAdd(1, .monotonic);
-                continue;
-            },
-            .control_wake => {
-                _ = ep.relay_sched.control_wakes.fetchAdd(1, .monotonic);
-                continue;
-            },
-            .timeout => {
-                if (sent_this_tick > 0 or eph_sent > 0 or ping_sent) {
-                    _ = ep.relay_sched.timeout_work_wakes.fetchAdd(1, .monotonic);
-                } else {
-                    _ = ep.relay_sched.timeout_empty_wakes.fetchAdd(1, .monotonic);
-                    _ = ep.relay_sched.empty_turns.fetchAdd(1, .monotonic);
-                }
-                continue;
-            },
-        };
 
-        switch (event) {
-            .packet => |pkt| {
-                if (pkt.data.len > 2048) continue;
-                const slot = session.findPeerSlot(pkt.peer) orelse continue;
-
-                // Dynamic draft2 ephemeral dialer route (`src_route_id != 0`):
-                // isolated per-instance ListenerEngine receive context; never allowed on dialer sessions.
-                if (pkt.route_id != 0) {
-                    if (session.protocol != .draft2 or session.role != .listener) continue;
-                    const lr = slot.listener_route orelse continue;
-                    const l = session.listener orelse continue;
-                    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-                    if (!probe.isProbe(pkt.data)) {
-                        var fast_handled = false;
-                        var wake_listener = false;
-                        l.mutex.lockUncancelable(io);
-                        if (!ep.isClosing() and l.active_relay_gen == wss_gen and !lr.revoked and !lr.opening and !lr.failed) {
-                            if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |r| {
-                                fast_handled = true;
-                                if (r.receiveRelay()) {
-                                    if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
-                                    _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
-                                    l.cond.broadcast(io);
-                                    wake_listener = true;
-                                }
-                            }
-                        } else {
-                            fast_handled = true;
-                        }
-                        l.mutex.unlock(io);
-                        if (wake_listener) l.reactor_wake.signal();
-                        if (fast_handled) continue;
-                    }
-                    // Slow path: probe verification (`probeKeys`) or creating a new ephemeral SSL listener.
-                    const Draft2SlowOp = struct {
-                        node: cmd.CmdNode,
-                        ep: *EndpointState,
-                        l: *ListenerEngine,
-                        lr: *path.Route,
-                        peer: PeerId,
-                        route_id: u64,
-                        wss_gen: u64,
-                        data: []const u8,
-                        now_ns: i96,
-                        fn exec(node: *cmd.CmdNode) void {
-                            const op: *@This() = @alignCast(@fieldParentPtr("node", node));
-                            op.ep.assertReactorWriter();
-                            op.l.mutex.lockUncancelable(op.ep.io);
-                            defer op.l.mutex.unlock(op.ep.io);
-                            if (op.ep.isClosing() or op.l.active_relay_gen != op.wss_gen or op.lr.revoked or op.lr.opening or op.lr.failed) return;
-                            if (probe.isProbe(op.data)) {
-                                if (findExistingEphemeralRouteLocked(op.l, op.peer, op.route_id, op.wss_gen)) |r| {
-                                    handleEphemeralProbeLocked(op.l, r, op.data, op.now_ns);
-                                }
-                            } else if (findOrCreateEphemeralRouteLocked(op.ep, op.l, op.peer, op.route_id, op.wss_gen, op.lr.logical, op.now_ns)) |r| {
-                                if (r.receiveRelay()) {
-                                    if (r.liveness_state == .idle) r.last_activity_ns = op.now_ns;
-                                    _ = r.dgram_pair.injectDatagram(op.data, r.logical) catch {};
-                                    op.l.io_progress_seq +%= 1;
-                                    op.l.cond.broadcast(op.ep.io);
-                                }
-                            } else |_| {}
-                        }
-                    };
-                    var slow_op = Draft2SlowOp{
-                        .node = .{ .exec = Draft2SlowOp.exec },
-                        .ep = ep,
-                        .l = l,
-                        .lr = lr,
-                        .peer = pkt.peer,
-                        .route_id = pkt.route_id,
-                        .wss_gen = wss_gen,
-                        .data = pkt.data,
-                        .now_ns = now_ns,
-                    };
-                    _ = ep.submitReactorCmd(&slow_op.node);
-                    continue;
-                }
-
-                // Single-role legacy binding: inject directly into the sole bound engine.
-                if (slot.client_route == null) {
-                    if (slot.listener_route) |lr| {
-                        const l = session.listener.?;
-                        var wake_l = false;
-                        l.mutex.lockUncancelable(io);
-                        if (lr.receiveRelay() and !ep.isClosing()) {
-                            _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
-                            wake_l = true;
-                        }
-                        l.mutex.unlock(io);
-                        if (wake_l) l.reactor_wake.signal();
-                    }
-                    continue;
-                }
-                if (slot.listener_route == null) {
-                    const cr = slot.client_route.?;
-                    const cl = session.client.?;
-                    if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
-                        handleClientRelayProbeViaReactor(ep, cl, cr, slot.peer, pkt.data);
-                        continue;
-                    }
-                    var wake_c = false;
-                    cl.mutex.lockUncancelable(io);
-                    if (cr.receiveRelay() and !ep.isClosing()) {
-                        _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
-                        wake_c = true;
-                    }
-                    cl.mutex.unlock(io);
-                    if (wake_c) cl.reactor_wake.signal();
-                    continue;
-                }
-
-                // Dual-role multi-peer demux: handle draft2 authenticated liveness probes first,
-                // then route QUIC packets via active outbound client CIDs (zero wire fields,
-                // zero blind packet duplication).
-                if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
-                    const cr = slot.client_route.?;
-                    const cl = session.client.?;
-                    handleClientRelayProbeViaReactor(ep, cl, cr, slot.peer, pkt.data);
-                    continue;
-                }
-                const hdr = path.parseQuicHeader(pkt.data) orelse continue;
-                const cr = slot.client_route.?;
-                const cl = session.client.?;
-                var handled_by_client = false;
-                var wake_c = false;
-                {
-                    cl.mutex.lockUncancelable(io);
-                    if (matchesActiveClientCidLocked(cl, slot.peer, hdr)) {
-                        handled_by_client = true;
-                        if (cr.receiveRelay() and !ep.isClosing()) {
-                            _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
-                            wake_c = true;
-                        }
-                    }
-                    cl.mutex.unlock(io);
-                }
-                if (wake_c) cl.reactor_wake.signal();
-                if (!handled_by_client) {
-                    const lr = slot.listener_route.?;
+            // Single-role legacy binding: inject directly into the sole bound engine.
+            if (slot.client_route == null) {
+                if (slot.listener_route) |lr| {
                     const l = session.listener.?;
-                    var wake_l = false;
                     l.mutex.lockUncancelable(io);
                     if (lr.receiveRelay() and !ep.isClosing()) {
                         _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
-                        wake_l = true;
                     }
                     l.mutex.unlock(io);
-                    if (wake_l) l.reactor_wake.signal();
                 }
-            },
-            .unavailable => |peer| {
-                // Only affect the unreachable peer's stable route; keep WSS session alive for all other peers!
-                handlePeerUnavailable(ep, session, peer, 0, wss_gen);
-                ep.signalAllEngines();
-            },
-            .unavailable_route => |u| {
-                // Only affect the specific unreachable ephemeral dialer route; sibling instances stay alive!
-                handlePeerUnavailable(ep, session, u.peer, u.route_id, wss_gen);
-                ep.signalAllEngines();
-            },
-        }
+                return;
+            }
+            if (slot.listener_route == null) {
+                const cr = slot.client_route.?;
+                const cl = session.client.?;
+                cl.mutex.lockUncancelable(io);
+                if (cr.receiveRelay() and !ep.isClosing()) {
+                    if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
+                        handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
+                    } else {
+                        _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                    }
+                }
+                cl.mutex.unlock(io);
+                return;
+            }
+
+            // Dual-role multi-peer demux: handle draft2 authenticated liveness probes first,
+            // then route QUIC packets via active outbound client CIDs (zero wire fields,
+            // zero blind packet duplication).
+            if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
+                const cr = slot.client_route.?;
+                const cl = session.client.?;
+                cl.mutex.lockUncancelable(io);
+                if (cr.receiveRelay() and !ep.isClosing()) {
+                    handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
+                }
+                cl.mutex.unlock(io);
+                return;
+            }
+            const hdr = path.parseQuicHeader(pkt.data) orelse return;
+            const cr = slot.client_route.?;
+            const cl = session.client.?;
+            var handled_by_client = false;
+            {
+                cl.mutex.lockUncancelable(io);
+                if (matchesActiveClientCidLocked(cl, slot.peer, hdr)) {
+                    handled_by_client = true;
+                    if (cr.receiveRelay() and !ep.isClosing()) {
+                        _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                    }
+                }
+                cl.mutex.unlock(io);
+            }
+            if (!handled_by_client) {
+                const lr = slot.listener_route.?;
+                const l = session.listener.?;
+                l.mutex.lockUncancelable(io);
+                if (lr.receiveRelay() and !ep.isClosing()) {
+                    _ = l.dgram_pair.injectDatagram(pkt.data, lr.logical) catch {};
+                }
+                l.mutex.unlock(io);
+            }
+        },
+        .unavailable => |peer| {
+            handlePeerUnavailableOnWriter(ep, session, peer, 0, wss_gen);
+            ep.scheduleDrainIceOffReactor();
+        },
+        .unavailable_route => |u| {
+            handlePeerUnavailableOnWriter(ep, session, u.peer, u.route_id, wss_gen);
+            ep.scheduleDrainIceOffReactor();
+        },
     }
 }
 
