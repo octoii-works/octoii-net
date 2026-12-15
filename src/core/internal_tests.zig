@@ -4277,3 +4277,98 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
         }
     }
 }
+
+test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhaustion from OOM, closed, and permanent errors" {
+    const async_api_mod = @import("async_api.zig");
+    const c_ssl = openssl.c;
+    const oom_err: c_ulong = @intCast((@as(u64, @intCast(c_ssl.ERR_LIB_SSL)) << c_ssl.ERR_LIB_OFFSET) | @as(u64, @intCast(c_ssl.ERR_R_MALLOC_FAILURE)));
+    const limited_err: c_ulong = @intCast((@as(u64, @intCast(c_ssl.ERR_LIB_SSL)) << c_ssl.ERR_LIB_OFFSET) | @as(u64, @intCast(c_ssl.SSL_R_STREAM_COUNT_LIMITED)));
+    const perm_err: c_ulong = @intCast((@as(u64, @intCast(c_ssl.ERR_LIB_SSL)) << c_ssl.ERR_LIB_OFFSET) | @as(u64, @intCast(c_ssl.SSL_R_NO_STREAM)));
+
+    // 1. Classification matrix: ONLY `(open, got_avail && avail==0, 0|STREAM_COUNT_LIMITED)` may park (`null`).
+    try std.testing.expectEqual(@as(?anyerror, null), async_api_mod.classifyNewStreamNull(false, true, 0, limited_err));
+    try std.testing.expectEqual(@as(?anyerror, null), async_api_mod.classifyNewStreamNull(false, true, 0, 0));
+    try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), async_api_mod.classifyNewStreamNull(true, true, 0, limited_err));
+    try std.testing.expectEqual(@as(?anyerror, error.OutOfMemory), async_api_mod.classifyNewStreamNull(false, true, 0, oom_err));
+    try std.testing.expectEqual(@as(?anyerror, error.OpenSslError), async_api_mod.classifyNewStreamNull(false, true, 5, limited_err));
+    try std.testing.expectEqual(@as(?anyerror, error.OpenSslError), async_api_mod.classifyNewStreamNull(false, true, 5, 0));
+    try std.testing.expectEqual(@as(?anyerror, error.OpenSslError), async_api_mod.classifyNewStreamNull(false, false, 0, 0));
+    try std.testing.expectEqual(@as(?anyerror, error.OpenSslError), async_api_mod.classifyNewStreamNull(false, true, 0, perm_err));
+
+    // 2. Live connection fault injection: OOM and permanent errors on `SSL_new_stream` MUST
+    //    fail immediately (never park forever even when connection is alive!).
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-4-new-stream/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xA2)),
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    try cli.setHostWaker(null);
+    const as = cli.state.?.async_state.?;
+    defer as.test_force_new_stream_null_reason.store(0, .release);
+
+    // Fault A: OOM reason -> immediate `error.OutOfMemory`
+    as.test_force_new_stream_null_reason.store(c_ssl.ERR_R_MALLOC_FAILURE, .release);
+    const op_oom = try cli.submitOpenStream(&c_conn, .{});
+    var ev_buf: [4]endpoint.EndpointEvent = undefined;
+    var got_oom = false;
+    const dl1 = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
+    while (!got_oom) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_oom)) {
+                got_oom = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.OutOfMemory, e),
+                    else => return error.ExpectedOomOnNewStream,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    // Fault B: Permanent SSL error (`SSL_R_NO_STREAM`) -> immediate `error.OpenSslError`
+    as.test_force_new_stream_null_reason.store(c_ssl.SSL_R_NO_STREAM, .release);
+    const op_perm = try cli.submitOpenStream(&c_conn, .{});
+    var got_perm = false;
+    const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
+    while (!got_perm) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_perm)) {
+                got_perm = true;
+                switch (ev.op_completed.result) {
+                    .err => |e| try std.testing.expectEqual(error.OpenSslError, e),
+                    else => return error.ExpectedOpenSslErrOnNewStream,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+}

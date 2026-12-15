@@ -166,6 +166,9 @@ pub const AsyncState = struct {
     /// and right BEFORE `events.pushGuaranteed`.
     test_before_publish_fn: ?*const fn (ctx: ?*anyopaque, op_id: OpId) void = null,
     test_before_publish_ctx: ?*anyopaque = null,
+    /// Test-only fault injection for `SSL_new_stream` returning `null` with a specific
+    /// OpenSSL error reason (0 = disabled).
+    test_force_new_stream_null_reason: std.atomic.Value(c_int) = .init(0),
 
     pub fn create(ep: *EndpointState) error{ OutOfMemory, ResourceExhausted }!*AsyncState {
         const alloc = ep.allocator();
@@ -1056,6 +1059,32 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     if (conn_ref) |cs| cs.release();
 }
 
+/// Classify `SSL_new_stream(..., SSL_STREAM_FLAG_NO_BLOCK) == null` honestly:
+/// Returns `null` ONLY when the connection is still open, OpenSSL reports zero available
+/// local-initiated stream credit (`avail == 0`), AND the error queue is either empty or
+/// specifically `SSL_R_STREAM_COUNT_LIMITED`. Every other failure (closed connection,
+/// OOM, permanent OpenSSL error, or `avail > 0`) returns an immediate terminal error so
+/// `submitOpenStream` can never park forever.
+pub fn classifyNewStreamNull(
+    conn_closed: bool,
+    got_avail: bool,
+    avail: u64,
+    last_err: c_ulong,
+) ?anyerror {
+    if (conn_closed) return error.ConnectionLost;
+    if (last_err != 0) {
+        const lib = c.ERR_GET_LIB(last_err);
+        const reason = c.ERR_GET_REASON(last_err);
+        if (reason == c.ERR_R_MALLOC_FAILURE) return error.OutOfMemory;
+        if (lib == c.ERR_LIB_SSL and reason == c.SSL_R_STREAM_COUNT_LIMITED) {
+            if (got_avail and avail == 0) return null;
+        }
+        return error.OpenSslError;
+    }
+    if (got_avail and avail == 0) return null;
+    return error.OpenSslError;
+}
+
 fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) bool {
     ep.assertReactorWriter();
 
@@ -1200,25 +1229,40 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             };
             var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
             if (op.unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
-            const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse {
+            openssl.drainOpenSslErrors();
+            const forced_reason: c_int = if (builtin.is_test) as.test_force_new_stream_null_reason.load(.acquire) else 0;
+            const stream_ssl: ?*c.SSL = if (forced_reason != 0) null else c.SSL_new_stream(conn_ssl, flags);
+            if (stream_ssl == null) {
                 ep.tracker.releaseStream(&cs.active_streams);
-                // Local SDK stream quota succeeded, so `SSL_new_stream(..., NO_BLOCK) == null`
-                // on an open connection means peer QUIC `MAX_STREAMS` credit is temporarily 0:
-                // park non-blockingly and auto-recover once peer sends `MAX_STREAMS` credit
-                // (while remaining immediately cancelable via O(1) `cancelOp`).
-                const shutting_down = (c.SSL_get_shutdown(conn_ssl) != 0);
+                const last_err: c_ulong = if (forced_reason != 0)
+                    @intCast((@as(u64, @intCast(c.ERR_LIB_SSL)) << c.ERR_LIB_OFFSET) | @as(u64, @intCast(forced_reason)))
+                else
+                    c.ERR_peek_last_error();
+                openssl.drainOpenSslErrors();
+
+                var close_info: c.SSL_CONN_CLOSE_INFO = undefined;
+                const conn_closed = (c.SSL_get_shutdown(conn_ssl) != 0) or
+                    (c.SSL_get_conn_close_info(conn_ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1);
+                var avail: u64 = 0;
+                const avail_id: u32 = if (op.unidirectional)
+                    c.SSL_VALUE_QUIC_STREAM_UNI_LOCAL_AVAIL
+                else
+                    c.SSL_VALUE_QUIC_STREAM_BIDI_LOCAL_AVAIL;
+                const got_avail = (c.SSL_get_value_uint(conn_ssl, c.SSL_VALUE_CLASS_GENERIC, avail_id, &avail) == 1);
                 m.unlock(ep.io);
-                if (shutting_down) {
-                    finishOpOnReactor(ep, as, op, .{ .err = error.ConnectionLost });
+
+                if (classifyNewStreamNull(conn_closed, got_avail, avail, last_err)) |term_err| {
+                    finishOpOnReactor(ep, as, op, .{ .err = term_err });
                     return true;
                 }
                 return false;
-            };
-            _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+            }
+            const opened_ssl = stream_ssl.?;
+            _ = c.SSL_set_mode(opened_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
             const alloc = ep.allocator();
             const st = alloc.create(StreamState) catch {
-                c.SSL_free(stream_ssl);
+                c.SSL_free(opened_ssl);
                 ep.tracker.releaseStream(&cs.active_streams);
                 m.unlock(ep.io);
                 finishOpOnReactor(ep, as, op, .{ .err = error.OutOfMemory });
@@ -1227,8 +1271,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             st.* = .{
                 .refs = .init(2),
                 .conn = cs,
-                .ssl = stream_ssl,
-                .stream_id = c.SSL_get_stream_id(stream_ssl),
+                .ssl = opened_ssl,
+                .stream_id = c.SSL_get_stream_id(opened_ssl),
                 .unidirectional = op.unidirectional,
                 .can_read = !op.unidirectional,
                 .can_write = true,
@@ -1238,7 +1282,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             cs.streams.append(alloc, st) catch {
                 cs.release();
                 alloc.destroy(st);
-                c.SSL_free(stream_ssl);
+                c.SSL_free(opened_ssl);
                 ep.tracker.releaseStream(&cs.active_streams);
                 m.unlock(ep.io);
                 finishOpOnReactor(ep, as, op, .{ .err = error.OutOfMemory });
@@ -1248,7 +1292,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 _ = cs.streams.pop();
                 cs.release();
                 alloc.destroy(st);
-                c.SSL_free(stream_ssl);
+                c.SSL_free(opened_ssl);
                 ep.tracker.releaseStream(&cs.active_streams);
                 m.unlock(ep.io);
                 finishOpOnReactor(ep, as, op, .{ .err = error.OutOfMemory });
