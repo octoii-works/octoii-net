@@ -153,8 +153,8 @@ pub fn build(b: *std.Build) void {
     const run_impairment_tests = b.addRunArtifact(impairment_tests);
     test_step.dependOn(&run_impairment_tests.step);
 
-    const impairment_seed = b.option([]const u8, "impairment-seed", "Override Stage 4C PRNG seed (decimal or 0x hex)");
-    const impairment_only = b.option([]const u8, "impairment-only", "Filter Stage 4C scenarios (e.g. baseline, combined, stalled, boundary)");
+    const impairment_seed = b.option([]const u8, "impairment-seed", "Override impairment suite PRNG seed (decimal or 0x hex)");
+    const impairment_only = b.option([]const u8, "impairment-only", "Filter impairment scenarios (e.g. baseline, combined, stalled, boundary)");
     const impairment_exe = b.addExecutable(.{
         .name = "exp-impairment",
         .root_module = impairment_mod,
@@ -168,7 +168,7 @@ pub fn build(b: *std.Build) void {
     }
     const exp_impairment_step = b.step(
         "exp-impairment",
-        "Run Stage 4C controlled user-space UDP network impairment suite (single vs separate bulk)",
+        "Run controlled user-space UDP network impairment suite (single vs separate bulk)",
     );
     exp_impairment_step.dependOn(&run_impairment.step);
 
@@ -210,7 +210,7 @@ pub fn build(b: *std.Build) void {
     multi_proc_run.addArtifactArg(multi_proc_exe);
     b.step(
         "exp-multi-process",
-        "Run Stage 5F true multi-process shared-identity direct UDP + standalone draft2 Relay E2E suite",
+        "Run true multi-process shared-identity direct UDP + standalone draft2 Relay E2E suite",
     ).dependOn(&multi_proc_run.step);
 
     const multi_proc_impair_mod = b.createModule(.{
@@ -234,7 +234,7 @@ pub fn build(b: *std.Build) void {
     multi_proc_impair_run.addArtifactArg(multi_proc_impair_exe);
     b.step(
         "exp-multi-process-impair",
-        "Run Stage 5F Batch 3 multi-process controlled weak-network impairment & concurrent stress suite (requires -Dlibjuice-prefix)",
+        "Run multi-process controlled weak-network impairment & concurrent stress suite (requires -Dlibjuice-prefix)",
     ).dependOn(&multi_proc_impair_run.step);
 
     const pairing_mod = b.createModule(.{
@@ -253,7 +253,7 @@ pub fn build(b: *std.Build) void {
     const run_pairing = b.addRunArtifact(pairing_exe);
     b.step(
         "exp-pairing-isolation",
-        "Run Stage 6B dual-ALPN first-pairing, invitation closure, and same-identity re-pairing isolation suite",
+        "Run dual-ALPN first-pairing, invitation closure, and same-identity re-pairing isolation suite",
     ).dependOn(&run_pairing.step);
 
     const el_bench_mod = b.createModule(.{
@@ -273,7 +273,7 @@ pub fn build(b: *std.Build) void {
     const run_el_bench = b.addRunArtifact(el_bench_exe);
     b.step(
         "exp-eventloop-baseline",
-        "Measure Stage 6B.5 direct scheduling baseline (wakes, empty turns, deadlines, CPU, RSS, FD, threads)",
+        "Measure direct Endpoint Reactor scheduling baseline (wakes, empty turns, deadlines, CPU, RSS, FD, threads)",
     ).dependOn(&run_el_bench.step);
 
     const el_relay_run = b.addSystemCommand(&.{
@@ -286,7 +286,7 @@ pub fn build(b: *std.Build) void {
     }
     b.step(
         "exp-eventloop-baseline-relay",
-        "Measure Stage 6B.5 Relay (and optional ICE) scheduling baseline against standalone octoii-relay",
+        "Measure Relay (and optional ICE) Endpoint Reactor scheduling baseline against standalone octoii-relay",
     ).dependOn(&el_relay_run.step);
 }
 

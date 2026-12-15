@@ -1,7 +1,7 @@
-//! Stage 6B: Dual-ALPN First-Pairing, Invitation Closure, and Same-Identity Re-Pairing Isolation.
+//! Dual-ALPN First-Pairing, Invitation Closure, and Same-Identity Re-Pairing Isolation.
 //!
 //! Public-API-only application fixture importing ONLY `@import("octoii_net")` and `std`.
-//! Exercises real local loopback QUIC (`127.0.0.1`), Stage 6A `PeerAddress` ticket
+//! Exercises real local loopback QUIC (`127.0.0.1`), `PeerAddress` ticket
 //! encode/decode (simulating QR/copy-paste scan), separate bounded single-use application
 //! invitations, fresh per-attempt challenges, and simulated Host user approval — with
 //! zero Ark business logic and zero custom production cryptographic protocols.
@@ -14,7 +14,7 @@
 //!   `Endpoint` reusing Host `Identity`, and host allocator + SDK budget zero-leak checks.
 //! - SIMULATED application layer: QR scan transport (in-memory string handoff), out-of-band
 //!   invitation token delivery, user approval callbacks, and side-effect-free sequenced echo.
-//! - NOT covered in 6B: Stage 6C strict network/interface policy enforcement, Stage 6D dynamic
+//! - NOT covered here: strict network/interface policy enforcement, dynamic
 //!   Relay pairing / UDP-blocked Relay re-pairing, real LAN/VPN/WAN, or Ark business logic.
 const std = @import("std");
 const net = @import("octoii_net");
@@ -172,7 +172,7 @@ const DemoHost = struct {
     /// Deterministic test-only hooks for reproducing simulated enroll/rollback failures,
     /// pre-commit races, and post-enroll final-publish races.
     /// Note: `inject_enroll_fail` and `inject_rollback_fail` simulate SDK error returns in
-    /// the experiment harness (distinct from real SDK allocator OOM tested in `src/endpoint.zig`).
+    /// the experiment harness (distinct from real SDK allocator OOM tested in `src/core/internal_tests.zig`).
     inject_enroll_fail: std.atomic.Value(bool) = .init(false),
     inject_rollback_fail: std.atomic.Value(bool) = .init(false),
     repair_commits: std.atomic.Value(u32) = .init(0),
@@ -2923,5 +2923,5 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("LEAK: live_bytes={d} live_allocs={d}\n", .{ live_b, live_a });
         return error.HostAllocatorLeak;
     }
-    std.debug.print("PASS: Stage 6B dual-ALPN pairing & re-pairing isolation suite complete (8/8 scenarios, host_residual=0/0)\n", .{});
+    std.debug.print("PASS: dual-ALPN pairing & re-pairing isolation suite complete (8/8 scenarios, host_residual=0/0)\n", .{});
 }
