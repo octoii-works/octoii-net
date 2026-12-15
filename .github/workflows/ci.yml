@@ -17,6 +17,10 @@ on:
         description: "Run Stage 5B short lifecycle soak regression"
         type: boolean
         default: true
+      run_optional_linux:
+        description: "Run optional native Linux x86_64/arm64 full ICE + short soak matrix"
+        type: boolean
+        default: true
 
 # Strict least privilege: read-only checkout, zero release credentials or upload permissions.
 permissions:
@@ -121,6 +125,54 @@ jobs:
         run: |
           set -euo pipefail
           bash experiments/release/rehearsal.sh
+          bash experiments/linux/run.sh --self-test
+          bash experiments/linux/vz_arm64.sh --self-test
+
+  linux-x86_64-fast:
+    name: Linux x86_64 (SDK tests, minimal + contract, Go Relay, release rehearsal)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load pinned versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          {
+            echo "zig_version=${ZIG_TESTED_VERSION}"
+            echo "go_min=${GO_MIN_VERSION}"
+            echo "openssl_version=${OPENSSL_VERSION}"
+            echo "openssl_sha256=${OPENSSL_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.deps.outputs.zig_version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Cache pinned OpenSSL 3.5+ build (lib64 layout)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64
+          key: linux-openssl-x86_64-${{ steps.deps.outputs.openssl_version }}-${{ steps.deps.outputs.openssl_sha256 }}-lib64
+
+      - name: Run native Linux x86_64 fast verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash experiments/linux/run.sh \
+            --mode fast \
+            --build-openssl \
+            --openssl-libdir lib64 \
+            --openssl-out "${RUNNER_TEMP}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64"
 
   # ---------------------------------------------------------------------------
   # Heavier optional checks (weekly schedule or manual workflow_dispatch)
@@ -212,3 +264,62 @@ jobs:
           set -euo pipefail
           bash experiments/soak/run.sh --mode short --optimize Debug
           bash experiments/soak/run.sh --mode short --optimize ReleaseSafe
+
+  optional-linux-ice-and-soak:
+    name: Optional Native Linux (${{ matrix.arch }}, ${{ matrix.libdir }}, ICE + Short Soak)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_optional_linux)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            libdir: lib64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            libdir: lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load pinned versions
+        id: deps
+        shell: bash
+        run: |
+          source experiments/release/deps.env
+          {
+            echo "zig_version=${ZIG_TESTED_VERSION}"
+            echo "go_min=${GO_MIN_VERSION}"
+            echo "openssl_version=${OPENSSL_VERSION}"
+            echo "openssl_sha256=${OPENSSL_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.deps.outputs.zig_version }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          cache-dependency-path: relay/go.sum
+
+      - name: Cache pinned OpenSSL 3.5+ build (${{ matrix.arch }} ${{ matrix.libdir }})
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-${{ matrix.arch }}-${{ matrix.libdir }}
+          key: linux-openssl-${{ matrix.arch }}-${{ steps.deps.outputs.openssl_version }}-${{ steps.deps.outputs.openssl_sha256 }}-${{ matrix.libdir }}
+
+      - name: Run native Linux full verification (SDK + ICE + consumers + short soak + Relay rehearsal)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash experiments/linux/run.sh \
+            --mode full \
+            --build-openssl \
+            --openssl-libdir "${{ matrix.libdir }}" \
+            --openssl-out "${RUNNER_TEMP}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-${{ matrix.arch }}-${{ matrix.libdir }}" \
+            --with-ice \
+            --with-soak

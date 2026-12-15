@@ -349,8 +349,13 @@ EOF
                     echo "FAIL: --native-openssl-prefix ($NATIVE_OPENSSL_PREFIX) not present in pkg-consumer RPATH/RUNPATH" >&2
                     exit 1
                 }
+            elif command -v objdump >/dev/null 2>&1; then
+                objdump -p zig-out/bin/pkg-consumer | grep -E 'RPATH|RUNPATH' | grep -F "$NATIVE_OPENSSL_PREFIX/" >/dev/null || {
+                    echo "FAIL: --native-openssl-prefix ($NATIVE_OPENSSL_PREFIX) not present in pkg-consumer RPATH/RUNPATH" >&2
+                    exit 1
+                }
             else
-                echo "FAIL: cannot verify explicit OpenSSL prefix without readelf" >&2
+                echo "FAIL: cannot verify explicit OpenSSL prefix without readelf or objdump" >&2
                 exit 1
             fi
         fi

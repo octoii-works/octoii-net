@@ -292,6 +292,8 @@ find_llvm_tool() {
         command -v "$tool"
     elif [[ -x "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool" ]]; then
         printf '%s\n' "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/$tool"
+    else
+        return 1
     fi
 }
 
@@ -313,8 +315,11 @@ inspect_ice_symbols() {
     elif command -v nm >/dev/null 2>&1; then
         tool="$(command -v nm)"
         tool_args=("$tool" "$bin")
+    elif command -v objdump >/dev/null 2>&1; then
+        tool="$(command -v objdump)"
+        tool_args=("$tool" -t "$bin")
     else
-        echo "ERROR: symbol-check unverifiable (no llvm-nm, llvm-objdump, or nm available)" >&2
+        echo "ERROR: symbol-check unverifiable (no llvm-nm, llvm-objdump, nm, or objdump available)" >&2
         return 1
     fi
 
@@ -421,14 +426,15 @@ echo "==> Mode: kind=$CONSUMER_KIND target=${TARGET:-native} static-openssl=$STA
     elif grep -q 'ELF' <<< "$file_desc"; then
         if command -v readelf >/dev/null 2>&1; then
             deps="$(readelf -d "$binary" | awk '/NEEDED/ {print $NF}')"
+        elif objdump_bin="$(find_llvm_tool llvm-objdump || true)" && [[ -n "$objdump_bin" ]]; then
+            deps="$("$objdump_bin" -p "$binary" | awk '/NEEDED/ {print $2}')"
+        elif command -v objdump >/dev/null 2>&1; then
+            deps="$(objdump -p "$binary" | awk '/NEEDED/ {print $2}')"
+        elif [[ -z "$TARGET" ]] && command -v ldd >/dev/null 2>&1; then
+            deps="$(ldd "$binary")"
         else
-            objdump_bin="$(find_llvm_tool llvm-objdump || true)"
-            if [[ -n "$objdump_bin" ]]; then
-                deps="$("$objdump_bin" -p "$binary" | awk '/NEEDED/ {print $2}')"
-            else
-                echo "No ELF dependency inspector (readelf or llvm-objdump) available" >&2
-                exit 1
-            fi
+            echo "No ELF dependency inspector (readelf, llvm-objdump, objdump, or native ldd) available" >&2
+            exit 1
         fi
     elif grep -q 'PE32' <<< "$file_desc"; then
         objdump_bin="$(find_llvm_tool llvm-objdump || true)"

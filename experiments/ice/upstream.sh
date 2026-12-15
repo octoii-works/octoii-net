@@ -5,7 +5,16 @@ d=${1:?missing scratch directory}
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=../release/deps.env
 . "$script_dir/../release/deps.env"
-curl -fsSL --max-time 60 "$LIBJUICE_URL" -o "$d/juice.tgz"
+if [ -n "${OCTOII_SOURCE_CACHE_DIR:-}" ]; then
+    cached_tgz="${OCTOII_SOURCE_CACHE_DIR}/libjuice-${LIBJUICE_VERSION}.tar.gz"
+    if [ ! -f "$cached_tgz" ]; then
+        echo "ERROR: OCTOII_SOURCE_CACHE_DIR missing expected archive: $cached_tgz" >&2
+        exit 1
+    fi
+    cp "$cached_tgz" "$d/juice.tgz"
+else
+    curl -fsSL --max-time 60 "$LIBJUICE_URL" -o "$d/juice.tgz"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
     echo "$LIBJUICE_SHA256  $d/juice.tgz" | sha256sum -c - >&2
 else

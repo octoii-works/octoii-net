@@ -31,6 +31,7 @@ REF_EXPLICIT="false"
 OUT_DIR=""
 KEEP_OUT="false"
 OPENSSL_PREFIX=""
+STATIC_OPENSSL="false"
 LIBJUICE_PREFIX=""
 SKIP_RELAY="false"
 SKIP_NEGATIVES="false"
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         --out) OUT_DIR="$2"; KEEP_OUT="true"; shift 2 ;;
         --keep-out) KEEP_OUT="true"; shift ;;
         --openssl-prefix) OPENSSL_PREFIX="$2"; shift 2 ;;
+        --static-openssl) STATIC_OPENSSL="true"; shift ;;
         --libjuice-prefix) LIBJUICE_PREFIX="$2"; shift 2 ;;
         --skip-relay) SKIP_RELAY="true"; shift ;;
         --skip-negatives) SKIP_NEGATIVES="true"; shift ;;
@@ -54,6 +56,7 @@ Usage: rehearsal.sh [options]
   --out DIR                Output directory outside repository (must not exist or must be empty; kept on exit)
   --keep-out               Keep temporary output directory on exit
   --openssl-prefix PATH    Explicit OpenSSL prefix for outside-repo consumer checks
+  --static-openssl         Link outside-repo consumer checks statically against OpenSSL (.a archives)
   --libjuice-prefix PATH   Optional prebuilt libjuice prefix (adds ICE contract check on packaged SDK)
   --skip-relay             Skip standalone Go Relay build/test/reproducibility check
   --skip-negatives         Skip negative verification tests
@@ -685,7 +688,11 @@ if [[ "$SKIP_RELAY" != "true" ]]; then
     SMOKE_DIR="$WORK_DIR_PHYS/relay_smoke"
     mkdir -p "$SMOKE_DIR"
     OPENSSL_BIN="openssl"
-    if [[ -x "/opt/homebrew/opt/openssl@3/bin/openssl" ]]; then
+    OPENSSL_LD_PATH=""
+    if [[ -n "$OPENSSL_PREFIX" && -x "$OPENSSL_PREFIX/bin/openssl" ]]; then
+        OPENSSL_BIN="$OPENSSL_PREFIX/bin/openssl"
+        OPENSSL_LD_PATH="$OPENSSL_PREFIX/lib:$OPENSSL_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    elif [[ -x "/opt/homebrew/opt/openssl@3/bin/openssl" ]]; then
         OPENSSL_BIN="/opt/homebrew/opt/openssl@3/bin/openssl"
     fi
     cat > "$SMOKE_DIR/cert.cnf" <<'EOF'
@@ -701,9 +708,9 @@ keyUsage = critical,digitalSignature,keyCertSign
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost,IP:127.0.0.1
 EOF
-    "$OPENSSL_BIN" ecparam -name prime256v1 -genkey -noout -out "$SMOKE_DIR/tls.key"
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" ecparam -name prime256v1 -genkey -noout -out "$SMOKE_DIR/tls.key"
     chmod 600 "$SMOKE_DIR/tls.key"
-    "$OPENSSL_BIN" req -new -x509 -key "$SMOKE_DIR/tls.key" -out "$SMOKE_DIR/tls.crt" -days 1 -config "$SMOKE_DIR/cert.cnf" 2>/dev/null
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" req -new -x509 -key "$SMOKE_DIR/tls.key" -out "$SMOKE_DIR/tls.crt" -days 1 -config "$SMOKE_DIR/cert.cnf" 2>/dev/null
 
     # Generate an unlisted Ed25519 client leaf cert to exercise real TLS 1.3 mTLS + HTTP response.
     cat > "$SMOKE_DIR/cli.cnf" <<'EOF'
@@ -718,9 +725,9 @@ basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = clientAuth
 EOF
-    "$OPENSSL_BIN" genpkey -algorithm ED25519 -out "$SMOKE_DIR/cli.key" 2>/dev/null
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" genpkey -algorithm ED25519 -out "$SMOKE_DIR/cli.key" 2>/dev/null
     chmod 600 "$SMOKE_DIR/cli.key"
-    "$OPENSSL_BIN" req -new -x509 -key "$SMOKE_DIR/cli.key" -out "$SMOKE_DIR/cli.crt" -days 1 -config "$SMOKE_DIR/cli.cnf" 2>/dev/null
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" req -new -x509 -key "$SMOKE_DIR/cli.key" -out "$SMOKE_DIR/cli.crt" -days 1 -config "$SMOKE_DIR/cli.cnf" 2>/dev/null
     SMOKE_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
     "$OUT_DIR_PHYS/$RELAY_NAME" \
@@ -890,6 +897,9 @@ EOF
     local dep_args=".target = target, .optimize = optimize"
     if [[ -n "$OPENSSL_PREFIX" ]]; then
         dep_args="$dep_args, .@\"openssl-prefix\" = \"$OPENSSL_PREFIX\""
+    fi
+    if [[ "$STATIC_OPENSSL" == "true" ]]; then
+        dep_args="$dep_args, .@\"static-openssl\" = true"
     fi
     if [[ "$expect_ice" == "true" ]]; then
         dep_args="$dep_args, .@\"libjuice-prefix\" = \"$LIBJUICE_PREFIX\""

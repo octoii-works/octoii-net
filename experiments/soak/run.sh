@@ -288,7 +288,11 @@ if [[ "$USE_RELAY" == "true" ]]; then
     "$SOAK_BIN" --print-allow > "$WORK_DIR_PHYS/peers.allow"
 
     OPENSSL_BIN="openssl"
-    if [[ -x "/opt/homebrew/opt/openssl@3/bin/openssl" ]]; then
+    OPENSSL_LD_PATH=""
+    if [[ -n "$OPENSSL_PREFIX" && -x "$OPENSSL_PREFIX/bin/openssl" ]]; then
+        OPENSSL_BIN="$OPENSSL_PREFIX/bin/openssl"
+        OPENSSL_LD_PATH="$OPENSSL_PREFIX/lib:$OPENSSL_PREFIX/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    elif [[ -x "/opt/homebrew/opt/openssl@3/bin/openssl" ]]; then
         OPENSSL_BIN="/opt/homebrew/opt/openssl@3/bin/openssl"
     fi
     cat > "$WORK_DIR_PHYS/cert.cnf" <<'EOF'
@@ -304,9 +308,9 @@ keyUsage = critical,digitalSignature,keyCertSign
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost,IP:127.0.0.1
 EOF
-    "$OPENSSL_BIN" ecparam -name prime256v1 -genkey -noout -out "$WORK_DIR_PHYS/tls.key"
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" ecparam -name prime256v1 -genkey -noout -out "$WORK_DIR_PHYS/tls.key"
     chmod 600 "$WORK_DIR_PHYS/tls.key"
-    "$OPENSSL_BIN" req -new -x509 -key "$WORK_DIR_PHYS/tls.key" -out "$WORK_DIR_PHYS/tls.crt" \
+    LD_LIBRARY_PATH="${OPENSSL_LD_PATH:-${LD_LIBRARY_PATH:-}}" "$OPENSSL_BIN" req -new -x509 -key "$WORK_DIR_PHYS/tls.key" -out "$WORK_DIR_PHYS/tls.crt" \
         -days 1 -config "$WORK_DIR_PHYS/cert.cnf" 2>/dev/null
 
     RELAY_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"

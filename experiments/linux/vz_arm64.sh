@@ -1,0 +1,1051 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stage 5E Batch 2: Reproducible Isolated ARM64 Linux VM Runner on macOS arm64.
+#
+# Uses macOS built-in Virtualization.framework (ad-hoc signed with Apple's
+# documented `com.apple.security.virtualization` entitlement) to boot a
+# checksum-verified Ubuntu 24.04 Noble ARM64 Linux guest with full tooling
+# (`binutils`, `git`, `python3`, `perl`, `make`, `zig cc`, `openssl` CLI,
+# `zig`, `go`) and run `experiments/linux/run.sh` end-to-end inside an
+# airgapped loopback-only Linux ARM64 VM.
+#
+# Strict isolation & input-boundary guarantees:
+#   - Clearly ARM64 Linux VM (NOT bare-metal Linux, NOT x86_64).
+#   - ZERO global installs, ZERO sudo/privilege escalation, ZERO OS changes.
+#   - ZERO network devices (`net_ifaces=lo` only; no exposed ports, no WAN).
+#   - ZERO host directory shares (`directorySharingDevices = []`); read-only
+#     `/dev/vda` payload unpacked into bounded guest RAM tmpfs.
+#   - Default guest repo is a pure sanitized snapshot of committed `--ref`
+#     (default: HEAD) with ZERO working-tree files. Uncommitted verification
+#     scripts are overlaid ONLY when explicitly requested (`--overlay-worktree`
+#     allowlist or `--overlay-file REL_PATH`), rejecting symlinks, traversal,
+#     and unrelated untracked files, and recording exact file SHA-256 manifest.
+#   - Verified kernel is decompressed per-run into private workdir (never
+#     reuses unverified cached Image); only manifest-listed verified .debs and
+#     source tarballs are copied; fresh per-run GOMODCACHE is populated and
+#     verified from the guest snapshot's relay/go.mod+go.sum without copying
+#     or chmodding user caches.
+#   - Strict integer bounds, symlink/overwrite protection for --log-file and
+#     downloads, dual-stage hard watchdog, and signal-safe host cleanup.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
+
+# shellcheck source=../release/deps.env
+source "$REPO_ROOT/experiments/release/deps.env"
+
+MODE="full" # smoke | full
+GIT_REF="HEAD"
+OVERLAY_WORKTREE="false"
+OVERLAY_FILES=()
+CACHE_DIR=""
+CPUS="4"
+MEM_MIB="8192"
+TMPFS_MIB="5120"
+TIMEOUT_S="900"
+LOG_FILE=""
+SELF_TEST="false"
+
+# Explicit allowlist of Stage 5E verification scripts/docs overlaid ONLY when
+# `--overlay-worktree` is passed. Unrelated untracked files (e.g. .env, local
+# configs, scratch notes) are NEVER copied.
+WORKTREE_OVERLAY_ALLOWLIST=(
+    ".github/workflows/ci.yml"
+    "README.md"
+    "docs/linux.md"
+    "docs/release.md"
+    "experiments/consumer/matrix.sh"
+    "experiments/consumer/run.sh"
+    "experiments/ice/upstream.sh"
+    "experiments/linux/run.sh"
+    "experiments/linux/vz_arm64.sh"
+    "experiments/linux/vz_runner.swift"
+    "experiments/linux/vz_untar.c"
+    "experiments/release/deps.env"
+    "experiments/release/rehearsal.sh"
+    "experiments/soak/metrics.c"
+    "experiments/soak/run.sh"
+)
+
+require_opt_val() {
+    local opt="$1"
+    local argc="$2"
+    if [[ "$argc" -lt 2 ]]; then
+        echo "ERROR: missing value for ${opt}" >&2
+        exit 2
+    fi
+}
+
+parse_pos_int_range() {
+    local raw="$1"
+    local name="$2"
+    local min_v="$3"
+    local max_v="$4"
+    if [[ ! "$raw" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${name} must be a positive integer in [${min_v}, ${max_v}], got '${raw}'" >&2
+        return 1
+    fi
+    if (( raw < min_v || raw > max_v )); then
+        echo "ERROR: ${name} out of range [${min_v}, ${max_v}], got '${raw}'" >&2
+        return 1
+    fi
+    printf '%s\n' "$raw"
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --mode) require_opt_val "$1" "$#"; MODE="$2"; shift 2 ;;
+        --ref) require_opt_val "$1" "$#"; GIT_REF="$2"; shift 2 ;;
+        --overlay-worktree) OVERLAY_WORKTREE="true"; shift ;;
+        --overlay-file) require_opt_val "$1" "$#"; OVERLAY_FILES+=("$2"); shift 2 ;;
+        --cache-dir) require_opt_val "$1" "$#"; CACHE_DIR="$2"; shift 2 ;;
+        --cpus) require_opt_val "$1" "$#"; CPUS="$2"; shift 2 ;;
+        --mem-mib) require_opt_val "$1" "$#"; MEM_MIB="$2"; shift 2 ;;
+        --tmpfs-mib) require_opt_val "$1" "$#"; TMPFS_MIB="$2"; shift 2 ;;
+        --timeout-s) require_opt_val "$1" "$#"; TIMEOUT_S="$2"; shift 2 ;;
+        --log-file) require_opt_val "$1" "$#"; LOG_FILE="$2"; shift 2 ;;
+        --self-test) SELF_TEST="true"; shift ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: experiments/linux/vz_arm64.sh [options]
+  --mode smoke|full       Verification scope inside ARM64 Linux VM (default: full)
+  --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
+  --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
+                          scripts/docs from the working tree onto the --ref snapshot
+                          (rejects symlinks/traversal; records overlay SHA-256 manifest)
+  --overlay-file REL      Explicitly overlay a specific project-relative regular file
+                          (repeatable; rejects symlinks, traversal, and .git paths)
+  --cache-dir DIR         Optional persistent download cache outside checkout
+                          (if omitted, downloads go into a temporary dir cleaned on exit)
+  --cpus N                Guest vCPU limit [1..16] (default: 4)
+  --mem-mib N             Guest RAM limit in MiB [512..16384] (default: 8192)
+  --tmpfs-mib N           Guest RAM rootfs tmpfs cap in MiB [512..12288, < mem-mib] (default: 5120)
+  --timeout-s N           Hard wall-clock watchdog timeout in seconds [10..3600] (default: 900)
+  --log-file PATH         Optional NEW file path outside checkout to save guest console log
+                          (refuses existing files and symlinks)
+  --self-test             Run deterministic offline input-boundary, cache, overlay, arg, and
+                          log-file negative tests without booting a VM or hitting the network
+USAGE
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$MODE" != "smoke" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke' or 'full', got '$MODE'" >&2
+    exit 2
+fi
+
+CPUS="$(parse_pos_int_range "$CPUS" "--cpus" 1 16)" || exit 2
+MEM_MIB="$(parse_pos_int_range "$MEM_MIB" "--mem-mib" 512 16384)" || exit 2
+TMPFS_MIB="$(parse_pos_int_range "$TMPFS_MIB" "--tmpfs-mib" 512 12288)" || exit 2
+TIMEOUT_S="$(parse_pos_int_range "$TIMEOUT_S" "--timeout-s" 10 3600)" || exit 2
+if (( TMPFS_MIB >= MEM_MIB )); then
+    echo "ERROR: --tmpfs-mib (${TMPFS_MIB}) must be strictly less than --mem-mib (${MEM_MIB})" >&2
+    exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# Pinned official upstream ARM64 Linux guest inputs (all SHA-256 verified)
+# ---------------------------------------------------------------------------
+UBUNTU_VMLINUZ_URL="https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic"
+UBUNTU_VMLINUZ_SHA="73d8d133e8992c398b0295ee4f2398f589a746e4ec6afad5407ae5b8e556865c"
+
+UBUNTU_INITRD_URL="https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-initrd-generic"
+UBUNTU_INITRD_SHA="84fb1ec7cdb3653f96a0dca89f243639df4f55dd2885e9985627023a93a8f4f1"
+
+UBUNTU_ROOTFS_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64-root.tar.xz"
+UBUNTU_ROOTFS_SHA="218c75aedaab045cbde23e5c34dd0ec69751e241bf49925df86283d05a456c60"
+
+ZIG_LINUX_URL="https://ziglang.org/download/${ZIG_TESTED_VERSION}/zig-aarch64-linux-${ZIG_TESTED_VERSION}.tar.xz"
+ZIG_LINUX_SHA="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
+
+GO_LINUX_VER="1.27.5"
+GO_LINUX_URL="https://go.dev/dl/go${GO_LINUX_VER}.linux-arm64.tar.gz"
+GO_LINUX_SHA="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+
+PORTS_BASE="https://ports.ubuntu.com/ubuntu-ports"
+# Official Ubuntu 24.04 noble/main/binary-arm64 make + binutils packages
+# verified against dists/noble/Release -> main/binary-arm64/Packages.gz SHA-256.
+UBUNTU_DEBS=(
+    "pool/main/m/make-dfsg/make_4.3-4.1build2_arm64.deb|3bbbf5d426bc68fc232fc4e20f135aaf3eb76a514839acf82eeffa0dce9c81d4"
+    "pool/main/b/binutils/binutils_2.42-4ubuntu2_arm64.deb|c6651ac4cee5b151c21f7c781f3918b233aa5fa4d40404a3304cc6ab557b6729"
+    "pool/main/b/binutils/binutils-common_2.42-4ubuntu2_arm64.deb|41573b1954447002ab707baacb9b9e1c30a3b78be0165dc14a805e88cb906b74"
+    "pool/main/b/binutils/binutils-aarch64-linux-gnu_2.42-4ubuntu2_arm64.deb|588fb547a21582c0be546db0fb2de4b1edef705dd7069e2dfdd45708b36d9a98"
+    "pool/main/b/binutils/libbinutils_2.42-4ubuntu2_arm64.deb|f38ec0d006bf89d5b07f6dd2cf0f6206e78c79a04f4d6e41f680cddd75c13108"
+    "pool/main/b/binutils/libctf0_2.42-4ubuntu2_arm64.deb|921f29e63209d1ca4c6b4391132139c567121c6e2ebc2c1de25b25528dc713ea"
+    "pool/main/b/binutils/libctf-nobfd0_2.42-4ubuntu2_arm64.deb|b8522683a59e988f2ea5db0fafe9f508780cc4e125e27e9a4f2d24bbcc6b9029"
+    "pool/main/b/binutils/libgprofng0_2.42-4ubuntu2_arm64.deb|c0f3ff9f8407b185ffeaac43faebc66f63b01cc85896e8040c075f18ce063acd"
+    "pool/main/b/binutils/libsframe1_2.42-4ubuntu2_arm64.deb|566a415cccb36807b88d5339b463cfe9c3c3890bdb6d097fb5d7a172f95f2b97"
+    "pool/main/j/jansson/libjansson4_2.14-2build2_arm64.deb|a9d513eae76f4efb1c7370413bd21634fcfc0955e103d26af95f298af6c90abd"
+)
+
+# ---------------------------------------------------------------------------
+# Path, Symlink, Download, Repo-Snapshot & Explicit-Overlay Helpers
+# ---------------------------------------------------------------------------
+sha256_of_file() {
+    local f="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$f" | awk '{print $1}'
+    else
+        shasum -a 256 "$f" | awk '{print $1}'
+    fi
+}
+
+verify_sha256_file() {
+    local sha="$1"
+    local f="$2"
+    if [[ -L "$f" || ! -f "$f" ]]; then
+        echo "ERROR: expected regular file (non-symlink) for checksum check: $f" >&2
+        return 1
+    fi
+    local actual
+    actual="$(sha256_of_file "$f")"
+    if [[ "$actual" != "$sha" ]]; then
+        echo "ERROR: SHA-256 mismatch for $f (expected=$sha actual=$actual)" >&2
+        return 1
+    fi
+}
+
+is_macos_system_symlink() {
+    case "$1" in
+        /tmp|/var|/etc) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+resolve_outside_checkout() {
+    local path="$1" suffix="" physical
+    [[ "$path" == /* ]] || path="$(pwd -P)/$path"
+    while [[ ! -d "$path" ]]; do
+        local base parent
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "ERROR: path exists and is not a directory (or is a symlink): $path" >&2
+            return 1
+        fi
+        base="$(basename "$path")"
+        if [[ "$base" == "." || "$base" == ".." ]]; then
+            echo "ERROR: path must not contain '.' or '..' beyond existing dirs: $path" >&2
+            return 1
+        fi
+        suffix="/$base$suffix"
+        parent="$(dirname "$path")"
+        [[ "$parent" != "$path" ]] || return 1
+        path="$parent"
+    done
+    if [[ -L "$path" ]] && ! is_macos_system_symlink "$path"; then
+        echo "ERROR: directory must not be a symlink: $path" >&2
+        return 1
+    fi
+    physical="$(cd -P "$path" && pwd -P)$suffix"
+    case "$physical" in
+        "$REPO_ROOT_PHYS"|"$REPO_ROOT_PHYS"/*)
+            echo "ERROR: path must be outside repository checkout: $physical" >&2
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$physical"
+}
+
+validate_safe_log_file() {
+    local raw="$1"
+    local abs="$raw"
+    [[ "$abs" == /* ]] || abs="$(pwd -P)/$abs"
+    local base parent parent_phys
+    base="$(basename "$abs")"
+    if [[ -z "$base" || "$base" == "." || "$base" == ".." ]]; then
+        echo "ERROR: invalid --log-file basename: $raw" >&2
+        return 1
+    fi
+    if [[ -L "$abs" ]]; then
+        echo "ERROR: --log-file must not be a symlink: $raw" >&2
+        return 1
+    fi
+    if [[ -e "$abs" ]]; then
+        echo "ERROR: --log-file already exists (refusing to overwrite): $raw" >&2
+        return 1
+    fi
+    parent="$(dirname "$abs")"
+    if [[ -L "$parent" ]] && ! is_macos_system_symlink "$parent"; then
+        echo "ERROR: --log-file parent directory must not be a symlink: $parent" >&2
+        return 1
+    fi
+    parent_phys="$(resolve_outside_checkout "$parent")" || return 1
+    local final_path="${parent_phys}/${base}"
+    if [[ -L "$final_path" || -e "$final_path" ]]; then
+        echo "ERROR: --log-file already exists or is a symlink: $final_path" >&2
+        return 1
+    fi
+    printf '%s\n' "$final_path"
+}
+
+write_log_file_exclusive() {
+    local src_log="$1"
+    local dst_log="$2"
+    mkdir -p "$(dirname "$dst_log")"
+    if [[ -L "$dst_log" || -e "$dst_log" ]]; then
+        echo "ERROR: refusing to overwrite existing or symlinked log file: $dst_log" >&2
+        return 1
+    fi
+    (
+        set -C
+        cat "$src_log" > "$dst_log"
+    )
+}
+
+prepare_cache_dirs() {
+    local root="$1" sub
+    for sub in debs src; do
+        if [[ -L "$root/$sub" ]]; then
+            echo "ERROR: refusing symlinked cache directory: $root/$sub" >&2
+            return 1
+        fi
+    done
+    mkdir -p "$root/debs" "$root/src"
+}
+
+fetch_verified() {
+    local url="$1"
+    local sha="$2"
+    local dst="$3"
+    local tmp_root="$4"
+
+    if [[ -L "$dst" ]]; then
+        echo "ERROR: refusing to read or write symlinked cache path: $dst" >&2
+        return 1
+    fi
+    if [[ -f "$dst" ]]; then
+        if verify_sha256_file "$sha" "$dst" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$dst"
+    elif [[ -e "$dst" ]]; then
+        echo "ERROR: cache target exists and is not a regular file: $dst" >&2
+        return 1
+    fi
+
+    echo "==> Downloading $(basename "$dst")..."
+    local dl_tmp
+    dl_tmp="$(mktemp "$tmp_root/dl.XXXXXX")"
+    if ! curl -fsSL --max-time 300 "$url" -o "$dl_tmp"; then
+        rm -f "$dl_tmp"
+        return 1
+    fi
+    if ! verify_sha256_file "$sha" "$dl_tmp"; then
+        rm -f "$dl_tmp"
+        return 1
+    fi
+    if [[ -L "$dst" ]]; then
+        rm -f "$dl_tmp"
+        echo "ERROR: cache target became a symlink during download: $dst" >&2
+        return 1
+    fi
+    cp -P "$dl_tmp" "$dst"
+    rm -f "$dl_tmp"
+    verify_sha256_file "$sha" "$dst"
+}
+
+stage_sanitized_repo() {
+    local src_repo="$1"
+    local git_ref="$2"
+    local dst_repo="$3"
+
+    local commit_sha
+    commit_sha="$(git -C "$src_repo" rev-parse --verify "${git_ref}^{commit}")" || {
+        echo "ERROR: invalid --ref '${git_ref}' in ${src_repo}" >&2
+        return 1
+    }
+    mkdir -p "$dst_repo"
+    git -C "$dst_repo" init --quiet
+    git -C "$dst_repo" fetch --quiet --depth=1 "file://${src_repo}" "$commit_sha"
+    git -C "$dst_repo" checkout --quiet FETCH_HEAD
+    cat > "$dst_repo/.git/config" <<'EOF'
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+EOF
+    rm -rf "$dst_repo/.git/hooks" "$dst_repo/.git/logs" "$dst_repo/.git/FETCH_HEAD"
+
+    local actual_head
+    actual_head="$(git -C "$dst_repo" rev-parse HEAD)"
+    if [[ "$actual_head" != "$commit_sha" ]]; then
+        echo "ERROR: sanitized repo HEAD mismatch ($actual_head != $commit_sha)" >&2
+        return 1
+    fi
+    printf '%s\n' "$commit_sha"
+}
+
+validate_and_overlay_one_file() {
+    local src_root_phys="$1"
+    local dst_repo="$2"
+    local rel_path="$3"
+    local manifest_file="$4"
+
+    # Reject empty, absolute, traversal, or .git paths
+    if [[ -z "$rel_path" || "$rel_path" == /* || "$rel_path" == *[[:cntrl:]]* ]]; then
+        echo "ERROR: overlay path must be project-relative: '$rel_path'" >&2
+        return 1
+    fi
+    local IFS='/'
+    local segs=()
+    read -r -a segs <<< "$rel_path"
+    local cur="$src_root_phys" dst_cur="$dst_repo"
+    local seg
+    for seg in "${segs[@]}"; do
+        if [[ -z "$seg" || "$seg" == "." || "$seg" == ".." || "$seg" == ".git" ]]; then
+            echo "ERROR: disallowed segment '${seg}' in overlay path: '$rel_path'" >&2
+            return 1
+        fi
+        cur="${cur}/${seg}"
+        dst_cur="$dst_cur/$seg"
+        if [[ -L "$cur" || -L "$dst_cur" ]]; then
+            echo "ERROR: refusing symlink in overlay source or destination: '$rel_path'" >&2
+            return 1
+        fi
+    done
+
+    local src_file="${src_root_phys}/${rel_path}"
+    if [[ ! -f "$src_file" || -L "$src_file" ]]; then
+        echo "ERROR: overlay target must be an existing regular file (non-symlink): '$rel_path'" >&2
+        return 1
+    fi
+    local parent_phys
+    parent_phys="$(cd -P "$(dirname "$src_file")" && pwd -P)"
+    case "$parent_phys" in
+        "$src_root_phys"|"$src_root_phys"/*) ;;
+        *)
+            echo "ERROR: overlay target escapes repository root: '$rel_path'" >&2
+            return 1
+            ;;
+    esac
+
+    local dst_file="${dst_repo}/${rel_path}"
+    mkdir -p "$(dirname "$dst_file")"
+    if [[ -e "$dst_file" && ! -f "$dst_file" ]]; then
+        echo "ERROR: overlay destination is not a regular file: $rel_path" >&2
+        return 1
+    fi
+    cp -P "$src_file" "$dst_file"
+    local fsha
+    fsha="$(sha256_of_file "$dst_file")"
+    printf '%s  %s\n' "$fsha" "$rel_path" >> "$manifest_file"
+}
+
+stage_verified_debs_subset() {
+    local cache_debs_dir="$1"
+    local dst_debs_dir="$2"
+    shift 2
+    local manifest_entries=("$@")
+    mkdir -p "$dst_debs_dir"
+    local entry rel sha name src
+    for entry in "${manifest_entries[@]}"; do
+        rel="${entry%%|*}"
+        sha="${entry##*|}"
+        name="$(basename "$rel")"
+        src="${cache_debs_dir}/${name}"
+        verify_sha256_file "$sha" "$src" || return 1
+        cp -P "$src" "${dst_debs_dir}/${name}"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Deterministic Offline Self-Tests (no VM boot, no network required)
+# ---------------------------------------------------------------------------
+run_self_tests() {
+    echo "=== Stage 5E VZ Runner Offline Input-Boundary Self-Tests (host=$(uname -sm)) ==="
+    local stmp
+    stmp="$(mktemp -d "${TMPDIR:-/tmp}/octoii-5e-vz-selftest.XXXXXX")"
+    trap 'chmod -R u+rwx "$stmp" 2>/dev/null || true; rm -rf "$stmp"' RETURN
+
+    # 1. Parameter bounds negatives (non-integer, out-of-range, tmpfs >= mem)
+    local bad_calls=(
+        "--cpus 0"
+        "--cpus abc"
+        "--cpus 99"
+        "--mem-mib 64"
+        "--mem-mib 99999"
+        "--tmpfs-mib 4096 --mem-mib 4096"
+        "--tmpfs-mib 5000 --mem-mib 4096"
+        "--timeout-s 5"
+        "--timeout-s 99999"
+        "--mode bogus"
+    )
+    local call rc
+    for call in "${bad_calls[@]}"; do
+        set +e
+        # shellcheck disable=SC2086
+        bash "$SCRIPT_DIR/vz_arm64.sh" $call --self-test >/dev/null 2>&1
+        rc=$?
+        set -e
+        if [[ "$rc" -ne 2 ]]; then
+            echo "FAIL: invalid args '${call}' expected rc=2, got $rc" >&2
+            return 1
+        fi
+    done
+    echo "[ok] Parameter bounds negatives: 10 invalid numeric/range/mode invocations rejected (rc=2)"
+
+    # 2. Pure --ref snapshot excludes unrelated untracked files (.env, private configs)
+    local mock_repo="$stmp/mock_repo"
+    mkdir -p "$mock_repo/experiments/linux"
+    git -C "$mock_repo" init --quiet
+    git -C "$mock_repo" config user.email "test@example.invalid"
+    git -C "$mock_repo" config user.name "test"
+    echo "committed-v1" > "$mock_repo/README.md"
+    echo "runner-v1" > "$mock_repo/experiments/linux/run.sh"
+    git -C "$mock_repo" add README.md experiments/linux/run.sh
+    git -C "$mock_repo" commit --quiet -m "init"
+
+    # Drop unrelated untracked secret + symlink + modified tracked script in mock_repo
+    echo "SECRET_TOKEN=do-not-leak" > "$mock_repo/.env"
+    echo "PRIVATE_CFG=1" > "$mock_repo/private.local.conf"
+    echo "runner-v2-overlay" > "$mock_repo/experiments/linux/run.sh"
+    echo "host-outside" > "$stmp/outside.txt"
+    ln -s "$stmp/outside.txt" "$mock_repo/link_out.txt"
+    mkdir -p "$mock_repo/link_dir_real"
+    echo "inside" > "$mock_repo/link_dir_real/f.txt"
+    ln -s "$mock_repo/link_dir_real" "$mock_repo/link_dir"
+
+    local snap_pure="$stmp/snap_pure"
+    stage_sanitized_repo "$mock_repo" "HEAD" "$snap_pure" >/dev/null
+    if [[ -e "$snap_pure/.env" || -e "$snap_pure/private.local.conf" || -e "$snap_pure/link_out.txt" ]]; then
+        echo "FAIL: pure --ref snapshot leaked untracked files" >&2
+        return 1
+    fi
+    if [[ "$(cat "$snap_pure/experiments/linux/run.sh")" != "runner-v1" ]]; then
+        echo "FAIL: pure --ref snapshot unexpectedly included working-tree edit" >&2
+        return 1
+    fi
+    echo "[ok] Pure --ref snapshot excludes untracked .env/private files and uncommitted edits"
+
+    # 3. Explicit overlay allows vetted regular file, records SHA-256, rejects symlinks & traversal
+    local ov_manifest="$stmp/ov_manifest.txt"
+    : > "$ov_manifest"
+    validate_and_overlay_one_file "$(cd -P "$mock_repo" && pwd -P)" "$snap_pure" "experiments/linux/run.sh" "$ov_manifest"
+    [[ "$(cat "$snap_pure/experiments/linux/run.sh")" == "runner-v2-overlay" ]] || { echo "FAIL: explicit overlay did not update file" >&2; return 1; }
+    grep -q "  experiments/linux/run.sh$" "$ov_manifest" || { echo "FAIL: overlay manifest missing entry" >&2; return 1; }
+    [[ ! -e "$snap_pure/.env" ]] || { echo "FAIL: unrelated .env appeared after explicit overlay" >&2; return 1; }
+
+    mkdir "$stmp/outside_dir"
+    ln -s "$stmp/outside_dir" "$snap_pure/link_dir_real"
+    for bad_ov in "link_out.txt" "link_dir/f.txt" "link_dir_real/f.txt" "../outside.txt" "/etc/hosts" ".git/config" "does_not_exist.txt"; do
+        if validate_and_overlay_one_file "$(cd -P "$mock_repo" && pwd -P)" "$snap_pure" "$bad_ov" "$ov_manifest" 2>/dev/null; then
+            echo "FAIL: unsafe overlay path '${bad_ov}' was unexpectedly accepted" >&2
+            return 1
+        fi
+    done
+    echo "[ok] Explicit overlay: regular file copied+hashed; symlinks, dir-symlinks, traversal, .git, and missing files rejected"
+
+    # 4. Cache isolation: extra stray .deb ignored; symlinked download target rejected; unverified Image ignored
+    local mock_cache="$stmp/cache"
+    prepare_cache_dirs "$mock_cache"
+    mkdir "$stmp/linked-cache"
+    ln -s "$stmp/outside_dir" "$stmp/linked-cache/src"
+    if prepare_cache_dirs "$stmp/linked-cache" 2>/dev/null || [[ -e "$stmp/outside_dir/f.txt" ]]; then
+        echo "FAIL: symlinked cache or overlay destination was not isolated" >&2
+        return 1
+    fi
+    echo "good-deb-bytes" > "$mock_cache/debs/pkg_a.deb"
+    echo "evil-unlisted-deb" > "$mock_cache/debs/evil_extra.deb"
+    echo "unverified-stale-image" > "$mock_cache/Image-stale"
+    local good_sha
+    good_sha="$(sha256_of_file "$mock_cache/debs/pkg_a.deb")"
+    stage_verified_debs_subset "$mock_cache/debs" "$stmp/staged_debs" "pool/main/p/pkg_a.deb|${good_sha}"
+    [[ -f "$stmp/staged_debs/pkg_a.deb" ]] || { echo "FAIL: manifest deb not staged" >&2; return 1; }
+    [[ ! -e "$stmp/staged_debs/evil_extra.deb" ]] || { echo "FAIL: unlisted extra .deb leaked into guest staging" >&2; return 1; }
+    if stage_verified_debs_subset "$mock_cache/debs" "$stmp/staged_debs_bad" "pool/main/p/pkg_a.deb|0000000000000000" 2>/dev/null; then
+        echo "FAIL: corrupted deb checksum unexpectedly accepted" >&2
+        return 1
+    fi
+    ln -s "$stmp/outside.txt" "$mock_cache/symlink_artifact"
+    if fetch_verified "https://invalid.example/none" "$good_sha" "$mock_cache/symlink_artifact" "$stmp" 2>/dev/null; then
+        echo "FAIL: symlinked cache target unexpectedly accepted" >&2
+        return 1
+    fi
+    echo "[ok] Cache hygiene: extra stray .debs ignored, corrupted checksum rejected, symlinked cache target rejected"
+
+    # 5. --log-file protection: refuses existing files, symlinks, symlinked parent dirs, and in-checkout paths
+    echo "do-not-overwrite" > "$stmp/existing.log"
+    ln -s "$stmp/existing.log" "$stmp/link.log"
+    mkdir -p "$stmp/real_log_dir"
+    ln -s "$stmp/real_log_dir" "$stmp/sym_log_dir"
+    if validate_safe_log_file "$stmp/existing.log" 2>/dev/null; then
+        echo "FAIL: existing --log-file unexpectedly accepted" >&2
+        return 1
+    fi
+    if validate_safe_log_file "$stmp/link.log" 2>/dev/null; then
+        echo "FAIL: symlinked --log-file unexpectedly accepted" >&2
+        return 1
+    fi
+    if validate_safe_log_file "$stmp/sym_log_dir/out.log" 2>/dev/null ||
+       validate_safe_log_file "$stmp/sym_log_dir/nested/out.log" 2>/dev/null; then
+        echo "FAIL: --log-file under symlinked parent dir unexpectedly accepted" >&2
+        return 1
+    fi
+    if validate_safe_log_file "$REPO_ROOT_PHYS/in_repo.log" 2>/dev/null; then
+        echo "FAIL: in-checkout --log-file unexpectedly accepted" >&2
+        return 1
+    fi
+    validate_safe_log_file "/tmp/octoii-vz-selftest-nonexistent-$$.log" >/dev/null
+    [[ "$(cat "$stmp/existing.log")" == "do-not-overwrite" ]] || { echo "FAIL: existing log file modified" >&2; return 1; }
+    local ok_log
+    ok_log="$(validate_safe_log_file "$stmp/fresh_dir/new.log")"
+    echo "hello-log" > "$stmp/src.log"
+    write_log_file_exclusive "$stmp/src.log" "$ok_log"
+    [[ "$(cat "$ok_log")" == "hello-log" ]] || { echo "FAIL: fresh log write failed" >&2; return 1; }
+    echo "[ok] --log-file protection: existing file, symlink, symlinked parent, and checkout paths rejected; /tmp and fresh exclusive write succeeded"
+
+    # 6. Compile vz_runner.swift & vz_untar.c and verify vz_runner arg validation negatives
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        swiftc -O "$SCRIPT_DIR/vz_runner.swift" -o "$stmp/vz_runner"
+        for vbad in "--cpus 0" "--cpus 99" "--mem-mib 128" "--timeout-s 5" "--timeout-s -1"; do
+            set +e
+            # shellcheck disable=SC2086
+            "$stmp/vz_runner" --kernel /nonexistent --initrd /nonexistent --disk /nonexistent $vbad >/dev/null 2>&1
+            rc=$?
+            set -e
+            if [[ "$rc" -ne 2 ]]; then
+                echo "FAIL: vz_runner invalid args '${vbad}' expected rc=2, got $rc" >&2
+                return 1
+            fi
+        done
+    fi
+    zig cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror "$SCRIPT_DIR/vz_untar.c" -o "$stmp/vz_untar"
+    echo "[ok] vz_runner.swift arg bounds + vz_untar.c (-Wall -Wextra -Werror) verified"
+    echo "PASS: Stage 5E VZ runner offline input-boundary self-tests complete"
+}
+
+if [[ "$SELF_TEST" == "true" ]]; then
+    run_self_tests
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Strict macOS arm64 Host & Hypervisor Guard
+# ---------------------------------------------------------------------------
+if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
+    echo "ERROR: experiments/linux/vz_arm64.sh requires a macOS arm64 host (detected: $(uname -sm))" >&2
+    exit 2
+fi
+if [[ "$(sysctl -n kern.hv_support 2>/dev/null || echo 0)" != "1" ]]; then
+    echo "ERROR: macOS hypervisor support (kern.hv_support=1) is unavailable" >&2
+    exit 2
+fi
+HOST_NCPUS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+if (( CPUS > HOST_NCPUS )); then
+    echo "ERROR: --cpus (${CPUS}) exceeds host logical CPUs (${HOST_NCPUS})" >&2
+    exit 2
+fi
+
+if [[ -n "$LOG_FILE" ]]; then
+    LOG_FILE="$(validate_safe_log_file "$LOG_FILE")" || exit 2
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/octoii-5e-vz.XXXXXX")"
+WORK_DIR_PHYS="$(cd -P "$WORK_DIR" && pwd -P)"
+mkdir -p "$WORK_DIR_PHYS/dl"
+TEMP_CACHE="false"
+if [[ -n "$CACHE_DIR" ]]; then
+    CACHE_DIR="$(resolve_outside_checkout "$CACHE_DIR")" || exit 2
+else
+    CACHE_DIR="$WORK_DIR_PHYS/cache"
+    TEMP_CACHE="true"
+fi
+
+VZ_PID=""
+cleanup() {
+    local sig_rc=$?
+    if [[ -n "$VZ_PID" ]] && kill -0 "$VZ_PID" 2>/dev/null; then
+        kill -TERM "$VZ_PID" 2>/dev/null || true
+        sleep 0.5
+        if kill -0 "$VZ_PID" 2>/dev/null; then
+            kill -KILL "$VZ_PID" 2>/dev/null || true
+        fi
+        wait "$VZ_PID" 2>/dev/null || true
+    fi
+    chmod -R u+rwx "$WORK_DIR_PHYS" 2>/dev/null || true
+    rm -rf "$WORK_DIR_PHYS"
+    return "$sig_rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+prepare_cache_dirs "$CACHE_DIR"
+
+echo "=== Stage 5E Batch 2: Preparing Verified Isolated ARM64 Linux VM ==="
+echo "host=$(uname -sm) mode=${MODE} ref=${GIT_REF} overlay_worktree=${OVERLAY_WORKTREE} extra_overlays=${#OVERLAY_FILES[@]} cpus=${CPUS} mem_mib=${MEM_MIB} tmpfs_mib=${TMPFS_MIB} timeout_s=${TIMEOUT_S} temp_cache=${TEMP_CACHE}"
+
+# 1. Fetch & SHA-256 verify all official guest inputs (never writing predictable .tmp in shared cache)
+fetch_verified "$UBUNTU_VMLINUZ_URL" "$UBUNTU_VMLINUZ_SHA" "$CACHE_DIR/vmlinuz-generic" "$WORK_DIR_PHYS/dl"
+fetch_verified "$UBUNTU_INITRD_URL" "$UBUNTU_INITRD_SHA" "$CACHE_DIR/initrd-generic" "$WORK_DIR_PHYS/dl"
+fetch_verified "$UBUNTU_ROOTFS_URL" "$UBUNTU_ROOTFS_SHA" "$CACHE_DIR/noble-server-cloudimg-arm64-root.tar.xz" "$WORK_DIR_PHYS/dl"
+fetch_verified "$ZIG_LINUX_URL" "$ZIG_LINUX_SHA" "$CACHE_DIR/zig-aarch64-linux-${ZIG_TESTED_VERSION}.tar.xz" "$WORK_DIR_PHYS/dl"
+fetch_verified "$GO_LINUX_URL" "$GO_LINUX_SHA" "$CACHE_DIR/go${GO_LINUX_VER}.linux-arm64.tar.gz" "$WORK_DIR_PHYS/dl"
+fetch_verified "$OPENSSL_URL" "$OPENSSL_SHA256" "$CACHE_DIR/src/openssl-${OPENSSL_VERSION}.tar.gz" "$WORK_DIR_PHYS/dl"
+fetch_verified "$LIBJUICE_URL" "$LIBJUICE_SHA256" "$CACHE_DIR/src/libjuice-${LIBJUICE_VERSION}.tar.gz" "$WORK_DIR_PHYS/dl"
+
+for entry in "${UBUNTU_DEBS[@]}"; do
+    rel="${entry%%|*}"
+    sha="${entry##*|}"
+    fetch_verified "${PORTS_BASE}/${rel}" "$sha" "$CACHE_DIR/debs/$(basename "$rel")" "$WORK_DIR_PHYS/dl"
+done
+echo "[ok] All official Ubuntu 24.04 kernel/initrd/rootfs/debs, Zig, Go, OpenSSL, and libjuice inputs SHA-256 verified"
+
+# 2. Always decompress SHA-256-verified vmlinuz-generic into per-run private WORK_DIR (never trust cached uncompressed Image)
+KERNEL_IMG="$WORK_DIR_PHYS/Image"
+gunzip -c "$CACHE_DIR/vmlinuz-generic" > "$KERNEL_IMG"
+
+cat > "$WORK_DIR_PHYS/entitlements.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.virtualization</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+swiftc -O "$SCRIPT_DIR/vz_runner.swift" -o "$WORK_DIR_PHYS/vz_runner"
+codesign --sign - --entitlements "$WORK_DIR_PHYS/entitlements.plist" --force "$WORK_DIR_PHYS/vz_runner" >/dev/null 2>&1
+
+zig cc -target aarch64-linux-musl -static -O2 -Wall -Wextra -Werror "$SCRIPT_DIR/vz_untar.c" -o "$WORK_DIR_PHYS/octoii-untar"
+
+# 3. Build initramfs overlay
+OV_DIR="$WORK_DIR_PHYS/ov"
+mkdir -p "$OV_DIR"
+cp "$WORK_DIR_PHYS/octoii-untar" "$OV_DIR/octoii-untar"
+cat > "$OV_DIR/octoii-init" <<INITEOF
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mkdir -p /proc /sys /dev /dev/pts /run /newroot
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+ip link set lo up 2>/dev/null || true
+
+mount -t tmpfs -o size=${TMPFS_MIB}M tmpfs /newroot
+/octoii-untar /dev/vda /newroot || {
+    echo "OCTOII_UNTAR_FAILED"
+    echo "OCTOII_VM_EXIT_CODE=2"
+    echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f
+    sleep 10
+}
+
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/dev/pts /newroot/run /newroot/tmp
+mount --bind /proc /newroot/proc
+mount --bind /sys /newroot/sys
+mount --bind /dev /newroot/dev
+mount --bind /dev/pts /newroot/dev/pts
+chmod 1777 /newroot/tmp
+
+chroot /newroot /bin/bash /work/guest_verify.sh
+rc=\$?
+echo "OCTOII_VM_EXIT_CODE=\$rc"
+
+sync
+echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f 2>/dev/null || halt -f
+sleep 10
+INITEOF
+chmod +x "$OV_DIR/octoii-init" "$OV_DIR/octoii-untar"
+(cd "$OV_DIR" && printf 'octoii-init\noctoii-untar\n' | cpio -o -H newc --quiet) | gzip -9 > "$WORK_DIR_PHYS/overlay.cpio.gz"
+
+INITRD_OUT="$WORK_DIR_PHYS/initrd-octoii"
+cp "$CACHE_DIR/initrd-generic" "$INITRD_OUT"
+sz="$(stat -f %z "$INITRD_OUT")"
+pad=$(( (4 - (sz % 4)) % 4 ))
+if [[ "$pad" -gt 0 ]]; then
+    dd if=/dev/zero bs=1 count="$pad" status=none >> "$INITRD_OUT"
+fi
+cat "$WORK_DIR_PHYS/overlay.cpio.gz" >> "$INITRD_OUT"
+
+# 4. Assemble isolated read-only rootfs + strictly verified per-manifest artifacts
+ROOT_STAGE="$WORK_DIR_PHYS/root"
+mkdir -p "$ROOT_STAGE/work/zig" "$ROOT_STAGE/work/go" "$ROOT_STAGE/work/debs" "$ROOT_STAGE/work/src-cache" "$ROOT_STAGE/work/gomodcache" "$ROOT_STAGE/usr/local/bin"
+
+echo "==> Staging Ubuntu 24.04 ARM64 cloudimg rootfs + verified toolchains + sanitized repo snapshot..."
+tar -xJf "$CACHE_DIR/noble-server-cloudimg-arm64-root.tar.xz" \
+    --exclude='./dev/*' --exclude='dev/*' \
+    --exclude='./var/lib/snapd/void' --exclude='var/lib/snapd/void' \
+    -C "$ROOT_STAGE"
+chmod -R u+rwX "$ROOT_STAGE" 2>/dev/null || true
+
+tar -xJf "$CACHE_DIR/zig-aarch64-linux-${ZIG_TESTED_VERSION}.tar.xz" --strip-components=1 -C "$ROOT_STAGE/work/zig"
+tar -xzf "$CACHE_DIR/go${GO_LINUX_VER}.linux-arm64.tar.gz" --strip-components=1 -C "$ROOT_STAGE/work/go"
+
+# Copy ONLY the manifest-listed, individually SHA-256-verified .debs and source tarballs
+stage_verified_debs_subset "$CACHE_DIR/debs" "$ROOT_STAGE/work/debs" "${UBUNTU_DEBS[@]}"
+verify_sha256_file "$OPENSSL_SHA256" "$CACHE_DIR/src/openssl-${OPENSSL_VERSION}.tar.gz"
+verify_sha256_file "$LIBJUICE_SHA256" "$CACHE_DIR/src/libjuice-${LIBJUICE_VERSION}.tar.gz"
+cp -P "$CACHE_DIR/src/openssl-${OPENSSL_VERSION}.tar.gz" "$ROOT_STAGE/work/src-cache/"
+cp -P "$CACHE_DIR/src/libjuice-${LIBJUICE_VERSION}.tar.gz" "$ROOT_STAGE/work/src-cache/"
+
+cat > "$ROOT_STAGE/usr/local/bin/cc" <<'EOF'
+#!/bin/sh
+exec /work/zig/zig cc "$@"
+EOF
+cat > "$ROOT_STAGE/usr/local/bin/gcc" <<'EOF'
+#!/bin/sh
+exec /work/zig/zig cc "$@"
+EOF
+cat > "$ROOT_STAGE/usr/local/bin/c++" <<'EOF'
+#!/bin/sh
+exec /work/zig/zig c++ "$@"
+EOF
+chmod +x "$ROOT_STAGE/usr/local/bin/cc" "$ROOT_STAGE/usr/local/bin/gcc" "$ROOT_STAGE/usr/local/bin/c++"
+
+# Sanitized Git snapshot of ONLY the requested committed --ref (default: HEAD)
+HOST_EPOCH="$(date -u +%s)"
+RESOLVED_COMMIT_SHA="$(stage_sanitized_repo "$REPO_ROOT_PHYS" "$GIT_REF" "$ROOT_STAGE/work/repo")"
+
+# Explicit opt-in overlay ONLY (never traverses git status --untracked-files=all)
+OVERLAY_MANIFEST="$ROOT_STAGE/work/overlay_manifest.txt"
+: > "$OVERLAY_MANIFEST"
+OVERLAY_COUNT=0
+REQUESTED_OVERLAYS=()
+if [[ "$OVERLAY_WORKTREE" == "true" ]]; then
+    for rel_f in "${WORKTREE_OVERLAY_ALLOWLIST[@]}"; do
+        if [[ -e "$REPO_ROOT_PHYS/$rel_f" || -L "$REPO_ROOT_PHYS/$rel_f" ]]; then
+            REQUESTED_OVERLAYS+=("$rel_f")
+        fi
+    done
+fi
+if [[ "${#OVERLAY_FILES[@]}" -gt 0 ]]; then
+    for rel_f in "${OVERLAY_FILES[@]}"; do
+        REQUESTED_OVERLAYS+=("$rel_f")
+    done
+fi
+if [[ "${#REQUESTED_OVERLAYS[@]}" -gt 0 ]]; then
+    SEEN_OVERLAYS=""
+    for rel_f in "${REQUESTED_OVERLAYS[@]}"; do
+        case $'\n'"$SEEN_OVERLAYS"$'\n' in
+            *$'\n'"$rel_f"$'\n'*) continue ;;
+        esac
+        SEEN_OVERLAYS+="${rel_f}"$'\n'
+        validate_and_overlay_one_file "$REPO_ROOT_PHYS" "$ROOT_STAGE/work/repo" "$rel_f" "$OVERLAY_MANIFEST"
+        OVERLAY_COUNT=$((OVERLAY_COUNT + 1))
+    done
+fi
+echo "[ok] Sanitized guest repo staged (ref=${GIT_REF} commit=${RESOLVED_COMMIT_SHA}, overlaid_files=${OVERLAY_COUNT})"
+if [[ "$OVERLAY_COUNT" -gt 0 ]]; then
+    sed 's/^/     overlay: /' "$OVERLAY_MANIFEST"
+fi
+
+# Populate a FRESH per-run GOMODCACHE strictly from the guest snapshot's relay/go.mod + go.sum
+# and run `go mod verify` (never copies or chmods the user's GOMODCACHE!).
+FRESH_GOMODCACHE="$WORK_DIR_PHYS/gomodcache"
+mkdir -p "$FRESH_GOMODCACHE"
+HOST_GOMODCACHE="$(go env GOMODCACHE 2>/dev/null || true)"
+LOCAL_GOPROXY="https://proxy.golang.org,direct"
+if [[ -n "$HOST_GOMODCACHE" && -d "$HOST_GOMODCACHE/cache/download" ]]; then
+    LOCAL_GOPROXY="file://${HOST_GOMODCACHE}/cache/download,https://proxy.golang.org,direct"
+fi
+(
+    cd "$ROOT_STAGE/work/repo/relay"
+    GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="$LOCAL_GOPROXY" go mod download
+    GOMODCACHE="$FRESH_GOMODCACHE" GOPROXY="off" go mod verify >/dev/null
+)
+cp -R "$FRESH_GOMODCACHE/"* "$ROOT_STAGE/work/gomodcache/"
+chmod -R u+rwX "$ROOT_STAGE/work/gomodcache" 2>/dev/null || true
+echo "[ok] Fresh per-run Go module cache populated and verified from guest snapshot relay/go.sum"
+
+# 5. Write guest verification script
+cat > "$ROOT_STAGE/work/guest_verify.sh" <<GUESTEOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/usr/local/bin:/work/zig:/work/go/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/tmp/home"
+export XDG_CACHE_HOME="/tmp/cache"
+export ZIG_GLOBAL_CACHE_DIR="/tmp/zig-cache"
+export GOCACHE="/tmp/go-cache"
+export GOPATH="/tmp/gopath"
+export GOMODCACHE="/work/gomodcache"
+export GOPROXY="off"
+export CC="/usr/local/bin/cc"
+export TMPDIR="/tmp"
+mkdir -p "\$HOME" "\$XDG_CACHE_HOME" "\$ZIG_GLOBAL_CACHE_DIR" "\$GOCACHE" "\$GOPATH"
+
+# Sync airgapped guest clock from host UTC epoch so make mtimes and X.509 cert validity match
+date -u -s "@${HOST_EPOCH}" >/dev/null
+
+# Unpack verified Ubuntu 24.04 make + binutils .debs into guest rootfs
+for deb in /work/debs/*.deb; do
+    dpkg-deb -x "\$deb" /
+done
+ldconfig 2>/dev/null || true
+
+echo "=== LINUX_ARM64_VM_FULL_ENV ==="
+echo "classification=macOS-VZ-ARM64-Linux-VM (NOT bare-metal, NOT x86_64)"
+echo "uname=\$(uname -a)"
+echo "os_release=\$(. /etc/os-release && printf '%s' "\${PRETTY_NAME:-unknown}")"
+echo "ldd=\$(ldd --version | head -n 1)"
+echo "tools: readelf=\$(readelf --version | head -n 1) | nm=\$(nm --version | head -n 1) | make=\$(make --version | head -n 1)"
+echo "tools: git=\$(git --version) | python3=\$(python3 --version) | perl=\$(perl -e 'print \$^V') | sys_openssl=\$(openssl version)"
+echo "tools: zig=\$(zig version) | go=\$(go version)"
+echo "net_ifaces=\$(ls /sys/class/net | tr '\n' ' ')"
+echo "nproc=\$(nproc) mem_kib=\$(awk '/^MemTotal:/{print \$2}' /proc/meminfo)"
+
+cd /work/repo
+
+GUEST_HEAD="\$(git rev-parse HEAD)"
+echo "git_head_guest=\${GUEST_HEAD} expected_commit=${RESOLVED_COMMIT_SHA} overlaid_files=${OVERLAY_COUNT}"
+if [[ "\$GUEST_HEAD" != "${RESOLVED_COMMIT_SHA}" ]]; then
+    echo "ERROR: guest git HEAD mismatch (\$GUEST_HEAD != ${RESOLVED_COMMIT_SHA})" >&2
+    exit 1
+fi
+if [[ -s /work/overlay_manifest.txt ]]; then
+    echo "overlay_manifest_begin"
+    cat /work/overlay_manifest.txt
+    echo "overlay_manifest_end"
+else
+    echo "overlay_manifest=none (pure committed snapshot)"
+fi
+git status --short
+
+if [[ ! -f experiments/linux/run.sh ]]; then
+    if [[ "${MODE}" == "smoke" ]]; then
+        echo "[info] experiments/linux/run.sh is not yet in committed ref ${RESOLVED_COMMIT_SHA} (pure snapshot smoke); verifying clean committed snapshot only"
+        echo "ALL_LINUX_ARM64_VM_PURE_SNAPSHOT_SMOKE_PASSED"
+        exit 0
+    else
+        echo "ERROR: experiments/linux/run.sh not present in committed ref ${RESOLVED_COMMIT_SHA}; pass --overlay-worktree to test uncommitted Stage 5E scripts on top of --ref" >&2
+        exit 2
+    fi
+fi
+
+echo "=== [A] linux/run.sh --self-test natively on Linux /proc ==="
+bash experiments/linux/run.sh --self-test
+
+if [[ "${MODE}" == "smoke" ]]; then
+    echo "ALL_LINUX_ARM64_VM_SMOKE_CHECKS_PASSED"
+    exit 0
+fi
+
+echo "=== [B] Full native Linux run: experiments/linux/run.sh --mode full --build-openssl --openssl-libdir lib64 --with-ice --with-soak ==="
+OSSL_CACHE="/tmp/octoii-ossl-lib64"
+bash experiments/linux/run.sh \
+    --mode full \
+    --build-openssl \
+    --openssl-libdir lib64 \
+    --openssl-out "\$OSSL_CACHE" \
+    --with-ice \
+    --with-soak \
+    --source-cache /work/src-cache \
+    --jobs "${CPUS}"
+
+echo "=== [C] Persistent OpenSSL cache reuse & negative overwrite protection ==="
+cat "\$OSSL_CACHE/.octoii-openssl-build-marker"
+
+REUSE_LOG="/tmp/cache-reuse.log"
+bash experiments/linux/run.sh \
+    --mode fast \
+    --build-openssl \
+    --openssl-libdir lib64 \
+    --openssl-out "\$OSSL_CACHE" \
+    --skip-relay \
+    --source-cache /work/src-cache >"\$REUSE_LOG" 2>&1
+grep -q "Reusing verified OpenSSL cache at \$OSSL_CACHE" "\$REUSE_LOG" || {
+    echo "FAIL: expected verified OpenSSL cache reuse message" >&2
+    cat "\$REUSE_LOG" >&2
+    exit 1
+}
+if grep -q "Building pinned OpenSSL" "\$REUSE_LOG"; then
+    echo "FAIL: OpenSSL was unexpectedly rebuilt instead of reused" >&2
+    cat "\$REUSE_LOG" >&2
+    exit 1
+fi
+echo "[ok] Persistent OpenSSL cache hit verified (reused \$OSSL_CACHE without rebuilding)"
+
+if bash experiments/linux/run.sh \
+    --mode fast \
+    --build-openssl \
+    --openssl-libdir lib \
+    --openssl-out "\$OSSL_CACHE" \
+    --skip-relay \
+    --source-cache /work/src-cache >/dev/null 2>&1; then
+    echo "FAIL: mismatched --openssl-libdir lib unexpectedly succeeded against lib64 cache" >&2
+    exit 1
+fi
+echo "[ok] Negative: mismatched --openssl-libdir rejected against existing lib64 cache"
+
+UNMANAGED="/tmp/unmanaged-ossl"
+mkdir -p "\$UNMANAGED"
+echo "keep-me" > "\$UNMANAGED/user.txt"
+if bash experiments/linux/run.sh \
+    --mode fast \
+    --build-openssl \
+    --openssl-libdir lib64 \
+    --openssl-out "\$UNMANAGED" \
+    --skip-relay \
+    --source-cache /work/src-cache >/dev/null 2>&1; then
+    echo "FAIL: non-empty unmanaged --openssl-out unexpectedly succeeded" >&2
+    exit 1
+fi
+[[ "\$(cat "\$UNMANAGED/user.txt")" == "keep-me" ]] || { echo "FAIL: unmanaged file was modified" >&2; exit 1; }
+rm -rf "\$UNMANAGED"
+echo "[ok] Negative: non-empty unmanaged --openssl-out rejected without modifying files"
+
+echo "=== [D] Static-only OpenSSL prefix full end-to-end check (incl. default contract + soak + rehearsal) ==="
+STATIC_OSSL="/tmp/octoii-ossl-static-lib64"
+mkdir -p "\$STATIC_OSSL/include" "\$STATIC_OSSL/lib64"
+cp -R "\$OSSL_CACHE/include/openssl" "\$STATIC_OSSL/include/"
+cp "\$OSSL_CACHE/lib64/libssl.a" "\$OSSL_CACHE/lib64/libcrypto.a" "\$STATIC_OSSL/lib64/"
+bash experiments/linux/run.sh \
+    --mode full \
+    --openssl-prefix "\$STATIC_OSSL" \
+    --with-soak
+rm -rf "\$STATIC_OSSL" "\$OSSL_CACHE"
+
+echo "ALL_LINUX_ARM64_VM_FULL_CHECKS_PASSED"
+GUESTEOF
+chmod +x "$ROOT_STAGE/work/guest_verify.sh"
+
+# 6. Pack read-only payload tar disk and run airgapped ARM64 Linux VM
+PAYLOAD_TAR="$WORK_DIR_PHYS/payload.tar"
+COPYFILE_DISABLE=1 tar --no-xattrs -cf "$PAYLOAD_TAR" -C "$ROOT_STAGE" .
+chmod -R u+rwx "$ROOT_STAGE" 2>/dev/null || true
+rm -rf "$ROOT_STAGE"
+echo "==> Read-only guest payload packed: $(ls -lh "$PAYLOAD_TAR" | awk '{print $5}')"
+
+GUEST_LOG="$WORK_DIR_PHYS/guest.log"
+set +e
+"$WORK_DIR_PHYS/vz_runner" \
+    --kernel "$KERNEL_IMG" \
+    --initrd "$INITRD_OUT" \
+    --disk "$PAYLOAD_TAR" \
+    --cmdline "console=hvc0 rdinit=/octoii-init panic=1 quiet" \
+    --cpus "$CPUS" \
+    --mem-mib "$MEM_MIB" \
+    --timeout-s "$TIMEOUT_S" >"$GUEST_LOG" 2>&1 &
+VZ_PID=$!
+wait "$VZ_PID"
+VZ_RC=$?
+VZ_PID=""
+set -e
+
+cat "$GUEST_LOG"
+if [[ -n "$LOG_FILE" ]]; then
+    write_log_file_exclusive "$GUEST_LOG" "$LOG_FILE"
+fi
+
+if [[ "$VZ_RC" -ne 0 ]]; then
+    echo "ERROR: vz_runner exited with code $VZ_RC" >&2
+    exit "$VZ_RC"
+fi
+
+if ! tr -d '\r' < "$GUEST_LOG" | grep -qx "OCTOII_VM_EXIT_CODE=0"; then
+    echo "ERROR: guest did not report OCTOII_VM_EXIT_CODE=0" >&2
+    exit 1
+fi
+echo "PASS: Stage 5E isolated ARM64 Linux VM verification complete (mode=${MODE}, ref=${GIT_REF}, overlay_files=${OVERLAY_COUNT}, NOT bare-metal, NOT x86_64)"

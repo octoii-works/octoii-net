@@ -94,6 +94,16 @@ dependency importing only the public `octoii_net` module):
   checks without creating tags or uploading):
   `bash experiments/release/rehearsal.sh`. See
   [Release engineering & local rehearsal](docs/release.md).
+- Stage 5E native Linux (`x86_64` / `arm64`) verification runner & isolated
+  macOS VZ ARM64 Linux VM runner (`experiments/linux/run.sh` runs natively on
+  Linux only, verifies OpenSSL `>= 3.5.0` in `lib/`, `lib64/`, or static-only
+  layouts, protects `--openssl-out` caches with a build marker, scopes orphan
+  checks to the current run, and supports offline `--source-cache`, optional
+  ICE, and Stage 5B short soak; `experiments/linux/vz_arm64.sh` runs the full
+  suite inside an airgapped Ubuntu 24.04 ARM64 VM on macOS arm64):
+  `bash experiments/linux/run.sh --mode full --build-openssl --with-ice --with-soak`.
+  See [Native Linux verification & CI](docs/linux.md) for full-tooling ARM64
+  Linux VM evidence, remaining `x86_64`/bare-metal/CI boundaries, and Linux CI jobs.
 
 Static OpenSSL linkage is opt-in via `-Dstatic-openssl=true` with a target prefix
 containing `include/` and `lib/` (or `lib64/`) archives (`libssl.a`/`libcrypto.a`,

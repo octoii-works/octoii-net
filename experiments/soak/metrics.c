@@ -83,6 +83,7 @@ int32_t octoii_sample_proc(
         }
     }
     fclose(f);
+    if (threads <= 0) return -3;
 
     DIR *d = opendir("/proc/self/fd");
     if (!d) return -2;
