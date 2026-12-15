@@ -5187,10 +5187,10 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
         waits: u64 = 0,
         fn init() !@This() {
             if (is_linux) {
-                const epfd = std.c.epoll_create1(std.c.EPOLL.CLOEXEC);
+                const epfd = std.c.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
                 if (epfd < 0) return error.MuxInitFailed;
                 errdefer _ = std.c.close(epfd);
-                const efd = std.c.eventfd(0, std.c.EFD.NONBLOCK | std.c.EFD.CLOEXEC);
+                const efd = std.c.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
                 if (efd < 0) return error.MuxInitFailed;
                 errdefer _ = std.c.close(efd);
                 var ev = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = efd } };

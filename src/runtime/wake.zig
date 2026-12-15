@@ -138,7 +138,7 @@ pub const WakeSignal = struct {
     pub fn init() error{ SystemResources, UnsupportedPlatform }!WakeSignal {
         if (is_posix) {
             if (is_linux) {
-                const efd = std.c.eventfd(0, std.c.EFD.NONBLOCK | std.c.EFD.CLOEXEC);
+                const efd = std.c.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
                 if (efd < 0) return error.SystemResources;
                 return .{ .rd_fd = efd, .wr_fd = efd };
             } else {

@@ -22,11 +22,11 @@ const HostMux = struct {
 
     fn init() !HostMux {
         if (is_linux) {
-            const epfd = std.c.epoll_create1(std.c.EPOLL.CLOEXEC);
+            const epfd = std.c.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
             if (epfd < 0) return error.MuxInitFailed;
             errdefer _ = std.c.close(epfd);
 
-            const efd = std.c.eventfd(0, std.c.EFD.NONBLOCK | std.c.EFD.CLOEXEC);
+            const efd = std.c.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
             if (efd < 0) return error.MuxInitFailed;
             errdefer _ = std.c.close(efd);
 
