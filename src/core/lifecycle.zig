@@ -79,10 +79,11 @@ pub fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) I
 pub fn shutdownAll(self: *EndpointState) void {
     self.mutex.lockUncancelable(self.io);
     if (self.isClosing()) {
-        // Another caller owns teardown. Do not cancel the group or free
-        // relay and ICE storage twice.
+        // Another caller (or `shutdownFromReactor`) owns teardown. Wait until
+        // teardown finishes and ensure `reactor_group` has exited before returning.
         while (!self.shutdown_done) self.cond.waitUncancelable(self.io, &self.mutex);
         self.mutex.unlock(self.io);
+        self.reactor_group.cancel(self.io);
         return;
     }
     self.closing.store(true, .release);
@@ -99,6 +100,76 @@ pub fn shutdownAll(self: *EndpointState) void {
     }
     self.mutex.unlock(self.io);
 
+    signalEnginesForShutdown(self);
+
+    // Cancel and join the single Reactor task FIRST, then cancel & join all non-Reactor workers.
+    self.reactor_group.cancel(self.io);
+    reactor.onGroupStopped(self);
+    self.group.cancel(self.io);
+
+    // Wait for all active API calls and user callbacks to exit cleanly before freeing SSL state.
+    self.waitForActiveOps();
+    async_api.abortAllOnShutdown(self);
+    teardownResources(self, &snapshot);
+
+    self.mutex.lockUncancelable(self.io);
+    self.shutdown_done = true;
+    self.cond.broadcast(self.io);
+    self.mutex.unlock(self.io);
+
+    async_api.completeShutdownOp(self);
+}
+
+/// Zero-spawn Reactor-driven shutdown executed directly on the Reactor thread in response
+/// to `submitShutdown`. Joins all non-Reactor workers (`ep.group.cancel`), aborts pending
+/// ops, tears down QUIC/Relay/ICE resources, releases Reactor worker budget, marks
+/// `shutdown_done`, and publishes `.shutdown_complete` to `HostWaker` without ever calling
+/// `std.Thread.spawn` or consuming extra worker budget.
+pub fn shutdownFromReactor(self: *EndpointState) void {
+    self.mutex.lockUncancelable(self.io);
+    if (self.isClosing()) {
+        // Synchronous `shutdownAll` already claimed teardown ownership; exit Reactor
+        // immediately so `shutdownAll`'s `reactor_group.cancel` joins cleanly.
+        self.mutex.unlock(self.io);
+        return;
+    }
+    self.closing.store(true, .release);
+    self.cond.broadcast(self.io);
+
+    var snapshot: std.ArrayListUnmanaged(*ConnectionState) = .empty;
+    for (self.all_connections.items) |conn| {
+        conn.retain();
+        snapshot.append(self.backing_allocator, conn) catch {
+            conn.release();
+        };
+    }
+    self.mutex.unlock(self.io);
+
+    signalEnginesForShutdown(self);
+
+    // Leave writer guard and stop `cmd_queue` BEFORE joining workers so any worker blocked
+    // in `submitReactorCmd` unblocks immediately and cleans up stack-local SSL safely.
+    self.writer_guard.leave();
+    self.cmd_queue.markStoppedAndAbortAll(self.io);
+
+    // Safe to cancel & join `self.group` directly from the Reactor because the Reactor
+    // lives in its own dedicated `self.reactor_group`!
+    self.group.cancel(self.io);
+
+    self.waitForActiveOps();
+    async_api.abortAllOnShutdown(self);
+    teardownResources(self, &snapshot);
+    reactor.releaseReactorBudgetOnly(self);
+
+    self.mutex.lockUncancelable(self.io);
+    self.shutdown_done = true;
+    self.cond.broadcast(self.io);
+    self.mutex.unlock(self.io);
+
+    async_api.completeShutdownOp(self);
+}
+
+fn signalEnginesForShutdown(self: *EndpointState) void {
     // Broadcast listener and shared client engine conditions and wake signals so blocked
     // waiters and sleeping engine/relay loops exit immediately.
     self.signalAllEngines();
@@ -114,16 +185,9 @@ pub fn shutdownAll(self: *EndpointState) void {
             cl.mutex.unlock(self.io);
         }
     }
+}
 
-    // Cancel and join all background tasks (single Reactor task, relay link, admission/handler tasks)
-    // FIRST so no Reactor thread is running before teardown mutates QUIC/SSL objects.
-    self.group.cancel(self.io);
-    reactor.onGroupStopped(self);
-
-    // Wait for all active API calls and user callbacks to exit cleanly before freeing SSL state.
-    self.waitForActiveOps();
-    async_api.abortAllOnShutdown(self);
-
+fn teardownResources(self: *EndpointState, snapshot: *std.ArrayListUnmanaged(*ConnectionState)) void {
     // Close all live connections (sends rapid QUIC CONNECTION_CLOSE while sockets are still open).
     for (snapshot.items) |conn| {
         const m = conn.owner.mutex();
@@ -230,40 +294,97 @@ pub fn shutdownAll(self: *EndpointState) void {
             cl.mutex.unlock(self.io);
         }
     }
-
-    self.mutex.lockUncancelable(self.io);
-    self.shutdown_done = true;
-    self.cond.broadcast(self.io);
-    self.mutex.unlock(self.io);
 }
 
+/// Non-blocking, zero-spawn shutdown request.
+/// - When the per-Endpoint Reactor is running, signals the Reactor to execute
+///   `shutdownFromReactor` inline (zero `std.Thread.spawn`, zero extra worker budget,
+///   zero host blocking) and deliver `.shutdown_complete` via `HostWaker`.
+/// - On a cold Endpoint where no Reactor/engines ever started, closes synchronously
+///   under non-blocking `tryLockOrArmWake()` with zero threads spawned.
+/// - Returns `error.Busy` (arming unlock wake) with zero partial mutation on contention.
 pub fn submitShutdown(ep: *EndpointState) async_api.SubmitError!async_api.OpId {
     const as = try async_api.tryEnsureAsyncState(ep);
 
     if (!as.shutdown_mu.tryLockOrArmWake()) return error.Busy;
-    defer as.shutdown_mu.unlock(ep.io);
-    if (as.shutdown_requested) return error.EndpointClosed;
+    if (as.shutdown_requested) {
+        as.shutdown_mu.unlock(ep.io);
+        return error.EndpointClosed;
+    }
 
-    const id = try as.tryAllocateShutdownSlot(ep.io);
+    const id = as.tryAllocateShutdownSlot(ep.io) catch |err| {
+        as.shutdown_mu.unlock(ep.io);
+        return err;
+    };
     errdefer as.slots.releaseSlot(id);
 
-    const thread = std.Thread.spawn(.{}, struct {
-        fn run(e: *EndpointState, state: *async_api.AsyncState, op_id: async_api.OpId) void {
-            shutdownAll(e);
-            state.slots.markCompleted(op_id);
-            state.events.pushGuaranteed(e.io, .{
-                .event = .{
-                    .op_completed = .{
-                        .op_id = op_id,
-                        .result = .shutdown_complete,
-                    },
-                },
-            });
-        }
-    }.run, .{ ep, as, id }) catch return error.ConcurrencyUnavailable;
+    // Fast path: Reactor is already running -> hand off directly to Reactor without spawning any OS thread!
+    if (ep.reactor_started_atomic.load(.acquire)) {
+        as.shutdown_requested = true;
+        as.shutdown_op_id = id;
+        as.shutdown_pending.store(true, .release);
+        as.shutdown_mu.unlock(ep.io);
+        ep.reactor_wake.signal();
+        return id;
+    }
 
-    as.shutdown_thread = thread;
+    // Slow path (cold endpoint): check `client_init_mutex` non-blockingly.
+    if (!ep.client_init_mutex.tryLockOrArmWake()) {
+        as.shutdown_mu.unlock(ep.io);
+        return error.Busy;
+    }
+    if (ep.reactor_started) {
+        as.shutdown_requested = true;
+        as.shutdown_op_id = id;
+        as.shutdown_pending.store(true, .release);
+        ep.client_init_mutex.unlock(ep.io);
+        as.shutdown_mu.unlock(ep.io);
+        ep.reactor_wake.signal();
+        return id;
+    }
+
+    // Truly cold endpoint (no Reactor, no listener, no clients, no Relay, no ICE):
+    // mark closing + shutdown_done under `ep.mutex` and push `.shutdown_complete` directly.
+    if (!ep.mutex.tryLockOrArmWake()) {
+        ep.client_init_mutex.unlock(ep.io);
+        as.shutdown_mu.unlock(ep.io);
+        return error.Busy;
+    }
+    if (!as.events.mu.tryLockOrArmWake()) {
+        ep.mutex.unlock(ep.io);
+        ep.client_init_mutex.unlock(ep.io);
+        as.shutdown_mu.unlock(ep.io);
+        return error.Busy;
+    }
+    if (ep.isClosing()) {
+        as.events.mu.unlock(ep.io);
+        ep.mutex.unlock(ep.io);
+        ep.client_init_mutex.unlock(ep.io);
+        as.shutdown_mu.unlock(ep.io);
+        return error.EndpointClosed;
+    }
+    ep.closing.store(true, .release);
+    ep.shutdown_done = true;
+    ep.cond.broadcast(ep.io);
+    ep.mutex.unlock(ep.io);
+
     as.shutdown_requested = true;
+    as.shutdown_completed = true;
+    as.shutdown_op_id = id;
+    as.slots.markCompleted(id);
+    const wake_now = as.events.pushGuaranteedLocked(.{
+        .event = .{
+            .op_completed = .{
+                .op_id = id,
+                .result = .shutdown_complete,
+            },
+        },
+    });
+    as.events.mu.unlock(ep.io);
+    ep.client_init_mutex.unlock(ep.io);
+    as.shutdown_mu.unlock(ep.io);
+
+    if (wake_now) |w| as.events.finishWakerTrigger(ep.io, w);
     return id;
 }
 

@@ -147,19 +147,27 @@ pub const AsyncState = struct {
     revoke_inbox_head: usize = 0,
     revoke_inbox_count: usize = 0,
 
-    /// Lock-free deferred close slots handed off from host `drainEvents` (scrubbed
-    /// handles) to the single-writer Reactor so host threads NEVER block on `close()` or a mutex.
-    pending_deferred_closes: std.atomic.Value(usize) = .init(0),
-    deferred_close_streams: []std.atomic.Value(?*StreamState),
-    deferred_close_conns: []std.atomic.Value(?*ConnectionState),
+    /// Intrusive lock-free Treiber stacks handed off from host `drainEvents` (scrubbed
+    /// handles and final `ConnectionState` reference drops) to the single-writer Reactor.
+    /// Bounded strictly by live `Limits` objects, zero heap allocation, zero mutexes,
+    /// and mathematically infallible (no blocking fallback possible on the host thread).
+    deferred_close_streams_head: std.atomic.Value(?*StreamState) = .init(null),
+    deferred_close_conns_head: std.atomic.Value(?*ConnectionState) = .init(null),
+    deferred_release_conns_head: std.atomic.Value(?*ConnectionState) = .init(null),
+    /// Reactor-private continuation heads for bounded per-turn draining of detached stacks.
+    reactor_close_streams: ?*StreamState = null,
+    reactor_close_conns: ?*ConnectionState = null,
+    reactor_release_conns: ?*ConnectionState = null,
 
     /// Round-robin cursor for fair per-turn stepping across active async ops.
     rr_cursor: usize = 0,
 
-    /// Single optional shutdown helper thread spawned by `submitShutdown` (joined in `deinit`).
+    /// Zero-spawn Reactor-driven shutdown coordination (`submitShutdown` never calls `std.Thread.spawn`).
     shutdown_mu: sync.WakeableMutex = .{},
-    shutdown_thread: ?std.Thread = null,
     shutdown_requested: bool = false,
+    shutdown_completed: bool = false,
+    shutdown_op_id: OpId = .{ .index = 0, .endpoint_tag = 0, .gen = 0 },
+    shutdown_pending: std.atomic.Value(bool) = .init(false),
 
     /// Test-only deterministic hook invoked in `finishOpOnReactor` AFTER trust check
     /// and right BEFORE `events.pushGuaranteed`.
@@ -193,14 +201,6 @@ pub const AsyncState = struct {
         const revoke_inbox = try alloc.alloc(u16, revoke_cap);
         errdefer alloc.free(revoke_inbox);
 
-        const deferred_close_streams = try alloc.alloc(std.atomic.Value(?*StreamState), total_cap);
-        errdefer alloc.free(deferred_close_streams);
-        for (deferred_close_streams) |*slot| slot.* = .init(null);
-
-        const deferred_close_conns = try alloc.alloc(std.atomic.Value(?*ConnectionState), total_cap);
-        errdefer alloc.free(deferred_close_conns);
-        for (deferred_close_conns) |*slot| slot.* = .init(null);
-
         // Exact 1-to-1 completion ring capacity matching total disjoint op slots:
         // every accepted op owns its completion slot until drained or reclaimed in `deinit`.
         var events = try async_ops.EventRing(QueuedEvent).initExact(alloc, total_cap);
@@ -217,8 +217,6 @@ pub const AsyncState = struct {
             .events = events,
             .inbox = inbox,
             .revoke_inbox = revoke_inbox,
-            .deferred_close_streams = deferred_close_streams,
-            .deferred_close_conns = deferred_close_conns,
         };
         self.events.mu.setRetryWake(self, retryWakeEvents);
         self.slots.mu.setRetryWake(self, retryWakeEvents);
@@ -286,52 +284,104 @@ pub const AsyncState = struct {
         return idx;
     }
 
-    fn pushDeferredCloseStream(self: *AsyncState, st: *StreamState) bool {
-        for (self.deferred_close_streams) |*slot| {
-            if (slot.cmpxchgStrong(null, st, .acq_rel, .monotonic) == null) {
-                _ = self.pending_deferred_closes.fetchAdd(1, .acq_rel);
-                return true;
-            }
+    /// Infallible O(1) lock-free intrusive push for scrubbed stream handles (zero mutex, never full).
+    fn pushDeferredCloseStream(self: *AsyncState, st: *StreamState) void {
+        const already = st.deferred_close_queued.swap(true, .acq_rel);
+        std.debug.assert(!already);
+        var head = self.deferred_close_streams_head.load(.acquire);
+        while (true) {
+            st.deferred_close_next = head;
+            if (self.deferred_close_streams_head.cmpxchgWeak(head, st, .acq_rel, .acquire)) |actual| {
+                head = actual;
+            } else return;
         }
-        return false;
     }
 
     fn popDeferredCloseStream(self: *AsyncState) ?*StreamState {
-        if (self.pending_deferred_closes.load(.acquire) == 0) return null;
-        for (self.deferred_close_streams) |*slot| {
-            if (slot.load(.acquire) != null) {
-                if (slot.swap(null, .acq_rel)) |st| {
-                    _ = self.pending_deferred_closes.fetchSub(1, .acq_rel);
-                    return st;
-                }
-            }
+        if (self.reactor_close_streams == null) {
+            self.reactor_close_streams = self.deferred_close_streams_head.swap(null, .acq_rel);
         }
-        return null;
+        const st = self.reactor_close_streams orelse return null;
+        self.reactor_close_streams = st.deferred_close_next;
+        st.deferred_close_next = null;
+        return st;
     }
 
-    fn pushDeferredCloseConn(self: *AsyncState, cs: *ConnectionState) bool {
-        for (self.deferred_close_conns) |*slot| {
-            if (slot.cmpxchgStrong(null, cs, .acq_rel, .monotonic) == null) {
-                _ = self.pending_deferred_closes.fetchAdd(1, .acq_rel);
-                return true;
-            }
+    /// Infallible O(1) lock-free intrusive push for scrubbed connection handles (zero mutex, never full).
+    fn pushDeferredCloseConn(self: *AsyncState, cs: *ConnectionState) void {
+        const already = cs.deferred_close_queued.swap(true, .acq_rel);
+        std.debug.assert(!already);
+        var head = self.deferred_close_conns_head.load(.acquire);
+        while (true) {
+            cs.deferred_close_next = head;
+            if (self.deferred_close_conns_head.cmpxchgWeak(head, cs, .acq_rel, .acquire)) |actual| {
+                head = actual;
+            } else return;
         }
-        return false;
     }
 
     fn popDeferredCloseConn(self: *AsyncState) ?*ConnectionState {
-        if (self.pending_deferred_closes.load(.acquire) == 0) return null;
-        for (self.deferred_close_conns) |*slot| {
-            if (slot.load(.acquire) != null) {
-                if (slot.swap(null, .acq_rel)) |cs| {
-                    _ = self.pending_deferred_closes.fetchSub(1, .acq_rel);
-                    return cs;
-                }
-            }
+        if (self.reactor_close_conns == null) {
+            self.reactor_close_conns = self.deferred_close_conns_head.swap(null, .acq_rel);
         }
-        return null;
+        const cs = self.reactor_close_conns orelse return null;
+        self.reactor_close_conns = cs.deferred_close_next;
+        cs.deferred_close_next = null;
+        return cs;
+    }
+
+    /// Infallible O(1) lock-free intrusive push for final `ConnectionState` ref drops (`refs == 1`)
+    /// so `drainEvents` never calls `unregisterOwnedConnection` / `freeResources` on the host thread.
+    fn pushDeferredReleaseConn(self: *AsyncState, cs: *ConnectionState) void {
+        var head = self.deferred_release_conns_head.load(.acquire);
+        while (true) {
+            cs.deferred_release_next = head;
+            if (self.deferred_release_conns_head.cmpxchgWeak(head, cs, .acq_rel, .acquire)) |actual| {
+                head = actual;
+            } else return;
+        }
+    }
+
+    fn popDeferredReleaseConn(self: *AsyncState) ?*ConnectionState {
+        if (self.reactor_release_conns == null) {
+            self.reactor_release_conns = self.deferred_release_conns_head.swap(null, .acq_rel);
+        }
+        const cs = self.reactor_release_conns orelse return null;
+        self.reactor_release_conns = cs.deferred_release_next;
+        cs.deferred_release_next = null;
+        return cs;
     }
 };
+
+pub fn isShutdownPending(ep: *EndpointState) bool {
+    const as = ep.async_state_atomic.load(.acquire) orelse return false;
+    return as.shutdown_pending.load(.acquire);
+}
+
+/// Complete the pending `submitShutdown` op exactly once (safe to call from either
+/// `shutdownFromReactor` or `shutdownAll` when racing with `deinit`).
+pub fn completeShutdownOp(ep: *EndpointState) void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    as.shutdown_mu.lockUncancelable(ep.io);
+    if (!as.shutdown_requested or as.shutdown_completed) {
+        as.shutdown_mu.unlock(ep.io);
+        return;
+    }
+    const id = as.shutdown_op_id;
+    as.shutdown_completed = true;
+    as.shutdown_pending.store(false, .release);
+    as.shutdown_mu.unlock(ep.io);
+
+    as.slots.markCompleted(id);
+    as.events.pushGuaranteed(ep.io, .{
+        .event = .{
+            .op_completed = .{
+                .op_id = id,
+                .result = .shutdown_complete,
+            },
+        },
+    });
+}
 
 pub fn ensureAsyncState(ep: *EndpointState) error{ EndpointClosed, OutOfMemory, ResourceExhausted }!*AsyncState {
     if (ep.isClosing()) return error.EndpointClosed;
@@ -399,7 +449,6 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
             // `isPeerOpRevoked` and BEFORE Reactor's second scrub), scrub exact-once here
             // without ever blocking the host thread on `s.close()` or `ep.mutex`!
             if (qev.conn) |cs| {
-                defer cs.release();
                 if (cs.revoked_atomic.load(.acquire)) {
                     switch (ev.op_completed.result) {
                         .stream_read => |rd| {
@@ -408,28 +457,26 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                         },
                         .stream_opened, .stream_accepted => |s_val| {
                             if (s_val.state) |st| {
-                                if (as.pushDeferredCloseStream(st)) {
-                                    wake_reactor = true;
-                                } else {
-                                    var s = s_val;
-                                    s.close();
-                                }
+                                as.pushDeferredCloseStream(st);
+                                wake_reactor = true;
                             }
                             ev.op_completed.result = .{ .err = error.PeerRevoked };
                         },
                         .connected, .connection_accepted => |c_val| {
                             if (c_val.state) |c_st| {
-                                if (as.pushDeferredCloseConn(c_st)) {
-                                    wake_reactor = true;
-                                } else {
-                                    var conn_h = c_val;
-                                    conn_h.close();
-                                }
+                                as.pushDeferredCloseConn(c_st);
+                                wake_reactor = true;
                             }
                             ev.op_completed.result = .{ .err = error.PeerRevoked };
                         },
                         else => {},
                     }
+                }
+                // Never drop the very last `ConnectionState` reference (`1 -> 0`) on the host
+                // thread (avoids acquiring `ep.owned_mutex` or `tracker.mutex` in `drainEvents`).
+                if (!cs.tryReleaseNonLast()) {
+                    as.pushDeferredReleaseConn(cs);
+                    wake_reactor = true;
                 }
             }
             out[total_drained] = ev;
@@ -1000,7 +1047,8 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     if (builtin.is_test and as.test_pause_step.load(.acquire)) return .{};
     var res: AsyncStepResult = .{};
 
-    // 0a. Drain deferred non-blocking stream and connection closes handed off from host `drainEvents`.
+    // 0a. Drain deferred non-blocking stream/connection closes and final ConnectionState
+    //     reference drops handed off lock-free from host `drainEvents`.
     var drained_closes: usize = 0;
     while (drained_closes < max_batch) : (drained_closes += 1) {
         if (as.popDeferredCloseStream()) |st_close| {
@@ -1010,6 +1058,11 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
         }
         if (as.popDeferredCloseConn()) |cs_close| {
             Connection.closeStateOnWriter(ep, cs_close);
+            res.did_work = true;
+            continue;
+        }
+        if (as.popDeferredReleaseConn()) |cs_rel| {
+            cs_rel.release();
             res.did_work = true;
             continue;
         }
@@ -1821,9 +1874,20 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
     }
 }
 
-/// Abort all pending async operations after `group.cancel` joins the Reactor during shutdown.
+/// Abort all pending async operations after Reactor and workers have stopped during shutdown.
 pub fn abortAllOnShutdown(ep: *EndpointState) void {
     const as = ep.async_state_atomic.load(.acquire) orelse return;
+    while (as.popDeferredCloseStream()) |st| {
+        var s = Stream{ .state = st };
+        s.close();
+    }
+    while (as.popDeferredCloseConn()) |cs| {
+        var cn = Connection{ .state = cs };
+        cn.close();
+    }
+    while (as.popDeferredReleaseConn()) |cs| {
+        cs.release();
+    }
     while (as.popRevokeInbox(ep.io)) |idx| {
         as.ops[idx].active = true;
     }
@@ -1884,7 +1948,7 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
     }
 }
 
-/// Join any `submitShutdown` thread and release all `AsyncState` memory cleanly during `destroy()`.
+/// Release all `AsyncState` memory cleanly during `destroy()` after Reactor & workers joined.
 pub fn deinit(ep: *EndpointState) void {
     const as = ep.async_state orelse return;
 
@@ -1899,14 +1963,7 @@ pub fn deinit(ep: *EndpointState) void {
     as.revoke_inbox_mu.setRetryWake(null, null);
     as.shutdown_mu.setRetryWake(null, null);
 
-    // Join `submitShutdown` thread BEFORE freeing `AsyncState` (unless we are on it).
-    as.shutdown_mu.lockUncancelable(ep.io);
-    const maybe_th = as.shutdown_thread;
-    as.shutdown_thread = null;
-    as.shutdown_mu.unlock(ep.io);
-    if (maybe_th) |th| th.join();
-
-    // Drain any deferred closes not yet stepped by Reactor before shutdown.
+    // Drain any deferred closes or final releases pushed from host `drainEvents` after shutdown.
     while (as.popDeferredCloseStream()) |st| {
         var s = Stream{ .state = st };
         s.close();
@@ -1914,6 +1971,9 @@ pub fn deinit(ep: *EndpointState) void {
     while (as.popDeferredCloseConn()) |cs| {
         var cn = Connection{ .state = cs };
         cn.close();
+    }
+    while (as.popDeferredReleaseConn()) |cs| {
+        cs.release();
     }
 
     // Release any undrained pooled read buffers, opened streams/connections, and provenance refs!
@@ -1949,8 +2009,6 @@ pub fn deinit(ep: *EndpointState) void {
     ep.async_state_atomic.store(null, .release);
     as.events.deinit(alloc);
     as.pool.deinit(alloc);
-    alloc.free(as.deferred_close_conns);
-    alloc.free(as.deferred_close_streams);
     alloc.free(as.revoke_inbox);
     alloc.free(as.inbox);
     alloc.free(as.ops);

@@ -63,6 +63,10 @@ pub const ConnectionState = struct {
     lost: std.atomic.Value(bool) = .init(false),
     probe_keys: ?ProbeKeys = null,
     ice_busy: std.atomic.Value(bool) = .init(false),
+    /// Intrusive lock-free Treiber stack links for deferred host-side `drainEvents` handoff.
+    deferred_close_next: ?*ConnectionState = null,
+    deferred_close_queued: std.atomic.Value(bool) = .init(false),
+    deferred_release_next: ?*ConnectionState = null,
 
     pub fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -73,6 +77,22 @@ pub const ConnectionState = struct {
             self.endpoint.unregisterOwnedConnection(self);
             self.freeResources();
         }
+    }
+
+    /// Lock-free non-final reference decrement: decrements `refs` ONLY when `refs > 1` so
+    /// the host thread never executes `unregisterOwnedConnection` / `freeResources()`.
+    /// Returns `true` if decremented safely; `false` if this is the final reference (`refs == 1`)
+    /// and the caller must hand off final release to the single-writer Reactor.
+    pub fn tryReleaseNonLast(self: *ConnectionState) bool {
+        var cur = self.refs.load(.acquire);
+        while (cur > 1) {
+            if (self.refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn alpnSlice(self: *const ConnectionState) []const u8 {

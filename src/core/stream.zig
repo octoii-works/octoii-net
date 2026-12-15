@@ -39,6 +39,9 @@ pub const StreamState = struct {
     ice_epoch: ?u64 = null,
     tracked_queued_bytes: usize = 0,
     budget_held: bool = true,
+    /// Intrusive lock-free Treiber stack link for deferred host-side `drainEvents` close handoff.
+    deferred_close_next: ?*StreamState = null,
+    deferred_close_queued: std.atomic.Value(bool) = .init(false),
 
     pub fn staleIceLocked(self: *StreamState) bool {
         const epoch = self.ice_epoch orelse return false;

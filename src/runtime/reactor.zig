@@ -48,7 +48,7 @@ pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnav
     errdefer ep.tracker.releaseWorker();
     ep.cmd_queue.markStarting(ep.io);
     errdefer ep.cmd_queue.abortStart(ep.io);
-    ep.group.concurrent(ep.io, reactorLoop, .{ep}) catch |err| switch (err) {
+    ep.reactor_group.concurrent(ep.io, reactorLoop, .{ep}) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
     };
     ep.reactor_started = true;
@@ -57,10 +57,18 @@ pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnav
     ep.reactor_wake.signal();
 }
 
-/// Reclaim Reactor worker budget after `ep.group.cancel(ep.io)` has joined all tasks.
+/// Reclaim Reactor worker budget after `ep.reactor_group.cancel(ep.io)` has joined the Reactor.
 pub fn onGroupStopped(ep: *EndpointState) void {
     ep.writer_guard.leave();
     ep.cmd_queue.markStoppedAndAbortAll(ep.io);
+    releaseReactorBudgetOnly(ep);
+}
+
+/// Reclaim Reactor worker budget and reset running flags (safe to call idempotently from
+/// either `shutdownFromReactor` or `onGroupStopped`).
+pub fn releaseReactorBudgetOnly(ep: *EndpointState) void {
+    ep.client_init_mutex.lockUncancelable(ep.io);
+    defer ep.client_init_mutex.unlock(ep.io);
     if (ep.reactor_worker_reserved) {
         ep.tracker.releaseWorker();
         ep.reactor_worker_reserved = false;
@@ -588,6 +596,10 @@ fn reactorLoop(ep: *EndpointState) void {
     var rr_turn: usize = 0;
 
     while (!ep.isClosing()) {
+        if (async_api.isShutdownPending(ep)) {
+            if (ep.on_reactor_shutdown) |sd_fn| sd_fn(ep);
+            break;
+        }
         const l_opt = ep.listener_atomic.load(.acquire);
         const cv4_opt = ep.client_v4_atomic.load(.acquire);
         const cv6_opt = ep.client_v6_atomic.load(.acquire);
@@ -633,6 +645,10 @@ fn reactorLoop(ep: *EndpointState) void {
             _ = ep.reactor_sched.cancel_wakes.fetchAdd(1, .monotonic);
             if (l_opt != null) _ = ep.listener_sched.cancel_wakes.fetchAdd(1, .monotonic);
             if (cv4_opt != null or cv6_opt != null) _ = ep.client_sched.cancel_wakes.fetchAdd(1, .monotonic);
+            break;
+        }
+        if (async_api.isShutdownPending(ep)) {
+            if (ep.on_reactor_shutdown) |sd_fn| sd_fn(ep);
             break;
         }
 

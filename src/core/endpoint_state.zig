@@ -128,6 +128,11 @@ pub const EndpointState = struct {
     async_init_mu: wake.OsMutex = .{},
     async_state: ?*async_api.AsyncState = null,
     async_state_atomic: std.atomic.Value(?*async_api.AsyncState) = .init(null),
+    /// Dedicated 1-task group owning ONLY the single per-Endpoint Reactor task so the
+    /// Reactor can execute `submitShutdown` inline and join non-Reactor workers in `group`.
+    reactor_group: std.Io.Group = .init,
+    on_reactor_shutdown: ?*const fn (*EndpointState) void = null,
+    /// Non-Reactor background worker tasks (Relay link, admission/handler callbacks, ICE drain).
     group: std.Io.Group = .init,
 
     // Detach under the route's engine lock (`agent.invalidate()` callback barrier).

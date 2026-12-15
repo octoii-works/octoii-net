@@ -5436,3 +5436,108 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
     }
     try std.testing.expectEqual(@as(usize, 5), host_yield_ticks);
 }
+
+test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (owned_mutex hold 80ms) and submitShutdown spawns zero OS threads" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "m2-3d-lastref-shutdown/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xB4)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 4, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(null);
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xB5)),
+        .limits = .{ .max_workers = 4, .max_connections = 8, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("last-ref-payload", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+
+    // Queue a completed `.stream_read` in `srv`'s EventRing so `qev.conn` retains `cs`.
+    const op_rd = try srv.submitRead(&s_st, 64);
+    const srv_st = srv.state.?;
+    const srv_as = srv_st.async_state_atomic.load(.acquire).?;
+    const cs_ptr = s_conn.state.?;
+    const wait_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (srv_as.events.count == 0) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // Close `s_st` and `s_conn` so `qev.conn` inside `srv`'s EventRing is now the VERY LAST ref (`refs == 1`)!
+    s_st.close();
+    s_conn.close();
+    try std.testing.expectEqual(@as(usize, 1), cs_ptr.refs.load(.acquire));
+
+    // Hold `srv.owned_mutex` for 80ms: `drainEvents` MUST NOT call `cs.release()` (`1 -> 0`) on host thread!
+    var held = std.atomic.Value(bool).init(false);
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, struct {
+        fn hold(my_io: std.Io, st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            st.owned_mutex.lockUncancelable(my_io);
+            defer st.owned_mutex.unlock(my_io);
+            ready.store(true, .release);
+            my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+        }
+    }.hold, .{ io, srv_st, &held });
+    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    var ev_buf: [4]endpoint.EndpointEvent = undefined;
+    const dr = srv.drainEvents(&ev_buf);
+    const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+    try g.await(io);
+
+    try std.testing.expectEqual(@as(usize, 1), dr.count);
+    try std.testing.expect(ev_buf[0].op_completed.op_id.eql(op_rd));
+    srv.releaseEventBuffer(ev_buf[0].op_completed.result.stream_read.buf);
+    // MUST complete well under the 80ms `owned_mutex` hold!
+    try std.testing.expect(dt_us < 25_000);
+
+    // Part B: `submitShutdown` runs on the Reactor (zero `std.Thread.spawn`, zero extra worker budget!)
+    // Exhaust ALL remaining worker budget on `srv` before calling `submitShutdown`.
+    var held_workers: usize = 0;
+    while (srv_st.tracker.reserveWorker()) |_| {
+        held_workers += 1;
+    } else |_| {}
+    defer for (0..held_workers) |_| srv_st.tracker.releaseWorker();
+
+    const sd_t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const sd_op = try srv.submitShutdown();
+    const sd_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - sd_t0, std.time.ns_per_us);
+    try std.testing.expect(sd_us < 10_000);
+
+    var saw_sd = false;
+    const sd_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!saw_sd) {
+        const dr2 = srv.drainEvents(&ev_buf);
+        for (ev_buf[0..dr2.count]) |ev| {
+            if (ev.op_completed.op_id.eql(sd_op)) {
+                try std.testing.expectEqual(endpoint.OpResult.shutdown_complete, ev.op_completed.result);
+                saw_sd = true;
+            }
+        }
+        if (!saw_sd) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= sd_dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+}

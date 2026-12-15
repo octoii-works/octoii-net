@@ -119,6 +119,7 @@ pub const Endpoint = struct {
             .require_hybrid_kex = config.require_hybrid_kex,
             .limits = config.limits,
             .reactor_wake = reactor_wake,
+            .on_reactor_shutdown = lifecycle.shutdownFromReactor,
         };
         state.budget_alloc.tracker = &state.tracker;
         if (!state.tracker.tryReserveMemory(@sizeOf(EndpointState))) {
