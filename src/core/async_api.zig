@@ -90,6 +90,8 @@ const AsyncOpRecord = struct {
 };
 
 pub const AsyncState = struct {
+    normal_cap: u16,
+    revoke_cap: u16,
     slots: async_ops.OpSlotTable,
     ops: []AsyncOpRecord,
     pool: async_ops.BufferPool,
@@ -111,28 +113,33 @@ pub const AsyncState = struct {
 
     pub fn create(ep: *EndpointState) error{ OutOfMemory, ResourceExhausted }!*AsyncState {
         const alloc = ep.allocator();
-        const cap_usize = @min(@as(usize, async_ops.max_async_ops_default), @max(@as(usize, 64), @as(usize, ep.limits.max_total_streams) * 2 + 32));
-        const cap: u16 = @intCast(cap_usize);
+        const normal_cap: u16 = async_ops.max_async_ops_default;
+        const revoke_cap: u16 = async_ops.revoke_async_ops_cap;
+        const total_cap: u16 = normal_cap + revoke_cap + async_ops.shutdown_async_ops_cap;
 
         const self = try alloc.create(AsyncState);
         errdefer alloc.destroy(self);
 
-        var slots = try async_ops.OpSlotTable.init(alloc, cap);
+        var slots = try async_ops.OpSlotTable.init(alloc, total_cap);
         errdefer slots.deinit(alloc);
 
-        const ops = try alloc.alloc(AsyncOpRecord, cap);
+        const ops = try alloc.alloc(AsyncOpRecord, total_cap);
         errdefer alloc.free(ops);
         for (ops) |*o| o.* = .{};
 
-        const inbox = try alloc.alloc(u16, cap);
+        const inbox = try alloc.alloc(u16, total_cap);
         errdefer alloc.free(inbox);
 
-        var events = try async_ops.EventRing(EndpointEvent).init(alloc, async_ops.default_event_queue_cap);
+        // Exact 1-to-1 completion ring capacity matching total disjoint op slots:
+        // every accepted op owns its completion slot until drained or reclaimed in `deinit`.
+        var events = try async_ops.EventRing(EndpointEvent).initExact(alloc, total_cap);
         errdefer events.deinit(alloc);
 
         const max_pool_bufs = @max(@as(usize, 16), @min(@as(usize, 64), ep.limits.max_tracked_memory / (async_ops.default_pool_chunk_bytes * 4)));
 
         self.* = .{
+            .normal_cap = normal_cap,
+            .revoke_cap = revoke_cap,
             .slots = slots,
             .ops = ops,
             .pool = .{ .max_live_buffers = max_pool_bufs },
@@ -140,6 +147,19 @@ pub const AsyncState = struct {
             .inbox = inbox,
         };
         return self;
+    }
+
+    pub fn allocateNormalSlot(self: *AsyncState, io: std.Io) ?OpId {
+        return self.slots.allocateSlotInRange(io, 0, self.normal_cap);
+    }
+
+    pub fn allocateRevokeSlot(self: *AsyncState, io: std.Io) ?OpId {
+        return self.slots.allocateSlotInRange(io, self.normal_cap, self.normal_cap + self.revoke_cap);
+    }
+
+    pub fn allocateShutdownSlot(self: *AsyncState, io: std.Io) ?OpId {
+        const start = self.normal_cap + self.revoke_cap;
+        return self.slots.allocateSlotInRange(io, start, start + async_ops.shutdown_async_ops_cap);
     }
 
     fn pushInbox(self: *AsyncState, io: std.Io, slot_idx: u16) bool {
@@ -188,7 +208,12 @@ pub fn setHostWaker(ep: *EndpointState, waker: ?HostWaker) error{ EndpointClosed
 pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
     const as = ep.async_state_atomic.load(.acquire) orelse return .{ .count = 0, .has_more = false };
     const res = as.events.drain(ep.io, out);
-    // Wake Reactor when draining frees event-ring headroom for paused async reads.
+    // Release each drained operation's pre-reserved slot ONLY AFTER the host has
+    // claimed its completion event (prevents premature slot/completion reuse).
+    for (out[0..res.count]) |ev| {
+        as.slots.releaseSlot(ep.io, ev.op_completed.op_id);
+    }
+    // Wake Reactor when draining frees event-ring headroom for paused async ops.
     if (res.count > 0) ep.reactor_wake.signal();
     return res;
 }
@@ -217,7 +242,7 @@ pub fn submitOpenStream(ep: *EndpointState, conn: *Connection, unidirectional: b
     if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
 
     const as = try ensureAsyncState(ep);
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
     cs.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -245,7 +270,7 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
     if (!st.can_read) return error.WrongDirection;
 
     const as = try ensureAsyncState(ep);
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -276,7 +301,7 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
     errdefer if (buf.len > 0) as.pool.release(ep.io, ep.allocator(), buf);
     if (data.len > 0) @memcpy(buf[0..data.len], data);
 
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -317,7 +342,7 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
     if (kind == .stop_read and !st.can_read) return error.WrongDirection;
 
     const as = try ensureAsyncState(ep);
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = as.allocateNormalSlot(ep.io) orelse return error.ResourceExhausted;
     st.retain();
     as.ops[id.index] = .{
         .active = false,
@@ -343,7 +368,7 @@ pub fn submitRevokePeer(ep: *EndpointState, peer_id: PeerId) SubmitError!OpId {
     errdefer ep.endOp();
 
     const as = try ensureAsyncState(ep);
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
+    const id = as.allocateRevokeSlot(ep.io) orelse return error.ResourceExhausted;
     errdefer as.slots.releaseSlot(ep.io, id);
 
     try ep.tracker.reserveWorker();
@@ -355,13 +380,13 @@ pub fn submitRevokePeer(ep: *EndpointState, peer_id: PeerId) SubmitError!OpId {
             defer a.ep.endOp();
             defer a.ep.tracker.releaseWorker();
             const res = peers.revokePeer(a.ep, a.peer_id);
-            a.as.slots.releaseSlot(a.ep.io, a.id);
-            _ = a.as.events.push(a.ep.io, .{
+            a.as.slots.markCompleted(a.id);
+            a.as.events.pushGuaranteed(a.ep.io, .{
                 .op_completed = .{
                     .op_id = a.id,
                     .result = .{ .peer_revoked = res },
                 },
-            }, true);
+            });
         }
     }.run, .{Args{ .ep = ep, .as = as, .id = id, .peer_id = peer_id }}) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
@@ -405,10 +430,6 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
 
         // Check O(1) lock-free cancel flag FIRST.
         if (as.slots.isCanceled(op.id)) {
-            if (!as.events.hasDataSpace(ep.io)) {
-                res.has_more = true;
-                continue;
-            }
             finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
             res.did_work = true;
             stepped += 1;
@@ -434,7 +455,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     const held_write = op.holds_write_lock;
 
     op.* = .{};
-    as.slots.releaseSlot(ep.io, id);
+    as.slots.markCompleted(id);
 
     if (held_write) {
         if (st_ref) |st| {
@@ -452,12 +473,13 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
         as.pool.release(ep.io, ep.allocator(), buf);
     }
 
-    _ = as.events.push(ep.io, .{
+    // Pre-reserved 1-to-1 completion capacity guarantees this push never drops.
+    as.events.pushGuaranteed(ep.io, .{
         .op_completed = .{
             .op_id = id,
             .result = result,
         },
-    }, false);
+    });
 
     if (st_ref) |st| st.release();
     if (conn_ref) |cs| cs.release();
@@ -465,7 +487,6 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
 
 fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) bool {
     ep.assertReactorWriter();
-    if (!as.events.hasDataSpace(ep.io)) return false;
 
     switch (op.kind) {
         .none => return false,
@@ -939,7 +960,7 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
         const buf = op.buf_storage;
         const held_write = op.holds_write_lock;
         op.* = .{};
-        as.slots.releaseSlot(ep.io, id);
+        as.slots.markCompleted(id);
         if (held_write) {
             if (st_ref) |st| {
                 const m = st.conn.owner.mutex();
@@ -950,12 +971,12 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
             }
         }
         if (buf.len > 0) as.pool.release(ep.io, ep.allocator(), buf);
-        _ = as.events.push(ep.io, .{
+        as.events.pushGuaranteed(ep.io, .{
             .op_completed = .{
                 .op_id = id,
                 .result = .{ .err = error.EndpointClosed },
             },
-        }, false);
+        });
         if (st_ref) |st| st.release();
         if (conn_ref) |cs| cs.release();
     }
@@ -978,6 +999,7 @@ pub fn deinit(ep: *EndpointState) void {
         const dr = as.events.drain(ep.io, &tmp);
         if (dr.count == 0) break;
         for (tmp[0..dr.count]) |ev| {
+            as.slots.releaseSlot(ep.io, ev.op_completed.op_id);
             switch (ev) {
                 .op_completed => |c_ev| switch (c_ev.result) {
                     .stream_opened => |s_val| {

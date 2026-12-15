@@ -6,6 +6,8 @@ const budget = @import("budget.zig");
 const sync = @import("sync.zig");
 
 pub const max_async_ops_default: u16 = 256;
+pub const revoke_async_ops_cap: u16 = 32;
+pub const shutdown_async_ops_cap: u16 = 1;
 pub const default_pool_chunk_bytes: usize = 16 * 1024;
 pub const max_pool_cached_chunks: usize = 16;
 pub const default_event_queue_cap: usize = 256;
@@ -292,6 +294,7 @@ pub fn EventRing(comptime EventType: type) type {
 
         mu: std.Io.Mutex = .init,
         buf: []EventType = &.{},
+        reserved_headroom: usize = reserved_lifecycle_events,
         head: usize = 0,
         count: usize = 0,
         waker: ?HostWaker = null,
@@ -301,7 +304,16 @@ pub fn EventRing(comptime EventType: type) type {
         pub fn init(alloc: std.mem.Allocator, capacity: usize) !Self {
             std.debug.assert(capacity > reserved_lifecycle_events);
             const buf = try alloc.alloc(EventType, capacity);
-            return .{ .buf = buf };
+            return .{ .buf = buf, .reserved_headroom = reserved_lifecycle_events };
+        }
+
+        /// Initialize a ring with exact 1-to-1 pre-reserved capacity (`reserved_headroom = 0`):
+        /// every accepted operation holds a unique slot until its completion is drained,
+        /// so `pushGuaranteed` can never overflow or drop a terminal event.
+        pub fn initExact(alloc: std.mem.Allocator, capacity: usize) !Self {
+            std.debug.assert(capacity > 0);
+            const buf = try alloc.alloc(EventType, capacity);
+            return .{ .buf = buf, .reserved_headroom = 0 };
         }
 
         pub fn deinit(self: *Self, alloc: std.mem.Allocator) void {
@@ -337,18 +349,18 @@ pub fn EventRing(comptime EventType: type) type {
         pub fn hasDataSpace(self: *Self, io: std.Io) bool {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            if (self.buf.len <= reserved_lifecycle_events) return false;
-            return self.count < (self.buf.len - reserved_lifecycle_events);
+            if (self.buf.len <= self.reserved_headroom) return false;
+            return self.count < (self.buf.len - self.reserved_headroom);
         }
 
         /// Push an event into the ring. When `is_lifecycle == false`, respects
-        /// the reserved lifecycle headroom so terminal revoke/shutdown events
-        /// always succeed. Triggers `HostWaker` strictly OUTSIDE `self.mu` when armed.
+        /// `reserved_headroom` so terminal lifecycle events always fit.
+        /// Triggers `HostWaker` strictly OUTSIDE `self.mu` when armed.
         pub fn push(self: *Self, io: std.Io, event: EventType, is_lifecycle: bool) bool {
             var wake_now: ?HostWaker = null;
             self.mu.lockUncancelable(io);
             const cap = self.buf.len;
-            const limit = if (is_lifecycle) cap else (if (cap > reserved_lifecycle_events) cap - reserved_lifecycle_events else 0);
+            const limit = if (is_lifecycle) cap else (if (cap > self.reserved_headroom) cap - self.reserved_headroom else 0);
             if (self.count >= limit) {
                 self.mu.unlock(io);
                 return false;
@@ -369,6 +381,13 @@ pub fn EventRing(comptime EventType: type) type {
                 w.trigger();
             }
             return true;
+        }
+
+        /// Push a completion whose ring slot was pre-reserved at operation admission time.
+        /// Asserts capacity invariant so no completion can ever be silently dropped.
+        pub fn pushGuaranteed(self: *Self, io: std.Io, event: EventType) void {
+            const ok = self.push(io, event, true);
+            std.debug.assert(ok);
         }
 
         /// Drain up to `out.len` events. Atomically rearms `HostWaker` when the ring

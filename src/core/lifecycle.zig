@@ -239,32 +239,24 @@ pub fn shutdownAll(self: *EndpointState) void {
 
 pub fn submitShutdown(ep: *EndpointState) async_api.SubmitError!async_api.OpId {
     const as = ep.async_state_atomic.load(.acquire) orelse (try async_api.ensureAsyncState(ep));
-    const id = as.slots.allocateSlot(ep.io) orelse return error.ResourceExhausted;
-    errdefer as.slots.releaseSlot(ep.io, id);
 
     as.shutdown_mu.lockUncancelable(ep.io);
     defer as.shutdown_mu.unlock(ep.io);
-    if (as.shutdown_requested) {
-        as.slots.releaseSlot(ep.io, id);
-        _ = as.events.push(ep.io, .{
-            .op_completed = .{
-                .op_id = id,
-                .result = .shutdown_complete,
-            },
-        }, true);
-        return id;
-    }
+    if (as.shutdown_requested) return error.EndpointClosed;
+
+    const id = as.allocateShutdownSlot(ep.io) orelse return error.ResourceExhausted;
+    errdefer as.slots.releaseSlot(ep.io, id);
 
     const thread = std.Thread.spawn(.{}, struct {
         fn run(e: *EndpointState, state: *async_api.AsyncState, op_id: async_api.OpId) void {
             shutdownAll(e);
-            state.slots.releaseSlot(e.io, op_id);
-            _ = state.events.push(e.io, .{
+            state.slots.markCompleted(op_id);
+            state.events.pushGuaranteed(e.io, .{
                 .op_completed = .{
                     .op_id = op_id,
                     .result = .shutdown_complete,
                 },
-            }, true);
+            });
         }
     }.run, .{ ep, as, id }) catch return error.ConcurrencyUnavailable;
 

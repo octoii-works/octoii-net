@@ -3684,3 +3684,157 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
     try std.testing.expect(snap.reactor.turns <= 6);
     try std.testing.expect(snap.reactor.timeout_empty_wakes <= 2);
 }
+
+test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown deliver exact-once and cleanup undrained resources" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "p02-zero-drain/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x91)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 8, .max_streams_per_connection = 16, .max_total_streams = 32 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x92)),
+        .limits = .{ .max_workers = 32, .max_connections = 8, .max_streams_per_connection = 16, .max_total_streams = 32 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("seed", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+    var seed_buf: [4]u8 = undefined;
+    _ = try s_st.readWithOptions(&seed_buf, .{ .timeout_ms = 2000 });
+
+    // Part A: Zero-drain multi-wave normal ops + 20 (>16) lifecycle revokes + shutdown.
+    // Fill ALL 256 normal slots across waves WITHOUT draining any completions.
+    var normal_ids: std.ArrayListUnmanaged(u64) = .empty;
+    defer normal_ids.deinit(alloc);
+    for (0..300) |_| {
+        const res = cli.submitWrite(&c_st, "w");
+        if (res) |oid| {
+            try normal_ids.append(alloc, oid.toInt());
+        } else |err| {
+            try std.testing.expectEqual(error.ResourceExhausted, err);
+            break;
+        }
+        // Pause midway so earlier ops finish on Reactor while host has NOT drained them.
+        if (normal_ids.items.len == 128) {
+            try io.sleep(.fromMilliseconds(30), .awake);
+        }
+    }
+    // Completed-but-undrained ops MUST hold their completion capacity so Wave 2 cannot
+    // exceed the 256-slot normal cap and cause drops!
+    try std.testing.expectEqual(@as(usize, 256), normal_ids.items.len);
+    try std.testing.expectError(error.ResourceExhausted, cli.submitWrite(&c_st, "overflow"));
+
+    // Submit 20 (>16) lifecycle revokes with ZERO drain (even while all 256 normal slots are full!).
+    var revoke_ids: [20]u64 = undefined;
+    for (0..20) |i| {
+        const dummy_peer = PeerId{ .bytes = @splat(@as(u8, @intCast(0xA0 + i))) };
+        const rid = try cli.submitRevokePeer(dummy_peer);
+        revoke_ids[i] = rid.toInt();
+    }
+
+    // Submit non-blocking shutdown with ZERO drain!
+    const sd_id = (try cli.submitShutdown()).toInt();
+
+    // Drain EVERY completion in small batches (batch=7) and verify exact-once delivery of ALL
+    // 256 normal ops + 20 revokes + 1 shutdown = 277 unique completions, zero drops, zero duplicates!
+    var seen_normal: [256]u8 = @splat(0);
+    var seen_revoke: [20]u8 = @splat(0);
+    var seen_shutdown: u8 = 0;
+    var total_drained: usize = 0;
+
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    var batch: [7]endpoint.EndpointEvent = undefined;
+    while (total_drained < normal_ids.items.len + revoke_ids.len + 1) {
+        const dr = cli.drainEvents(&batch);
+        for (batch[0..dr.count]) |ev| {
+            total_drained += 1;
+            const oid = ev.op_completed.op_id.toInt();
+            var matched = false;
+            for (normal_ids.items, 0..) |nid, idx| {
+                if (nid == oid) {
+                    seen_normal[idx] += 1;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (revoke_ids, 0..) |rid, idx| {
+                    if (rid == oid) {
+                        seen_revoke[idx] += 1;
+                        switch (ev.op_completed.result) {
+                            .peer_revoked => |r| try r,
+                            else => return error.UnexpectedEventType,
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched and oid == sd_id) {
+                seen_shutdown += 1;
+                try std.testing.expectEqual(endpoint.OpResult.shutdown_complete, ev.op_completed.result);
+                matched = true;
+            }
+            try std.testing.expect(matched);
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+    for (seen_normal) |cnt| try std.testing.expectEqual(@as(u8, 1), cnt);
+    for (seen_revoke) |cnt| try std.testing.expectEqual(@as(u8, 1), cnt);
+    try std.testing.expectEqual(@as(u8, 1), seen_shutdown);
+
+    // Part B: Undrained `.stream_opened` and `.stream_read` pooled `EventBuffer` MUST be
+    // cleaned up cleanly on `deinit()` with ZERO leaks in `std.testing.allocator`!
+    var cli2 = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x93)),
+        .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 8 },
+    });
+    defer cli2.deinit();
+    try cli2.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c2 = try cli2.connect(srv.peerId(), alpn);
+    defer c2.close();
+    var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s2.close();
+
+    var c2_st = try c2.openStream();
+    defer c2_st.close();
+    try c2_st.writeAllWithOptions("hi", .{ .timeout_ms = 2000 });
+    var s2_st = try s2.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s2_st.close();
+    var hi_buf: [2]u8 = undefined;
+    _ = try s2_st.readWithOptions(&hi_buf, .{ .timeout_ms = 2000 });
+    try s2_st.writeAllWithOptions("payload-for-undrained-read-buffer", .{ .timeout_ms = 2000 });
+
+    // Submit BOTH an async openStream AND an async read, let them complete into EventRing,
+    // and NEVER drain them before `shutdown` + `deinit`!
+    _ = try cli2.submitOpenStream(&c2, .{});
+    _ = try cli2.submitRead(&c2_st, 1024);
+    try io.sleep(.fromMilliseconds(60), .awake);
+    _ = try cli2.submitShutdown();
+    try io.sleep(.fromMilliseconds(60), .awake);
+}
