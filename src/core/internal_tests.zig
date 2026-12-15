@@ -5,6 +5,7 @@ const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
+const cmd = @import("../runtime/cmd.zig");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
@@ -37,8 +38,6 @@ const EphemeralRelayRoute = ephemeral.EphemeralRelayRoute;
 const default_ephemeral_liveness_quiet_ms = ephemeral.default_ephemeral_liveness_quiet_ms;
 const default_ephemeral_liveness_timeout_ms = ephemeral.default_ephemeral_liveness_timeout_ms;
 const findExistingEphemeralRouteLocked = ephemeral.findExistingEphemeralRouteLocked;
-const findOrCreateEphemeralRouteLocked = ephemeral.findOrCreateEphemeralRouteLocked;
-const handleEphemeralProbeLocked = ephemeral.handleEphemeralProbeLocked;
 const handleClientRelayProbeLocked = relay_session.handleClientRelayProbeLocked;
 const handlePeerUnavailable = relay_session.handlePeerUnavailable;
 const activateRelay = relay_session.activateRelay;
@@ -47,7 +46,102 @@ const RelaySession = relay_session.RelaySession;
 const RelayPeerSlot = relay_session.RelayPeerSlot;
 const ensureClientEngine = dial.ensureClientEngine;
 const dialSingleCandidateMode = dial.dialSingleCandidateMode;
-const tickPaths = datapath.tickPaths;
+
+fn findOrCreateEphemeralRouteLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    peer: PeerId,
+    route_id: u64,
+    wss_gen: u64,
+    logical: std.Io.net.IpAddress,
+    now_ns: i96,
+) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute {
+    // White-box tests hold `l.mutex` around this helper; drop across `submitReactorCmd` and re-acquire.
+    l.mutex.unlock(ep.io);
+    defer l.mutex.lockUncancelable(ep.io);
+    const Op = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        peer: PeerId,
+        route_id: u64,
+        wss_gen: u64,
+        logical: std.Io.net.IpAddress,
+        now_ns: i96,
+        res: error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute = error.OpenSslError,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @alignCast(@fieldParentPtr("node", node));
+            op.l.mutex.lockUncancelable(op.ep.io);
+            defer op.l.mutex.unlock(op.ep.io);
+            op.res = ephemeral.findOrCreateEphemeralRouteLocked(op.ep, op.l, op.peer, op.route_id, op.wss_gen, op.logical, op.now_ns);
+        }
+    };
+    var op = Op{
+        .node = .{ .exec = Op.exec },
+        .ep = ep,
+        .l = l,
+        .peer = peer,
+        .route_id = route_id,
+        .wss_gen = wss_gen,
+        .logical = logical,
+        .now_ns = now_ns,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        l.mutex.lockUncancelable(ep.io);
+        defer l.mutex.unlock(ep.io);
+        return ephemeral.findOrCreateEphemeralRouteLocked(ep, l, peer, route_id, wss_gen, logical, now_ns);
+    }
+    return op.res;
+}
+
+fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
+    const ep = r.endpoint;
+    l.mutex.unlock(ep.io);
+    defer l.mutex.lockUncancelable(ep.io);
+    const Op = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        r: *EphemeralRelayRoute,
+        data: []const u8,
+        now_ns: i96,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @alignCast(@fieldParentPtr("node", node));
+            op.l.mutex.lockUncancelable(op.ep.io);
+            defer op.l.mutex.unlock(op.ep.io);
+            ephemeral.handleEphemeralProbeLocked(op.l, op.r, op.data, op.now_ns);
+        }
+    };
+    var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .l = l, .r = r, .data = data, .now_ns = now_ns };
+    if (!ep.submitReactorCmd(&op.node)) {
+        l.mutex.lockUncancelable(ep.io);
+        defer l.mutex.unlock(ep.io);
+        ephemeral.handleEphemeralProbeLocked(l, r, data, now_ns);
+    }
+}
+
+fn tickPaths(ep: *EndpointState, engine: *ListenerEngine) void {
+    engine.mutex.unlock(ep.io);
+    defer engine.mutex.lockUncancelable(ep.io);
+    const Op = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        engine: *ListenerEngine,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.engine.mutex.lockUncancelable(op.ep.io);
+            datapath.tickPaths(op.ep, op.engine);
+            op.engine.mutex.unlock(op.ep.io);
+            op.ep.drainIce();
+        }
+    };
+    var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .engine = engine };
+    if (!ep.submitReactorCmd(&op.node)) {
+        engine.mutex.lockUncancelable(ep.io);
+        defer engine.mutex.unlock(ep.io);
+        datapath.tickPaths(ep, engine);
+    }
+}
 
 test "ICE binding rejects unavailable or conflicting policies before registration" {
     var ep = try Endpoint.init(.{ .identity = try Identity.fromSeed(@splat(3)) });
@@ -280,7 +374,25 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
         route.active = .direct;
         const epoch_before = route.ice_epoch;
 
-        c1.closeLocked(error.ConnectionClosed, false);
+        {
+            l.mutex.unlock(st.io);
+            defer l.mutex.lockUncancelable(st.io);
+            const CloseOp = struct {
+                node: cmd.CmdNode,
+                st: *EndpointState,
+                l: *ListenerEngine,
+                conn: *ConnectionState,
+                fn exec(node: *cmd.CmdNode) void {
+                    const op: *@This() = @fieldParentPtr("node", node);
+                    op.l.mutex.lockUncancelable(op.st.io);
+                    op.conn.closeLocked(error.ConnectionClosed, false);
+                    op.l.mutex.unlock(op.st.io);
+                    op.st.drainIce();
+                }
+            };
+            var op = CloseOp{ .node = .{ .exec = CloseOp.exec }, .st = st, .l = l, .conn = &c1 };
+            _ = st.submitReactorCmd(&op.node);
+        }
 
         try std.testing.expect(route.ice_agent == null);
         try std.testing.expect(route.carrier == null);
@@ -2219,6 +2331,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     {
         l.mutex.lockUncancelable(io);
         r_u.failed = true;
+        l.reactor_wake.signal();
         l.mutex.unlock(io);
     }
     for (0..40) |_| {
@@ -3156,4 +3269,174 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
     try std.testing.expect(cancel_us < 20_000);
     try std.testing.expectEqual(@as(?AcceptError, error.Canceled), waiter_err);
     try std.testing.expectEqual(@as(u64, 0), srv.scheduleSnapshot().sync_wait_timeouts);
+}
+
+test "single-writer Reactor enforces thread ownership across cascading close, revoke, late admission, and late handler" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn_main = "m21-main/v1";
+    const alpn_late = "m21-late/v1";
+    const alpn_handler = "m21-handler/v1";
+
+    const srv_id = try Identity.fromSeed(@splat(0x71));
+    const cli_id = try Identity.fromSeed(@splat(0x72));
+
+    const LateGate = struct {
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.entered.set(self.io);
+            self.release.waitUncancelable(self.io);
+            return .admit;
+        }
+    };
+    const HandlerGate = struct {
+        io: std.Io,
+        ready: std.Io.Event = .unset,
+        exited: std.atomic.Value(bool) = .init(false),
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+        fn handle(ctx: ?*anyopaque, conn_val: Connection) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            var conn = conn_val;
+            defer {
+                conn.close();
+                self.exited.store(true, .release);
+            }
+            var st = conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 }) catch return;
+            defer st.close();
+            self.ready.set(self.io);
+            var buf: [64]u8 = undefined;
+            // Block until Endpoint.shutdown() interrupts this read; then drop Stream + Connection
+            // refs in `defer` during/after shutdown to exercise late handler teardown.
+            _ = st.readWithOptions(&buf, .{ .timeout_ms = 5000 }) catch {};
+        }
+    };
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var late_gate = LateGate{ .io = io };
+    var handler_gate = HandlerGate{ .io = io };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 12, .max_connections = 16, .max_streams_per_connection = 16 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit });
+    try srv.registerProtocol(alpn_late, .{ .admission_fn = LateGate.admit, .admission_ctx = &late_gate });
+    try srv.registerProtocol(alpn_handler, .{
+        .admission_fn = HandlerGate.admit,
+        .handler_fn = HandlerGate.handle,
+        .handler_ctx = &handler_gate,
+    });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{ .max_workers = 12, .max_connections = 16, .max_streams_per_connection = 16 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    // 1. Exercise full single-writer QUIC path (dial, openStream, write, read, finishWrite,
+    //    resetWrite, stopRead, close) and verify both cmd_queue & writer_guard fired.
+    {
+        var c_main = try cli.connect(srv.peerId(), alpn_main);
+        defer c_main.close();
+        var s = try srv.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 3000 });
+        defer s.close();
+
+        var st_c = try c_main.openStream();
+        defer st_c.close();
+        try st_c.writeAllWithOptions("single-writer-ok", .{ .timeout_ms = 2000 });
+        try st_c.finishWrite();
+
+        var st_s = try s.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer st_s.close();
+        var buf: [32]u8 = undefined;
+        const n = try st_s.readWithOptions(&buf, .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("single-writer-ok", buf[0..n]);
+        try std.testing.expectEqual(@as(usize, 0), try st_s.readWithOptions(&buf, .{ .timeout_ms = 2000 }));
+        try st_s.resetWrite(7);
+        try st_c.stopRead(0);
+    }
+    try std.testing.expect(srv.state.?.cmd_queue.drained_count.load(.acquire) > 0);
+    try std.testing.expect(cli.state.?.cmd_queue.drained_count.load(.acquire) > 0);
+    try std.testing.expect(srv.state.?.writer_guard.checked_calls.load(.acquire) > 0);
+    try std.testing.expect(cli.state.?.writer_guard.checked_calls.load(.acquire) > 0);
+
+    // 2. Late admission callback fenced by unregisterProtocol while Reactor is active:
+    //    rejected inbound SSL must be closed strictly on the Reactor thread with zero leak.
+    var c_late = try cli.connect(srv.peerId(), alpn_late);
+    defer c_late.close();
+    late_gate.entered.waitUncancelable(io);
+    srv.unregisterProtocol(alpn_late);
+    late_gate.release.set(io);
+    try io.sleep(.fromMilliseconds(40), .awake);
+
+    // 3. Concurrent cascading close: race `Stream.close()`, `Connection.close()`, and `revokePeer()`
+    //    simultaneously across multiple streams and connections without duplicate cleanup or recursion.
+    var c_race_1 = try cli.connect(srv.peerId(), alpn_main);
+    var s_race_1 = try srv.acceptConnectionWithOptions(alpn_main, .{ .timeout_ms = 3000 });
+    var st_r1_a = try c_race_1.openStream();
+    var st_r1_b = try c_race_1.openStream();
+    try st_r1_a.writeAllWithOptions("a", .{ .timeout_ms = 2000 });
+    try st_r1_b.writeAllWithOptions("b", .{ .timeout_ms = 2000 });
+    var st_s1_a = try s_race_1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    var st_s1_b = try s_race_1.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+
+    var race_g: std.Io.Group = .init;
+    try race_g.concurrent(io, struct {
+        fn go(st: *Stream) void {
+            st.close();
+        }
+    }.go, .{&st_r1_a});
+    try race_g.concurrent(io, struct {
+        fn go(conn: *Connection) void {
+            conn.close();
+        }
+    }.go, .{&c_race_1});
+    try race_g.concurrent(io, struct {
+        fn go(ep: *Endpoint, peer: PeerId) void {
+            ep.revokePeer(peer) catch {};
+        }
+    }.go, .{ &srv, cli.peerId() });
+    try race_g.concurrent(io, struct {
+        fn go(st: *Stream) void {
+            st.close();
+        }
+    }.go, .{&st_s1_a});
+    try race_g.concurrent(io, struct {
+        fn go(conn: *Connection) void {
+            conn.close();
+        }
+    }.go, .{&s_race_1});
+    try race_g.await(io);
+    st_r1_b.close();
+    st_s1_b.close();
+
+    // Re-enroll cli on srv, open a handler connection whose handler holds Connection + Stream
+    // across `srv.shutdown()`, proving late handler teardown does not double-free or race.
+    try srv.enrollPeer(cli.peerId(), &.{});
+    var c_h = try cli.connect(srv.peerId(), alpn_handler);
+    defer c_h.close();
+    var st_ch = try c_h.openStream();
+    defer st_ch.close();
+    try st_ch.writeAllWithOptions("hold-open", .{ .timeout_ms = 2000 });
+    handler_gate.ready.waitUncancelable(io);
+
+    srv.shutdown();
+    try std.testing.expect(handler_gate.exited.load(.acquire));
+
+    const snap = srv.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
 }

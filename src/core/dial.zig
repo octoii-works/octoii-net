@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
 const sync = @import("../runtime/sync.zig");
+const cmd = @import("../runtime/cmd.zig");
 const reactor = @import("../runtime/reactor.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
@@ -760,190 +761,400 @@ pub fn dialSingleCandidateDualCancel(
     // Ensure `&dial` is always detached from `eng.pending_dials` before stack frame exits.
     var dial_registered = false;
     defer if (dial_registered or dial.ssl != null) {
-        eng.mutex.lockUncancelable(st.io);
-        if (dial_registered) removePendingDialLocked(eng, &dial);
-        if (dial.ssl) |s| {
-            closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
-            dial.ssl = null;
+        const AbortDialOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            eng: *ClientEngine,
+            dial: *PendingDial,
+            dial_registered: bool,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.st.assertReactorWriter();
+                op.eng.mutex.lockUncancelable(op.st.io);
+                if (op.dial_registered) removePendingDialLocked(op.eng, op.dial);
+                if (op.dial.ssl) |s| {
+                    closeAndFreeQuicSsl(s, .{ .client = op.eng }, op.st.io);
+                    op.dial.ssl = null;
+                }
+                op.eng.mutex.unlock(op.st.io);
+            }
+        };
+        var op = AbortDialOp{
+            .node = .{ .exec = AbortDialOp.exec },
+            .st = st,
+            .eng = eng,
+            .dial = &dial,
+            .dial_registered = dial_registered,
+        };
+        if (!st.submitReactorCmd(&op.node)) {
+            eng.mutex.lockUncancelable(st.io);
+            if (dial_registered) removePendingDialLocked(eng, &dial);
+            if (!st.writer_guard.active.load(.acquire)) {
+                if (dial.ssl) |s| {
+                    closeAndFreeQuicSsl(s, .{ .client = eng }, st.io);
+                    dial.ssl = null;
+                }
+            }
+            eng.mutex.unlock(st.io);
         }
-        eng.mutex.unlock(st.io);
     };
 
     var observed_rev_seq = st.revocation_seq.load(.acquire);
     var connected_ssl: ?*c.SSL = null;
 
     {
-        // For `.relay_route`, acquire `client_init_mutex` BEFORE `eng.mutex` (strict lock order
-        // `client_init_mutex -> engine.mutex`) to atomically verify that the currently attached
-        // RelaySession still matches `expected_service` (preventing service swap on the same
-        // synthetic logical address across failed registration / replacement) before releasing
-        // `client_init_mutex` prior to any handshake wait.
-        const need_session_lock = (route_mode == .relay_route);
-        var session_locked = false;
-        if (need_session_lock) {
-            st.client_init_mutex.lockUncancelable(st.io);
-            session_locked = true;
-        }
-        defer if (session_locked) st.client_init_mutex.unlock(st.io);
+        const DialStartOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            eng: *ClientEngine,
+            dial: *PendingDial,
+            alloc: std.mem.Allocator,
+            peer_id: PeerId,
+            alpn: []const u8,
+            remote_addr: std.Io.net.IpAddress,
+            peer_bio_addr: *c.BIO_ADDR,
+            deadline_ns: i96,
+            cancel_a: ?*CancelToken,
+            cancel_b: ?*CancelToken,
+            start_rev_seq: u64,
+            inflight: *const InFlightPeerOp,
+            route_mode: DialRouteMode,
+            registered: bool = false,
+            err: ?ConnectError = null,
 
-        eng.mutex.lockUncancelable(st.io);
-        var locked = true;
-        defer {
-            if (!locked) eng.mutex.lockUncancelable(st.io);
-            eng.mutex.unlock(st.io);
-        }
-
-        if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
-
-        switch (route_mode) {
-            .relay_route => |rr| {
-                const session = st.relay_session orelse return error.NoRoute;
-                if (session.client != eng) return error.NoRoute;
-                if (rr.expected_service) |svc| {
-                    if (!peer_address.eqlNumericAddress(session.service_address, svc)) return error.NoRoute;
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @alignCast(@fieldParentPtr("node", node));
+                op.st.assertReactorWriter();
+                const need_session_lock = (op.route_mode == .relay_route);
+                var session_locked = false;
+                if (need_session_lock) {
+                    op.st.client_init_mutex.lockUncancelable(op.st.io);
+                    session_locked = true;
                 }
-                if (eng.port.routes.len == 0) return error.NoRoute;
-                const route = eng.port.findRouteByPeer(peer_id) orelse return error.NoRoute;
-                try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
-                st.client_init_mutex.unlock(st.io);
-                session_locked = false;
-            },
-            .direct_only => {
-                if (eng.port.routes.len > 0) {
-                    if (eng.port.strict_routes) return error.NoRoute;
-                    if (eng.port.findRouteByPeer(peer_id) != null) return error.NoRoute;
-                    if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
-                        return error.NoRoute;
+                defer if (session_locked) op.st.client_init_mutex.unlock(op.st.io);
+
+                op.eng.mutex.lockUncancelable(op.st.io);
+                defer op.eng.mutex.unlock(op.st.io);
+
+                if (op.st.isClosing() or op.eng.domain_ssl == null) {
+                    op.err = error.EndpointClosed;
+                    return;
+                }
+
+                switch (op.route_mode) {
+                    .relay_route => |rr| {
+                        const session = op.st.relay_session orelse {
+                            op.err = error.NoRoute;
+                            return;
+                        };
+                        if (session.client != op.eng) {
+                            op.err = error.NoRoute;
+                            return;
+                        }
+                        if (rr.expected_service) |svc| {
+                            if (!peer_address.eqlNumericAddress(session.service_address, svc)) {
+                                op.err = error.NoRoute;
+                                return;
+                            }
+                        }
+                        if (op.eng.port.routes.len == 0) {
+                            op.err = error.NoRoute;
+                            return;
+                        }
+                        const route = op.eng.port.findRouteByPeer(op.peer_id) orelse {
+                            op.err = error.NoRoute;
+                            return;
+                        };
+                        validateBoundRelayRouteLocked(op.st, op.eng, op.peer_id, op.alpn, op.remote_addr, route) catch |e| {
+                            op.err = e;
+                            return;
+                        };
+                        op.st.client_init_mutex.unlock(op.st.io);
+                        session_locked = false;
+                    },
+                    .direct_only => {
+                        if (op.eng.port.routes.len > 0) {
+                            if (op.eng.port.strict_routes) {
+                                op.err = error.NoRoute;
+                                return;
+                            }
+                            if (op.eng.port.findRouteByPeer(op.peer_id) != null) {
+                                op.err = error.NoRoute;
+                                return;
+                            }
+                            if (op.eng.port.findRouteByAddress(op.remote_addr) != null or op.eng.port.findDirect(op.remote_addr) != null) {
+                                op.err = error.NoRoute;
+                                return;
+                            }
+                        }
+                    },
+                    .any => {
+                        if (op.eng.port.routes.len > 0) {
+                            if (op.eng.port.findRouteByPeer(op.peer_id)) |route| {
+                                validateBoundRelayRouteLocked(op.st, op.eng, op.peer_id, op.alpn, op.remote_addr, route) catch |e| {
+                                    op.err = e;
+                                    return;
+                                };
+                            } else if (op.eng.port.strict_routes) {
+                                op.err = error.NoRoute;
+                                return;
+                            } else if (op.eng.port.findRouteByAddress(op.remote_addr) != null or op.eng.port.findDirect(op.remote_addr) != null) {
+                                op.err = error.NoRoute;
+                                return;
+                            }
+                        }
+                    },
+                }
+
+                // Re-check expiry/cancellation/revocation AFTER acquiring `eng.mutex` and BEFORE
+                // emitting the first ClientHello packet so an expired candidate never transmits UDP.
+                if (op.cancel_a) |tok| if (tok.isCanceled()) {
+                    op.err = error.Canceled;
+                    return;
+                };
+                if (op.cancel_b) |tok| if (tok.isCanceled()) {
+                    op.err = error.Canceled;
+                    return;
+                };
+                if (op.st.isPeerOpRevoked(op.peer_id, op.start_rev_seq, op.inflight)) {
+                    op.err = error.PeerRevoked;
+                    return;
+                }
+                if (std.Io.Clock.awake.now(op.st.io).nanoseconds >= op.deadline_ns) {
+                    op.err = error.DeadlineExceeded;
+                    return;
+                }
+                const domain_ssl = op.eng.domain_ssl.?;
+                const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse {
+                    op.err = error.OpenSslError;
+                    return;
+                };
+                op.dial.ssl = ssl;
+
+                if (c.SSL_set_blocking_mode(ssl, 0) != 1) {
+                    op.err = error.OpenSslError;
+                    return;
+                }
+                if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) {
+                    op.err = error.OpenSslError;
+                    return;
+                }
+                openssl.setClientAlpn(ssl, op.alpn) catch |e| {
+                    op.err = switch (e) {
+                        error.InvalidAlpn => error.InvalidAlpn,
+                        error.OpenSslError => error.OpenSslError,
+                    };
+                    return;
+                };
+                openssl.setClientExpectedPeer(ssl, op.peer_id) catch {
+                    op.err = error.OpenSslError;
+                    return;
+                };
+                if (c.SSL_set1_initial_peer_addr(ssl, op.peer_bio_addr) != 1) {
+                    op.err = error.OpenSslError;
+                    return;
+                }
+
+                op.eng.pending_dials.append(op.alloc, op.dial) catch {
+                    closeAndFreeQuicSsl(ssl, .{ .client = op.eng }, op.st.io);
+                    op.dial.ssl = null;
+                    op.err = error.OutOfMemory;
+                    return;
+                };
+                op.registered = true;
+
+                // Drain any already-queued packets from sibling connections/dials first, then kick off
+                // this dial's ClientHello and capture its fresh Initial SCID atomically under `eng.mutex`.
+                _ = op.eng.port.flush(op.st.io, &op.eng.dgram_pair);
+                const init_rc = c.SSL_connect(ssl);
+                if (init_rc == 1) {
+                    op.dial.state = .connected;
+                } else {
+                    const ec = c.SSL_get_error(ssl, init_rc);
+                    if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
+                        op.dial.state = .failed;
+                        op.dial.err = classifySharedClientHandshakeFailure(ssl);
                     }
                 }
-            },
-            .any => {
-                if (eng.port.routes.len > 0) {
-                    if (eng.port.findRouteByPeer(peer_id)) |route| {
-                        try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
-                    } else if (eng.port.strict_routes) {
-                        return error.NoRoute;
-                    } else if (eng.port.findRouteByAddress(remote_addr) != null or eng.port.findDirect(remote_addr) != null) {
-                        return error.NoRoute;
+                _ = c.SSL_handle_events(domain_ssl);
+                const OwnedCidCtx = struct {
+                    eng: *const ClientEngine,
+                    self_dial: *const PendingDial,
+                    fn isOwned(raw_ctx: ?*const anyopaque, cid: *const path.Cid) bool {
+                        const ctx: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
+                        for (ctx.eng.pending_dials.items) |d| {
+                            if (d == ctx.self_dial) continue;
+                            if (d.local_cid.eqlSlice(cid.slice())) return true;
+                        }
+                        for (ctx.eng.connections.items) |conn| {
+                            if (!conn.closed and conn.local_cid.eqlSlice(cid.slice())) return true;
+                        }
+                        return false;
                     }
-                }
-            },
-        }
-
-        // Re-check expiry/cancellation/revocation AFTER acquiring `eng.mutex` and BEFORE
-        // emitting the first ClientHello packet so an expired candidate never transmits UDP.
-        if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
-        if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
-        if (st.isPeerOpRevoked(peer_id, start_rev_seq, inflight)) return error.PeerRevoked;
-        if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
-        const domain_ssl = eng.domain_ssl.?;
-        const ssl = c.SSL_new_from_listener(domain_ssl, 0) orelse return error.OpenSslError;
-        dial.ssl = ssl;
-
-        if (c.SSL_set_blocking_mode(ssl, 0) != 1) return error.OpenSslError;
-        if (c.SSL_set_default_stream_mode(ssl, c.SSL_DEFAULT_STREAM_MODE_NONE) != 1) return error.OpenSslError;
-        openssl.setClientAlpn(ssl, alpn) catch |err| switch (err) {
-            error.InvalidAlpn => return error.InvalidAlpn,
-            error.OpenSslError => return error.OpenSslError,
-        };
-        openssl.setClientExpectedPeer(ssl, peer_id) catch return error.OpenSslError;
-        if (c.SSL_set1_initial_peer_addr(ssl, peer_bio_addr) != 1) return error.OpenSslError;
-
-        eng.pending_dials.append(alloc, &dial) catch {
-            closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
-            dial.ssl = null;
-            return error.OutOfMemory;
-        };
-        dial_registered = true;
-
-        // Drain any already-queued packets from sibling connections/dials first, then kick off
-        // this dial's ClientHello and capture its fresh Initial SCID atomically under `eng.mutex`.
-        _ = eng.port.flush(st.io, &eng.dgram_pair);
-        const init_rc = c.SSL_connect(ssl);
-        if (init_rc == 1) {
-            dial.state = .connected;
-        } else {
-            const ec = c.SSL_get_error(ssl, init_rc);
-            if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) {
-                dial.state = .failed;
-                dial.err = classifySharedClientHandshakeFailure(ssl);
-            }
-        }
-        _ = c.SSL_handle_events(domain_ssl);
-        const OwnedCidCtx = struct {
-            eng: *const ClientEngine,
-            self_dial: *const PendingDial,
-            fn isOwned(raw_ctx: ?*const anyopaque, cid: *const path.Cid) bool {
-                const ctx: *const @This() = @ptrCast(@alignCast(raw_ctx.?));
-                for (ctx.eng.pending_dials.items) |d| {
-                    if (d == ctx.self_dial) continue;
-                    if (d.local_cid.eqlSlice(cid.slice())) return true;
-                }
-                for (ctx.eng.connections.items) |conn| {
-                    if (!conn.closed and conn.local_cid.eqlSlice(cid.slice())) return true;
-                }
-                return false;
+                };
+                const cid_ctx = OwnedCidCtx{ .eng = op.eng, .self_dial = op.dial };
+                _ = op.eng.port.flushCaptureCid(op.st.io, &op.eng.dgram_pair, op.remote_addr, &op.dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
+                op.eng.io_progress_seq +%= 1;
+                op.eng.cond.broadcast(op.st.io);
             }
         };
-        const cid_ctx = OwnedCidCtx{ .eng = eng, .self_dial = &dial };
-        _ = eng.port.flushCaptureCid(st.io, &eng.dgram_pair, remote_addr, &dial.local_cid, OwnedCidCtx.isOwned, &cid_ctx);
-        eng.reactor_wake.signal();
-        eng.cond.broadcast(st.io);
 
-        while (dial.state == .handshaking) {
-            if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
-            if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
-            if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
-            st.io.checkCancel() catch return error.Canceled;
+        var start_op = DialStartOp{
+            .node = .{ .exec = DialStartOp.exec },
+            .st = st,
+            .eng = eng,
+            .dial = &dial,
+            .alloc = alloc,
+            .peer_id = peer_id,
+            .alpn = alpn,
+            .remote_addr = remote_addr,
+            .peer_bio_addr = peer_bio_addr,
+            .deadline_ns = deadline_ns,
+            .cancel_a = cancel_a,
+            .cancel_b = cancel_b,
+            .start_rev_seq = start_rev_seq,
+            .inflight = inflight,
+            .route_mode = route_mode,
+        };
+        if (!st.submitReactorCmd(&start_op.node)) return error.EndpointClosed;
+        dial_registered = start_op.registered;
+        if (start_op.err) |e| return e;
 
-            const cur_rev_seq = st.revocation_seq.load(.acquire);
-            if (cur_rev_seq != observed_rev_seq) {
-                observed_rev_seq = cur_rev_seq;
+        {
+            eng.mutex.lockUncancelable(st.io);
+            var locked = true;
+            defer {
+                if (!locked) eng.mutex.lockUncancelable(st.io);
                 eng.mutex.unlock(st.io);
-                locked = false;
-                const revoked = st.isPeerOpRevoked(peer_id, start_rev_seq, inflight);
-                eng.mutex.lockUncancelable(st.io);
-                locked = true;
-                if (revoked) return error.PeerRevoked;
-                if (dial.state != .handshaking) break;
             }
 
-            const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
-            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+            while (dial.state == .handshaking) {
+                if (st.isClosing() or eng.domain_ssl == null) return error.EndpointClosed;
+                if (cancel_a) |tok| if (tok.isCanceled()) return error.Canceled;
+                if (cancel_b) |tok| if (tok.isCanceled()) return error.Canceled;
+                st.io.checkCancel() catch return error.Canceled;
 
-            _ = try eng.cond.waitCancelable(st.io, &eng.mutex, deadline_ns, cancel_a, cancel_b, eng.reactor_wake, &st.sync_wait_timeouts);
+                const cur_rev_seq = st.revocation_seq.load(.acquire);
+                if (cur_rev_seq != observed_rev_seq) {
+                    observed_rev_seq = cur_rev_seq;
+                    eng.mutex.unlock(st.io);
+                    locked = false;
+                    const revoked = st.isPeerOpRevoked(peer_id, start_rev_seq, inflight);
+                    eng.mutex.lockUncancelable(st.io);
+                    locked = true;
+                    if (revoked) return error.PeerRevoked;
+                    if (dial.state != .handshaking) break;
+                }
+
+                const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
+                if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+
+                _ = try eng.cond.waitCancelable(st.io, &eng.mutex, deadline_ns, cancel_a, cancel_b, eng.reactor_wake, &st.sync_wait_timeouts);
+            }
+
+            if (dial.state == .failed) {
+                return dial.err orelse error.ConnectionLost;
+            }
         }
 
-        if (dial.state == .failed) {
-            return dial.err orelse error.ConnectionLost;
-        }
+        const ValidateDialOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            eng: *ClientEngine,
+            dial: *PendingDial,
+            peer_id: PeerId,
+            alpn: []const u8,
+            ready_ssl: ?*c.SSL = null,
+            err: ?ConnectError = null,
 
-        const ready_ssl = dial.ssl orelse return error.ConnectionLost;
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.st.assertReactorWriter();
+                op.eng.mutex.lockUncancelable(op.st.io);
+                defer op.eng.mutex.unlock(op.st.io);
 
-        // Verify negotiated ALPN matches byte-exact (RFC 0001 §3.3).
-        const selected = openssl.getSelectedAlpn(ready_ssl) orelse return error.ProtocolMismatch;
-        if (!std.mem.eql(u8, selected, alpn)) return error.ProtocolMismatch;
+                if (op.dial.state == .failed) {
+                    op.err = op.dial.err orelse error.ConnectionLost;
+                    return;
+                }
+                const ready_ssl = op.dial.ssl orelse {
+                    op.err = error.ConnectionLost;
+                    return;
+                };
 
-        // Defense-in-depth peer key check on the authenticated peer leaf certificate.
-        const peer_cert = c.SSL_get1_peer_certificate(ready_ssl) orelse return error.IdentityMismatch;
-        defer c.X509_free(peer_cert);
-        switch (openssl.validatePeerCert(peer_cert, .server, peer_id)) {
-            .ok => {},
-            .err => |f| return if (f == .identity_mismatch) error.IdentityMismatch else error.CertificateInvalid,
-        }
+                // Verify negotiated ALPN matches byte-exact (RFC 0001 §3.3).
+                const selected = openssl.getSelectedAlpn(ready_ssl) orelse {
+                    op.err = error.ProtocolMismatch;
+                    return;
+                };
+                if (!std.mem.eql(u8, selected, op.alpn)) {
+                    op.err = error.ProtocolMismatch;
+                    return;
+                }
 
-        // Transfer SSL ownership out of `dial`, keeping `&dial` registered briefly
-        // until `conn` is published so `dial.local_cid` remains visible to relay demux.
-        dial.ssl = null;
-        connected_ssl = ready_ssl;
+                // Defense-in-depth peer key check on the authenticated peer leaf certificate.
+                const peer_cert = c.SSL_get1_peer_certificate(ready_ssl) orelse {
+                    op.err = error.IdentityMismatch;
+                    return;
+                };
+                defer c.X509_free(peer_cert);
+                switch (openssl.validatePeerCert(peer_cert, .server, op.peer_id)) {
+                    .ok => {},
+                    .err => |f| {
+                        op.err = if (f == .identity_mismatch) error.IdentityMismatch else error.CertificateInvalid;
+                        return;
+                    },
+                }
+
+                // Transfer SSL ownership out of `dial`, keeping `&dial` registered briefly
+                // until `conn` is published so `dial.local_cid` remains visible to relay demux.
+                op.dial.ssl = null;
+                op.ready_ssl = ready_ssl;
+            }
+        };
+
+        var val_op = ValidateDialOp{
+            .node = .{ .exec = ValidateDialOp.exec },
+            .st = st,
+            .eng = eng,
+            .dial = &dial,
+            .peer_id = peer_id,
+            .alpn = alpn,
+        };
+        if (!st.submitReactorCmd(&val_op.node)) return error.EndpointClosed;
+        if (val_op.err) |e| return e;
+        connected_ssl = val_op.ready_ssl;
     }
 
     var ssl_owned = true;
     const ssl = connected_ssl.?;
     defer if (ssl_owned) {
-        eng.mutex.lockUncancelable(st.io);
-        closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
-        eng.mutex.unlock(st.io);
+        const FreeSslOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            eng: *ClientEngine,
+            ssl: *c.SSL,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.st.assertReactorWriter();
+                op.eng.mutex.lockUncancelable(op.st.io);
+                closeAndFreeQuicSsl(op.ssl, .{ .client = op.eng }, op.st.io);
+                op.eng.mutex.unlock(op.st.io);
+            }
+        };
+        var op = FreeSslOp{
+            .node = .{ .exec = FreeSslOp.exec },
+            .st = st,
+            .eng = eng,
+            .ssl = ssl,
+        };
+        if (!st.submitReactorCmd(&op.node)) {
+            if (!st.writer_guard.active.load(.acquire)) {
+                eng.mutex.lockUncancelable(st.io);
+                closeAndFreeQuicSsl(ssl, .{ .client = eng }, st.io);
+                eng.mutex.unlock(st.io);
+            }
+        }
     };
 
     // Recheck revocation & endpoint closing fence before publishing (RFC 0001 §4).

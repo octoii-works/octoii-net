@@ -44,6 +44,8 @@ pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnav
     }
     try ep.tracker.reserveWorker();
     errdefer ep.tracker.releaseWorker();
+    ep.cmd_queue.markStarting(ep.io);
+    errdefer ep.cmd_queue.abortStart(ep.io);
     ep.group.concurrent(ep.io, reactorLoop, .{ep}) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
     };
@@ -54,6 +56,8 @@ pub fn startLocked(ep: *EndpointState) error{ ResourceExhausted, ConcurrencyUnav
 
 /// Reclaim Reactor worker budget after `ep.group.cancel(ep.io)` has joined all tasks.
 pub fn onGroupStopped(ep: *EndpointState) void {
+    ep.writer_guard.leave();
+    ep.cmd_queue.markStoppedAndAbortAll(ep.io);
     if (ep.reactor_worker_reserved) {
         ep.tracker.releaseWorker();
         ep.reactor_worker_reserved = false;
@@ -179,6 +183,7 @@ pub fn stepClientLocked(
     now_ns: i96,
     rx_buf: []u8,
 ) StepResult {
+    ep.assertReactorWriter();
     var res: StepResult = .{};
     eng.mutex.lockUncancelable(ep.io);
     defer eng.mutex.unlock(ep.io);
@@ -199,7 +204,7 @@ pub fn stepClientLocked(
         if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
-    if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (c.BIO_ctrl_pending(eng.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
     _ = c.SSL_handle_events(domain_ssl);
     if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
 
@@ -255,6 +260,10 @@ pub fn stepClientLocked(
 
     eng.rr_cursor +%= 1;
     tickPaths(ep, eng);
+    if (c.BIO_ctrl_pending(eng.dgram_pair.ssl_bio) > 0) {
+        res.did_work = true;
+        _ = c.SSL_handle_events(domain_ssl);
+    }
     if (c.BIO_ctrl_pending(eng.dgram_pair.app_bio) > 0) res.did_work = true;
     const flushed = (TransportOwner{ .client = eng }).flushOutgoingLocked(ep.io);
     if (flushed > 0) res.did_work = true;
@@ -263,7 +272,9 @@ pub fn stepClientLocked(
     res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, ssl_dl);
     res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextPortDeadlineNs(&eng.port, now_ns));
 
-    if (res.did_work or control_ready) {
+    _ = control_ready;
+    if (res.did_work) {
+        eng.io_progress_seq +%= 1;
         eng.cond.broadcast(ep.io);
     }
     return res;
@@ -279,6 +290,7 @@ pub fn stepListenerLocked(
     newly_ready: *[16]ReadyInbound,
     newly_ready_count: *usize,
 ) StepResult {
+    ep.assertReactorWriter();
     var res: StepResult = .{};
     l.mutex.lockUncancelable(ep.io);
     defer l.mutex.unlock(ep.io);
@@ -298,7 +310,7 @@ pub fn stepListenerLocked(
         if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
-    if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
+    if (c.BIO_ctrl_pending(l.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
     _ = c.SSL_handle_events(lssl);
     if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
 
@@ -330,7 +342,7 @@ pub fn stepListenerLocked(
     for (l.ephemeral_routes.items) |r| {
         if (!r.isAliveForGen(l.active_relay_gen)) continue;
         const rssl = r.listener_ssl orelse continue;
-        if (c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
+        if (c.BIO_ctrl_pending(r.dgram_pair.ssl_bio) > 0 or c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
         _ = c.SSL_handle_events(rssl);
         if (c.BIO_ctrl_pending(r.dgram_pair.app_bio) > 0) res.did_work = true;
         if (r.relay_failed or l.active_relay_gen == 0 or r.wss_gen != l.active_relay_gen) continue;
@@ -521,6 +533,19 @@ pub fn stepListenerLocked(
 
     tickPaths(ep, l);
     tickEphemeralIceLocked(ep, l, now_ns);
+    if (c.BIO_ctrl_pending(l.dgram_pair.ssl_bio) > 0) {
+        res.did_work = true;
+        _ = c.SSL_handle_events(lssl);
+    }
+    for (l.ephemeral_routes.items) |r| {
+        if (!r.isAliveForGen(l.active_relay_gen)) continue;
+        if (r.listener_ssl) |rssl| {
+            if (c.BIO_ctrl_pending(r.dgram_pair.ssl_bio) > 0) {
+                res.did_work = true;
+                _ = c.SSL_handle_events(rssl);
+            }
+        }
+    }
     if (c.BIO_ctrl_pending(l.dgram_pair.app_bio) > 0) res.did_work = true;
     const owner = TransportOwner{ .listener = l };
     if (owner.flushOutgoingLocked(ep.io) > 0) res.did_work = true;
@@ -535,16 +560,25 @@ pub fn stepListenerLocked(
         res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextEphemeralRouteDeadlineNs(ep, l, r, now_ns));
     }
 
-    if (res.did_work or control_ready) {
+    _ = control_ready;
+    if (res.did_work) {
+        l.io_progress_seq +%= 1;
         l.cond.broadcast(ep.io);
     }
     return res;
 }
 
 /// Single per-Endpoint Reactor executor (RFC-0006): uniformly drives inbound listener,
-/// outbound IPv4 and IPv6 client domains, control wakeups, and nearest true deadline
-/// in one OS multiplexer loop with zero fixed-interval polling.
+/// outbound IPv4 and IPv6 client domains, single-writer command queue, control wakeups,
+/// and nearest true deadline in one OS multiplexer loop with zero fixed-interval polling.
 fn reactorLoop(ep: *EndpointState) void {
+    ep.writer_guard.enter();
+    ep.cmd_queue.markRunning(ep.io);
+    defer {
+        ep.writer_guard.leave();
+        ep.cmd_queue.markStoppedAndAbortAll(ep.io);
+    }
+
     var rx_buf: [2048]u8 = undefined;
     var next_deadline_ns: ?i96 = 0; // Run one immediate initial step on startup.
     var rr_turn: usize = 0;
@@ -607,6 +641,12 @@ fn reactorLoop(ep: *EndpointState) void {
             _ = ep.reactor_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         }
 
+        // Drain single-writer Reactor command queue BEFORE stepping engines so caller
+        // mutations (`openStream`, `write`, `read`, `close`, `dial`, `revoke`) execute
+        // exclusively on this thread and any installed OpenSSL timers are merged below.
+        const drained_pre = ep.cmd_queue.drain(ep.io);
+        if (ep.isClosing()) break;
+
         const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
         var newly_ready: [16]ReadyInbound = undefined;
         var newly_ready_count: usize = 0;
@@ -623,7 +663,7 @@ fn reactorLoop(ep: *EndpointState) void {
         if (l_readable) _ = ep.listener_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         if (cv4_readable or cv6_readable) _ = ep.client_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
 
-        var any_work = false;
+        var any_work = drained_pre > 0;
         var l_work = false;
         var c_work = false;
         var merged_dl: ?i96 = null;
@@ -685,7 +725,8 @@ fn reactorLoop(ep: *EndpointState) void {
             }
         }
 
-        next_deadline_ns = merged_dl;
+        const drained_post = ep.cmd_queue.drain(ep.io);
+        next_deadline_ns = if (drained_post > 0) 0 else merged_dl;
         ep.drainIce();
 
         // Dispatch authenticated inbound handshakes strictly to bounded worker tasks.

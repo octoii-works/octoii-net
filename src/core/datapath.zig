@@ -103,6 +103,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
                 const conns = engine.connections.items;
                 var sent = false;
                 if (conns.len > 0) {
+                    if (state.misses > 0) route.probe_cursor +%= 1;
                     const start_idx = route.probe_cursor % conns.len;
                     for (0..conns.len) |offset| {
                         const idx = (start_idx + offset) % conns.len;
@@ -115,7 +116,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) void {
                         var packet: [probe.size]u8 = undefined;
                         probe.request(&packet, tx, keys.send);
                         route.sendDirect(&port.socket, ep.io, &packet);
-                        route.probe_cursor = idx + 1;
+                        route.probe_cursor = idx;
                         sent = true;
                         break;
                     }

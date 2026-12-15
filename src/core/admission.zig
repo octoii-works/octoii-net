@@ -2,6 +2,7 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
+const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
@@ -24,12 +25,102 @@ const detachEphemeralIceLocked = ephemeral.detachEphemeralIceLocked;
 const Connection = connection_mod.Connection;
 const ConnectionState = connection_mod.ConnectionState;
 
+fn closeRawSslViaReactor(ep: *EndpointState, l: *ListenerEngine, ssl: *c.SSL) void {
+    const CloseSslOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        ssl: *c.SSL,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            op.l.mutex.lockUncancelable(op.ep.io);
+            closeAndFreeQuicSsl(op.ssl, .{ .listener = op.l }, op.ep.io);
+            op.l.mutex.unlock(op.ep.io);
+        }
+    };
+    var op = CloseSslOp{
+        .node = .{ .exec = CloseSslOp.exec },
+        .ep = ep,
+        .l = l,
+        .ssl = ssl,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        // Reactor has already exited and left `writer_guard`; safe to free directly.
+        l.mutex.lockUncancelable(ep.io);
+        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
+        l.mutex.unlock(ep.io);
+    }
+}
+
+fn closeConnViaReactor(ep: *EndpointState, conn: *ConnectionState, term_err: anyerror, rapid: bool, detach_streams: bool) void {
+    const CloseConnOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        conn: *ConnectionState,
+        term_err: anyerror,
+        rapid: bool,
+        detach_streams: bool,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            const m = op.conn.owner.mutex();
+            m.lockUncancelable(op.ep.io);
+            op.conn.closeLocked(op.term_err, op.rapid);
+            if (op.detach_streams) op.conn.detachStreamsLocked();
+            m.unlock(op.ep.io);
+        }
+    };
+    var op = CloseConnOp{
+        .node = .{ .exec = CloseConnOp.exec },
+        .ep = ep,
+        .conn = conn,
+        .term_err = term_err,
+        .rapid = rapid,
+        .detach_streams = detach_streams,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        if (!ep.writer_guard.active.load(.acquire)) {
+            const m = conn.owner.mutex();
+            m.lockUncancelable(ep.io);
+            conn.closeLocked(term_err, rapid);
+            if (detach_streams) conn.detachStreamsLocked();
+            m.unlock(ep.io);
+        }
+    }
+}
+
 /// Atomically detach any active ICE carrier serving live connections of `alpn`
 /// back to authenticated Relay when policy forbids direct ICE for `alpn`.
 /// Strict lock order: `client_init_mutex -> engine.mutex -> st.mutex` (zero alloc).
 /// Already-established connections remain alive over authenticated Relay.
 fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) void {
     defer self.drainIce();
+    const DetachIceOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        alpn: []const u8,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            detachActiveIceForDisallowedProtocolOnWriter(op.ep, op.alpn);
+            op.ep.drainIce();
+        }
+    };
+    var op = DetachIceOp{
+        .node = .{ .exec = DetachIceOp.exec },
+        .ep = self,
+        .alpn = alpn,
+    };
+    if (!self.submitReactorCmd(&op.node)) {
+        if (!self.writer_guard.active.load(.acquire)) {
+            detachActiveIceForDisallowedProtocolOnWriter(self, alpn);
+        }
+    }
+}
+
+fn detachActiveIceForDisallowedProtocolOnWriter(self: *EndpointState, alpn: []const u8) void {
+    self.assertReactorWriter();
     self.client_init_mutex.lockUncancelable(self.io);
     defer self.client_init_mutex.unlock(self.io);
     const session = self.relay_session orelse return;
@@ -115,11 +206,7 @@ fn detachActiveIceForDisallowedProtocol(self: *EndpointState, alpn: []const u8) 
 
 fn drainDetachedAcceptQueue(st: *EndpointState, detached: *std.ArrayListUnmanaged(*ConnectionState)) void {
     for (detached.items) |conn| {
-        const m = conn.owner.mutex();
-        m.lockUncancelable(st.io);
-        conn.closeLocked(error.ConnectionClosed, true);
-        conn.detachStreamsLocked();
-        m.unlock(st.io);
+        closeConnViaReactor(st, conn, error.ConnectionClosed, true, true);
         if (st.unregisterConnection(conn)) conn.release();
         conn.release();
     }
@@ -237,11 +324,7 @@ pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: I
             const revoked = st.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq);
             if (revoked or conn.lost.load(.acquire) or conn.closed_atomic.load(.acquire)) {
                 st.mutex.unlock(st.io);
-                const m = conn.owner.mutex();
-                m.lockUncancelable(st.io);
-                conn.closeLocked(if (revoked) error.PeerRevoked else error.ConnectionLost, true);
-                conn.detachStreamsLocked();
-                m.unlock(st.io);
+                closeConnViaReactor(st, conn, if (revoked) error.PeerRevoked else error.ConnectionLost, true, true);
                 if (st.unregisterConnection(conn)) conn.release();
                 conn.release();
                 st.mutex.lockUncancelable(st.io);
@@ -323,9 +406,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     };
 
     if (!ep.beginOp()) {
-        l.mutex.lockUncancelable(ep.io);
-        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-        l.mutex.unlock(ep.io);
+        closeRawSslViaReactor(ep, l, ssl);
         return;
     }
     defer ep.endOp();
@@ -346,9 +427,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         break :blk .{ .config = entry.config, .generation = entry.generation };
     };
     const policy_snap = policy orelse {
-        l.mutex.lockUncancelable(ep.io);
-        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-        l.mutex.unlock(ep.io);
+        closeRawSslViaReactor(ep, l, ssl);
         return;
     };
     const proto_cfg = policy_snap.config;
@@ -365,26 +444,20 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         ep.isClosing() or
         ep.isPeerOpRevoked(peer_id, started_rev_seq, &slot.op))
     {
-        l.mutex.lockUncancelable(ep.io);
-        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-        l.mutex.unlock(ep.io);
+        closeRawSslViaReactor(ep, l, ssl);
         return;
     }
 
     // Reserve connection budget BEFORE publishing.
     ep.tracker.reserveConnection(ep.backing_allocator, peer_id) catch {
-        l.mutex.lockUncancelable(ep.io);
-        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-        l.mutex.unlock(ep.io);
+        closeRawSslViaReactor(ep, l, ssl);
         return;
     };
 
     const alloc = ep.allocator();
     const conn = alloc.create(ConnectionState) catch {
         ep.tracker.releaseConnection(peer_id);
-        l.mutex.lockUncancelable(ep.io);
-        closeAndFreeQuicSsl(ssl, .{ .listener = l }, ep.io);
-        l.mutex.unlock(ep.io);
+        closeRawSslViaReactor(ep, l, ssl);
         return;
     };
     // 1 ref for `ep.all_connections` + 1 ref for either `handler` or `accept_queue`.
@@ -499,8 +572,8 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         ep.releaseInboundSlotLocked(slot);
         slot_held = false;
         ep.mutex.unlock(ep.io);
-        conn.closeLocked(if (fence_rev) error.PeerRevoked else error.ConnectionClosed, true);
         l.mutex.unlock(ep.io);
+        closeConnViaReactor(ep, conn, if (fence_rev) error.PeerRevoked else error.ConnectionClosed, true, false);
         conn.release();
         conn.release();
         return;
@@ -510,8 +583,8 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         ep.releaseInboundSlotLocked(slot);
         slot_held = false;
         ep.mutex.unlock(ep.io);
-        conn.closeLocked(error.ConnectionClosed, true);
         l.mutex.unlock(ep.io);
+        closeConnViaReactor(ep, conn, error.ConnectionClosed, true, false);
         conn.release();
         conn.release();
         return;
@@ -521,8 +594,8 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
             ep.releaseInboundSlotLocked(slot);
             slot_held = false;
             ep.mutex.unlock(ep.io);
-            conn.closeLocked(error.ConnectionClosed, true);
             l.mutex.unlock(ep.io);
+            closeConnViaReactor(ep, conn, error.ConnectionClosed, true, false);
             conn.release();
             conn.release();
             return;

@@ -4,6 +4,7 @@ const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const ice = @import("../ice/agent.zig");
+const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
 const identity = @import("../identity.zig");
 const engines = @import("engines.zig");
@@ -100,18 +101,41 @@ pub const EphemeralRelayRoute = struct {
 
     pub fn release(self: *EphemeralRelayRoute) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const ep = self.endpoint;
             if (self.ice_agent != null) {
-                detachEphemeralIceLocked(self.endpoint, self, .address_changed);
+                detachEphemeralIceLocked(ep, self, .address_changed);
             }
             self.stopProbing();
             self.clearPackets();
             self.releaseControlBudget();
-            if (self.listener_ssl) |lssl| {
-                c.SSL_free(lssl);
-                self.listener_ssl = null;
+            if (self.listener_ssl != null) {
+                const FreeEphSslOp = struct {
+                    node: cmd.CmdNode,
+                    ep: *EndpointState,
+                    r: *EphemeralRelayRoute,
+                    fn exec(node: *cmd.CmdNode) void {
+                        const op: *@This() = @fieldParentPtr("node", node);
+                        op.ep.assertReactorWriter();
+                        if (op.r.listener_ssl) |lssl| {
+                            c.SSL_free(lssl);
+                            op.r.listener_ssl = null;
+                        }
+                    }
+                };
+                var op = FreeEphSslOp{
+                    .node = .{ .exec = FreeEphSslOp.exec },
+                    .ep = ep,
+                    .r = self,
+                };
+                if (!ep.submitReactorCmd(&op.node)) {
+                    if (self.listener_ssl) |lssl| {
+                        c.SSL_free(lssl);
+                        self.listener_ssl = null;
+                    }
+                }
             }
             self.dgram_pair.deinit();
-            self.endpoint.allocator().destroy(self);
+            ep.allocator().destroy(self);
         }
     }
 
@@ -282,6 +306,7 @@ pub const EphemeralRelayRoute = struct {
 };
 
 pub fn closePendingForEphemeralLocked(ep: *EndpointState, l: *ListenerEngine, target: *EphemeralRelayRoute) void {
+    ep.assertReactorWriter();
     var pi: usize = 0;
     while (pi < l.pending.items.len) {
         const p = l.pending.items[pi];
@@ -321,6 +346,7 @@ pub fn findOrCreateEphemeralRouteLocked(
     logical: std.Io.net.IpAddress,
     now_ns: i96,
 ) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute {
+    ep.assertReactorWriter();
     if (findExistingEphemeralRouteLocked(l, peer, route_id, wss_gen)) |existing| {
         return existing;
     }
@@ -634,6 +660,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                 const conns = l.connections.items;
                 var sent = false;
                 if (conns.len > 0) {
+                    if (state.misses > 0) r.probe_cursor +%= 1;
                     const start_idx = r.probe_cursor % conns.len;
                     for (0..conns.len) |offset| {
                         const idx = (start_idx + offset) % conns.len;
@@ -646,7 +673,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                         var packet: [probe.size]u8 = undefined;
                         probe.request(&packet, tx, keys.send);
                         if (r.carrier) |car| car.send(car.context, &packet);
-                        r.probe_cursor = idx + 1;
+                        r.probe_cursor = idx;
                         sent = true;
                         break;
                     }

@@ -114,7 +114,15 @@ pub fn shutdownAll(self: *EndpointState) void {
         }
     }
 
-    // Close all live connections so blocked reads/writes/accepts wake with EndpointClosed.
+    // Cancel and join all background tasks (single Reactor task, relay link, admission/handler tasks)
+    // FIRST so no Reactor thread is running before teardown mutates QUIC/SSL objects.
+    self.group.cancel(self.io);
+    reactor.onGroupStopped(self);
+
+    // Wait for all active API calls and user callbacks to exit cleanly before freeing SSL state.
+    self.waitForActiveOps();
+
+    // Close all live connections (sends rapid QUIC CONNECTION_CLOSE while sockets are still open).
     for (snapshot.items) |conn| {
         const m = conn.owner.mutex();
         m.lockUncancelable(self.io);
@@ -125,12 +133,6 @@ pub fn shutdownAll(self: *EndpointState) void {
     }
     snapshot.deinit(self.backing_allocator);
 
-    // Cancel and join all background tasks (single Reactor task, relay link, admission/handler tasks).
-    self.group.cancel(self.io);
-    reactor.onGroupStopped(self);
-
-    // Wait for all active API calls and user callbacks to exit cleanly.
-    self.waitForActiveOps();
     self.drainIce();
     if (self.relay_session) |session| {
         self.relay_session = null;

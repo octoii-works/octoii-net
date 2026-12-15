@@ -6,6 +6,7 @@ const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const recovery = @import("../routing/recovery.zig");
 const wake = @import("../runtime/wake.zig");
+const cmd = @import("../runtime/cmd.zig");
 const relay = @import("../transport/relay_client.zig");
 const ice = @import("../ice/agent.zig");
 const types = @import("types.zig");
@@ -637,6 +638,35 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
     }
 }
 
+fn handleClientRelayProbeViaReactor(ep: *EndpointState, cl: *ClientEngine, cr: *path.Route, peer: PeerId, data: []const u8) void {
+    const ClientProbeOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        cl: *ClientEngine,
+        cr: *path.Route,
+        peer: PeerId,
+        data: []const u8,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            op.cl.mutex.lockUncancelable(op.ep.io);
+            defer op.cl.mutex.unlock(op.ep.io);
+            if (op.cr.receiveRelay() and !op.ep.isClosing()) {
+                handleClientRelayProbeLocked(op.cl, op.cr, op.peer, op.data, op.ep.io);
+            }
+        }
+    };
+    var op = ClientProbeOp{
+        .node = .{ .exec = ClientProbeOp.exec },
+        .ep = ep,
+        .cl = cl,
+        .cr = cr,
+        .peer = peer,
+        .data = data,
+    };
+    _ = ep.submitReactorCmd(&op.node);
+}
+
 /// Bounded reclamation of dynamic `draft2` ephemeral routes without relying on `0x04`:
 /// - immediately retires revoked/failed/detached/stale-generation routes,
 /// - reclaims idle routes (`active_refs == 0`) after `ephemeral_idle_ttl_ms`,
@@ -664,6 +694,36 @@ pub fn matchesActiveClientCidLocked(cl: *const ClientEngine, peer: PeerId, hdr: 
 }
 
 pub fn handlePeerUnavailable(ep: *EndpointState, session: *RelaySession, peer: PeerId, route_id: u64, wss_gen: u64) void {
+    const PeerUnavailOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        session: *RelaySession,
+        peer: PeerId,
+        route_id: u64,
+        wss_gen: u64,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            handlePeerUnavailableOnWriter(op.ep, op.session, op.peer, op.route_id, op.wss_gen);
+        }
+    };
+    var op = PeerUnavailOp{
+        .node = .{ .exec = PeerUnavailOp.exec },
+        .ep = ep,
+        .session = session,
+        .peer = peer,
+        .route_id = route_id,
+        .wss_gen = wss_gen,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        if (!ep.writer_guard.active.load(.acquire)) {
+            handlePeerUnavailableOnWriter(ep, session, peer, route_id, wss_gen);
+        }
+    }
+}
+
+fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, peer: PeerId, route_id: u64, wss_gen: u64) void {
+    ep.assertReactorWriter();
     const io = ep.io;
 
     if (route_id != 0) {
@@ -939,6 +999,34 @@ pub fn activateRelay(ep: *EndpointState, session: *RelaySession, initial: bool, 
 }
 
 pub fn markRelayLost(ep: *EndpointState, session: *RelaySession, failure: anyerror, retry: bool) void {
+    const MarkLostOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        session: *RelaySession,
+        failure: anyerror,
+        retry: bool,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.ep.assertReactorWriter();
+            markRelayLostOnWriter(op.ep, op.session, op.failure, op.retry);
+        }
+    };
+    var op = MarkLostOp{
+        .node = .{ .exec = MarkLostOp.exec },
+        .ep = ep,
+        .session = session,
+        .failure = failure,
+        .retry = retry,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        if (!ep.writer_guard.active.load(.acquire)) {
+            markRelayLostOnWriter(ep, session, failure, retry);
+        }
+    }
+}
+
+fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: anyerror, retry: bool) void {
+    ep.assertReactorWriter();
     const io = ep.io;
     // Serialize route failure with host selection. Direct routes survive; all ephemeral
     // Relay-only routes from the lost WSS generation are cleared immediately (Ruling 1).
@@ -1263,25 +1351,70 @@ pub fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.C
                     const lr = slot.listener_route orelse continue;
                     const l = session.listener orelse continue;
                     const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-                    var wake_listener = false;
-                    l.mutex.lockUncancelable(io);
-                    if (!ep.isClosing() and l.active_relay_gen == wss_gen and !lr.revoked and !lr.opening and !lr.failed) {
-                        if (probe.isProbe(pkt.data)) {
+                    if (!probe.isProbe(pkt.data)) {
+                        var fast_handled = false;
+                        var wake_listener = false;
+                        l.mutex.lockUncancelable(io);
+                        if (!ep.isClosing() and l.active_relay_gen == wss_gen and !lr.revoked and !lr.opening and !lr.failed) {
                             if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |r| {
-                                handleEphemeralProbeLocked(l, r, pkt.data, now_ns);
-                                wake_listener = true;
+                                fast_handled = true;
+                                if (r.receiveRelay()) {
+                                    if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
+                                    _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
+                                    l.cond.broadcast(io);
+                                    wake_listener = true;
+                                }
                             }
-                        } else if (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, lr.logical, now_ns)) |r| {
-                            if (r.receiveRelay()) {
-                                if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
-                                _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
-                                l.cond.broadcast(io);
-                                wake_listener = true;
-                            }
-                        } else |_| {}
+                        } else {
+                            fast_handled = true;
+                        }
+                        l.mutex.unlock(io);
+                        if (wake_listener) l.reactor_wake.signal();
+                        if (fast_handled) continue;
                     }
-                    l.mutex.unlock(io);
-                    if (wake_listener) l.reactor_wake.signal();
+                    // Slow path: probe verification (`probeKeys`) or creating a new ephemeral SSL listener.
+                    const Draft2SlowOp = struct {
+                        node: cmd.CmdNode,
+                        ep: *EndpointState,
+                        l: *ListenerEngine,
+                        lr: *path.Route,
+                        peer: PeerId,
+                        route_id: u64,
+                        wss_gen: u64,
+                        data: []const u8,
+                        now_ns: i96,
+                        fn exec(node: *cmd.CmdNode) void {
+                            const op: *@This() = @alignCast(@fieldParentPtr("node", node));
+                            op.ep.assertReactorWriter();
+                            op.l.mutex.lockUncancelable(op.ep.io);
+                            defer op.l.mutex.unlock(op.ep.io);
+                            if (op.ep.isClosing() or op.l.active_relay_gen != op.wss_gen or op.lr.revoked or op.lr.opening or op.lr.failed) return;
+                            if (probe.isProbe(op.data)) {
+                                if (findExistingEphemeralRouteLocked(op.l, op.peer, op.route_id, op.wss_gen)) |r| {
+                                    handleEphemeralProbeLocked(op.l, r, op.data, op.now_ns);
+                                }
+                            } else if (findOrCreateEphemeralRouteLocked(op.ep, op.l, op.peer, op.route_id, op.wss_gen, op.lr.logical, op.now_ns)) |r| {
+                                if (r.receiveRelay()) {
+                                    if (r.liveness_state == .idle) r.last_activity_ns = op.now_ns;
+                                    _ = r.dgram_pair.injectDatagram(op.data, r.logical) catch {};
+                                    op.l.io_progress_seq +%= 1;
+                                    op.l.cond.broadcast(op.ep.io);
+                                }
+                            } else |_| {}
+                        }
+                    };
+                    var slow_op = Draft2SlowOp{
+                        .node = .{ .exec = Draft2SlowOp.exec },
+                        .ep = ep,
+                        .l = l,
+                        .lr = lr,
+                        .peer = pkt.peer,
+                        .route_id = pkt.route_id,
+                        .wss_gen = wss_gen,
+                        .data = pkt.data,
+                        .now_ns = now_ns,
+                    };
+                    _ = ep.submitReactorCmd(&slow_op.node);
                     continue;
                 }
 
@@ -1303,15 +1436,15 @@ pub fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.C
                 if (slot.listener_route == null) {
                     const cr = slot.client_route.?;
                     const cl = session.client.?;
+                    if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
+                        handleClientRelayProbeViaReactor(ep, cl, cr, slot.peer, pkt.data);
+                        continue;
+                    }
                     var wake_c = false;
                     cl.mutex.lockUncancelable(io);
                     if (cr.receiveRelay() and !ep.isClosing()) {
-                        if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
-                            handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
-                        } else {
-                            _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
-                            wake_c = true;
-                        }
+                        _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
+                        wake_c = true;
                     }
                     cl.mutex.unlock(io);
                     if (wake_c) cl.reactor_wake.signal();
@@ -1324,11 +1457,7 @@ pub fn runRelayLink(ep: *EndpointState, session: *RelaySession, client: *relay.C
                 if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
                     const cr = slot.client_route.?;
                     const cl = session.client.?;
-                    cl.mutex.lockUncancelable(io);
-                    if (cr.receiveRelay() and !ep.isClosing()) {
-                        handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
-                    }
-                    cl.mutex.unlock(io);
+                    handleClientRelayProbeViaReactor(ep, cl, cr, slot.peer, pkt.data);
                     continue;
                 }
                 const hdr = path.parseQuicHeader(pkt.data) orelse continue;

@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const budget = @import("../runtime/budget.zig");
+const cmd = @import("../runtime/cmd.zig");
 const ice = @import("../ice/agent.zig");
 const control = @import("../ice/control.zig");
 const openssl = @import("../transport/openssl.zig");
@@ -74,6 +75,7 @@ pub const ConnectionState = struct {
     }
 
     pub fn probeKeys(self: *ConnectionState) ?*const ProbeKeys {
+        self.endpoint.assertReactorWriter();
         if (self.closed) return null;
         if (self.probe_keys == null) {
             const ssl = self.ssl orelse return null;
@@ -94,6 +96,7 @@ pub const ConnectionState = struct {
     }
 
     pub fn closeLocked(self: *ConnectionState, terminal_err: ?anyerror, rapid_quic_close: bool) void {
+        self.endpoint.assertReactorWriter();
         if (self.closed) {
             if (self.terminal_err == null and terminal_err != null) {
                 self.terminal_err = terminal_err;
@@ -256,6 +259,7 @@ pub const ConnectionState = struct {
             }
         }
         self.closed_atomic.store(true, .release);
+        self.owner.bumpIoProgressLocked();
         self.owner.cond().broadcast(self.endpoint.io);
     }
 
@@ -269,6 +273,7 @@ pub const ConnectionState = struct {
     }
 
     pub fn syncStreamWriteUsageLocked(self: *ConnectionState, st: *StreamState) void {
+        self.endpoint.assertReactorWriter();
         const s = st.ssl orelse {
             if (st.tracked_queued_bytes > 0) {
                 self.endpoint.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
@@ -286,6 +291,7 @@ pub const ConnectionState = struct {
     }
 
     pub fn pollIncomingStreamsLocked(self: *ConnectionState) void {
+        self.endpoint.assertReactorWriter();
         if (self.closed) return;
         const conn_ssl = self.ssl orelse return;
         const alloc = self.endpoint.allocator();
@@ -346,6 +352,7 @@ pub const ConnectionState = struct {
     }
 
     pub fn checkRemoteCloseLocked(self: *ConnectionState) void {
+        self.endpoint.assertReactorWriter();
         if (self.closed) return;
         const conn_ssl = self.ssl orelse return;
         var close_info: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
@@ -354,14 +361,10 @@ pub const ConnectionState = struct {
         }
     }
 
-    pub fn freeResources(self: *ConnectionState) void {
-        const ep = self.endpoint;
-        const alloc = ep.allocator();
-
-        const m = self.owner.mutex();
-        m.lockUncancelable(ep.io);
-        self.closeLocked(error.ConnectionClosed, true);
-        // Remove from owning engine's connection list (listener or shared client engine).
+    fn detachFromOwnerLocked(self: *ConnectionState, ep: *EndpointState, close_quic: bool) ?*EphemeralRelayRoute {
+        if (close_quic) {
+            self.closeLocked(error.ConnectionClosed, true);
+        }
         switch (self.owner) {
             .listener => |l| {
                 for (l.connections.items, 0..) |item, idx| {
@@ -382,9 +385,44 @@ pub const ConnectionState = struct {
         }
         const eph = self.ephemeral_route;
         self.ephemeral_route = null;
+        const alloc = ep.allocator();
         self.streams.deinit(alloc);
         self.incoming_streams.deinit(alloc);
-        m.unlock(ep.io);
+        return eph;
+    }
+
+    pub fn freeResources(self: *ConnectionState) void {
+        const ep = self.endpoint;
+        const alloc = ep.allocator();
+
+        const FreeOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            eph: ?*EphemeralRelayRoute = null,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
+                op.eph = op.cs.detachFromOwnerLocked(op.ep, true);
+            }
+        };
+        var op = FreeOp{
+            .node = .{ .exec = FreeOp.exec },
+            .ep = ep,
+            .cs = self,
+        };
+        const eph: ?*EphemeralRelayRoute = if (ep.submitReactorCmd(&op.node))
+            op.eph
+        else blk: {
+            // Reactor is stopped (closing/shutdown). Close SSL only when no Reactor is active.
+            const m = self.owner.mutex();
+            m.lockUncancelable(ep.io);
+            defer m.unlock(ep.io);
+            break :blk self.detachFromOwnerLocked(ep, !ep.writer_guard.active.load(.acquire));
+        };
         if (eph) |r| r.release();
         ep.drainIce();
 
@@ -663,54 +701,110 @@ pub const Connection = struct {
 
         if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const OpenStreamOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            unidirectional: bool,
+            class: StreamClass,
+            result: StreamOpenError!Stream = error.EndpointClosed,
 
-        if (ep.isClosing()) return error.EndpointClosed;
-        if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
-        const conn_ssl = cs.ssl orelse return error.ConnectionClosed;
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
 
-        // Reserve stream budget BEFORE opening QUIC stream.
-        ep.tracker.reserveStream(&cs.active_streams) catch return error.ResourceExhausted;
-        errdefer ep.tracker.releaseStream(&cs.active_streams);
+                if (op.ep.isClosing()) {
+                    op.result = error.EndpointClosed;
+                    return;
+                }
+                if (op.cs.closed) {
+                    op.result = mapConnectionTerminalError(op.cs.terminal_err);
+                    return;
+                }
+                const conn_ssl = op.cs.ssl orelse {
+                    op.result = error.ConnectionClosed;
+                    return;
+                };
 
-        var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
-        if (unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
+                // Reserve stream budget BEFORE opening QUIC stream.
+                op.ep.tracker.reserveStream(&op.cs.active_streams) catch {
+                    op.result = error.ResourceExhausted;
+                    return;
+                };
+                var budget_reserved = true;
+                errdefer if (budget_reserved) op.ep.tracker.releaseStream(&op.cs.active_streams);
 
-        const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse return error.ResourceExhausted;
-        errdefer c.SSL_free(stream_ssl);
-        _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+                var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
+                if (op.unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
 
-        const alloc = ep.allocator();
-        const st = alloc.create(StreamState) catch return error.OutOfMemory;
-        errdefer alloc.destroy(st);
+                const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse {
+                    op.ep.tracker.releaseStream(&op.cs.active_streams);
+                    budget_reserved = false;
+                    op.result = error.ResourceExhausted;
+                    return;
+                };
+                _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
-        // 1 ref for `cs.streams`, 1 ref for the returned `Stream` handle.
-        st.* = .{
-            .refs = .init(2),
-            .conn = cs,
-            .ssl = stream_ssl,
-            .stream_id = c.SSL_get_stream_id(stream_ssl),
+                const alloc = op.ep.allocator();
+                const st = alloc.create(StreamState) catch {
+                    c.SSL_free(stream_ssl);
+                    op.ep.tracker.releaseStream(&op.cs.active_streams);
+                    budget_reserved = false;
+                    op.result = error.OutOfMemory;
+                    return;
+                };
+
+                // 1 ref for `cs.streams`, 1 ref for the returned `Stream` handle.
+                st.* = .{
+                    .refs = .init(2),
+                    .conn = op.cs,
+                    .ssl = stream_ssl,
+                    .stream_id = c.SSL_get_stream_id(stream_ssl),
+                    .unidirectional = op.unidirectional,
+                    .can_read = !op.unidirectional,
+                    .can_write = true,
+                    .service_class = op.class,
+                };
+                op.cs.retain(); // held by StreamState until StreamState is destroyed
+                op.cs.streams.append(alloc, st) catch {
+                    op.cs.release();
+                    alloc.destroy(st);
+                    c.SSL_free(stream_ssl);
+                    op.ep.tracker.releaseStream(&op.cs.active_streams);
+                    budget_reserved = false;
+                    op.result = error.OutOfMemory;
+                    return;
+                };
+                op.ep.registerOwnedStream(st) catch {
+                    _ = op.cs.streams.pop();
+                    op.cs.release();
+                    alloc.destroy(st);
+                    c.SSL_free(stream_ssl);
+                    op.ep.tracker.releaseStream(&op.cs.active_streams);
+                    budget_reserved = false;
+                    op.result = error.OutOfMemory;
+                    return;
+                };
+                budget_reserved = false;
+                _ = c.SSL_handle_events(conn_ssl);
+                _ = op.cs.owner.flushOutgoingLocked(op.ep.io);
+                op.cs.owner.bumpIoProgressLocked();
+                op.result = .{ .state = st };
+            }
+        };
+
+        var op = OpenStreamOp{
+            .node = .{ .exec = OpenStreamOp.exec },
+            .ep = ep,
+            .cs = cs,
             .unidirectional = unidirectional,
-            .can_read = !unidirectional,
-            .can_write = true,
-            .service_class = class,
+            .class = class,
         };
-        cs.retain(); // held by StreamState until StreamState is destroyed
-        cs.streams.append(alloc, st) catch {
-            cs.release();
-            return error.OutOfMemory;
-        };
-        ep.registerOwnedStream(st) catch {
-            _ = cs.streams.pop();
-            cs.release();
-            return error.OutOfMemory;
-        };
-        _ = c.SSL_handle_events(conn_ssl);
-        cs.owner.flushAndWakeLocked(ep.io);
-
-        return .{ .state = st };
+        if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+        return op.result;
     }
 
     pub fn acceptStream(self: *Connection) StreamAcceptError!Stream {
@@ -728,27 +822,86 @@ pub const Connection = struct {
         else
             null;
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const PollStreamsOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            stream: ?*StreamState = null,
+            err: ?StreamAcceptError = null,
+            seq: u64 = 0,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
+                if (op.ep.isClosing()) {
+                    op.err = error.EndpointClosed;
+                    return;
+                }
+                if (op.cs.closed) {
+                    op.err = mapAcceptTerminalError(op.cs.terminal_err);
+                    return;
+                }
+                if (op.cs.incoming_streams.items.len == 0) {
+                    op.cs.pollIncomingStreamsLocked();
+                }
+                if (op.cs.incoming_streams.items.len > 0) {
+                    op.stream = op.cs.incoming_streams.orderedRemove(0);
+                }
+                op.seq = op.cs.owner.ioProgressSeqLocked();
+            }
+        };
 
+        const m = cs.owner.mutex();
+        var polled_once = false;
+        var before_seq: u64 = 0;
         while (true) {
             if (ep.isClosing()) return error.EndpointClosed;
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
 
+            // Fast check of already-queued incoming streams without waking the Reactor.
+            {
+                m.lockUncancelable(ep.io);
+                defer m.unlock(ep.io);
+                if (ep.isClosing()) return error.EndpointClosed;
+                if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
+                if (cs.incoming_streams.items.len > 0) {
+                    const st = cs.incoming_streams.orderedRemove(0);
+                    return .{ .state = st };
+                }
+            }
+
+            // On first empty entry (e.g. `timeout_ms == 0` poll), ask Reactor to harvest
+            // any buffered QUIC stream from OpenSSL on the single-writer thread.
+            if (!polled_once) {
+                polled_once = true;
+                var op = PollStreamsOp{
+                    .node = .{ .exec = PollStreamsOp.exec },
+                    .ep = ep,
+                    .cs = cs,
+                };
+                if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+                if (op.err) |e| return e;
+                if (op.stream) |st| return .{ .state = st };
+                before_seq = op.seq;
+            }
+
+            m.lockUncancelable(ep.io);
+            defer m.unlock(ep.io);
+            if (ep.isClosing()) return error.EndpointClosed;
+            if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+            ep.io.checkCancel() catch return error.Canceled;
             if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
             if (cs.incoming_streams.items.len > 0) {
                 const st = cs.incoming_streams.orderedRemove(0);
                 return .{ .state = st };
             }
-
-            cs.pollIncomingStreamsLocked();
-            if (cs.incoming_streams.items.len > 0) {
-                const st = cs.incoming_streams.orderedRemove(0);
-                return .{ .state = st };
+            if (cs.owner.ioProgressSeqLocked() != before_seq) {
+                before_seq = cs.owner.ioProgressSeqLocked();
+                continue;
             }
-
             if (deadline_ns) |dl| {
                 const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
                 if (now >= dl) return error.DeadlineExceeded;
@@ -762,12 +915,36 @@ pub const Connection = struct {
         self.state = null;
         const ep = cs.endpoint;
 
-        // Close QUIC connection and detach child streams immediately.
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        cs.closeLocked(error.ConnectionClosed, true);
-        cs.detachStreamsLocked();
-        m.unlock(ep.io);
+        // Close QUIC connection and detach child streams on the owning Reactor thread.
+        const CloseConnOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                op.cs.closeLocked(error.ConnectionClosed, true);
+                op.cs.detachStreamsLocked();
+                m.unlock(op.ep.io);
+                op.ep.drainIce();
+            }
+        };
+        var op = CloseConnOp{
+            .node = .{ .exec = CloseConnOp.exec },
+            .ep = ep,
+            .cs = cs,
+        };
+        if (!ep.submitReactorCmd(&op.node)) {
+            if (!ep.writer_guard.active.load(.acquire)) {
+                const m = cs.owner.mutex();
+                m.lockUncancelable(ep.io);
+                cs.closeLocked(error.ConnectionClosed, true);
+                cs.detachStreamsLocked();
+                m.unlock(ep.io);
+            }
+        }
 
         ep.drainIce();
         // Remove from endpoint registry and drop endpoint's ref if still registered.

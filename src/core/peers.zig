@@ -3,6 +3,7 @@ const std = @import("std");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
+const cmd = @import("../runtime/cmd.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
@@ -238,16 +239,47 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
 
         if (batch_len == 0) break;
 
+        const CloseBatchOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            items: []const BatchItem,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.st.assertReactorWriter();
+                for (op.items) |item| {
+                    const conn = item.conn;
+                    const m = conn.owner.mutex();
+                    m.lockUncancelable(op.st.io);
+                    conn.closeLocked(error.PeerRevoked, true);
+                    if (!item.published) {
+                        conn.detachStreamsLocked();
+                    }
+                    m.unlock(op.st.io);
+                }
+            }
+        };
+        var batch_op = CloseBatchOp{
+            .node = .{ .exec = CloseBatchOp.exec },
+            .st = st,
+            .items = batch[0..batch_len],
+        };
+        if (!st.submitReactorCmd(&batch_op.node)) {
+            if (!st.writer_guard.active.load(.acquire)) {
+                for (batch[0..batch_len]) |item| {
+                    const conn = item.conn;
+                    const m = conn.owner.mutex();
+                    m.lockUncancelable(st.io);
+                    conn.closeLocked(error.PeerRevoked, true);
+                    if (!item.published) {
+                        conn.detachStreamsLocked();
+                    }
+                    m.unlock(st.io);
+                }
+            }
+        }
+
         for (batch[0..batch_len]) |item| {
             const conn = item.conn;
-            const m = conn.owner.mutex();
-            m.lockUncancelable(st.io);
-            conn.closeLocked(error.PeerRevoked, true);
-            if (!item.published) {
-                conn.detachStreamsLocked();
-            }
-            m.unlock(st.io);
-
             if (!item.published) {
                 if (st.unregisterConnection(conn)) conn.release();
             }
@@ -257,91 +289,31 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
 
     // Atomically check current trust state and revoke/clear this peer's relay routes
     // under strict lock order `client_init_mutex -> owner.mutex() -> st.mutex` (zero
-    // allocation). Stale/delayed revocations observe `entry.revoked == false` after
-    // explicit re-enrollment and never pollute the new generation's routes.
+    // allocation) on the owning Reactor thread. Stale/delayed revocations observe
+    // `entry.revoked == false` after explicit re-enrollment and never pollute the new
+    // generation's routes.
     {
-        st.client_init_mutex.lockUncancelable(st.io);
-        defer st.client_init_mutex.unlock(st.io);
-        if (st.relay_session) |session| {
-            const slot_opt = session.findPeerSlot(peer_id);
-            if (session.listener) |l| {
-                var revoked_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
-                var revoked_eph_len: usize = 0;
-
-                l.mutex.lockUncancelable(st.io);
-                st.mutex.lockUncancelable(st.io);
-                const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
-                if (apply) {
-                    if (slot_opt) |slot| {
-                        if (slot.listener_route) |lr| {
-                            if (lr.ice_checks != null) {
-                                lr.ice_epoch +%= 1;
-                                st.detachRouteIceLocked(lr, .address_changed);
-                            }
-                            lr.stopProbing();
-                            lr.revoked = true;
-                            lr.clear();
-                        }
-                    }
-                    var ei: usize = 0;
-                    while (ei < l.ephemeral_routes.items.len) {
-                        const r = l.ephemeral_routes.items[ei];
-                        if (r.peer.eql(peer_id)) {
-                            if (r.ice_checks != null) {
-                                r.ice_epoch +%= 1;
-                                detachEphemeralIceLocked(st, r, .address_changed);
-                            }
-                            r.stopProbing();
-                            r.revoked = true;
-                            r.detached = true;
-                            r.clearPackets();
-                            r.releaseControlBudget();
-                            _ = l.ephemeral_routes.swapRemove(ei);
-                            if (revoked_eph_len < revoked_eph.len) {
-                                revoked_eph[revoked_eph_len] = r;
-                                revoked_eph_len += 1;
-                            } else {
-                                r.release();
-                            }
-                        } else {
-                            ei += 1;
-                        }
-                    }
-                }
-                st.mutex.unlock(st.io);
-
-                if (apply and revoked_eph_len > 0) {
-                    for (revoked_eph[0..revoked_eph_len]) |r| {
-                        closePendingForEphemeralLocked(st, l, r);
-                    }
-                }
-                if (apply) l.cond.broadcast(st.io);
-                l.mutex.unlock(st.io);
-
-                for (revoked_eph[0..revoked_eph_len]) |r| {
-                    r.release();
-                }
+        const RevokeRoutesOp = struct {
+            node: cmd.CmdNode,
+            st: *EndpointState,
+            peer_id: PeerId,
+            persist_failed: bool,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.st.assertReactorWriter();
+                revokeRelayRoutesOnWriter(op.st, op.peer_id, op.persist_failed);
+                op.st.drainIce();
             }
-            if (slot_opt) |slot| {
-                if (slot.client_route) |cr| {
-                    const cl = session.client.?;
-                    cl.mutex.lockUncancelable(st.io);
-                    defer cl.mutex.unlock(st.io);
-                    st.mutex.lockUncancelable(st.io);
-                    const apply = st.shouldRevokeRouteLocked(peer_id, persist_err != null);
-                    if (apply) {
-                        if (cr.ice_checks != null) {
-                            cr.ice_epoch +%= 1;
-                            st.detachRouteIceLocked(cr, .address_changed);
-                        }
-                        cr.stopProbing();
-                        cr.revoked = true;
-                        cr.direct_relay_lost = false;
-                        cr.clear();
-                    }
-                    st.mutex.unlock(st.io);
-                    if (apply) cl.cond.broadcast(st.io);
-                }
+        };
+        var routes_op = RevokeRoutesOp{
+            .node = .{ .exec = RevokeRoutesOp.exec },
+            .st = st,
+            .peer_id = peer_id,
+            .persist_failed = (persist_err != null),
+        };
+        if (!st.submitReactorCmd(&routes_op.node)) {
+            if (!st.writer_guard.active.load(.acquire)) {
+                revokeRelayRoutesOnWriter(st, peer_id, persist_err != null);
             }
         }
     }
@@ -361,4 +333,98 @@ pub fn revokePeer(st: *EndpointState, peer_id: PeerId) error{OutOfMemory}!void {
     }
 
     if (persist_err) |err| return err;
+}
+
+fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed: bool) void {
+    st.assertReactorWriter();
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.relay_session) |session| {
+        const slot_opt = session.findPeerSlot(peer_id);
+        if (session.listener) |l| {
+            var revoked_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
+            var revoked_eph_len: usize = 0;
+
+            l.mutex.lockUncancelable(st.io);
+            st.mutex.lockUncancelable(st.io);
+            const apply = st.shouldRevokeRouteLocked(peer_id, persist_failed);
+            if (apply) {
+                if (slot_opt) |slot| {
+                    if (slot.listener_route) |lr| {
+                        if (lr.ice_checks != null) {
+                            lr.ice_epoch +%= 1;
+                            st.detachRouteIceLocked(lr, .address_changed);
+                        }
+                        lr.stopProbing();
+                        lr.revoked = true;
+                        lr.clear();
+                    }
+                }
+                var ei: usize = 0;
+                while (ei < l.ephemeral_routes.items.len) {
+                    const r = l.ephemeral_routes.items[ei];
+                    if (r.peer.eql(peer_id)) {
+                        if (r.ice_checks != null) {
+                            r.ice_epoch +%= 1;
+                            detachEphemeralIceLocked(st, r, .address_changed);
+                        }
+                        r.stopProbing();
+                        r.revoked = true;
+                        r.detached = true;
+                        r.clearPackets();
+                        r.releaseControlBudget();
+                        _ = l.ephemeral_routes.swapRemove(ei);
+                        if (revoked_eph_len < revoked_eph.len) {
+                            revoked_eph[revoked_eph_len] = r;
+                            revoked_eph_len += 1;
+                        } else {
+                            r.release();
+                        }
+                    } else {
+                        ei += 1;
+                    }
+                }
+            }
+            st.mutex.unlock(st.io);
+
+            if (apply and revoked_eph_len > 0) {
+                for (revoked_eph[0..revoked_eph_len]) |r| {
+                    closePendingForEphemeralLocked(st, l, r);
+                }
+            }
+            if (apply) {
+                l.io_progress_seq +%= 1;
+                l.cond.broadcast(st.io);
+            }
+            l.mutex.unlock(st.io);
+
+            for (revoked_eph[0..revoked_eph_len]) |r| {
+                r.release();
+            }
+        }
+        if (slot_opt) |slot| {
+            if (slot.client_route) |cr| {
+                const cl = session.client.?;
+                cl.mutex.lockUncancelable(st.io);
+                defer cl.mutex.unlock(st.io);
+                st.mutex.lockUncancelable(st.io);
+                const apply = st.shouldRevokeRouteLocked(peer_id, persist_failed);
+                if (apply) {
+                    if (cr.ice_checks != null) {
+                        cr.ice_epoch +%= 1;
+                        st.detachRouteIceLocked(cr, .address_changed);
+                    }
+                    cr.stopProbing();
+                    cr.revoked = true;
+                    cr.direct_relay_lost = false;
+                    cr.clear();
+                }
+                st.mutex.unlock(st.io);
+                if (apply) {
+                    cl.io_progress_seq +%= 1;
+                    cl.cond.broadcast(st.io);
+                }
+            }
+        }
+    }
 }

@@ -65,6 +65,7 @@ pub const ListenerEngine = struct {
     admission_slots: []InboundAdmissionSlot = &.{},
     reactor_wake: *wake.WakeSignal = undefined,
     rr_cursor: usize = 0,
+    io_progress_seq: u64 = 0,
 };
 
 pub const PendingDial = struct {
@@ -96,6 +97,7 @@ pub const ClientEngine = struct {
     connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
     reactor_wake: *wake.WakeSignal = undefined,
     rr_cursor: usize = 0,
+    io_progress_seq: u64 = 0,
 };
 
 pub const TransportOwner = union(enum) {
@@ -127,6 +129,20 @@ pub const TransportOwner = union(enum) {
             .listener => |l| l.reactor_wake,
             .client => |cl| cl.reactor_wake,
         };
+    }
+
+    pub fn ioProgressSeqLocked(self: TransportOwner) u64 {
+        return switch (self) {
+            .listener => |l| l.io_progress_seq,
+            .client => |cl| cl.io_progress_seq,
+        };
+    }
+
+    pub fn bumpIoProgressLocked(self: TransportOwner) void {
+        switch (self) {
+            .listener => |l| l.io_progress_seq +%= 1,
+            .client => |cl| cl.io_progress_seq +%= 1,
+        }
     }
 
     pub fn flushOutgoingLocked(self: TransportOwner, io: std.Io) usize {

@@ -6,6 +6,7 @@ const adaptive = @import("../routing/adaptive.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
 const sync = @import("../runtime/sync.zig");
+const cmd = @import("../runtime/cmd.zig");
 const ice = @import("../ice/agent.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
@@ -120,6 +121,8 @@ pub const EndpointState = struct {
     reactor_wake: wake.WakeSignal = .{},
     reactor_started: bool = false,
     reactor_worker_reserved: bool = false,
+    cmd_queue: cmd.Queue = .{},
+    writer_guard: cmd.WriterGuard = .{},
     group: std.Io.Group = .init,
 
     // Detach under the route's engine lock. Join callbacks only outside it.
@@ -140,6 +143,14 @@ pub const EndpointState = struct {
     pub fn signalAllEngines(self: *EndpointState) void {
         self.reactor_wake.signal();
         self.signalRelayWake();
+    }
+
+    pub fn submitReactorCmd(self: *EndpointState, node: *cmd.CmdNode) bool {
+        return self.cmd_queue.submit(self.io, &self.reactor_wake, &self.writer_guard, node);
+    }
+
+    pub fn assertReactorWriter(self: *const EndpointState) void {
+        self.writer_guard.assertWriter();
     }
 
     pub fn routeIceAgent(_: *const EndpointState, route: *const path.Route) ?*ice.Agent {

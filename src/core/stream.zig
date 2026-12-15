@@ -2,6 +2,7 @@
 const std = @import("std");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
+const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
 const endpoint_state = @import("endpoint_state.zig");
@@ -56,6 +57,9 @@ pub const StreamState = struct {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const cs = self.conn;
             const ep = cs.endpoint;
+            if (ep.writer_guard.active.load(.acquire)) {
+                std.debug.assert(self.ssl == null);
+            }
             ep.unregisterOwnedStream(self);
             ep.allocator().destroy(self);
             cs.release();
@@ -205,6 +209,7 @@ pub const Stream = struct {
     /// emits QUIC STOP_SENDING(0) for an unfinished receive side while preserving
     /// any already-concluded write buffer + FIN. Caller holds `cs.owner.mutex()`.
     pub fn releaseSslIfReadStoppedAndWriteDoneLocked(ep: *EndpointState, st: *StreamState) void {
+        ep.assertReactorWriter();
         if (!st.read_stopped_local) return;
         const write_done = !st.can_write or st.write_concluded or st.write_reset_local;
         if (!write_done) return;
@@ -243,46 +248,214 @@ pub const Stream = struct {
         const ep = cs.endpoint;
         if (!st.can_write) return error.WrongDirection;
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
-
         // Empty-slice writes validate state & cancellation immediately without waiting on
         // an unrelated backpressured writer holding `st.write_in_progress`.
         if (data.len == 0) {
             if (ep.isClosing()) return error.EndpointClosed;
             if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
-            if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-            if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local) return error.StreamClosed;
-            if (st.write_reset_local) return error.StreamReset;
-            if (st.write_concluded) return error.StreamClosed;
-            const stream_ssl = st.ssl orelse return error.StreamClosed;
-            if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
-                return term_err;
-            }
-            return 0;
+
+            const EmptyWriteOp = struct {
+                node: cmd.CmdNode,
+                ep: *EndpointState,
+                cs: *ConnectionState,
+                st: *StreamState,
+                cancel: ?*CancelToken,
+                result: StreamWriteError!usize = 0,
+                fn exec(node: *cmd.CmdNode) void {
+                    const self: *@This() = @fieldParentPtr("node", node);
+                    self.ep.assertReactorWriter();
+                    const m = self.cs.owner.mutex();
+                    m.lockUncancelable(self.ep.io);
+                    defer m.unlock(self.ep.io);
+                    if (self.ep.isClosing()) {
+                        self.result = error.EndpointClosed;
+                        return;
+                    }
+                    if (self.cancel) |tok| if (tok.isCanceled()) {
+                        self.result = error.Canceled;
+                        return;
+                    };
+                    if (self.cs.closed) {
+                        self.result = mapWriteTerminalError(self.cs.terminal_err);
+                        return;
+                    }
+                    if (self.st.staleIceLocked()) {
+                        self.result = error.Canceled;
+                        return;
+                    }
+                    if (self.st.closed_local) {
+                        self.result = error.StreamClosed;
+                        return;
+                    }
+                    if (self.st.write_reset_local) {
+                        self.result = error.StreamReset;
+                        return;
+                    }
+                    if (self.st.write_concluded) {
+                        self.result = error.StreamClosed;
+                        return;
+                    }
+                    const stream_ssl = self.st.ssl orelse {
+                        self.result = error.StreamClosed;
+                        return;
+                    };
+                    if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                        self.result = term_err;
+                        return;
+                    }
+                    self.result = 0;
+                }
+            };
+            var op = EmptyWriteOp{
+                .node = .{ .exec = EmptyWriteOp.exec },
+                .ep = ep,
+                .cs = cs,
+                .st = st,
+                .cancel = cancel,
+            };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+            return op.result;
         }
 
         // Serialize concurrent writes on the same stream so OpenSSL SSL_write_ex
         // retries and stream queue reservations never race on one stream SSL object.
-        while (st.write_in_progress) {
-            if (ep.isClosing()) return error.EndpointClosed;
-            if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
-            ep.io.checkCancel() catch return error.Canceled;
-            if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-            if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local) return error.StreamClosed;
-            if (st.write_reset_local) return error.StreamReset;
-            if (st.write_concluded) return error.StreamClosed;
-            try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
+        const m = cs.owner.mutex();
+        {
+            m.lockUncancelable(ep.io);
+            defer m.unlock(ep.io);
+            while (st.write_in_progress) {
+                if (ep.isClosing()) return error.EndpointClosed;
+                if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+                ep.io.checkCancel() catch return error.Canceled;
+                if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+                if (st.staleIceLocked()) return error.Canceled;
+                if (st.closed_local) return error.StreamClosed;
+                if (st.write_reset_local) return error.StreamReset;
+                if (st.write_concluded) return error.StreamClosed;
+                try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
+            }
+            st.write_in_progress = true;
         }
-        st.write_in_progress = true;
         defer {
+            m.lockUncancelable(ep.io);
             st.write_in_progress = false;
+            cs.owner.bumpIoProgressLocked();
             cs.owner.cond().broadcast(ep.io);
+            m.unlock(ep.io);
         }
+
+        const WriteOutcome = union(enum) {
+            written: usize,
+            want_io: u64,
+            err: StreamWriteError,
+        };
+        const WriteAttemptOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            data: []const u8,
+            cancel: ?*CancelToken,
+            retry_len: ?usize,
+            pinned_class: ?StreamClass,
+            outcome: WriteOutcome = .{ .err = error.EndpointClosed },
+
+            fn exec(node: *cmd.CmdNode) void {
+                const self: *@This() = @fieldParentPtr("node", node);
+                self.ep.assertReactorWriter();
+                const mu = self.cs.owner.mutex();
+                mu.lockUncancelable(self.ep.io);
+                defer mu.unlock(self.ep.io);
+
+                if (self.ep.isClosing()) {
+                    self.outcome = .{ .err = error.EndpointClosed };
+                    return;
+                }
+                if (self.cancel) |tok| if (tok.isCanceled()) {
+                    self.outcome = .{ .err = error.Canceled };
+                    return;
+                };
+                if (self.cs.closed) {
+                    self.outcome = .{ .err = mapWriteTerminalError(self.cs.terminal_err) };
+                    return;
+                }
+                if (self.st.staleIceLocked()) {
+                    self.outcome = .{ .err = error.Canceled };
+                    return;
+                }
+                if (self.st.closed_local) {
+                    self.outcome = .{ .err = error.StreamClosed };
+                    return;
+                }
+                if (self.st.write_reset_local) {
+                    self.outcome = .{ .err = error.StreamReset };
+                    return;
+                }
+                if (self.st.write_concluded) {
+                    self.outcome = .{ .err = error.StreamClosed };
+                    return;
+                }
+
+                const stream_ssl = self.st.ssl orelse {
+                    self.outcome = .{ .err = error.StreamClosed };
+                    return;
+                };
+                self.cs.syncStreamWriteUsageLocked(self.st);
+
+                if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                    self.outcome = .{ .err = term_err };
+                    return;
+                }
+
+                // Compute available queue budget under per-stream limit and class-partitioned endpoint ceiling.
+                // Once an attempt is submitted to OpenSSL, keep its class pinned until this call completes.
+                const write_class = effectiveWriteClass(self.st.service_class, self.pinned_class);
+                const avail_cap = @min(self.data.len, self.ep.tracker.availableQueueBytesForClass(self.st.tracked_queued_bytes, write_class));
+                const chunk_cap = writeChunkSize(avail_cap, self.retry_len);
+
+                if (chunk_cap > 0 and self.ep.tracker.tryReserveQueueBytesForClass(&self.st.tracked_queued_bytes, chunk_cap, write_class)) {
+                    if (self.pinned_class == null) self.pinned_class = write_class;
+                    var written: usize = 0;
+                    const rc = c.SSL_write_ex(stream_ssl, self.data.ptr, chunk_cap, &written);
+                    const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(stream_ssl, rc);
+                    if (written < chunk_cap) {
+                        self.ep.tracker.releaseQueueBytes(&self.st.tracked_queued_bytes, chunk_cap - written);
+                    }
+                    if (rc == 1 and written > 0) {
+                        _ = c.SSL_handle_events(self.cs.ssl.?);
+                        self.cs.syncStreamWriteUsageLocked(self.st);
+                        _ = self.cs.owner.flushOutgoingLocked(self.ep.io);
+                        self.cs.owner.bumpIoProgressLocked();
+                        self.cs.owner.cond().broadcast(self.ep.io);
+                        self.outcome = .{ .written = written };
+                        return;
+                    }
+                    if (err_code != c.SSL_ERROR_WANT_WRITE and err_code != c.SSL_ERROR_WANT_READ) {
+                        openssl.drainOpenSslErrors();
+                        _ = c.SSL_handle_events(self.cs.ssl.?);
+                        self.cs.syncStreamWriteUsageLocked(self.st);
+                        _ = self.cs.owner.flushOutgoingLocked(self.ep.io);
+                        if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                            self.outcome = .{ .err = term_err };
+                            return;
+                        }
+                        if (err_code == c.SSL_ERROR_ZERO_RETURN) {
+                            self.outcome = .{ .err = error.StreamClosed };
+                            return;
+                        }
+                        self.outcome = .{ .err = error.ConnectionLost };
+                        return;
+                    }
+                    self.retry_len = chunk_cap;
+                    _ = c.SSL_handle_events(self.cs.ssl.?);
+                    self.cs.syncStreamWriteUsageLocked(self.st);
+                    _ = self.cs.owner.flushOutgoingLocked(self.ep.io);
+                }
+
+                self.outcome = .{ .want_io = self.cs.owner.ioProgressSeqLocked() };
+            }
+        };
 
         // A zero timeout allows one immediate attempt across the entire call.
         var poll_once = allow_poll;
@@ -293,65 +466,46 @@ pub const Stream = struct {
             if (ep.isClosing()) return error.EndpointClosed;
             if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
-            if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-            if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local) return error.StreamClosed;
-            if (st.write_reset_local) return error.StreamReset;
-            if (st.write_concluded) return error.StreamClosed;
-
             if (!poll_once) {
                 if (deadline_ns) |dl| {
                     if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) return error.DeadlineExceeded;
                 }
             }
             poll_once = false;
-            const stream_ssl = st.ssl orelse return error.StreamClosed;
-            cs.syncStreamWriteUsageLocked(st);
 
-            if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
-                return term_err;
+            var op = WriteAttemptOp{
+                .node = .{ .exec = WriteAttemptOp.exec },
+                .ep = ep,
+                .cs = cs,
+                .st = st,
+                .data = data,
+                .cancel = cancel,
+                .retry_len = retry_len,
+                .pinned_class = pinned_class,
+            };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+            retry_len = op.retry_len;
+            pinned_class = op.pinned_class;
+
+            switch (op.outcome) {
+                .written => |n| return n,
+                .err => |e| return e,
+                .want_io => |before_seq| {
+                    m.lockUncancelable(ep.io);
+                    defer m.unlock(ep.io);
+                    if (ep.isClosing()) return error.EndpointClosed;
+                    if (cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+                    ep.io.checkCancel() catch return error.Canceled;
+                    if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
+                    if (st.staleIceLocked()) return error.Canceled;
+                    if (st.closed_local) return error.StreamClosed;
+                    if (st.write_reset_local) return error.StreamReset;
+                    if (st.write_concluded) return error.StreamClosed;
+                    if (cs.owner.ioProgressSeqLocked() != before_seq) continue;
+                    // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
+                    try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
+                },
             }
-
-            // Compute available queue budget under per-stream limit and class-partitioned endpoint ceiling.
-            // Once an attempt is submitted to OpenSSL, keep its class pinned until this call completes.
-            const write_class = effectiveWriteClass(st.service_class, pinned_class);
-            const avail_cap = @min(data.len, ep.tracker.availableQueueBytesForClass(st.tracked_queued_bytes, write_class));
-            const chunk_cap = writeChunkSize(avail_cap, retry_len);
-
-            if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytesForClass(&st.tracked_queued_bytes, chunk_cap, write_class)) {
-                if (pinned_class == null) pinned_class = write_class;
-                var written: usize = 0;
-                const rc = c.SSL_write_ex(stream_ssl, data.ptr, chunk_cap, &written);
-                const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(stream_ssl, rc);
-                if (written < chunk_cap) {
-                    ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, chunk_cap - written);
-                }
-                if (rc == 1 and written > 0) {
-                    _ = c.SSL_handle_events(cs.ssl.?);
-                    cs.syncStreamWriteUsageLocked(st);
-                    cs.owner.flushAndWakeLocked(ep.io);
-                    cs.owner.cond().broadcast(ep.io);
-                    return written;
-                }
-                if (err_code != c.SSL_ERROR_WANT_WRITE and err_code != c.SSL_ERROR_WANT_READ) {
-                    openssl.drainOpenSslErrors();
-                    _ = c.SSL_handle_events(cs.ssl.?);
-                    cs.syncStreamWriteUsageLocked(st);
-                    cs.owner.flushAndWakeLocked(ep.io);
-                    if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
-                        return term_err;
-                    }
-                    if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.StreamClosed;
-                    return error.ConnectionLost;
-                }
-                retry_len = chunk_cap;
-                _ = c.SSL_handle_events(cs.ssl.?);
-                cs.syncStreamWriteUsageLocked(st);
-                cs.owner.flushAndWakeLocked(ep.io);
-            }
-
-            // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
-            try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
         }
     }
 
@@ -407,7 +561,7 @@ pub const Stream = struct {
 
         if (!st.can_read) return error.WrongDirection;
 
-        // Keep StreamState alive until after mutex unlock even if another task closes the handle.
+        // Keep StreamState alive until after return even if another task closes the handle.
         st.retain();
         defer st.release();
 
@@ -416,74 +570,160 @@ pub const Stream = struct {
         else
             null;
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const ReadOutcome = union(enum) {
+            done: usize,
+            want_io: u64,
+            err: StreamReadError,
+        };
+        const ReadAttemptOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            buf: []u8,
+            cancel: ?*CancelToken,
+            outcome: ReadOutcome = .{ .err = error.EndpointClosed },
 
+            fn exec(node: *cmd.CmdNode) void {
+                const self_op: *@This() = @fieldParentPtr("node", node);
+                self_op.ep.assertReactorWriter();
+                const mu = self_op.cs.owner.mutex();
+                mu.lockUncancelable(self_op.ep.io);
+                defer mu.unlock(self_op.ep.io);
+
+                if (self_op.ep.isClosing()) {
+                    self_op.outcome = .{ .err = error.EndpointClosed };
+                    return;
+                }
+                if (self_op.cancel) |tok| if (tok.isCanceled()) {
+                    self_op.outcome = .{ .err = error.Canceled };
+                    return;
+                };
+                if (self_op.cs.closed) {
+                    self_op.outcome = .{ .err = mapReadTerminalError(self_op.cs.terminal_err) };
+                    return;
+                }
+                if (self_op.st.staleIceLocked()) {
+                    self_op.outcome = .{ .err = error.Canceled };
+                    return;
+                }
+                if (self_op.st.closed_local or self_op.st.read_stopped_local) {
+                    self_op.outcome = .{ .err = error.StreamClosed };
+                    return;
+                }
+                if (self_op.st.remote_reset) {
+                    self_op.outcome = .{ .err = error.StreamReset };
+                    return;
+                }
+                if (self_op.st.remote_fin) {
+                    self_op.outcome = .{ .done = 0 };
+                    return;
+                }
+
+                const stream_ssl = self_op.st.ssl orelse {
+                    self_op.outcome = .{ .err = error.StreamClosed };
+                    return;
+                };
+                if (self_op.buf.len == 0) {
+                    const rstate_empty = c.SSL_get_stream_read_state(stream_ssl);
+                    if (rstate_empty == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                        self_op.st.remote_reset = true;
+                        self_op.outcome = .{ .err = error.StreamReset };
+                        return;
+                    }
+                    if (rstate_empty == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                        self_op.outcome = .{ .err = error.ConnectionLost };
+                        return;
+                    }
+                    self_op.outcome = .{ .done = 0 };
+                    return;
+                }
+                var read_bytes: usize = 0;
+                const rc = c.SSL_read_ex(stream_ssl, self_op.buf.ptr, self_op.buf.len, &read_bytes);
+                if (rc == 1 and read_bytes > 0) {
+                    // Reading advances QUIC flow-control window: flush MAX_STREAM_DATA immediately.
+                    _ = c.SSL_handle_events(self_op.cs.ssl.?);
+                    self_op.cs.syncStreamWriteUsageLocked(self_op.st);
+                    _ = self_op.cs.owner.flushOutgoingLocked(self_op.ep.io);
+                    self_op.outcome = .{ .done = read_bytes };
+                    return;
+                }
+
+                const rstate = c.SSL_get_stream_read_state(stream_ssl);
+                if (rstate == c.SSL_STREAM_STATE_FINISHED) {
+                    self_op.st.remote_fin = true;
+                    self_op.outcome = .{ .done = 0 };
+                    return;
+                }
+                if (rstate == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                    self_op.st.remote_reset = true;
+                    self_op.outcome = .{ .err = error.StreamReset };
+                    return;
+                }
+                if (rstate == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                    self_op.outcome = .{ .err = error.ConnectionLost };
+                    return;
+                }
+
+                const err_code = c.SSL_get_error(stream_ssl, rc);
+                if (err_code == c.SSL_ERROR_ZERO_RETURN) {
+                    self_op.st.remote_fin = true;
+                    self_op.outcome = .{ .done = 0 };
+                    return;
+                }
+                if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
+                    openssl.drainOpenSslErrors();
+                    if (c.SSL_get_stream_read_state(stream_ssl) == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                        self_op.st.remote_reset = true;
+                        self_op.outcome = .{ .err = error.StreamReset };
+                        return;
+                    }
+                    self_op.outcome = .{ .err = error.ConnectionLost };
+                    return;
+                }
+
+                self_op.outcome = .{ .want_io = self_op.cs.owner.ioProgressSeqLocked() };
+            }
+        };
+
+        const m = cs.owner.mutex();
         while (true) {
             if (ep.isClosing()) return error.EndpointClosed;
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
-            if (cs.closed) return mapReadTerminalError(cs.terminal_err);
-            if (st.staleIceLocked()) return error.Canceled;
-            if (st.closed_local or st.read_stopped_local) return error.StreamClosed;
-            if (st.remote_reset) return error.StreamReset;
-            if (st.remote_fin) return 0;
 
-            const stream_ssl = st.ssl orelse return error.StreamClosed;
-            if (buf.len == 0) {
-                const rstate_empty = c.SSL_get_stream_read_state(stream_ssl);
-                if (rstate_empty == c.SSL_STREAM_STATE_RESET_REMOTE) {
-                    st.remote_reset = true;
-                    return error.StreamReset;
-                }
-                if (rstate_empty == c.SSL_STREAM_STATE_CONN_CLOSED) {
-                    return error.ConnectionLost;
-                }
-                return 0;
-            }
-            var read_bytes: usize = 0;
-            const rc = c.SSL_read_ex(stream_ssl, buf.ptr, buf.len, &read_bytes);
-            if (rc == 1 and read_bytes > 0) {
-                // Reading advances QUIC flow-control window: flush MAX_STREAM_DATA immediately.
-                _ = c.SSL_handle_events(cs.ssl.?);
-                cs.syncStreamWriteUsageLocked(st);
-                cs.owner.flushAndWakeLocked(ep.io);
-                return read_bytes;
-            }
+            var op = ReadAttemptOp{
+                .node = .{ .exec = ReadAttemptOp.exec },
+                .ep = ep,
+                .cs = cs,
+                .st = st,
+                .buf = buf,
+                .cancel = opts.cancel,
+            };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
 
-            const rstate = c.SSL_get_stream_read_state(stream_ssl);
-            if (rstate == c.SSL_STREAM_STATE_FINISHED) {
-                st.remote_fin = true;
-                return 0;
+            switch (op.outcome) {
+                .done => |n| return n,
+                .err => |e| return e,
+                .want_io => |before_seq| {
+                    if (deadline_ns) |dl| {
+                        const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                        if (now >= dl) return error.DeadlineExceeded;
+                    }
+                    m.lockUncancelable(ep.io);
+                    defer m.unlock(ep.io);
+                    if (ep.isClosing()) return error.EndpointClosed;
+                    if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
+                    ep.io.checkCancel() catch return error.Canceled;
+                    if (cs.closed) return mapReadTerminalError(cs.terminal_err);
+                    if (st.staleIceLocked()) return error.Canceled;
+                    if (st.closed_local or st.read_stopped_local) return error.StreamClosed;
+                    if (st.remote_reset) return error.StreamReset;
+                    if (st.remote_fin) return 0;
+                    if (cs.owner.ioProgressSeqLocked() != before_seq) continue;
+                    _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, opts.cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
+                },
             }
-            if (rstate == c.SSL_STREAM_STATE_RESET_REMOTE) {
-                st.remote_reset = true;
-                return error.StreamReset;
-            }
-            if (rstate == c.SSL_STREAM_STATE_CONN_CLOSED) {
-                return error.ConnectionLost;
-            }
-
-            const err_code = c.SSL_get_error(stream_ssl, rc);
-            if (err_code == c.SSL_ERROR_ZERO_RETURN) {
-                st.remote_fin = true;
-                return 0;
-            }
-            if (err_code != c.SSL_ERROR_WANT_READ and err_code != c.SSL_ERROR_WANT_WRITE) {
-                openssl.drainOpenSslErrors();
-                if (c.SSL_get_stream_read_state(stream_ssl) == c.SSL_STREAM_STATE_RESET_REMOTE) {
-                    st.remote_reset = true;
-                    return error.StreamReset;
-                }
-                return error.ConnectionLost;
-            }
-
-            if (deadline_ns) |dl| {
-                const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
-                if (now >= dl) return error.DeadlineExceeded;
-            }
-            _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, opts.cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
         }
     }
 
@@ -502,31 +742,72 @@ pub const Stream = struct {
         st.retain();
         defer st.release();
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const FinishOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            result: StreamWriteError!void = {},
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
 
-        if (ep.isClosing()) return error.EndpointClosed;
-        if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-        if (st.closed_local) return error.StreamClosed;
-        if (st.write_reset_local) return error.StreamReset;
-        if (st.write_concluded) return;
-        const stream_ssl = st.ssl orelse return error.StreamClosed;
+                if (op.ep.isClosing()) {
+                    op.result = error.EndpointClosed;
+                    return;
+                }
+                if (op.cs.closed) {
+                    op.result = mapWriteTerminalError(op.cs.terminal_err);
+                    return;
+                }
+                if (op.st.closed_local) {
+                    op.result = error.StreamClosed;
+                    return;
+                }
+                if (op.st.write_reset_local) {
+                    op.result = error.StreamReset;
+                    return;
+                }
+                if (op.st.write_concluded) {
+                    op.result = {};
+                    return;
+                }
+                const stream_ssl = op.st.ssl orelse {
+                    op.result = error.StreamClosed;
+                    return;
+                };
 
-        if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
-            openssl.drainOpenSslErrors();
-            if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
-                return term_err;
+                if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
+                    openssl.drainOpenSslErrors();
+                    if (classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+                        op.result = term_err;
+                        return;
+                    }
+                    op.result = error.ConnectionLost;
+                    return;
+                }
+                op.st.write_concluded = true;
+                releaseSslIfReadStoppedAndWriteDoneLocked(op.ep, op.st);
+                if (op.cs.ssl) |conn_ssl| {
+                    _ = c.SSL_handle_events(conn_ssl);
+                    _ = op.cs.owner.flushOutgoingLocked(op.ep.io);
+                }
+                op.cs.owner.bumpIoProgressLocked();
+                op.cs.owner.cond().broadcast(op.ep.io);
+                op.result = {};
             }
-            return error.ConnectionLost;
-        }
-        st.write_concluded = true;
-        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
-        if (cs.ssl) |conn_ssl| {
-            _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushAndWakeLocked(ep.io);
-        }
-        cs.owner.cond().broadcast(ep.io);
+        };
+        var op = FinishOp{
+            .node = .{ .exec = FinishOp.exec },
+            .ep = ep,
+            .cs = cs,
+            .st = st,
+        };
+        if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+        return op.result;
     }
 
     /// Abnormally reset the write direction of this stream with a QUIC `RESET_STREAM`
@@ -546,46 +827,93 @@ pub const Stream = struct {
         st.retain();
         defer st.release();
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const ResetOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            app_error_code: u64,
+            result: StreamWriteError!void = {},
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
 
-        if (ep.isClosing()) return error.EndpointClosed;
-        if (cs.closed) return mapWriteTerminalError(cs.terminal_err);
-        if (st.closed_local) return error.StreamClosed;
-        if (st.write_reset_local) return;
-        if (st.write_concluded) return error.StreamClosed;
-        const stream_ssl = st.ssl orelse return error.StreamClosed;
-
-        if (st.tracked_queued_bytes > 0) {
-            ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
-        }
-        const rargs = c.SSL_STREAM_RESET_ARGS{
-            .quic_error_code = @min(app_error_code, max_quic_app_error_code),
-        };
-        if (c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS)) != 1) {
-            openssl.drainOpenSslErrors();
-            const ws = c.SSL_get_stream_write_state(stream_ssl);
-            if (ws == c.SSL_STREAM_STATE_RESET_LOCAL or ws == c.SSL_STREAM_STATE_RESET_REMOTE) {
-                st.write_reset_local = true;
-                releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
-                if (cs.ssl) |conn_ssl| {
-                    _ = c.SSL_handle_events(conn_ssl);
-                    cs.owner.flushAndWakeLocked(ep.io);
+                if (op.ep.isClosing()) {
+                    op.result = error.EndpointClosed;
+                    return;
                 }
-                cs.owner.cond().broadcast(ep.io);
-                return;
+                if (op.cs.closed) {
+                    op.result = mapWriteTerminalError(op.cs.terminal_err);
+                    return;
+                }
+                if (op.st.closed_local) {
+                    op.result = error.StreamClosed;
+                    return;
+                }
+                if (op.st.write_reset_local) {
+                    op.result = {};
+                    return;
+                }
+                if (op.st.write_concluded) {
+                    op.result = error.StreamClosed;
+                    return;
+                }
+                const stream_ssl = op.st.ssl orelse {
+                    op.result = error.StreamClosed;
+                    return;
+                };
+
+                if (op.st.tracked_queued_bytes > 0) {
+                    op.ep.tracker.releaseQueueBytes(&op.st.tracked_queued_bytes, op.st.tracked_queued_bytes);
+                }
+                const rargs = c.SSL_STREAM_RESET_ARGS{
+                    .quic_error_code = @min(op.app_error_code, max_quic_app_error_code),
+                };
+                if (c.SSL_stream_reset(stream_ssl, &rargs, @sizeOf(c.SSL_STREAM_RESET_ARGS)) != 1) {
+                    openssl.drainOpenSslErrors();
+                    const ws = c.SSL_get_stream_write_state(stream_ssl);
+                    if (ws == c.SSL_STREAM_STATE_RESET_LOCAL or ws == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                        op.st.write_reset_local = true;
+                        releaseSslIfReadStoppedAndWriteDoneLocked(op.ep, op.st);
+                        if (op.cs.ssl) |conn_ssl| {
+                            _ = c.SSL_handle_events(conn_ssl);
+                            _ = op.cs.owner.flushOutgoingLocked(op.ep.io);
+                        }
+                        op.cs.owner.bumpIoProgressLocked();
+                        op.cs.owner.cond().broadcast(op.ep.io);
+                        op.result = {};
+                        return;
+                    }
+                    if (classifyStreamWriteState(ws)) |term_err| {
+                        op.result = term_err;
+                        return;
+                    }
+                    op.result = error.ConnectionLost;
+                    return;
+                }
+                op.st.write_reset_local = true;
+                releaseSslIfReadStoppedAndWriteDoneLocked(op.ep, op.st);
+                if (op.cs.ssl) |conn_ssl| {
+                    _ = c.SSL_handle_events(conn_ssl);
+                    _ = op.cs.owner.flushOutgoingLocked(op.ep.io);
+                }
+                op.cs.owner.bumpIoProgressLocked();
+                op.cs.owner.cond().broadcast(op.ep.io);
+                op.result = {};
             }
-            if (classifyStreamWriteState(ws)) |term_err| return term_err;
-            return error.ConnectionLost;
-        }
-        st.write_reset_local = true;
-        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
-        if (cs.ssl) |conn_ssl| {
-            _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushAndWakeLocked(ep.io);
-        }
-        cs.owner.cond().broadcast(ep.io);
+        };
+        var op = ResetOp{
+            .node = .{ .exec = ResetOp.exec },
+            .ep = ep,
+            .cs = cs,
+            .st = st,
+            .app_error_code = app_error_code,
+        };
+        if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+        return op.result;
     }
 
     /// Stop reading on this stream, waking any blocked `readWithOptions` callers
@@ -613,22 +941,55 @@ pub const Stream = struct {
         st.retain();
         defer st.release();
 
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        defer m.unlock(ep.io);
+        const StopReadOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            result: StreamReadError!void = {},
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.ep.assertReactorWriter();
+                const m = op.cs.owner.mutex();
+                m.lockUncancelable(op.ep.io);
+                defer m.unlock(op.ep.io);
 
-        if (ep.isClosing()) return error.EndpointClosed;
-        if (cs.closed) return mapReadTerminalError(cs.terminal_err);
-        if (st.closed_local) return error.StreamClosed;
-        if (st.read_stopped_local) return;
+                if (op.ep.isClosing()) {
+                    op.result = error.EndpointClosed;
+                    return;
+                }
+                if (op.cs.closed) {
+                    op.result = mapReadTerminalError(op.cs.terminal_err);
+                    return;
+                }
+                if (op.st.closed_local) {
+                    op.result = error.StreamClosed;
+                    return;
+                }
+                if (op.st.read_stopped_local) {
+                    op.result = {};
+                    return;
+                }
 
-        st.read_stopped_local = true;
-        releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
-        if (cs.ssl) |conn_ssl| {
-            _ = c.SSL_handle_events(conn_ssl);
-            cs.owner.flushAndWakeLocked(ep.io);
-        }
-        cs.owner.cond().broadcast(ep.io);
+                op.st.read_stopped_local = true;
+                releaseSslIfReadStoppedAndWriteDoneLocked(op.ep, op.st);
+                if (op.cs.ssl) |conn_ssl| {
+                    _ = c.SSL_handle_events(conn_ssl);
+                    _ = op.cs.owner.flushOutgoingLocked(op.ep.io);
+                }
+                op.cs.owner.bumpIoProgressLocked();
+                op.cs.owner.cond().broadcast(op.ep.io);
+                op.result = {};
+            }
+        };
+        var op = StopReadOp{
+            .node = .{ .exec = StopReadOp.exec },
+            .ep = ep,
+            .cs = cs,
+            .st = st,
+        };
+        if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+        return op.result;
     }
 
     /// Backward-compatible wrapper around `resetWrite(app_error_code)` that ignores
@@ -637,14 +998,11 @@ pub const Stream = struct {
         self.resetWrite(app_error_code) catch {};
     }
 
-    pub fn close(self: *Stream) void {
-        const st = self.state orelse return;
-        self.state = null;
-        const cs = st.conn;
-        const ep = cs.endpoint;
-
+    fn closeStreamOnWriter(ep: *EndpointState, cs: *ConnectionState, st: *StreamState) bool {
+        ep.assertReactorWriter();
         const m = cs.owner.mutex();
         m.lockUncancelable(ep.io);
+        defer m.unlock(ep.io);
 
         if (st.tracked_queued_bytes > 0) {
             ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
@@ -658,7 +1016,7 @@ pub const Stream = struct {
             if (!cs.closed) {
                 if (cs.ssl) |conn_ssl| {
                     _ = c.SSL_handle_events(conn_ssl);
-                    cs.owner.flushAndWakeLocked(ep.io);
+                    _ = cs.owner.flushOutgoingLocked(ep.io);
                 }
             }
         }
@@ -676,8 +1034,69 @@ pub const Stream = struct {
                 break;
             }
         }
+        cs.owner.bumpIoProgressLocked();
         cs.owner.cond().broadcast(ep.io);
-        m.unlock(ep.io);
+        return removed_from_conn;
+    }
+
+    pub fn close(self: *Stream) void {
+        const st = self.state orelse return;
+        self.state = null;
+        const cs = st.conn;
+        const ep = cs.endpoint;
+
+        const CloseOp = struct {
+            node: cmd.CmdNode,
+            ep: *EndpointState,
+            cs: *ConnectionState,
+            st: *StreamState,
+            removed_from_conn: bool = false,
+            fn exec(node: *cmd.CmdNode) void {
+                const op: *@This() = @fieldParentPtr("node", node);
+                op.removed_from_conn = closeStreamOnWriter(op.ep, op.cs, op.st);
+            }
+        };
+        var op = CloseOp{
+            .node = .{ .exec = CloseOp.exec },
+            .ep = ep,
+            .cs = cs,
+            .st = st,
+        };
+        const removed_from_conn = if (ep.submitReactorCmd(&op.node))
+            op.removed_from_conn
+        else blk: {
+            // Reactor is stopped (closing/shutdown); safely detach locally once Reactor has joined.
+            // If shutdown is still draining `group.cancel` on another thread, do NOT touch `st.ssl`
+            // here — `shutdownAll` / `destroy` owns final SSL teardown after `group.cancel`.
+            const m = cs.owner.mutex();
+            m.lockUncancelable(ep.io);
+            defer m.unlock(ep.io);
+            st.closed_local = true;
+            if (!ep.writer_guard.active.load(.acquire)) {
+                if (st.tracked_queued_bytes > 0) {
+                    ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+                }
+                if (st.ssl) |stream_ssl| {
+                    c.SSL_free(stream_ssl);
+                    st.ssl = null;
+                }
+                if (st.budget_held) {
+                    ep.tracker.releaseStream(&cs.active_streams);
+                    st.budget_held = false;
+                }
+            }
+            var removed = false;
+            for (cs.streams.items, 0..) |item, idx| {
+                if (item == st) {
+                    _ = cs.streams.swapRemove(idx);
+                    removed = true;
+                    break;
+                }
+            }
+            cs.owner.bumpIoProgressLocked();
+            cs.owner.cond().broadcast(ep.io);
+            break :blk removed;
+        };
 
         if (removed_from_conn) {
             st.release();
