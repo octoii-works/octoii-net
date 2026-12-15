@@ -1206,6 +1206,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
 
             var writer_active = std.atomic.Value(bool).init(false);
             var writer_stopped = std.atomic.Value(bool).init(false);
+            var cap_hit = std.atomic.Value(bool).init(false);
             var echoes_done = std.atomic.Value(bool).init(false);
             var bulk_verified = std.atomic.Value(usize).init(0);
             var bulk_err: ?anyerror = null;
@@ -1215,6 +1216,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
                 st: *net.Stream,
                 writer_active: *std.atomic.Value(bool),
                 writer_stopped: *std.atomic.Value(bool),
+                cap_hit: *std.atomic.Value(bool),
                 stop: *std.atomic.Value(bool),
                 verified: *std.atomic.Value(usize),
                 max_bytes: usize,
@@ -1225,6 +1227,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
                 .st = &bulk_st,
                 .writer_active = &writer_active,
                 .writer_stopped = &writer_stopped,
+                .cap_hit = &cap_hit,
                 .stop = &echoes_done,
                 .verified = &bulk_verified,
                 .max_bytes = max_bulk_bytes,
@@ -1253,6 +1256,9 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
                             };
                             off += n;
                             a.writer_active.store(true, .release);
+                        }
+                        if (!a.stop.load(.acquire)) {
+                            a.cap_hit.store(true, .release);
                         }
                     }
                     a.st.finishWrite() catch |e| {
@@ -1312,7 +1318,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
 
             // Confirm BOTH writer_active AND server already received >0 bulk bytes BEFORE sampling starts!
             var srv_rx_start: usize = 0;
-            for (0..200) |_| {
+            for (0..500) |_| {
                 if (writer_stopped.load(.acquire)) break;
                 if (writer_active.load(.acquire)) {
                     seq_counter += 1;
@@ -1322,7 +1328,7 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
                         break;
                     }
                 }
-                try io.sleep(.fromMilliseconds(5), .awake);
+                try io.sleep(.fromMilliseconds(1), .awake);
             }
 
             var samples: [64]u64 = undefined;
@@ -1339,7 +1345,8 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
                 const w_before = writer_active.load(.acquire);
                 if (doEbEcho(io, &stream, tag, seq_counter, 2500)) |eb| {
                     const w_after = writer_active.load(.acquire);
-                    if (eb.srv_rx > prev_srv_rx) {
+                    const rx_progressed = eb.srv_rx > prev_srv_rx;
+                    if (rx_progressed) {
                         rx_adv_n += 1;
                         prev_srv_rx = eb.srv_rx;
                     }
@@ -1367,9 +1374,10 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
             std.mem.sort(u64, samples[0..ok_n], {}, std.sort.asc(u64));
             try printStdout(
                 io,
-                "BULK_OVERLAP_OK bulk_verified={d} srv_rx_start={d} srv_rx_end={d} srv_rx_delta={d} overlap={d}/{d} non_overlap={d} rx_adv={d} to={d} p50={d} p95={d} p99={d} max={d}\n",
+                "BULK_OVERLAP_OK bulk_verified={d} cap_hit={d} srv_rx_start={d} srv_rx_end={d} srv_rx_delta={d} overlap={d}/{d} non_overlap={d} rx_adv={d} to={d} p50={d} p95={d} p99={d} max={d}\n",
                 .{
                     bulk_verified.load(.acquire),
+                    @as(u8, if (cap_hit.load(.acquire)) 1 else 0),
                     srv_rx_start,
                     srv_rx_end,
                     srv_rx_delta,

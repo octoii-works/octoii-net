@@ -582,7 +582,8 @@ func TestMultiProcessImpairmentAndStress(t *testing.T) {
 		_ = cliB.expectLine(t, 8*time.Second)
 
 		// 3. Active separate `.bulk` overlap + real primary RTT on A while B (.direct) and C (.relay) run concurrently!
-		cliA.send(t, "BULK_OVERLAP 20 2097152")
+		// Use a 32 MiB / 12s bounded continuous writer that stops once all 20 echo samples finish (min 256 KiB verified).
+		cliA.send(t, "BULK_OVERLAP 20 33554432")
 		cliB.send(t, "ECHO b-during-bulk-overlap")
 		cliC.send(t, "ECHO c-during-bulk-overlap")
 		cliB.expectExact(t, "ECHO_OK b-during-bulk-overlap", 5*time.Second)
