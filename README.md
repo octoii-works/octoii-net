@@ -1,43 +1,43 @@
 # Octoii Net
 
-**为 Ark 这类跨设备应用提供网络连接。**
+**A networking component for interactive applications that connect devices, such as Ark.**
 
-在手机上操作家里的电脑时，用户关心三件事。连上的还是不是那台电脑？传文件时终端还能不能及时响应？切换网络后，刚才的操作到底有没有执行？
+When you use a phone to control a computer at home, three questions matter. Is this still the computer you paired with? Will the terminal respond during a file transfer? If the network drops, did the last command run?
 
-Octoii Net 用设备公钥核对通信对象，用加密连接承载多条独立的流，并在路径失效时向应用报告连接状态。最后一个问题需要应用用自己的操作编号和回执回答。网络层不会替用户再执行一次命令。
+Octoii Net authenticates the device by its public key and carries independent streams over an encrypted connection. It tells the application when a connection is lost. To answer the last question, the application needs request IDs and acknowledgments. Octoii Net never replays a command on your behalf.
 
-## 一次连接需要什么
+## How a connection works
 
-假设用户选择了 `studio/ark`。
+Suppose you select `studio/ark` on your phone.
 
-1. **找到服务。** Ark 从本地记录取出电脑的身份、应用协议和地址。已有 VPN 时，可以通过系统解析 MagicDNS 等名称，使用得到的 IP 地址。将来可由 Octoii Control Plane 提供同样的查询。
-2. **联系设备。** 有直达地址时可以直接拨号。两端也可以事先配置同一台自托管 Relay，让它转发加密流量。只有公钥、没有可达路径时，拨号会失败。
-3. **决定能做什么。** 电脑核对来访设备，Ark 检查服务权限。用户可以允许这台手机访问同步服务，同时拒绝它打开终端。
-4. **完成操作。** 终端、日志和文件传输各用自己的流。大量数据可能耗尽一条连接的流控额度，应用可以为文件传输另建连接。
+1. **Find the service.** Ark looks up the expected computer identity, application protocol and address in its local records. On an existing VPN, it can resolve names such as MagicDNS names through the operating system. An optional Octoii Control Plane directory is planned as another source of this information.
+2. **Reach the device.** Dial a known address directly or configure both ends to use the same self-hosted Relay. A public key alone gives you no route to the device.
+3. **Check permissions.** The computer verifies the connecting device. Ark decides whether it may open a terminal. The same phone can have permission to sync files without permission to run commands.
+4. **Run the operation.** Terminals, logs and file transfers can each use a separate stream. If a stalled transfer exhausts connection-wide flow control, the application can isolate bulk traffic on a second connection.
 
-## 选择接入方式
+## Choose how to connect
 
-今天可以把 Zig 库放进应用，也可以把它放进自己编写的独立进程。两者使用相同的网络实现。官方账号、系统虚拟网卡和常驻本机代理都不是前提。
+You can use the Zig library inside your application or run it in a separate process you own. Both use the same networking implementation. Neither requires an Octoii account, a virtual network interface or a resident local proxy.
 
-| 你要做的事 | 当前可用的办法 |
+| Goal | Approach |
 | --- | --- |
-| 给原生应用增加设备间通信 | 按[接入手册](HANDBOOK.md)跑通一次有身份核验的请求和回复 |
-| 让 CLI、GUI 同时连接同一台电脑 | 各自拥有端点，共用受保护的设备身份。需要中继时选用 draft2 拨号角色 |
-| 让预先登记的两端经中继通信 | 部署独立的 Go Relay，显式配置对端和证书信任 |
-| 不改已有 HTTP 服务就能跨设备访问 | 计划先验证单个固定目标的转发工具，当前没有可直接使用的通用转发命令 |
+| Connect two native applications | Follow the [handbook](HANDBOOK.md) to authenticate a peer and exchange a request and reply. |
+| Connect a CLI and a GUI to the same computer | Give each process its own endpoint and protect the shared device identity. For relayed connections, use the draft2 dialer role. |
+| Connect preconfigured devices through an intermediary | Run the standalone Go Relay and configure peer routes and certificate trust at both ends. |
+| Reach an existing HTTP server without changing it | A forwarding tool for a single fixed destination is planned. The project does not yet ship a general forwarding command. |
 
-服务目录、托管协调和共享 Agent 都是可选方向。现有 Relay 要求事先登记公钥。尚不能让一台陌生手机只凭扫码穿过阻断 UDP 的公网完成首次配对。
+A service directory, hosted coordination and a shared local Agent are optional directions. The current Relay requires advance registration of peer keys. Pairing a previously unknown phone over a network that blocks direct UDP still requires provisioning beyond scanning an invitation.
 
-## 在源码仓库里试用
+## Try it from a source checkout
 
-使用 Zig 0.17.1 和带 QUIC 服务端支持的 OpenSSL 3.5 或更新版本。下列命令从仓库根目录执行。
+Use Zig 0.17.1 and OpenSSL 3.5 or later with QUIC server support. From the repository root, run
 
 ```sh
 bash experiments/consumer/run.sh --minimal
 ```
 
-这个独立消费者通过公开接口启动两个回环端点，交换地址，校验请求和回复，并检查资源回收。它只使用测试身份。下载的 Zig 源码包只含库和使用文档，运行实验需要完整仓库。
+This standalone consumer starts two loopback endpoints through the public API, exchanges an address, checks both sides of a request and reply, and verifies resource cleanup. It uses test identities. The experiment requires a full checkout. The Zig source package includes the library and user documentation.
 
-- [接入手册](HANDBOOK.md)面向写应用的人，包含可运行示例和故障处理。
-- [工程指南](https://github.com/octoii-works/octoii-net/blob/main/docs/engineering.md)面向维护者，包含设计取舍、验证方法及交付流程。
-- [许可证](LICENSE)
+- [Handbook](HANDBOOK.md) for application integration, a runnable example and error handling
+- [Engineering guide](https://github.com/octoii-works/octoii-net/blob/main/docs/engineering.md) for design decisions, verification and packaging
+- [License](LICENSE)
