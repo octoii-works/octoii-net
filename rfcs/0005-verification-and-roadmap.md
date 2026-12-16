@@ -64,9 +64,9 @@ Release verification builds both the Zig SDK source package and the `octoii-rela
 
 ## 4. Evolution Roadmap and Acceptance Gates
 
-Capabilities below are **not yet shipped** in the current baseline and remain gated on explicit verification criteria before entering the stable SDK contract:
+The following criteria cover the implemented event loop and proposed networking features.
 
-### 4.1 Single-Loop Non-Blocking Event-Loop Integration (**In Progress**)
+### 4.1 Single-Loop Non-Blocking Event-Loop Integration (**Implemented in 0.2.0**)
 
 - **Specification**: See [RFC-0006](0006-endpoint-reactor.md) for the per-Endpoint single-Reactor design, callback isolation, non-blocking cancellation, and quantitative acceptance gates.
 - **Goal**: Replace fixed-interval polling wakes with a unified per-Endpoint Reactor using exact-deadline event-driven scheduling and non-blocking host wake handoffs so idle endpoints consume negligible CPU while preserving tail latency and thread safety.

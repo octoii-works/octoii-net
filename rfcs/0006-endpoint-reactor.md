@@ -89,9 +89,9 @@ All trust and control mutations linearize against monotonic counters:
 
 ---
 
-## 5. Migration Plan, Current Mainline Status (Post-0.1.0, Unreleased), and API Impact
+## 5. Reactor Integration and API Impact in 0.2.0
 
-The refactor proceeds incrementally on `main` (post-0.1.0 development; not yet tagged in a release) without retaining a parallel legacy polling engine:
+Version 0.2.0 uses one reactor for all three integration stages.
 
 1. **Phase 1 — Unified Direct Reactor (Implemented on main)**: Direct inbound listener and outbound IPv4/IPv6 client domains run in one per-Endpoint Reactor with multi-socket + control + exact nearest-deadline OS waits, strict non-fallback worker isolation for callbacks, and per-token synchronous `CancelToken` isolation.
 2. **Phase 2 — Single-Writer QUIC Ownership & SDK-Driven Event-Loop Host API (Implemented on main)**:

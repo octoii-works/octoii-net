@@ -1,12 +1,12 @@
 # Octoii Net roadmap
 
-**Next release candidate: 0.2.0.** The goal is to run an interactive Ark session through a single host event loop, keep it responsive during file transfers, and shut it down cleanly. A standalone consumer must demonstrate the same transport behavior without Ark.
+**0.2.0 qualification.** The goal is to run an interactive Ark session through a single host event loop, keep it responsive during file transfers, and shut it down cleanly. A standalone consumer must demonstrate the same transport behavior without Ark.
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
 ## What is ready for integration
 
-The latest published baseline is **0.1.0**. The following work is on the development branch and awaits release.
+The following milestones describe changes since **0.1.0**.
 
 | Milestone | Evidence | Remaining boundary |
 | --- | --- | --- |
@@ -18,10 +18,10 @@ Linux epoll evidence here comes from an ARM64 Linux virtual machine. The tests u
 
 ## D. Qualify 0.2.0
 
-Track the following checks against one release candidate. Check a box only when the result can be tied to a commit, platform and reproducible procedure.
+Use this checklist for each candidate. Record results against the exact commit or an identical implementation tree, with the platform and procedure in the release evidence.
 
 - [ ] **Public API.** Review the smallest useful set of identity, address, endpoint, connection and stream operations. Document changes since 0.1.0, including cancellation token ownership, callback lifetimes, buffer release, partial writes and retry behavior. Verify both synchronous and event-driven consumers against the packaged library.
-- [ ] **Ark integration.** Run an independent CLI and GUI against the same host identity. Verify service admission, a terminal request and reply, continuous logs, cancellation, revocation and a client restart. Confirm that a second client still works after the first exits. Keep the application responsible for execution approval and task recovery.
+- [ ] **Ark integration.** Run independent clients against the same host identity, including a real CLI and a single-loop integration harness. Verify service admission, a terminal request and reply, continuous logs, cancellation, revocation and a client restart. Confirm that a second client still works after the first exits. Keep the application responsible for execution approval and task recovery. Native GUI integration is a separate application milestone. Report any test adapter used.
 - [ ] **Responsiveness.** Measure cold start to first verified reply, active echo p50/p95/p99, timeouts and useful throughput. Compare idle, sustained bulk and stalled readers. Record overlap with actual receiver progress. Verify that losing a connection never causes an operation to be replayed automatically.
 - [ ] **Endurance.** Run at least one hour with repeated connection churn, cancellation, Relay interruption and ICE renegotiation. Record resource trends by segment. Verify bounded waits, no unexplained growth, no stranded workers and return of tracked allocations, descriptors and threads to baseline after teardown.
 - [ ] **Platform evidence.** Require green push checks including native Linux x86_64. Record macOS and Linux ARM64 results separately. Distinguish default builds from optional ICE, and cross-link checks from execution. Publish only the platform claims backed by those results.
