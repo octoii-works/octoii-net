@@ -587,6 +587,7 @@ pub fn stepListenerLocked(
 /// outbound IPv4 and IPv6 client domains, single-writer command queue, control wakeups,
 /// and nearest true deadline in one OS multiplexer loop with zero fixed-interval polling.
 fn reactorLoop(ep: *EndpointState) void {
+    defer openssl.threadStop();
     ep.writer_guard.enter();
     ep.cmd_queue.markRunning(ep.io);
     defer {
@@ -846,6 +847,7 @@ fn reactorLoop(ep: *EndpointState) void {
                 if (ep.tracker.reserveWorker()) |_| {
                     ep.group.concurrent(ep.io, struct {
                         fn run(a: Args) void {
+                            defer openssl.threadStop();
                             defer a.ep.tracker.releaseWorker();
                             completeInboundAdmission(
                                 a.ep,

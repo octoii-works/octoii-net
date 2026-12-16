@@ -1058,30 +1058,116 @@ PYEOF
         ip link del octoii0 2>/dev/null || ip tuntap del dev octoii0 mode tun
         echo "[guest] deleted octoii0 from Linux kernel"
     }
-    create_if
-    "\$IF_TMP/octoii-relay" -listen 0.0.0.0:19443 -tls-cert "\$IF_TMP/tls.crt" -tls-key "\$IF_TMP/tls.key" -allow-file "\$IF_TMP/peers" -max-live-peers 4 &
-    RELAY_PID=\$!
-    sleep 0.3
-    mkfifo "\$IF_TMP/to_zig" "\$IF_TMP/from_zig"
-    ./zig-out/bin/exp-if-disappear octoii0 198.51.100.1 19443 "\$IF_TMP/tls.crt" <"\$IF_TMP/to_zig" >"\$IF_TMP/from_zig" &
-    ZIG_PID=\$!
-    exec 3>"\$IF_TMP/to_zig"
-    exec 4<"\$IF_TMP/from_zig"
-    IFS= read -r -n 1 -t 20 SIG_D <&4
-    [[ "\$SIG_D" == "D" ]] || { echo "FAIL: expected D signal, got '\$SIG_D'" >&2; kill \$RELAY_PID \$ZIG_PID 2>/dev/null || true; exit 1; }
-    delete_if
-    printf 'D' >&3
-    IFS= read -r -n 1 -t 20 SIG_R <&4
-    [[ "\$SIG_R" == "R" ]] || { echo "FAIL: expected R signal, got '\$SIG_R'" >&2; kill \$RELAY_PID \$ZIG_PID 2>/dev/null || true; exit 1; }
-    create_if
-    printf 'R' >&3
-    exec 3>&-
-    exec 4<&-
-    wait \$ZIG_PID
-    kill -INT \$RELAY_PID 2>/dev/null || true
-    wait \$RELAY_PID 2>/dev/null || true
-    ip link del octoii0 2>/dev/null || true
+    check_process_logs_clean() {
+        local label="\$1" rc="\$2" log_file="\$3"
+        if [[ "\$rc" -ne 0 ]]; then
+            echo "FAIL: \${label} exited with non-zero status rc=\${rc}" >&2
+            cat "\$log_file" >&2
+            return 1
+        fi
+        if grep -Eiq '(segmentation fault|sigsegv|sigabrt|sigbus|aborted|panic:|fatal error|reached unreachable|stack trace|core dumped)' "\$log_file"; then
+            echo "FAIL: \${label} emitted crash/panic signature in log despite rc=\${rc}" >&2
+            cat "\$log_file" >&2
+            return 1
+        fi
+        return 0
+    }
+
+    # Negative control: prove check_process_logs_clean rejects BOTH non-zero exit AND rc=0 with crash text!
+    NEG_LOG="\$IF_TMP/neg_crash.log"
+    printf 'PROBE_CLEANUP_COMPLETE\nSegmentation fault at address 0x0\n' > "\$NEG_LOG"
+    if check_process_logs_clean "neg-crash-text" 0 "\$NEG_LOG" >/dev/null 2>&1; then
+        echo "FAIL: negative control did not catch rc=0 + segfault text" >&2
+        exit 1
+    fi
+    printf 'clean output\n' > "\$NEG_LOG"
+    if check_process_logs_clean "neg-nonzero-rc" 139 "\$NEG_LOG" >/dev/null 2>&1; then
+        echo "FAIL: negative control did not catch non-zero rc=139" >&2
+        exit 1
+    fi
+    echo "[ok] Process-exit & crash-signature gate negative controls verified"
+
+    run_if_disappear_iter() {
+        local iter="\$1"
+        local iter_dir="\$IF_TMP/iter_\${iter}"
+        mkdir -p "\$iter_dir"
+        local relay_out="\$iter_dir/relay.stdout"
+        local relay_err="\$iter_dir/relay.stderr"
+        local probe_err="\$iter_dir/probe.stderr"
+        create_if
+        "\$IF_TMP/octoii-relay" -listen 0.0.0.0:19443 -tls-cert "\$IF_TMP/tls.crt" -tls-key "\$IF_TMP/tls.key" -allow-file "\$IF_TMP/peers" -max-live-peers 4 >"\$relay_out" 2>"\$relay_err" &
+        local relay_pid=\$!
+        sleep 0.3
+        mkfifo "\$iter_dir/to_zig" "\$iter_dir/from_zig"
+        ./zig-out/bin/exp-if-disappear octoii0 198.51.100.1 19443 "\$IF_TMP/tls.crt" <"\$iter_dir/to_zig" >"\$iter_dir/from_zig" 2>"\$probe_err" &
+        local zig_pid=\$!
+        exec 3>"\$iter_dir/to_zig"
+        exec 4<"\$iter_dir/from_zig"
+        local sig_d="" sig_r=""
+        IFS= read -r -n 1 -t 20 sig_d <&4 || true
+        if [[ "\$sig_d" != "D" ]]; then
+            echo "FAIL(iter=\${iter}): expected D signal, got '\${sig_d}'" >&2
+            kill "\$relay_pid" "\$zig_pid" 2>/dev/null || true
+            wait "\$zig_pid" 2>/dev/null || true
+            wait "\$relay_pid" 2>/dev/null || true
+            echo "--- probe.stderr ---" >&2; cat "\$probe_err" >&2
+            echo "--- relay.stderr ---" >&2; cat "\$relay_err" >&2
+            return 1
+        fi
+        delete_if
+        printf 'D' >&3
+        IFS= read -r -n 1 -t 20 sig_r <&4 || true
+        if [[ "\$sig_r" != "R" ]]; then
+            echo "FAIL(iter=\${iter}): expected R signal, got '\${sig_r}'" >&2
+            kill "\$relay_pid" "\$zig_pid" 2>/dev/null || true
+            wait "\$zig_pid" 2>/dev/null || true
+            wait "\$relay_pid" 2>/dev/null || true
+            echo "--- probe.stderr ---" >&2; cat "\$probe_err" >&2
+            echo "--- relay.stderr ---" >&2; cat "\$relay_err" >&2
+            return 1
+        fi
+        create_if
+        printf 'R' >&3
+        exec 3>&-
+        exec 4<&-
+
+        local zig_rc=0 relay_rc=0
+        set +e
+        wait "\$zig_pid"
+        zig_rc=\$?
+        kill -INT "\$relay_pid" 2>/dev/null
+        wait "\$relay_pid"
+        relay_rc=\$?
+        set -e
+
+        if ! check_process_logs_clean "exp-if-disappear(iter=\${iter})" "\$zig_rc" "\$probe_err"; then
+            echo "=== [REPRO CAPTURED iter=\${iter}] zig_rc=\${zig_rc} relay_rc=\${relay_rc} ===" >&2
+            echo "--- FULL probe.stderr ---" >&2
+            cat "\$probe_err" >&2
+            echo "--- FULL relay.stderr ---" >&2
+            cat "\$relay_err" >&2
+            dmesg | tail -n 20 >&2 || true
+            return 1
+        fi
+        if ! check_process_logs_clean "octoii-relay(iter=\${iter})" "\$relay_rc" "\$relay_err"; then
+            echo "=== [RELAY FAIL iter=\${iter}] zig_rc=\${zig_rc} relay_rc=\${relay_rc} ===" >&2
+            cat "\$relay_err" >&2
+            return 1
+        fi
+        if ! grep -q "PROBE_CLEANUP_COMPLETE" "\$probe_err"; then
+            echo "FAIL(iter=\${iter}): missing PROBE_CLEANUP_COMPLETE marker in probe.stderr" >&2
+            cat "\$probe_err" >&2
+            return 1
+        fi
+        echo "[ok] B-E2.4 iter=\${iter} zig_rc=\${zig_rc} relay_rc=\${relay_rc} (separated probe/relay logs clean)"
+        delete_if
+    }
+
+    for iter in \$(seq 1 5); do
+        run_if_disappear_iter "\$iter"
+    done
     rm -rf "\$IF_TMP"
+    echo "PASS: REAL_LINUX_IF_DISAPPEAR_AND_RECOVER_VERIFIED (5/5 iterations clean exit, zig_rc=0, relay_rc=0, 0 crash signatures)"
     echo "ALL_LINUX_ARM64_VM_PATH_POLICY_CHECKS_PASSED"
     exit 0
 fi

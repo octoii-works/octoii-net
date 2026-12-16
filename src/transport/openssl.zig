@@ -5,6 +5,15 @@ const Identity = identity.Identity;
 
 pub const c = @import("c_openssl");
 
+/// Release OpenSSL thread-local state (`OPENSSL_thread_stop()`) before a pooled
+/// detached worker thread exits or returns to `std.Io.Threaded`, preventing races
+/// between glibc per-thread TLS destructors (`ossl_init_thread_stop`) and process-exit
+/// `atexit(OPENSSL_cleanup)` during `exit_group(0)`. Safe to call repeatedly; any
+/// subsequent OpenSSL call on a reused pooled thread lazily re-initializes TLS state.
+pub fn threadStop() void {
+    c.OPENSSL_thread_stop();
+}
+
 pub const Role = enum {
     client,
     server,
@@ -1037,4 +1046,13 @@ test "Shared client domain isolates per-connection peer pins and cert errors" {
     try std.testing.expect(!ok[3]);
     try std.testing.expectEqual(@as(c_long, c.X509_V_ERR_HOSTNAME_MISMATCH), verify_res[2]);
     try std.testing.expectEqual(@as(c_long, c.X509_V_ERR_APPLICATION_VERIFICATION), verify_res[3]);
+}
+
+test "openssl.threadStop safely clears and allows lazy re-init across repeated cycles" {
+    for (0..16) |i| {
+        const id = try Identity.fromSeed(@splat(@as(u8, @intCast(0x10 + i))));
+        var bundle = try createSelfSignedCert(id, .{});
+        bundle.deinit();
+        threadStop();
+    }
 }

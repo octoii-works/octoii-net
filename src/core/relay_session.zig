@@ -10,6 +10,7 @@ const liveness_mod = @import("../routing/liveness.zig");
 const recovery = @import("../routing/recovery.zig");
 const cmd = @import("../runtime/cmd.zig");
 const relay = @import("../transport/relay_client.zig");
+const openssl = @import("../transport/openssl.zig");
 const net_if = @import("../transport/net_if.zig");
 const ice = @import("../ice/agent.zig");
 const types = @import("types.zig");
@@ -1019,6 +1020,7 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
 /// and exits immediately (zero steady-state relay worker thread).
 pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
     const io = ep.io;
+    defer openssl.threadStop();
     defer ep.tracker.releaseWorker();
 
     var saved: ?SavedRelay = null;
@@ -1063,6 +1065,7 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
 /// driven by the single per-Endpoint Reactor).
 fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token: u64, cfg: relay.Config) void {
     const io = ep.io;
+    defer openssl.threadStop();
     defer ep.tracker.releaseTimer();
     defer ep.tracker.releaseWorker(); // TCP connect helper budget
     defer ep.tracker.releaseWorker(); // this worker task budget

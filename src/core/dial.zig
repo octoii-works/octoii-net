@@ -481,6 +481,7 @@ pub fn dialRaceCandidatesMode(
                 mode: DialRouteMode,
                 sh: *RaceShared,
             ) void {
+                defer openssl.threadStop();
                 defer ep.tracker.releaseWorker();
                 Worker.runLoop(ep, pid, proto, cands, dl, rev_seq, op, ext_cancel, mode, sh, true);
             }

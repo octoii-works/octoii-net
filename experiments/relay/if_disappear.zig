@@ -129,17 +129,17 @@ pub fn main(init: std.process.Init) !void {
     const relay_addr = Address{ .ip4 = .{ .bytes = parsed_ip4.bytes, .port = relay_port } };
 
     // Bind a real 127.0.0.1 loopback UDP trap socket + positive self-check drain.
-    const trap_sock = try (Address{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
-    defer trap_sock.close(io);
-    const trap_addr = trap_sock.address;
+    var trap_sock: ?std.Io.net.Socket = try (Address{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer if (trap_sock) |s| s.close(io);
+    const trap_addr = trap_sock.?.address;
     {
         const p = try (Address{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
         defer p.close(io);
         try p.send(io, &trap_addr, "trap-ok");
-        var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((try std.posix.poll(&pfd, 500)) != 1) return error.TrapSelfCheckFailed;
         var drain: [32]u8 = undefined;
-        _ = try trap_sock.receive(io, &drain);
+        _ = try trap_sock.?.receive(io, &drain);
     }
 
     // 1. Direct UDP endpoints strictly pinned to real Linux transient interface `iface_name`.
@@ -297,9 +297,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Confirm 127.0.0.1 loopback UDP trap received ZERO packets across all 3 phases!
-    var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.?.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     if ((try std.posix.poll(&pfd, 50)) != 0) return error.TrapReceivedCrossInterfacePacket;
 
+    // Close all remaining handles and run explicit shutdown -> budget check -> deinit -> socket close
+    // BEFORE reporting cleanup completion. Driver declares PASS only after verifying exit status & logs.
+    rc1.close();
+    rs1.close();
     dir_cli.shutdown();
     dir_srv.shutdown();
     rel_cli.shutdown();
@@ -310,5 +314,13 @@ pub fn main(init: std.process.Init) !void {
             return error.BudgetLeak;
         }
     }
-    std.debug.print("PASS: REAL_LINUX_IF_DISAPPEAR_AND_RECOVER_VERIFIED (iface={s}, direct UDP + Relay TCP gen 1->2, 0 trap packets, 0 leaks)\n", .{iface_name});
+    dir_cli.deinit();
+    dir_srv.deinit();
+    rel_cli.deinit();
+    rel_srv.deinit();
+    if (trap_sock) |s| {
+        s.close(io);
+        trap_sock = null;
+    }
+    std.debug.print("PROBE_CLEANUP_COMPLETE iface={s} direct_udp=ok relay_tcp_gen=1->2 trap_packets=0 budgets=0\n", .{iface_name});
 }
