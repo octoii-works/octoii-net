@@ -14,6 +14,7 @@
 const std = @import("std");
 const engine = @import("engine.zig");
 const dm_mod = @import("../routing/dial_machine.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const identity = @import("../identity.zig");
@@ -52,9 +53,10 @@ pub const DialFaultInjection = struct {
     inject_double_settlement: bool = false,
     mutate_enrollment_on_explicit: bool = false,
     bypass_post_revoke_winner_fence: bool = false,
+    inject_disallowed_direct_attempt: bool = false,
 };
 
-/// Independent Simulation-Layer Audit Observer for E1 dialing invariants.
+/// Independent Simulation-Layer Audit Observer for E1/E2 dialing & PathPolicy invariants.
 pub const DialObserver = struct {
     peer_revoked: bool = false,
     settlement_count: u64 = 0,
@@ -67,6 +69,7 @@ pub const DialObserver = struct {
     enrollment_mutations: u64 = 0,
     post_revoke_winners: u64 = 0,
     double_settlements: u64 = 0,
+    disallowed_direct_attempts: u64 = 0,
 
     pub fn observeRevoke(self: *DialObserver) void {
         self.peer_revoked = true;
@@ -74,6 +77,12 @@ pub const DialObserver = struct {
 
     pub fn observeAttemptStarted(self: *DialObserver) void {
         _ = self;
+    }
+
+    pub fn observeAttemptTarget(self: *DialObserver, allow_direct: bool, is_relay_logical: bool) void {
+        if (!allow_direct and !is_relay_logical) {
+            self.disallowed_direct_attempts += 1;
+        }
     }
 
     pub fn observeAbort(self: *DialObserver) void {
@@ -113,6 +122,7 @@ pub const DialObserver = struct {
         if (self.open_unclosed_conns != 0) return error.LeakedConnectionDetected;
         if (self.enrollment_mutations > 0) return error.EnrollmentMutationDetected;
         if (self.post_revoke_winners > 0) return error.PostRevokeWinnerDetected;
+        if (self.disallowed_direct_attempts > 0) return error.DisallowedDirectAttemptDetected;
     }
 };
 
@@ -169,10 +179,13 @@ pub const DialSummary = struct {
     cancels_enforced: u64,
     expiries_enforced: u64,
     route_rejections: u64,
+    policy_relay_only_wins: u64,
+    policy_rejections: u64,
     double_settlements: u64,
     leaked_connections: i64,
     enrollment_mutations: u64,
     post_revoke_winners: u64,
+    disallowed_direct_attempts: u64,
     final_active_handshakes: u32,
     total_turns: u64,
     max_stagnant_turns: u32,
@@ -338,6 +351,14 @@ pub const DialWorld = struct {
                         };
                         self.attempts_started += 1;
                         self.observer.observeAttemptStarted();
+                        const is_relay_logical = self.relay_snap.attached and
+                            self.relay_snap.peer_has_slot and
+                            self.relay_snap.peer_logical != null and
+                            peer_address.eqlNumericAddress(self.cands[sa.candidate_idx].address, self.relay_snap.peer_logical.?);
+                        self.observer.observeAttemptTarget(
+                            self.relay_snap.policy.allow_direct,
+                            is_relay_logical and !self.faults.inject_disallowed_direct_attempt,
+                        );
                         self.trace.record(self.clock.now_ns, seq, @intFromEnum(DialTraceTag.attempt_started), sa.attempt_id, sa.candidate_idx);
                         // Negative-control fault hook for enrollment immutability check.
                         if (self.is_explicit_dial and self.faults.mutate_enrollment_on_explicit) {
@@ -527,10 +548,13 @@ pub fn runCombinedDialReplay(backing_alloc: std.mem.Allocator, io: std.Io, seed:
         .cancels_enforced = 0,
         .expiries_enforced = 0,
         .route_rejections = 0,
+        .policy_relay_only_wins = 0,
+        .policy_rejections = 0,
         .double_settlements = 0,
         .leaked_connections = 0,
         .enrollment_mutations = 0,
         .post_revoke_winners = 0,
+        .disallowed_direct_attempts = 0,
         .final_active_handshakes = 0,
         .total_turns = 0,
         .max_stagnant_turns = 0,
@@ -730,6 +754,129 @@ pub fn runCombinedDialReplay(backing_alloc: std.mem.Allocator, io: std.Io, seed:
         }
     }
 
+    // E2 Slice 1 deterministic PathPolicy replay scenarios (4 scenarios -> 44 total).
+    {
+        const ro_policy = try path_policy.validateInit(.{ .allow_direct = false }, false, false);
+        const do_policy = try path_policy.validateInit(.{ .allow_relay = false }, true, false);
+        const trap_addr = std.Io.net.IpAddress{ .ip4 = .loopback(55501) };
+        const now_utc_ns: i96 = 1_750_000_000 * ns_per_s;
+        const exp_unix_s: u64 = 1_750_000_600;
+
+        // P1: Relay-only + direct-only PeerAddress ticket -> rejected by resolveAddressPlan, 0 attempts.
+        {
+            var direct_ticket = PeerAddress.fromPeerId(peer_id);
+            try direct_ticket.addDirect(trap_addr, exp_unix_s);
+            const snap = RelayConstraintSnapshot{
+                .policy = ro_policy,
+                .attached = true,
+                .strict = true,
+                .service_addr = svc_a,
+                .client_family = .ip4,
+                .peer_has_slot = true,
+                .peer_logical = logical4,
+            };
+            var resolved: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+            defer resolved.deinit(backing_alloc);
+            try std.testing.expectError(
+                error.NoRoute,
+                dm_mod.resolveAddressPlan(backing_alloc, direct_ticket, now_utc_ns, 0, snap, &.{}, &resolved),
+            );
+            var w = DialWorld.init(backing_alloc, io, seed ^ 0xE201, peer_id, &.{}, &.{}, 300 * ns_per_ms, 1, .direct_only, snap, .{}, true);
+            defer w.deinit();
+            _ = try w.schedule(0, .start_dial);
+            try w.runUntil(400 * ns_per_ms);
+            try w.observer.checkInvariants();
+            const r = w.result();
+            try std.testing.expect(!r.won and r.err.? == error.NoRoute and r.attempts_started == 0);
+            sum.policy_rejections += 1;
+            accumulate(&sum, &hasher, r, &w.observer);
+        }
+
+        // P2: Relay-only + mixed ticket (direct trap + matching Relay hint) -> routes ONLY to logical4, wins, 0 disallowed direct attempts.
+        {
+            var mixed_ticket = PeerAddress.fromPeerId(peer_id);
+            try mixed_ticket.addDirect(trap_addr, exp_unix_s);
+            try mixed_ticket.setRelayHint(.{ .address = svc_a, .expires_at_unix_s = exp_unix_s });
+            const snap = RelayConstraintSnapshot{
+                .policy = ro_policy,
+                .attached = true,
+                .strict = true,
+                .service_addr = svc_a,
+                .client_family = .ip4,
+                .peer_has_slot = true,
+                .peer_logical = logical4,
+            };
+            var resolved: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+            defer resolved.deinit(backing_alloc);
+            const mode = try dm_mod.resolveAddressPlan(backing_alloc, mixed_ticket, now_utc_ns, 0, snap, &.{}, &resolved);
+            try std.testing.expectEqual(@as(usize, 1), resolved.items.len);
+            try std.testing.expect(peer_address.eqlNumericAddress(resolved.items[0].address, logical4));
+            try std.testing.expect(!dm_mod.allowFamilyPrewarm(mode, snap));
+
+            const behs = [_]CandidateBehavior{.{ .succeed_after_ms = 25 }};
+            var w = DialWorld.init(backing_alloc, io, seed ^ 0xE202, peer_id, resolved.items, &behs, 300 * ns_per_ms, 1, mode, snap, .{}, true);
+            defer w.deinit();
+            _ = try w.schedule(0, .start_dial);
+            try w.runUntil(400 * ns_per_ms);
+            try w.observer.checkInvariants();
+            const r = w.result();
+            try std.testing.expect(r.won and r.attempts_started == 1);
+            sum.policy_relay_only_wins += 1;
+            accumulate(&sum, &hasher, r, &w.observer);
+        }
+
+        // P3: Relay-only + explicit override targeting trap_addr -> rejected by resolvePeerPlan, 0 attempts.
+        {
+            const snap = RelayConstraintSnapshot{
+                .policy = ro_policy,
+                .attached = true,
+                .strict = true,
+                .service_addr = svc_a,
+                .client_family = .ip4,
+                .peer_has_slot = true,
+                .peer_logical = logical4,
+            };
+            const ovr = [_]AddressCandidate{.{ .address = trap_addr }};
+            var resolved: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+            defer resolved.deinit(backing_alloc);
+            try std.testing.expectError(
+                error.NoRoute,
+                dm_mod.resolvePeerPlan(backing_alloc, 0, snap, &.{}, &ovr, &resolved),
+            );
+            var w = DialWorld.init(backing_alloc, io, seed ^ 0xE203, peer_id, &.{}, &.{}, 300 * ns_per_ms, 1, .any, snap, .{}, true);
+            defer w.deinit();
+            _ = try w.schedule(0, .start_dial);
+            try w.runUntil(400 * ns_per_ms);
+            try w.observer.checkInvariants();
+            const r = w.result();
+            try std.testing.expect(!r.won and r.err.? == error.NoRoute and r.attempts_started == 0);
+            sum.policy_rejections += 1;
+            accumulate(&sum, &hasher, r, &w.observer);
+        }
+
+        // P4: Direct-only (`allow_relay = false`) + relay-hint-only ticket -> rejected by resolveAddressPlan, 0 attempts.
+        {
+            var hint_ticket = PeerAddress.fromPeerId(peer_id);
+            try hint_ticket.setRelayHint(.{ .address = svc_a, .expires_at_unix_s = exp_unix_s });
+            const snap = RelayConstraintSnapshot{ .policy = do_policy };
+            var resolved: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+            defer resolved.deinit(backing_alloc);
+            try std.testing.expectError(
+                error.NoRoute,
+                dm_mod.resolveAddressPlan(backing_alloc, hint_ticket, now_utc_ns, 0, snap, &.{}, &resolved),
+            );
+            var w = DialWorld.init(backing_alloc, io, seed ^ 0xE204, peer_id, &.{}, &.{}, 300 * ns_per_ms, 1, .{ .relay_route = .{ .expected_service = svc_a } }, snap, .{}, true);
+            defer w.deinit();
+            _ = try w.schedule(0, .start_dial);
+            try w.runUntil(400 * ns_per_ms);
+            try w.observer.checkInvariants();
+            const r = w.result();
+            try std.testing.expect(!r.won and r.err.? == error.NoRoute and r.attempts_started == 0);
+            sum.policy_rejections += 1;
+            accumulate(&sum, &hasher, r, &w.observer);
+        }
+    }
+
     hasher.final(&sum.digest);
     return sum;
 }
@@ -745,6 +892,7 @@ fn accumulate(sum: *DialSummary, hasher: *std.crypto.hash.sha2.Sha256, r: DialRu
     sum.leaked_connections += obs.open_unclosed_conns;
     sum.enrollment_mutations += obs.enrollment_mutations;
     sum.post_revoke_winners += obs.post_revoke_winners;
+    sum.disallowed_direct_attempts += obs.disallowed_direct_attempts;
     sum.final_active_handshakes += r.final_active_handshakes;
     sum.total_turns += r.total_turns;
     if (r.max_stagnant_turns > sum.max_stagnant_turns) sum.max_stagnant_turns = r.max_stagnant_turns;
@@ -919,8 +1067,8 @@ test "E1 dial_sim: fixed-seed 40-scenario combined dial replay is bit-identical 
     try std.testing.expectEqual(r1.wins, r2.wins);
     try std.testing.expectEqual(r1.failures, r2.failures);
 
-    // Non-zero defense coverage across all E1 dimensions.
-    try std.testing.expectEqual(@as(u64, 40), r1.scenarios_run);
+    // Non-zero defense coverage across all E1 + E2 dimensions.
+    try std.testing.expectEqual(@as(u64, 44), r1.scenarios_run);
     try std.testing.expect(r1.wins > 0 and r1.failures > 0);
     try std.testing.expect(r1.aborted_attempts > 0);
     try std.testing.expect(r1.discarded_late_successes > 0);
@@ -929,13 +1077,92 @@ test "E1 dial_sim: fixed-seed 40-scenario combined dial replay is bit-identical 
     try std.testing.expect(r1.cancels_enforced > 0);
     try std.testing.expect(r1.expiries_enforced > 0);
     try std.testing.expect(r1.route_rejections > 0);
+    try std.testing.expect(r1.policy_relay_only_wins > 0);
+    try std.testing.expect(r1.policy_rejections > 0);
     // Zero observer violations and zero leaked budgets.
     try std.testing.expectEqual(@as(u64, 0), r1.double_settlements);
     try std.testing.expectEqual(@as(i64, 0), r1.leaked_connections);
     try std.testing.expectEqual(@as(u64, 0), r1.enrollment_mutations);
     try std.testing.expectEqual(@as(u64, 0), r1.post_revoke_winners);
+    try std.testing.expectEqual(@as(u64, 0), r1.disallowed_direct_attempts);
     try std.testing.expectEqual(@as(u32, 0), r1.final_active_handshakes);
 
     const r_other = try runCombinedDialReplay(alloc, io, seed ^ 0xFF);
     try std.testing.expect(!std.mem.eql(u8, &r1.digest, &r_other.digest));
+}
+
+test "E2 Slice 1 dial_sim: Relay-only negative controls (wrong hint, revoked precedence, observer fault injection)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const peer_id = (try identity.Identity.fromSeed(@splat(0xE2))).peerId();
+    const ro_policy = try path_policy.validateInit(.{ .allow_direct = false }, false, false);
+    const svc_a = std.Io.net.IpAddress{ .ip4 = .loopback(9443) };
+    const svc_wrong = std.Io.net.IpAddress{ .ip4 = .loopback(9444) };
+    const logical4 = std.Io.net.IpAddress{ .ip4 = .loopback(40001) };
+    const trap_addr = std.Io.net.IpAddress{ .ip4 = .loopback(55502) };
+    const now_utc_ns: i96 = 1_750_000_000 * ns_per_s;
+    const exp_unix_s: u64 = 1_750_000_600;
+
+    // 1. Mixed ticket with WRONG Relay hint under Relay-only -> error.NoRoute (never falls back to trap_addr).
+    {
+        var bad_hint_ticket = PeerAddress.fromPeerId(peer_id);
+        try bad_hint_ticket.addDirect(trap_addr, exp_unix_s);
+        try bad_hint_ticket.setRelayHint(.{ .address = svc_wrong, .expires_at_unix_s = exp_unix_s });
+        const snap = RelayConstraintSnapshot{
+            .policy = ro_policy,
+            .attached = true,
+            .strict = true,
+            .service_addr = svc_a,
+            .client_family = .ip4,
+            .peer_has_slot = true,
+            .peer_logical = logical4,
+        };
+        var out: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        defer out.deinit(alloc);
+        try std.testing.expectError(
+            error.NoRoute,
+            dm_mod.resolveAddressPlan(alloc, bad_hint_ticket, now_utc_ns, 0, snap, &.{}, &out),
+        );
+    }
+
+    // 2. Revoked peer under Relay-only -> error.PeerRevoked (separate from NoRoute).
+    {
+        const snap_rev = RelayConstraintSnapshot{
+            .policy = ro_policy,
+            .attached = true,
+            .strict = true,
+            .service_addr = svc_a,
+            .client_family = .ip4,
+            .peer_has_slot = true,
+            .peer_logical = null,
+            .peer_route_revoked = true,
+        };
+        var out: std.ArrayListUnmanaged(AddressCandidate) = .empty;
+        defer out.deinit(alloc);
+        try std.testing.expectError(
+            error.PeerRevoked,
+            dm_mod.resolvePeerPlan(alloc, 0, snap_rev, &.{}, null, &out),
+        );
+    }
+
+    // 3. Independent observer negative control: injected disallowed direct attempt under Relay-only MUST fail checkInvariants!
+    {
+        const snap = RelayConstraintSnapshot{
+            .policy = ro_policy,
+            .attached = true,
+            .strict = true,
+            .service_addr = svc_a,
+            .client_family = .ip4,
+            .peer_has_slot = true,
+            .peer_logical = logical4,
+        };
+        const cands = [_]AddressCandidate{.{ .address = logical4 }};
+        const behs = [_]CandidateBehavior{.{ .succeed_after_ms = 20 }};
+        var w = DialWorld.init(alloc, io, 0xE2F0, peer_id, &cands, &behs, 200 * ns_per_ms, 1, .{ .relay_route = .{ .expected_service = svc_a } }, snap, .{}, false);
+        defer w.deinit();
+        w.faults.inject_disallowed_direct_attempt = true;
+        _ = try w.schedule(0, .start_dial);
+        try w.runUntil(100 * ns_per_ms);
+        try std.testing.expectError(error.DisallowedDirectAttemptDetected, w.observer.checkInvariants());
+    }
 }

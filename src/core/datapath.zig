@@ -38,7 +38,8 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
                 if (!state.handleRequest(now)) return;
                 var buf: [probe.size]u8 = undefined;
                 probe.success(&buf, message.tx, keys.send, msg.from);
-                _ = route.sendDirect(&port.socket, ep.io, &buf);
+                const sock_ptr: ?*const std.Io.net.Socket = if (port.socket) |*s| s else null;
+                _ = route.sendDirect(sock_ptr, ep.io, &buf);
             },
             .success => {
                 if (state.reply(now, message.tx, route.tracker) and route.active == .relay)
@@ -131,7 +132,8 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
                         if (!state.start(now, tx, route.tracker)) break;
                         var packet: [probe.size]u8 = undefined;
                         probe.request(&packet, tx, keys.send);
-                        if (!route.sendDirect(&port.socket, ep.io, &packet)) {
+                        const sock_ptr: ?*const std.Io.net.Socket = if (port.socket) |*s| s else null;
+                        if (!route.sendDirect(sock_ptr, ep.io, &packet)) {
                             send_failed = true;
                             out.did_work = true;
                             switch (state.onSendFailed(now, route.active == .direct, route.tracker)) {

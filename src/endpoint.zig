@@ -6,6 +6,7 @@ const budget = @import("runtime/budget.zig");
 const sync = @import("runtime/sync.zig");
 const reactor = @import("runtime/reactor.zig");
 const path = @import("routing/path.zig");
+const path_policy = @import("routing/path_policy.zig");
 const recovery = @import("routing/recovery.zig");
 const relay = @import("transport/relay_client.zig");
 const openssl = @import("transport/openssl.zig");
@@ -39,6 +40,7 @@ pub const IceLoopbackFamily = types.IceLoopbackFamily;
 pub const IcePrefix = types.IcePrefix;
 pub const IceStunConfig = types.IceStunConfig;
 pub const IceConfig = types.IceConfig;
+pub const PathPolicy = types.PathPolicy;
 pub const RelayBinding = types.RelayBinding;
 pub const RelayPeer = types.RelayPeer;
 pub const Config = types.Config;
@@ -81,18 +83,20 @@ pub const Endpoint = struct {
     /// runtime it creates at a stable heap address.
     pub fn init(config: Config) InitError!Endpoint {
         try config.limits.validate();
+        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
         const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
         errdefer owned_rt.destroy();
-        return try initInternal(owned_rt.runtime(), config, owned_rt, .{});
+        return try initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, .{});
     }
 
     /// Host-integration constructor borrowing caller `Allocator` and `std.Io`.
     pub fn initWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
         try config.limits.validate();
-        return try initInternal(runtime, config, null, .{});
+        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+        return try initInternal(runtime, config, null, owned_policy, .{});
     }
 
-    fn initInternal(runtime: Runtime, config: Config, owned_rt: ?*OwnedRuntime, cert_spec: openssl.CertSpec) InitError!Endpoint {
+    fn initInternal(runtime: Runtime, config: Config, owned_rt: ?*OwnedRuntime, owned_policy: path_policy.OwnedPathPolicy, cert_spec: openssl.CertSpec) InitError!Endpoint {
         if (@sizeOf(EndpointState) > config.limits.max_tracked_memory) {
             return error.ResourceExhausted;
         }
@@ -120,6 +124,7 @@ pub const Endpoint = struct {
             .cert_bundle = cert_bundle,
             .require_hybrid_kex = config.require_hybrid_kex,
             .limits = config.limits,
+            .path_policy = owned_policy,
             .reactor_wake = reactor_wake,
             .on_reactor_shutdown = lifecycle.shutdownFromReactor,
         };
@@ -156,7 +161,8 @@ pub const Endpoint = struct {
         const st = self.state orelse return null;
         if (st.isClosing()) return null;
         const l = st.listener orelse return null;
-        return l.port.socket.address;
+        const sock = l.port.socket orelse return null;
+        return sock.address;
     }
 
     pub fn address(self: *const Endpoint) error{EndpointClosed}!PeerAddress {
@@ -225,8 +231,10 @@ pub const Endpoint = struct {
         const st = self.state orelse return error.EndpointClosed;
         if (!st.beginOp()) return error.EndpointClosed;
         defer st.endOp();
+        path_policy.checkDirectControlAction(st.path_policy, .prepare_outbound) catch return error.NoRoute;
         const engine = try dial.ensureClientEngine(st, family);
-        return engine.port.socket.address;
+        const sock = engine.port.socket orelse return error.NoRoute;
+        return sock.address;
     }
 
     pub fn attachRelay(self: *Endpoint, config: relay.Config, binding: RelayBinding) !void {
@@ -386,15 +394,17 @@ pub const Endpoint = struct {
 /// without exposing OpenSSL certificate internals on public `Config`.
 pub fn initWithCertSpecForTest(runtime: Runtime, config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
     try config.limits.validate();
-    return try Endpoint.initInternal(runtime, config, null, cert_spec);
+    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+    return try Endpoint.initInternal(runtime, config, null, owned_policy, cert_spec);
 }
 
 /// Package-internal owned-runtime test constructor allowing synthetic certificate fault injection.
 pub fn initOwnedWithCertSpecForTest(config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
     try config.limits.validate();
+    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
     const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
     errdefer owned_rt.destroy();
-    return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, cert_spec);
+    return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, cert_spec);
 }
 
 /// Explicitly unstable Reactor scheduling & wake diagnostics.

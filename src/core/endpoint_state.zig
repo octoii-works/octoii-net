@@ -2,6 +2,7 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
+const path_policy_mod = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
@@ -75,6 +76,7 @@ pub const EndpointState = struct {
     cert_bundle: openssl.CertBundle,
     require_hybrid_kex: bool,
     limits: Limits,
+    path_policy: path_policy_mod.OwnedPathPolicy = .{},
 
     mutex: sync.WakeableMutex = .{},
     cond: NotifyCond = .{},

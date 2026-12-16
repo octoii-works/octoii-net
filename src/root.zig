@@ -62,6 +62,7 @@ pub const RelayRole = relay_client.Role;
 pub const RelayConfig = relay_client.Config;
 pub const RelayBinding = endpoint.RelayBinding;
 pub const RelayPeer = endpoint.RelayPeer;
+pub const PathPolicy = endpoint.PathPolicy;
 pub const IceConfig = endpoint.IceConfig;
 pub const IceLoopbackFamily = endpoint.IceLoopbackFamily;
 pub const IcePrefix = endpoint.IcePrefix;
@@ -86,6 +87,7 @@ test {
     _ = @import("transport/ws.zig");
     _ = @import("transport/relay_client.zig");
     _ = @import("routing/path.zig");
+    _ = @import("routing/path_policy.zig");
     _ = @import("routing/path_decision.zig");
     _ = @import("routing/probe.zig");
     _ = @import("routing/adaptive.zig");

@@ -106,7 +106,9 @@ pub fn connectAddressAt(
 const RelayConstraintSnapshot = dial_machine.RelayConstraintSnapshot;
 
 fn snapshotRelayConstraints(st: *EndpointState, peer_id: PeerId) ConnectError!RelayConstraintSnapshot {
-    var snap = RelayConstraintSnapshot{};
+    var snap = RelayConstraintSnapshot{
+        .policy = st.path_policy,
+    };
     st.client_init_mutex.lockUncancelable(st.io);
     defer st.client_init_mutex.unlock(st.io);
     if (st.isClosing()) return error.EndpointClosed;
@@ -169,6 +171,7 @@ fn validateRouteModeLocked(
 ) ConnectError!void {
     switch (route_mode) {
         .relay_route => |rr| {
+            if (!st.path_policy.allow_relay) return error.NoRoute;
             const session = st.relay_session orelse return error.NoRoute;
             if (session.client != eng) return error.NoRoute;
             if (rr.expected_service) |svc| {
@@ -179,6 +182,7 @@ fn validateRouteModeLocked(
             try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
         },
         .direct_only => {
+            if (!st.path_policy.allow_direct) return error.NoRoute;
             if (eng.port.routes.len > 0) {
                 if (eng.port.strict_routes) return error.NoRoute;
                 if (eng.port.findRouteByPeer(peer_id) != null) return error.NoRoute;
@@ -188,8 +192,15 @@ fn validateRouteModeLocked(
             }
         },
         .any => {
+            if (!st.path_policy.allow_direct) {
+                if (!st.path_policy.allow_relay or eng.port.routes.len == 0) return error.NoRoute;
+                const route = eng.port.findRouteByPeer(peer_id) orelse return error.NoRoute;
+                try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
+                return;
+            }
             if (eng.port.routes.len > 0) {
                 if (eng.port.findRouteByPeer(peer_id)) |route| {
+                    if (!st.path_policy.allow_relay) return error.NoRoute;
                     try validateBoundRelayRouteLocked(st, eng, peer_id, alpn, remote_addr, route);
                 } else if (eng.port.strict_routes) {
                     return error.NoRoute;
@@ -603,16 +614,18 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
     const eng = alloc.create(ClientEngine) catch return error.OutOfMemory;
     errdefer alloc.destroy(eng);
 
-    const bind_addr: std.Io.net.IpAddress = switch (family) {
-        .ip4 => .{ .ip4 = .unspecified(0) },
-        .ip6 => .{ .ip6 = .unspecified(0) },
-    };
-    const sock = bind_addr.bind(st.io, .{
-        .mode = .dgram,
-        .protocol = .udp,
-        .ip6_only = if (family == .ip6) true else null,
-    }) catch return error.NoRoute;
-    errdefer sock.close(st.io);
+    const maybe_sock: ?std.Io.net.Socket = if (st.path_policy.allowUdpSocket()) blk: {
+        const bind_addr: std.Io.net.IpAddress = switch (family) {
+            .ip4 => .{ .ip4 = .unspecified(0) },
+            .ip6 => .{ .ip6 = .unspecified(0) },
+        };
+        break :blk bind_addr.bind(st.io, .{
+            .mode = .dgram,
+            .protocol = .udp,
+            .ip6_only = if (family == .ip6) true else null,
+        }) catch return error.NoRoute;
+    } else null;
+    errdefer if (maybe_sock) |s| s.close(st.io);
 
     const client_ctx = openssl.createSharedClientCtx(
         &st.cert_bundle,
@@ -631,7 +644,12 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
 
     eng.* = .{
         .family = family,
-        .port = .{ .socket = sock },
+        .port = .{
+            .socket = maybe_sock,
+            .family = family,
+            .direct_disabled = !st.path_policy.allow_direct,
+            .strict_routes = !st.path_policy.allow_direct,
+        },
         .client_ctx = client_ctx,
         .domain_ssl = domain_ssl,
         .dgram_pair = dgram_pair,

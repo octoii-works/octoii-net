@@ -197,11 +197,12 @@ pub const Route = struct {
     head: usize = 0,
     count: usize = 0,
 
-    pub fn sendDirect(self: *const Route, socket: *const std.Io.net.Socket, io: std.Io, data: []const u8) bool {
+    pub fn sendDirect(self: *const Route, socket: ?*const std.Io.net.Socket, io: std.Io, data: []const u8) bool {
         if (self.carrier) |c| return c.send(c.context, data);
         if (self.ice_checks != null) return false; // Never send UDP to a synthetic ICE tuple.
+        const sock = socket orelse return false;
         const dest = self.direct();
-        socket.send(io, &dest, data) catch return false;
+        sock.send(io, &dest, data) catch return false;
         return true;
     }
 
@@ -325,17 +326,24 @@ pub const Route = struct {
 };
 
 pub const Port = struct {
-    socket: std.Io.net.Socket,
+    /// Underlying UDP socket when direct UDP is permitted; `null` under strict Relay-only
+    /// policy so zero direct UDP descriptors exist in the OS kernel.
+    socket: ?std.Io.net.Socket = null,
+    family: std.Io.net.IpAddress.Family = .ip4,
+    direct_disabled: bool = false,
     closed: bool = false,
     routes: []*Route = &.{},
-    /// When true (legacy dedicated single-peer `attachRelay`), packets whose address
-    /// does not match any bound route are dropped instead of falling through to UDP.
+    /// When true (legacy dedicated single-peer `attachRelay` or strict Relay-only policy),
+    /// packets whose address does not match any bound route are dropped instead of falling
+    /// through to UDP.
     strict_routes: bool = false,
     /// Optional relay link wakeup signaled whenever a datagram is enqueued onto a relay route.
     relay_wake: std.atomic.Value(?*wake.WakeSignal) = .init(null),
 
     pub fn close(self: *Port, io: std.Io) void {
-        if (!self.closed) self.socket.close(io);
+        if (!self.closed) {
+            if (self.socket) |s| s.close(io);
+        }
         self.closed = true;
     }
 
@@ -415,13 +423,18 @@ pub const Port = struct {
                         relay_enqueued = true;
                         continue;
                     }
-                    _ = route.sendDirect(&self.socket, io, data);
+                    if (self.direct_disabled) continue;
+                    const sock_ptr: ?*const std.Io.net.Socket = if (self.socket) |*s| s else null;
+                    _ = route.sendDirect(sock_ptr, io, data);
                     continue;
-                } else if (self.strict_routes or self.findDirect(dst) != null) {
+                } else if (self.strict_routes or self.direct_disabled or self.findDirect(dst) != null) {
                     continue;
                 }
             }
-            self.socket.send(io, &dst, data) catch {};
+            if (self.direct_disabled) continue;
+            if (self.socket) |s| {
+                s.send(io, &dst, data) catch {};
+            }
         }
         if (relay_enqueued) {
             if (self.relay_wake.load(.acquire)) |w| w.signal();
@@ -430,7 +443,7 @@ pub const Port = struct {
     }
 
     pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage, source: ?*Route) void {
-        if (self.closed) return;
+        if (self.closed or self.direct_disabled) return;
         if (self.routes.len > 0) {
             if (source) |route| {
                 if (route.revoked or route.opening) return;

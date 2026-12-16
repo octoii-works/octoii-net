@@ -3,6 +3,7 @@ const std = @import("std");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const cmd = @import("../runtime/cmd.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
@@ -31,11 +32,13 @@ pub fn exportAddress(st: *EndpointState) error{EndpointClosed}!PeerAddress {
 
     l.mutex.lockUncancelable(st.io);
     const strict_relay_listener = l.port.strict_routes;
-    const bound_addr = l.port.socket.address;
+    const maybe_bound_addr: ?std.Io.net.IpAddress = if (l.port.socket) |s| s.address else null;
     l.mutex.unlock(st.io);
 
-    if (!strict_relay_listener) {
-        out.addDirect(bound_addr, null) catch {};
+    if (path_policy.allowDirectAddressExport(st.path_policy, strict_relay_listener)) {
+        if (maybe_bound_addr) |bound_addr| {
+            out.addDirect(bound_addr, null) catch {};
+        }
     }
     return out;
 }

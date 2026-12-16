@@ -2,6 +2,7 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const budget = @import("../runtime/budget.zig");
 const cmd = @import("../runtime/cmd.zig");
@@ -561,9 +562,10 @@ pub const Connection = struct {
     /// The caller owns both handles and closes the stream after this returns.
     /// Successful negotiation still requires authenticated path validation before promotion.
     pub fn negotiateIce(self: *Connection, stream: *Stream, opts: IoOptions) !void {
-        if (!ice.enabled) return error.IceUnavailable;
         const cs = self.state orelse return error.ConnectionClosed;
         const ep = cs.endpoint;
+        try path_policy.checkDirectControlAction(ep.path_policy, .negotiate_ice);
+        if (!ice.enabled) return error.IceUnavailable;
         if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
         if (cs.ephemeral_route) |r| r.retain();

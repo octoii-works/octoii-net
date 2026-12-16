@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
 const path = @import("../routing/path.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
 
 pub const PeerId = identity.PeerId;
@@ -16,6 +17,7 @@ pub const CancelToken = sync.CancelToken;
 pub const IceLoopbackFamily = path.IceLoopbackFamily;
 pub const IcePrefix = path.IcePrefix;
 pub const IceStunConfig = path.IceStunConfig;
+pub const PathPolicy = path_policy.PathPolicy;
 
 /// Experimental single-peer ICE profile.
 /// Defaults strictly to IPv4 loopback (`127.0.0.1`, `typ host` only, no STUN).
@@ -72,11 +74,16 @@ pub const Config = struct {
     /// Local Ed25519 identity. When `null`, generated automatically via the runtime's `std.Io`.
     identity: ?Identity = null,
     /// Optional UDP address to bind and accept incoming QUIC connections on.
+    /// Must be `null` when `path_policy.allow_direct == false` (Relay-only listeners
+    /// bind no direct UDP socket and initialize via `attachRelay` / `attachRelayPeers`).
     listen_address: ?std.Io.net.IpAddress = null,
     /// Finite resource limits enforced identically in both `init` and `initWithRuntime`.
     limits: Limits = .{},
     /// If true, require hybrid PQ key exchange (`X25519MLKEM768`).
     require_hybrid_kex: bool = false,
+    /// Local path and egress constraints enforced on every socket, candidate, probe,
+    /// address export, Relay connection, reconnect, and wakeup owned by this Endpoint.
+    path_policy: PathPolicy = .{},
 };
 
 pub const AdmissionDecision = enum {
@@ -118,6 +125,8 @@ pub const AsyncConnectAddressOptions = struct {
 
 pub const InitError = error{
     InvalidLimits,
+    InvalidPathPolicy,
+    UnsupportedPathPolicy,
     OutOfMemory,
     OpenSslError,
     ResourceExhausted,

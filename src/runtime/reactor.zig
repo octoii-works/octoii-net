@@ -191,16 +191,18 @@ pub fn stepClientLocked(
     const domain_ssl = eng.domain_ssl orelse return res;
 
     if (sock_readable) {
-        // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
-        var burst: usize = 0;
-        while (burst < 32) : (burst += 1) {
-            const msg = wake.tryRecvUdpNonBlock(eng.port.socket.handle, rx_buf) orelse break;
-            res.did_work = true;
-            res.udp_packets += 1;
-            receiveUdp(ep, eng, msg);
+        if (eng.port.socket) |sock| {
+            // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
+            var burst: usize = 0;
+            while (burst < 32) : (burst += 1) {
+                const msg = wake.tryRecvUdpNonBlock(sock.handle, rx_buf) orelse break;
+                res.did_work = true;
+                res.udp_packets += 1;
+                receiveUdp(ep, eng, msg);
+            }
+            // If we hit the fairness cap, schedule an immediate continuation without sleeping.
+            if (burst == 32) res.next_deadline_ns = now_ns;
         }
-        // If we hit the fairness cap, schedule an immediate continuation without sleeping.
-        if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
     // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
@@ -304,15 +306,17 @@ pub fn stepListenerLocked(
     const lssl = l.listener_ssl orelse return res;
 
     if (sock_readable) {
-        // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
-        var burst: usize = 0;
-        while (burst < 32) : (burst += 1) {
-            const msg = wake.tryRecvUdpNonBlock(l.port.socket.handle, rx_buf) orelse break;
-            res.did_work = true;
-            res.udp_packets += 1;
-            receiveUdp(ep, l, msg);
+        if (l.port.socket) |sock| {
+            // Bounded non-blocking burst drain (32 packets/turn fairness cap, zero timeout spin).
+            var burst: usize = 0;
+            while (burst < 32) : (burst += 1) {
+                const msg = wake.tryRecvUdpNonBlock(sock.handle, rx_buf) orelse break;
+                res.did_work = true;
+                res.udp_packets += 1;
+                receiveUdp(ep, l, msg);
+            }
+            if (burst == 32) res.next_deadline_ns = now_ns;
         }
-        if (burst == 32) res.next_deadline_ns = now_ns;
     }
 
     // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
@@ -621,19 +625,25 @@ fn reactorLoop(ep: *EndpointState) void {
         var relay_idx: ?usize = null;
 
         if (l_opt) |l| {
-            l_idx = n_socks;
-            interests[n_socks] = .{ .fd = l.port.socket.handle, .want_read = true };
-            n_socks += 1;
+            if (l.port.socket) |sock| {
+                l_idx = n_socks;
+                interests[n_socks] = .{ .fd = sock.handle, .want_read = true };
+                n_socks += 1;
+            }
         }
         if (cv4_opt) |cl| {
-            cv4_idx = n_socks;
-            interests[n_socks] = .{ .fd = cl.port.socket.handle, .want_read = true };
-            n_socks += 1;
+            if (cl.port.socket) |sock| {
+                cv4_idx = n_socks;
+                interests[n_socks] = .{ .fd = sock.handle, .want_read = true };
+                n_socks += 1;
+            }
         }
         if (cv6_opt) |cl| {
-            cv6_idx = n_socks;
-            interests[n_socks] = .{ .fd = cl.port.socket.handle, .want_read = true };
-            n_socks += 1;
+            if (cl.port.socket) |sock| {
+                cv6_idx = n_socks;
+                interests[n_socks] = .{ .fd = sock.handle, .want_read = true };
+                n_socks += 1;
+            }
         }
         if (relay_opt) |rs| {
             if (rs.active_client) |rc| {

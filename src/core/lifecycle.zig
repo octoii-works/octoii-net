@@ -19,6 +19,20 @@ const EndpointState = endpoint_state.EndpointState;
 const ConnectionState = connection_mod.ConnectionState;
 
 pub fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) InitError!void {
+    _ = try startListenerInternal(state, listen_addr, std.meta.activeTag(listen_addr));
+}
+
+/// Initialize a socketless `ListenerEngine` for strict Relay-only endpoints
+/// (`path_policy.allow_direct == false`). Opens ZERO UDP descriptors in the OS kernel.
+pub fn startRelayOnlyListener(state: *EndpointState, family: std.Io.net.IpAddress.Family) InitError!*ListenerEngine {
+    return startListenerInternal(state, null, family);
+}
+
+fn startListenerInternal(
+    state: *EndpointState,
+    listen_addr: ?std.Io.net.IpAddress,
+    family: std.Io.net.IpAddress.Family,
+) InitError!*ListenerEngine {
     const alloc = state.allocator();
 
     const eng = try alloc.create(ListenerEngine);
@@ -28,14 +42,22 @@ pub fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) I
     errdefer alloc.free(admission_slots);
     @memset(admission_slots, .{});
 
-    const sock = try listen_addr.bind(state.io, .{
-        .mode = .dgram,
-        .protocol = .udp,
-    });
-    errdefer sock.close(state.io);
+    const maybe_sock: ?std.Io.net.Socket = if (listen_addr) |addr|
+        try addr.bind(state.io, .{
+            .mode = .dgram,
+            .protocol = .udp,
+        })
+    else
+        null;
+    errdefer if (maybe_sock) |s| s.close(state.io);
 
     eng.* = .{
-        .port = .{ .socket = sock },
+        .port = .{
+            .socket = maybe_sock,
+            .family = family,
+            .direct_disabled = !state.path_policy.allow_direct,
+            .strict_routes = !state.path_policy.allow_direct,
+        },
         .alpn_policy = .{
             .ctx = state,
             .match_fn = EndpointState.matchRegisteredAlpn,
@@ -67,6 +89,17 @@ pub fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) I
 
     state.client_init_mutex.lockUncancelable(state.io);
     defer state.client_init_mutex.unlock(state.io);
+    if (state.isClosing()) return error.ConcurrencyUnavailable;
+    if (state.listener) |existing| {
+        // Concurrent call already created listener; clean up our duplicate.
+        c.SSL_free(lssl);
+        eng.dgram_pair.deinit();
+        c.SSL_CTX_free(eng.server_ctx);
+        if (maybe_sock) |s| s.close(state.io);
+        alloc.free(admission_slots);
+        alloc.destroy(eng);
+        return existing;
+    }
     state.listener = eng;
     state.listener_atomic.store(eng, .release);
     errdefer {
@@ -75,6 +108,7 @@ pub fn startListener(state: *EndpointState, listen_addr: std.Io.net.IpAddress) I
     }
 
     try reactor.startLocked(state);
+    return eng;
 }
 
 pub fn shutdownAll(self: *EndpointState) void {

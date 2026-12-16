@@ -14,6 +14,7 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
+const path_policy = @import("path_policy.zig");
 
 const AddressCandidate = identity.AddressCandidate;
 const PeerAddress = peer_address.PeerAddress;
@@ -53,6 +54,7 @@ pub const RouteMode = union(enum) {
 /// Immutable point-in-time snapshot of local Relay route constraints captured by the
 /// runtime under lock before invoking pure candidate / route decisions.
 pub const RelayConstraintSnapshot = struct {
+    policy: path_policy.OwnedPathPolicy = .{},
     attached: bool = false,
     strict: bool = false,
     service_addr: ?std.Io.net.IpAddress = null,
@@ -97,6 +99,13 @@ pub fn checkRoutePolicy(
     family: std.Io.net.IpAddress.Family,
     relay_snap: RelayConstraintSnapshot,
 ) DialError!void {
+    if (!relay_snap.policy.allow_relay) {
+        if (route_mode == .relay_route or relay_snap.peer_has_slot) return error.NoRoute;
+    }
+    if (!relay_snap.policy.allow_direct) {
+        if (!relay_snap.attached or !relay_snap.peer_has_slot) return error.NoRoute;
+        if (route_mode == .direct_only) return error.NoRoute;
+    }
     if (relay_snap.attached) {
         switch (route_mode) {
             .direct_only => {
@@ -124,6 +133,7 @@ pub fn checkRoutePolicy(
 /// Decide whether pre-warming client engines for candidate IP families is permitted
 /// under the active Relay constraint snapshot.
 pub fn allowFamilyPrewarm(route_mode: RouteMode, relay_snap: RelayConstraintSnapshot) bool {
+    if (!relay_snap.policy.allow_direct) return false;
     if (relay_snap.attached) {
         if (route_mode == .direct_only) {
             if (relay_snap.strict or relay_snap.peer_has_slot) return false;
@@ -173,11 +183,12 @@ pub fn resolveAddressPlan(
 
     if (id_only) {
         if (relay_snap.peer_has_slot) {
-            const logical = relay_snap.peer_logical orelse return error.NoRoute;
+            if (!relay_snap.policy.allow_relay) return error.NoRoute;
+            const logical = relay_snap.peer_logical orelse return if (relay_snap.peer_route_revoked) error.PeerRevoked else error.NoRoute;
             try out_cands.append(alloc, .{ .address = logical, .origin = .configured, .expires_at_ns = null });
             return .{ .relay_route = .{ .expected_service = null } };
         }
-        if (relay_snap.strict) return error.NoRoute;
+        if (!relay_snap.policy.allow_direct or relay_snap.strict) return error.NoRoute;
         try out_cands.appendSlice(alloc, enrolled_cands);
         return .direct_only;
     }
@@ -185,11 +196,12 @@ pub fn resolveAddressPlan(
     if (direct_eps.len == 0) {
         // Explicit relay hint only: must match an already-configured local Relay route
         // for this peer and must be unexpired. Never dial the hint as a peer UDP address.
+        if (!relay_snap.policy.allow_relay) return error.NoRoute;
         const hint = maybe_relay_hint orelse return error.NoRoute;
         const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
         const svc = relay_snap.service_addr orelse return error.NoRoute;
         if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
-        const logical = relay_snap.peer_logical orelse return error.NoRoute;
+        const logical = relay_snap.peer_logical orelse return if (relay_snap.peer_route_revoked) error.PeerRevoked else error.NoRoute;
         try out_cands.append(alloc, .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns });
         return .{ .relay_route = .{ .expected_service = hint.address } };
     }
@@ -197,7 +209,7 @@ pub fn resolveAddressPlan(
     if (maybe_relay_hint == null) {
         // Explicit direct list only: never bypass local restricted/relay route and
         // never fall back to enrolled candidates on expiry or rejection.
-        if (relay_snap.peer_has_slot or relay_snap.strict) return error.NoRoute;
+        if (!relay_snap.policy.allow_direct or relay_snap.peer_has_slot or relay_snap.strict) return error.NoRoute;
         var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
         const n = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
         try out_cands.appendSlice(alloc, stack_cands[0..n]);
@@ -206,15 +218,16 @@ pub fn resolveAddressPlan(
 
     // Direct list plus relay hint: local route constraints take precedence.
     if (relay_snap.peer_has_slot) {
+        if (!relay_snap.policy.allow_relay) return error.NoRoute;
         const hint = maybe_relay_hint.?;
         const hint_exp_ns = peer_address.remainingMonotonicDeadline(hint.expires_at_unix_s, now_utc_ns, now_mono_ns) catch return error.NoRoute;
         const svc = relay_snap.service_addr orelse return error.NoRoute;
         if (!peer_address.eqlNumericAddress(svc, hint.address)) return error.NoRoute;
-        const logical = relay_snap.peer_logical orelse return error.NoRoute;
+        const logical = relay_snap.peer_logical orelse return if (relay_snap.peer_route_revoked) error.PeerRevoked else error.NoRoute;
         try out_cands.append(alloc, .{ .address = logical, .origin = .hint, .expires_at_ns = hint_exp_ns });
         return .{ .relay_route = .{ .expected_service = hint.address } };
     }
-    if (relay_snap.strict) return error.NoRoute;
+    if (!relay_snap.policy.allow_direct or relay_snap.strict) return error.NoRoute;
     var stack_cands: [PeerAddress.max_direct_candidates]AddressCandidate = undefined;
     const n = collectUnexpiredDirectHints(direct_eps, now_utc_ns, now_mono_ns, &stack_cands);
     try out_cands.appendSlice(alloc, stack_cands[0..n]);
@@ -233,6 +246,25 @@ pub fn resolvePeerPlan(
     override_cands: ?[]const AddressCandidate,
     out_cands: *std.ArrayListUnmanaged(AddressCandidate),
 ) DialError!RouteMode {
+    if (!relay_snap.policy.allow_direct) {
+        // Relay-only policy: direct UDP override and enrolled candidates are forbidden.
+        // Only an attached local Relay slot for this peer may be dialed.
+        if (!relay_snap.policy.allow_relay or !relay_snap.attached or !relay_snap.peer_has_slot) {
+            return error.NoRoute;
+        }
+        const logical = relay_snap.peer_logical orelse return if (relay_snap.peer_route_revoked) error.PeerRevoked else error.NoRoute;
+        if (override_cands) |ovr| {
+            for (ovr) |cand| {
+                if (!cand.isExpired(now_mono_ns) and peer_address.eqlNumericAddress(cand.address, logical)) {
+                    try out_cands.append(alloc, cand);
+                }
+            }
+            if (out_cands.items.len == 0) return error.NoRoute;
+            return .{ .relay_route = .{ .expected_service = null } };
+        }
+        try out_cands.append(alloc, .{ .address = logical, .origin = .configured, .expires_at_ns = null });
+        return .{ .relay_route = .{ .expected_service = null } };
+    }
     if (override_cands) |ovr| {
         for (ovr) |cand| {
             if (!cand.isExpired(now_mono_ns)) {
@@ -246,7 +278,7 @@ pub fn resolvePeerPlan(
             try out_cands.append(alloc, cand);
         }
     }
-    if (out_cands.items.len == 0 and relay_snap.peer_has_slot) {
+    if (out_cands.items.len == 0 and relay_snap.peer_has_slot and relay_snap.policy.allow_relay) {
         if (relay_snap.peer_logical) |logical| {
             try out_cands.append(alloc, .{ .address = logical, .origin = .configured, .expires_at_ns = null });
         } else if (relay_snap.peer_route_revoked) {

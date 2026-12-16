@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, path_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
         \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
@@ -240,13 +240,14 @@ pub fn main(init: std.process.Init) !void {
         const d1 = try dial_sim.runCombinedDialReplay(alloc, io, seed);
         const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
 
-        if (d1.double_settlements != 0 or d1.leaked_connections != 0 or d1.enrollment_mutations != 0 or d1.post_revoke_winners != 0) {
+        if (d1.double_settlements != 0 or d1.leaked_connections != 0 or d1.enrollment_mutations != 0 or d1.post_revoke_winners != 0 or d1.disallowed_direct_attempts != 0) {
             return error.SecurityInvariantViolation;
         }
         if (d1.final_active_handshakes != 0) return error.ResourceImbalance;
         if (d1.scenarios_run == 0 or d1.aborted_attempts == 0 or d1.discarded_late_successes == 0 or
             d1.dispatch_cap_failures == 0 or d1.revocations_enforced == 0 or d1.cancels_enforced == 0 or
-            d1.expiries_enforced == 0 or d1.route_rejections == 0)
+            d1.expiries_enforced == 0 or d1.route_rejections == 0 or
+            d1.policy_relay_only_wins == 0 or d1.policy_rejections == 0)
         {
             return error.InsufficientCoverage;
         }
@@ -267,7 +268,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         std.debug.print(
-            "[DIAL] PASS wall_ms={d} replay_wall_ms={d} scenarios={d} wins/fails={d}/{d} started={d} aborted={d} late_disc={d} cap_rej={d} rev/cancel/exp/route={d}/{d}/{d}/{d} viol_dbl/leak/enroll/rev={d}/{d}/{d}/{d} final_hs={d} sha256={s}\n",
+            "[DIAL] PASS wall_ms={d} replay_wall_ms={d} scenarios={d} wins/fails={d}/{d} started={d} aborted={d} late_disc={d} cap_rej={d} rev/cancel/exp/route/pol_win/pol_rej={d}/{d}/{d}/{d}/{d}/{d} viol_dbl/leak/enroll/rev/dir={d}/{d}/{d}/{d}/{d} final_hs={d} sha256={s}\n",
             .{
                 wall1_ms,
                 replay_wall_ms,
@@ -282,10 +283,13 @@ pub fn main(init: std.process.Init) !void {
                 d1.cancels_enforced,
                 d1.expiries_enforced,
                 d1.route_rejections,
+                d1.policy_relay_only_wins,
+                d1.policy_rejections,
                 d1.double_settlements,
                 d1.leaked_connections,
                 d1.enrollment_mutations,
                 d1.post_revoke_winners,
+                d1.disallowed_direct_attempts,
                 d1.final_active_handshakes,
                 hex,
             },

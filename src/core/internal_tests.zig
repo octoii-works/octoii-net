@@ -9336,3 +9336,457 @@ test "E1 carrier local send rejection distinguishes transient retry vs persisten
         l.mutex.unlock(io);
     }
 }
+
+test "E2 Slice 1: PathPolicy init validation, zero-UDP Relay-only socket invariants, and direct-only Relay rejection" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rt = endpoint.Runtime{ .io = io, .allocator = alloc };
+
+    const id_a = try Identity.fromSeed(@splat(0xe1));
+    const id_b = try Identity.fromSeed(@splat(0xe2));
+    const relay_client = @import("../transport/relay_client.zig");
+    const dummy_relay_cfg = relay_client.Config{
+        .address = .{ .ip4 = .loopback(19443) },
+        .server_name = "localhost",
+        .ca_file = "/nonexistent-ca.pem",
+    };
+
+    // 1. Fail-closed invalid / unsupported policies at Endpoint.initWithRuntime.
+    try std.testing.expectError(error.InvalidPathPolicy, Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .path_policy = .{ .allow_direct = false, .allow_relay = false },
+    }));
+    try std.testing.expectError(error.InvalidPathPolicy, Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .path_policy = .{ .allow_direct = false },
+    }));
+    try std.testing.expectError(error.InvalidPathPolicy, Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .path_policy = .{ .required_interface = "" },
+    }));
+    try std.testing.expectError(error.InvalidPathPolicy, Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .path_policy = .{ .required_interface = "lo0\x00bad" },
+    }));
+    try std.testing.expectError(error.UnsupportedPathPolicy, Endpoint.initWithRuntime(rt, .{
+        .identity = id_a,
+        .path_policy = .{ .required_interface = "lo0" },
+    }));
+
+    // 2. Relay-only Endpoint invariants: zero UDP sockets, identity-only export, direct control rejected.
+    {
+        var ro = try Endpoint.initWithRuntime(rt, .{
+            .identity = id_a,
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer ro.deinit();
+
+        try std.testing.expectEqual(@as(?std.Io.net.IpAddress, null), ro.listenAddress());
+        const addr0 = try ro.address();
+        try std.testing.expect(addr0.isIdentityOnly());
+        try std.testing.expect(addr0.peer_id.eql(ro.peerId()));
+
+        try std.testing.expectError(error.NoRoute, ro.prepareOutbound(.ip4));
+        try std.testing.expectError(error.NoRoute, ro.prepareOutbound(.ip6));
+        try std.testing.expectEqual(@as(?*ClientEngine, null), ro.state.?.client_v4);
+        try std.testing.expectEqual(@as(?*ClientEngine, null), ro.state.?.client_v6);
+
+        // Reject direct-path control actions before and after engine creation.
+        try std.testing.expectError(error.PathPolicyDenied, ro.selectPath(.direct));
+        try std.testing.expectError(error.PathPolicyDenied, ro.selectPeerPath(id_b.peerId(), .direct));
+        try std.testing.expectError(error.PathPolicyDenied, ro.updateDirectAddress(id_b.peerId(), .dialer, .{ .ip4 = .loopback(9000) }));
+
+        // Reject attachRelay / attachRelayPeers whenever direct initial, automatic probes, or ICE are requested.
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelay(dummy_relay_cfg, .{
+            .remote = id_b.peerId(),
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .listener,
+            .initial = .direct,
+        }));
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelay(dummy_relay_cfg, .{
+            .remote = id_b.peerId(),
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .listener,
+            .automatic = .{},
+        }));
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelay(dummy_relay_cfg, .{
+            .remote = id_b.peerId(),
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .listener,
+            .ice = .{},
+        }));
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelayPeers(dummy_relay_cfg, &.{.{
+            .remote = id_b.peerId(),
+            .listen_address = .{ .ip4 = .loopback(1) },
+            .dial_address = .{ .ip4 = .loopback(2) },
+            .initial = .direct,
+        }}));
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelayPeers(dummy_relay_cfg, &.{.{
+            .remote = id_b.peerId(),
+            .listen_address = .{ .ip4 = .loopback(1) },
+            .dial_address = .{ .ip4 = .loopback(2) },
+            .automatic = .{},
+        }}));
+        try std.testing.expectError(error.PathPolicyDenied, ro.attachRelayPeers(dummy_relay_cfg, &.{.{
+            .remote = id_b.peerId(),
+            .listen_address = .{ .ip4 = .loopback(1) },
+            .dial_address = .{ .ip4 = .loopback(2) },
+            .ice = .{},
+        }}));
+
+        // Even when socketless listener + client engines are initialized for Relay-only operation,
+        // ZERO UDP sockets exist in the OS kernel and address() remains strictly identity-only.
+        const lifecycle_mod = @import("lifecycle.zig");
+        const l_eng = try lifecycle_mod.startRelayOnlyListener(ro.state.?, .ip4);
+        const c_eng = try dial.ensureClientEngine(ro.state.?, .ip4);
+        try std.testing.expectEqual(@as(?std.Io.net.Socket, null), l_eng.port.socket);
+        try std.testing.expectEqual(@as(?std.Io.net.Socket, null), c_eng.port.socket);
+        try std.testing.expect(l_eng.port.direct_disabled);
+        try std.testing.expect(c_eng.port.direct_disabled);
+        try std.testing.expectEqual(@as(?std.Io.net.IpAddress, null), ro.listenAddress());
+        try std.testing.expect((try ro.address()).isIdentityOnly());
+    }
+
+    // 3. Direct-only Endpoint (`allow_relay = false`): rejects Relay attachment while allowing direct UDP.
+    {
+        var srv = try Endpoint.initWithRuntime(rt, .{
+            .identity = id_a,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .path_policy = .{ .allow_relay = false },
+        });
+        defer srv.deinit();
+        const admitAll = struct {
+            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .admit;
+            }
+        }.f;
+        try srv.registerProtocol("e2.direct/v1", .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.initWithRuntime(rt, .{
+            .identity = id_b,
+            .path_policy = .{ .allow_relay = false },
+        });
+        defer cli.deinit();
+
+        try std.testing.expectError(error.PathPolicyDenied, srv.attachRelay(dummy_relay_cfg, .{
+            .remote = cli.peerId(),
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .listener,
+        }));
+        try std.testing.expectError(error.PathPolicyDenied, cli.attachRelayPeers(dummy_relay_cfg, &.{.{
+            .remote = srv.peerId(),
+            .listen_address = .{ .ip4 = .loopback(1) },
+            .dial_address = .{ .ip4 = .loopback(2) },
+        }}));
+
+        const srv_pa = try srv.address();
+        try std.testing.expectEqual(@as(usize, 1), srv_pa.directEndpoints().len);
+        var c_conn = try cli.connectAddressWithOptions(srv_pa, "e2.direct/v1", .{ .timeout_ms = 3000 });
+        defer c_conn.close();
+        var s_conn = try srv.acceptConnectionWithOptions("e2.direct/v1", .{ .timeout_ms = 3000 });
+        defer s_conn.close();
+        try std.testing.expectEqual(path.Kind.direct, c_conn.pathStatus().?.active);
+    }
+}
+
+test "E2 Slice 1: Relay-only forbidden UDP trap receives zero packets across sync, async, enrolled, override, and PeerAddress bypasses" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rt = endpoint.Runtime{ .io = io, .allocator = alloc };
+    const alpn = "e2.trap/v1";
+
+    // Bind a real loopback UDP trap socket and verify our observation mechanism works with a positive control probe.
+    const trap_bind = std.Io.net.IpAddress{ .ip4 = .loopback(0) };
+    const trap_sock = try trap_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_sock.close(io);
+    const trap_addr = trap_sock.address;
+
+    // Positive control: prove trap_sock actually receives loopback UDP packets and drain it cleanly.
+    {
+        const probe_sock = try trap_bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+        defer probe_sock.close(io);
+        try probe_sock.send(io, &trap_addr, "trap-self-check");
+        var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = try std.posix.poll(&pfd, 500);
+        try std.testing.expect(ready == 1);
+        var drain_buf: [64]u8 = undefined;
+        _ = try trap_sock.receive(io, &drain_buf);
+    }
+
+    const cli_id = try Identity.fromSeed(@splat(0xe3));
+    const srv_id = try Identity.fromSeed(@splat(0xe4));
+
+    var cli = try Endpoint.initWithRuntime(rt, .{
+        .identity = cli_id,
+        .path_policy = .{ .allow_direct = false },
+    });
+    defer cli.deinit();
+
+    // Enroll target with the forbidden UDP trap address.
+    try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = trap_addr }});
+
+    const now_s: u64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    var direct_only_ticket = PeerAddress.fromPeerId(srv_id.peerId());
+    try direct_only_ticket.addDirect(trap_addr, now_s + 300);
+    var direct_plus_hint_ticket = PeerAddress.fromPeerId(srv_id.peerId());
+    try direct_plus_hint_ticket.addDirect(trap_addr, now_s + 300);
+    try direct_plus_hint_ticket.setRelayHint(.{ .address = .{ .ip4 = .loopback(19443) }, .expires_at_unix_s = now_s + 300 });
+
+    const localAwaitOp = struct {
+        fn run(a_io: std.Io, ep: *Endpoint, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
+            const deadline = std.Io.Clock.awake.now(a_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            var evs: [16]endpoint.EndpointEvent = undefined;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    switch (ev) {
+                        .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
+                    }
+                }
+                if (std.Io.Clock.awake.now(a_io).nanoseconds >= deadline) return error.DeadlineExceeded;
+                a_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    }.run;
+
+    // Sync bypass attempts: ALL must fail with error.NoRoute.
+    try std.testing.expectError(error.NoRoute, cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 500 }));
+    try std.testing.expectError(error.NoRoute, cli.connectWithOptions(srv_id.peerId(), alpn, .{
+        .timeout_ms = 500,
+        .candidates = &.{.{ .address = trap_addr }},
+    }));
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(direct_only_ticket, alpn, .{ .timeout_ms = 500 }));
+    try std.testing.expectError(error.NoRoute, cli.connectAddressWithOptions(direct_plus_hint_ticket, alpn, .{ .timeout_ms = 500 }));
+
+    // Async bypass attempts: ALL must fail with error.NoRoute.
+    {
+        const op1 = try cli.submitConnect(srv_id.peerId(), alpn, .{ .timeout_ms = 500 });
+        const r1 = try localAwaitOp(io, &cli, op1, 2000);
+        try std.testing.expectError(error.NoRoute, @as(anyerror!void, r1.err));
+
+        const op2 = try cli.submitConnect(srv_id.peerId(), alpn, .{
+            .timeout_ms = 500,
+            .candidates = &.{.{ .address = trap_addr }},
+        });
+        const r2 = try localAwaitOp(io, &cli, op2, 2000);
+        try std.testing.expectError(error.NoRoute, @as(anyerror!void, r2.err));
+
+        const op3 = try cli.submitConnectAddress(direct_only_ticket, alpn, .{ .timeout_ms = 500 });
+        const r3 = try localAwaitOp(io, &cli, op3, 2000);
+        try std.testing.expectError(error.NoRoute, @as(anyerror!void, r3.err));
+
+        const op4 = try cli.submitConnectAddress(direct_plus_hint_ticket, alpn, .{ .timeout_ms = 500 });
+        const r4 = try localAwaitOp(io, &cli, op4, 2000);
+        try std.testing.expectError(error.NoRoute, @as(anyerror!void, r4.err));
+    }
+
+    // Separate contact revocation from local PathPolicy: revoking peer returns PeerRevoked (not NoRoute),
+    // and PeerAddress tickets never clear revocation or widen PathPolicy.
+    try cli.revokePeer(srv_id.peerId());
+    try std.testing.expectError(error.PeerRevoked, cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 500 }));
+    try std.testing.expectError(error.PeerRevoked, cli.connectAddressWithOptions(direct_only_ticket, alpn, .{ .timeout_ms = 500 }));
+
+    // Verify ZERO client UDP engines/sockets were opened and trap_sock received ZERO packets!
+    try std.testing.expectEqual(@as(?*ClientEngine, null), cli.state.?.client_v4);
+    try std.testing.expectEqual(@as(?*ClientEngine, null), cli.state.?.client_v6);
+    var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    const after = try std.posix.poll(&pfd, 50);
+    try std.testing.expectEqual(@as(usize, 0), after);
+}
+
+test "E2 Slice 1: Relay-only live QUIC route transfers zero-UDP-socket traffic and rejects negotiateIce with PathPolicyDenied" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rt = endpoint.Runtime{ .io = io, .allocator = alloc };
+    const alpn = "e2.live-ro/v1";
+
+    const srv_id = try Identity.fromSeed(@splat(0xe5));
+    const cli_id = try Identity.fromSeed(@splat(0xe6));
+
+    var srv = try Endpoint.initWithRuntime(rt, .{
+        .identity = srv_id,
+        .path_policy = .{ .allow_direct = false },
+    });
+    defer srv.deinit();
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try Endpoint.initWithRuntime(rt, .{
+        .identity = cli_id,
+        .path_policy = .{ .allow_direct = false },
+    });
+    defer cli.deinit();
+
+    // Wire a pure in-memory socketless Relay route between two Relay-only endpoints (0 UDP FDs!).
+    const lifecycle_mod = @import("lifecycle.zig");
+    const l_eng = try lifecycle_mod.startRelayOnlyListener(srv.state.?, .ip4);
+    const c_eng = try dial.ensureClientEngine(cli.state.?, .ip4);
+    try std.testing.expectEqual(@as(?std.Io.net.Socket, null), l_eng.port.socket);
+    try std.testing.expectEqual(@as(?std.Io.net.Socket, null), c_eng.port.socket);
+
+    const logical_srv = std.Io.net.IpAddress{ .ip4 = .loopback(50101) };
+    const logical_cli = std.Io.net.IpAddress{ .ip4 = .loopback(50102) };
+    const fake_relay_svc = std.Io.net.IpAddress{ .ip4 = .loopback(19444) };
+
+    var srv_route = path.Route{
+        .logical = logical_cli,
+        .peer = cli.peerId(),
+        .active = .relay,
+        .failed = false,
+        .opening = false,
+        .tracker = &srv.state.?.tracker,
+    };
+    var cli_route = path.Route{
+        .logical = logical_srv,
+        .peer = srv.peerId(),
+        .active = .relay,
+        .failed = false,
+        .opening = false,
+        .tracker = &cli.state.?.tracker,
+    };
+    var srv_ptrs = [1]*path.Route{&srv_route};
+    var cli_ptrs = [1]*path.Route{&cli_route};
+    var cli_slots = [1]relay_session.RelayPeerSlot{.{
+        .peer = srv.peerId(),
+        .initial = .relay,
+        .client_route = &cli_route,
+    }};
+    var cli_sess = RelaySession{
+        .service_address = fake_relay_svc,
+        .role = .dialer,
+        .recovery_machine = @import("../routing/recovery.zig").Machine.init(null),
+        .client = c_eng,
+        .strict_routes = true,
+        .client_routes = &cli_ptrs,
+        .peers = &cli_slots,
+    };
+
+    l_eng.mutex.lockUncancelable(io);
+    l_eng.port.routes = &srv_ptrs;
+    l_eng.port.strict_routes = true;
+    l_eng.mutex.unlock(io);
+
+    cli.state.?.client_init_mutex.lockUncancelable(io);
+    cli.state.?.relay_session = &cli_sess;
+    cli.state.?.client_init_mutex.unlock(io);
+    c_eng.mutex.lockUncancelable(io);
+    c_eng.port.routes = &cli_ptrs;
+    c_eng.port.strict_routes = true;
+    c_eng.mutex.unlock(io);
+    defer {
+        l_eng.mutex.lockUncancelable(io);
+        l_eng.port.routes = &.{};
+        srv_route.clear();
+        l_eng.mutex.unlock(io);
+
+        cli.state.?.client_init_mutex.lockUncancelable(io);
+        cli.state.?.relay_session = null;
+        cli.state.?.client_init_mutex.unlock(io);
+        c_eng.mutex.lockUncancelable(io);
+        c_eng.port.routes = &.{};
+        cli_route.clear();
+        c_eng.mutex.unlock(io);
+    }
+
+    // In-memory bidirectional relay pump forwarding packets strictly between srv_route and cli_route.
+    var stop_pump = std.atomic.Value(bool).init(false);
+    var pump_group: std.Io.Group = .init;
+    try pump_group.concurrent(io, struct {
+        fn pump(
+            p_io: std.Io,
+            s_eng: *ListenerEngine,
+            s_r: *path.Route,
+            cl_eng: *ClientEngine,
+            cl_r: *path.Route,
+            stop: *std.atomic.Value(bool),
+        ) void {
+            while (!stop.load(.acquire)) {
+                var moved = false;
+                // Client -> Server
+                while (true) {
+                    cl_eng.mutex.lockUncancelable(p_io);
+                    const maybe_pkt = cl_r.pop();
+                    cl_eng.mutex.unlock(p_io);
+                    const pkt = maybe_pkt orelse break;
+                    s_eng.mutex.lockUncancelable(p_io);
+                    _ = s_eng.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], s_r.logical) catch {};
+                    s_eng.reactor_wake.signal();
+                    s_eng.mutex.unlock(p_io);
+                    moved = true;
+                }
+                // Server -> Client
+                while (true) {
+                    s_eng.mutex.lockUncancelable(p_io);
+                    const maybe_pkt = s_r.pop();
+                    s_eng.mutex.unlock(p_io);
+                    const pkt = maybe_pkt orelse break;
+                    cl_eng.mutex.lockUncancelable(p_io);
+                    _ = cl_eng.dgram_pair.injectDatagram(pkt.bytes[0..pkt.len], cl_r.logical) catch {};
+                    cl_eng.reactor_wake.signal();
+                    cl_eng.mutex.unlock(p_io);
+                    moved = true;
+                }
+                if (!moved) {
+                    p_io.sleep(std.Io.Duration.fromMilliseconds(2), .awake) catch break;
+                }
+            }
+        }
+    }.pump, .{ io, l_eng, &srv_route, c_eng, &cli_route, &stop_pump });
+    defer {
+        stop_pump.store(true, .release);
+        pump_group.await(io) catch {};
+    }
+
+    // Bind a UDP trap socket and enroll srv with the trap address; dial via ticket carrying BOTH trap + matching Relay hint!
+    const trap_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer trap_sock.close(io);
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = trap_sock.address }});
+
+    const now_s: u64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    var mixed_ticket = PeerAddress.fromPeerId(srv.peerId());
+    try mixed_ticket.addDirect(trap_sock.address, now_s + 300);
+    try mixed_ticket.setRelayHint(.{ .address = fake_relay_svc, .expires_at_unix_s = now_s + 300 });
+
+    // Direct-override targeting trap_sock MUST fail with NoRoute even while Relay route is live!
+    try std.testing.expectError(error.NoRoute, cli.connectWithOptions(srv.peerId(), alpn, .{
+        .timeout_ms = 500,
+        .candidates = &.{.{ .address = trap_sock.address }},
+    }));
+
+    // Mixed ticket (direct trap + matching Relay hint) succeeds strictly over Relay with 0 UDP sockets!
+    var c_conn = try cli.connectAddressWithOptions(mixed_ticket, alpn, .{ .timeout_ms = 4000 });
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+    defer s_conn.close();
+
+    try std.testing.expectEqual(path.Kind.relay, c_conn.pathStatus().?.active);
+    try std.testing.expectEqual(path.Kind.relay, s_conn.pathStatus().?.active);
+
+    // Verify negotiateIce fails closed with error.PathPolicyDenied (even in zero-ICE builds!)
+    // and real QUIC payload flows cleanly over the zero-UDP-socket Relay route.
+    var cs = try c_conn.openStream();
+    defer cs.close();
+    try std.testing.expectError(error.PathPolicyDenied, c_conn.negotiateIce(&cs, .{ .timeout_ms = 100 }));
+    try cs.writeAllWithOptions("relay-only-payload", .{ .timeout_ms = 3000 });
+    try cs.finishWrite();
+    var ss = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer ss.close();
+    var rx: [32]u8 = undefined;
+    const got = try ss.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+    try std.testing.expectEqualStrings("relay-only-payload", rx[0..got]);
+
+    // Trap socket MUST have received ZERO packets.
+    var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 30));
+
+    // Close connections before deferred route teardown.
+    cs.close();
+    ss.close();
+    c_conn.close();
+    s_conn.close();
+}

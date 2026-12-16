@@ -3,6 +3,7 @@ const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const path_decision = @import("../routing/path_decision.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const liveness_mod = @import("../routing/liveness.zig");
@@ -14,6 +15,7 @@ const types = @import("types.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
+const lifecycle = @import("lifecycle.zig");
 const dial = @import("dial.zig");
 const PeerId = identity.PeerId;
 const RelayBinding = types.RelayBinding;
@@ -43,6 +45,12 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
         if (r != expected_role) return error.InvalidConfig;
     }
     relay_cfg.role = expected_role;
+    try path_policy.checkRelayAttach(
+        st.path_policy,
+        binding.initial == .direct,
+        binding.automatic != null,
+        binding.ice != null,
+    );
     var resolved_ice_policy = path.IcePolicy.loopback(.ip4);
     if (binding.ice) |cfg| {
         if (!ice.enabled) return error.IceUnavailable;
@@ -70,10 +78,13 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
     if (binding.remote.eql(st.id.peerId()) or binding.logical.getPort() == 0) return error.InvalidRoute;
     const family = std.meta.activeTag(binding.logical);
     const owner = switch (binding.role) {
-        .listener => TransportOwner{ .listener = st.listener orelse return error.NotListening },
+        .listener => TransportOwner{ .listener = st.listener orelse if (!st.path_policy.allow_direct)
+            try lifecycle.startRelayOnlyListener(st, family)
+        else
+            return error.NotListening },
         .dialer => TransportOwner{ .client = try ensureClientEngine(st, family) },
     };
-    if (std.meta.activeTag(owner.port().socket.address) != family) return error.InvalidRoute;
+    if (owner.port().family != family) return error.InvalidRoute;
 
     if (relay_cfg.reconnect) |policy| try policy.validate();
     var registration = RelayRegistration{ .config = relay_cfg };
@@ -159,7 +170,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             st.relay_wake_sig.store(null, .release);
             owner.port().relay_wake.store(null, .release);
             owner.port().routes = &.{};
-            owner.port().strict_routes = false;
+            owner.port().strict_routes = !st.path_policy.allow_direct;
         }
 
         try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
@@ -185,8 +196,15 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
     }
     relay_cfg.role = .listener;
     if (peers.len == 0) return error.InvalidRoute;
-    const listener_eng = st.listener orelse return error.NotListening;
-    const listener_family = std.meta.activeTag(listener_eng.port.socket.address);
+    for (peers) |p| {
+        try path_policy.checkRelayAttach(
+            st.path_policy,
+            p.initial == .direct,
+            p.automatic != null,
+            p.ice != null,
+        );
+    }
+    const listener_family = if (st.listener) |l| l.port.family else std.meta.activeTag(peers[0].dial_address);
     const client_family = std.meta.activeTag(peers[0].listen_address);
 
     for (peers, 0..) |p, i| {
@@ -218,6 +236,10 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
         }
     }
 
+    const listener_eng = st.listener orelse if (!st.path_policy.allow_direct)
+        try lifecycle.startRelayOnlyListener(st, listener_family)
+    else
+        return error.NotListening;
     const client_eng = try ensureClientEngine(st, client_family);
 
     if (relay_cfg.reconnect) |policy| try policy.validate();
@@ -286,13 +308,14 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             };
         }
 
+        const relay_only = !st.path_policy.allow_direct;
         session.* = .{
             .service_address = relay_cfg.address,
             .role = .listener,
             .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
             .listener = listener_eng,
             .client = client_eng,
-            .strict_routes = false,
+            .strict_routes = relay_only,
             .listener_routes = listener_ptrs,
             .client_routes = client_ptrs,
             .route_storage = route_storage,
@@ -314,14 +337,14 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             defer listener_eng.mutex.unlock(st.io);
             if (listener_eng.connections.items.len != 0 or listener_eng.pending.items.len != 0) return error.PortBusy;
             listener_eng.port.routes = listener_ptrs;
-            listener_eng.port.strict_routes = false;
+            listener_eng.port.strict_routes = relay_only;
             listener_eng.port.relay_wake.store(&st.reactor_wake, .release);
         }
         errdefer {
             listener_eng.mutex.lockUncancelable(st.io);
             listener_eng.port.relay_wake.store(null, .release);
             listener_eng.port.routes = &.{};
-            listener_eng.port.strict_routes = false;
+            listener_eng.port.strict_routes = relay_only;
             listener_eng.mutex.unlock(st.io);
         }
         {
@@ -329,14 +352,14 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             defer client_eng.mutex.unlock(st.io);
             if (client_eng.connections.items.len != 0 or client_eng.pending_dials.items.len != 0) return error.PortBusy;
             client_eng.port.routes = client_ptrs;
-            client_eng.port.strict_routes = false;
+            client_eng.port.strict_routes = relay_only;
             client_eng.port.relay_wake.store(&st.reactor_wake, .release);
         }
         errdefer {
             client_eng.mutex.lockUncancelable(st.io);
             client_eng.port.relay_wake.store(null, .release);
             client_eng.port.routes = &.{};
-            client_eng.port.strict_routes = false;
+            client_eng.port.strict_routes = relay_only;
             client_eng.mutex.unlock(st.io);
         }
         st.relay_wake_sig.store(&st.reactor_wake, .release);
@@ -357,6 +380,9 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
 pub fn selectPeerPath(st: *EndpointState, peer: PeerId, kind: path.Kind) !void {
     if (!st.beginOp()) return error.EndpointClosed;
     defer st.endOp();
+    if (kind == .direct) {
+        try path_policy.checkDirectControlAction(st.path_policy, .select_direct);
+    }
     if (st.isPeerRevoked(peer)) return error.PeerRevoked;
 
     st.client_init_mutex.lockUncancelable(st.io);
@@ -412,6 +438,9 @@ pub fn selectPeerPath(st: *EndpointState, peer: PeerId, kind: path.Kind) !void {
 pub fn selectPath(st: *EndpointState, kind: path.Kind) !void {
     if (!st.beginOp()) return error.EndpointClosed;
     defer st.endOp();
+    if (kind == .direct) {
+        try path_policy.checkDirectControlAction(st.path_policy, .select_direct);
+    }
     const only_peer = blk: {
         st.client_init_mutex.lockUncancelable(st.io);
         defer st.client_init_mutex.unlock(st.io);
@@ -479,6 +508,7 @@ pub fn networkChanged(st: *EndpointState) void {
 pub fn updateDirectAddress(st: *EndpointState, peer: PeerId, role: @FieldType(RelayBinding, "role"), direct_addr: std.Io.net.IpAddress) !void {
     if (!st.beginOp()) return error.EndpointClosed;
     defer st.endOp();
+    try path_policy.checkDirectControlAction(st.path_policy, .update_direct_address);
     st.client_init_mutex.lockUncancelable(st.io);
     defer st.client_init_mutex.unlock(st.io);
     const session = st.relay_session orelse return error.NoRoute;
@@ -639,7 +669,7 @@ pub const RelaySession = struct {
                 r.releaseControlBudget();
             }
             l.port.routes = &.{};
-            l.port.strict_routes = false;
+            l.port.strict_routes = !ep.path_policy.allow_direct;
             l.mutex.unlock(ep.io);
 
             for (detached_eph[0..detached_len]) |r| r.release();
@@ -654,7 +684,7 @@ pub const RelaySession = struct {
                 r.releaseControlBudget();
             }
             cl.port.routes = &.{};
-            cl.port.strict_routes = false;
+            cl.port.strict_routes = !ep.path_policy.allow_direct;
             cl.mutex.unlock(ep.io);
         }
         ep.drainIce();
