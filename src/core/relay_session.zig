@@ -1240,29 +1240,36 @@ fn syncBackoffTimerBudget(ep: *EndpointState, session: *RelaySession) void {
 
 fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, token: u64, now_ns: i96) void {
     ep.assertReactorWriter();
-    syncBackoffTimerBudget(ep, session);
     syncRecoveryStatus(ep, session);
 
     if (ep.isClosing()) {
         _ = session.recovery_machine.onShutdown();
         syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
         return;
     }
 
-    const cfg: relay.Config = blk: {
+    const maybe_cfg: ?relay.Config = blk: {
         ep.client_init_mutex.lockUncancelable(ep.io);
         defer ep.client_init_mutex.unlock(ep.io);
-        const s = session.saved orelse {
-            _ = session.recovery_machine.onDispatchFailed(token, error.InvalidConfig, now_ns, 0);
-            session.status = session.recovery_machine.status;
-            return;
-        };
-        break :blk s.config;
+        if (session.saved) |s| break :blk s.config;
+        _ = session.recovery_machine.onDispatchFailed(token, error.InvalidConfig, now_ns, 0);
+        session.status = session.recovery_machine.status;
+        break :blk null;
+    };
+    const cfg = maybe_cfg orelse {
+        syncBackoffTimerBudget(ep, session);
+        return;
     };
 
     // Reserve bounded off-Reactor attempt budgets (worker + TCP helper + handshake timer).
-    // On capacity exhaustion, unwind cleanly and feed `onDispatchFailed` back to `recovery.Machine`
-    // so the attempt is rescheduled under the existing retry policy with zero busy-spin.
+    // If a backoff timer slot is already held by `session.backoff_timer_reserved`, retain it
+    // across worker reservation so a worker-exhaustion reschedule cannot lose its timer slot,
+    // and transfer that single timer slot to `relayReconnectAttemptWorker` upon spawn success.
+    // On attempt-dispatch failure, feed `onDispatchFailed` back to `recovery.Machine` to
+    // reschedule under the retry policy (zero busy-spin); if no backoff timer slot can be
+    // reserved at all (`Limits.max_timers` fully exhausted), `syncBackoffTimerBudget` invokes
+    // `onBackoffTimerUnavailable` and fails closed to terminal `.offline`.
     ep.tracker.reserveWorker() catch |err| {
         _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
         syncRecoveryStatus(ep, session);
@@ -1276,17 +1283,20 @@ fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, 
         syncBackoffTimerBudget(ep, session);
         return;
     };
-    ep.tracker.reserveTimer() catch |err| {
-        ep.tracker.releaseWorker();
-        ep.tracker.releaseWorker();
-        _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
-        syncRecoveryStatus(ep, session);
-        syncBackoffTimerBudget(ep, session);
-        return;
-    };
+    const borrowed_backoff_timer = session.backoff_timer_reserved;
+    if (!borrowed_backoff_timer) {
+        ep.tracker.reserveTimer() catch |err| {
+            ep.tracker.releaseWorker();
+            ep.tracker.releaseWorker();
+            _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
+            syncRecoveryStatus(ep, session);
+            syncBackoffTimerBudget(ep, session);
+            return;
+        };
+    }
 
     ep.group.concurrent(ep.io, relayReconnectAttemptWorker, .{ ep, session, token, cfg }) catch {
-        ep.tracker.releaseTimer();
+        if (!borrowed_backoff_timer) ep.tracker.releaseTimer();
         ep.tracker.releaseWorker();
         ep.tracker.releaseWorker();
         _ = session.recovery_machine.onDispatchFailed(token, error.ConcurrencyUnavailable, now_ns, drawJitterByte(ep));
@@ -1294,6 +1304,8 @@ fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, 
         syncBackoffTimerBudget(ep, session);
         return;
     };
+    // Ownership of the reserved timer slot now belongs to `relayReconnectAttemptWorker`.
+    if (borrowed_backoff_timer) session.backoff_timer_reserved = false;
 }
 
 /// Drive the pure Sans-I/O `recovery.Machine` on the single per-Endpoint Reactor writer:
@@ -1431,18 +1443,21 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
     if (ep.isClosing()) _ = session.recovery_machine.onShutdown();
 
     const step = session.recovery_machine.onLinkLost(failure, now_ns, drawJitterByte(ep));
-    var will_retry = false;
+    // Reserve the backoff timer BEFORE publishing status/tearing down routes so complete
+    // `Limits.max_timers` exhaustion transitions atomically to terminal `.offline` without
+    // transiently flashing `.backoff`.
+    syncBackoffTimerBudget(ep, session);
     for (step.actions()) |act| switch (act) {
         .mark_link_lost => |ml| {
-            will_retry = ml.will_retry;
-            markRelayLostOnWriter(ep, session, ml.err, ml.will_retry);
+            const effective_retry = (session.recovery_machine.status.phase == .backoff);
+            const effective_err = session.recovery_machine.status.last_error orelse ml.err;
+            markRelayLostOnWriter(ep, session, effective_err, effective_retry);
         },
         else => unreachable,
     };
     ep.scheduleDrainIceOffReactor();
 
     syncRecoveryStatus(ep, session);
-    syncBackoffTimerBudget(ep, session);
     return session.recovery_machine.nextDeadlineNs();
 }
 

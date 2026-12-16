@@ -7250,3 +7250,229 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
     try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_workers);
     try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_timers);
 }
+
+test "S1+S2: production Reactor Relay total timer exhaustion fails closed to terminal offline and initial failure never retries" {
+    const builtin = @import("builtin");
+    const relay_ws = @import("../transport/ws.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. Initial attachment failure (generation == 0) with a configured reconnect policy and a
+    //    retryable transport error (`ConnectionRefused`) MUST fail directly without retrying,
+    //    leave `relayStatus() == null`, and restore all budgets.
+    {
+        // Reserve an ephemeral port and close it immediately so TCP connect fails promptly.
+        const dead_addr = blk: {
+            var tmp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+            const a = tmp_srv.socket.address;
+            tmp_srv.deinit(io);
+            break :blk a;
+        };
+        var ep_init = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = try Identity.fromSeed(@splat(0x7E)),
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = .{ .max_workers = 4, .max_timers = 4 },
+        });
+        defer ep_init.deinit();
+
+        const peer_b = (try Identity.fromSeed(@splat(0x7F))).peerId();
+        const peers_init = [_]endpoint.RelayPeer{.{
+            .remote = peer_b,
+            .dial_address = .{ .ip4 = .loopback(49210) },
+            .listen_address = .{ .ip4 = .loopback(49211) },
+            .initial = .relay,
+        }};
+        const init_res = ep_init.attachRelayPeers(.{
+            .address = dead_addr,
+            .server_name = "localhost",
+            .protocol = .draft2,
+            .role = .listener,
+            .timeout_ms = 1000,
+            .reconnect = .{ .initial_ms = 20, .max_ms = 100, .max_attempts = 4 },
+        }, &peers_init);
+        try std.testing.expect(std.meta.isError(init_res));
+        try std.testing.expectEqual(@as(?@TypeOf(ep_init.relayStatus().?), null), ep_init.relayStatus());
+        try std.testing.expectEqual(@as(u32, 1), ep_init.budgetSnapshot().active_workers);
+        try std.testing.expectEqual(@as(u32, 0), ep_init.budgetSnapshot().active_timers);
+    }
+
+    // 2. Complete `Limits.max_timers` exhaustion when an established Relay link drops MUST
+    //    invoke `onBackoffTimerUnavailable` and transition explicitly to terminal `.offline`
+    //    with `last_error == error.ResourceExhausted`, zero spinning, and no resurrection on
+    //    `networkChanged()`.
+    const seed: [32]u8 = @splat(0x8D);
+    const pkey = c.EVP_PKEY_new_raw_private_key(c.EVP_PKEY_ED25519, null, &seed, seed.len) orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    if (c.X509_set_version(cert, 2) != 1) return error.OpenSslError;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 3) != 1) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -300) == null) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600) == null) return error.OpenSslError;
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.OpenSslError;
+    const subj = c.X509_get_subject_name(cert) orelse return error.OpenSslError;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0) != 1) return error.OpenSslError;
+    if (c.X509_set_issuer_name(cert, subj) != 1) return error.OpenSslError;
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [*:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, @constCast(val)) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca_timer.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca_timer.pem", alloc);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+
+    var drop_gen1 = std.Io.Event.unset;
+    var srv_group: std.Io.Group = .init;
+    try srv_group.concurrent(io, struct {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ev_drop: *std.Io.Event) void {
+            const conn1 = ts.accept(my_io) catch return;
+            defer conn1.close(my_io);
+            const ssl1 = c.SSL_new(ctx) orelse return;
+            defer c.SSL_free(ssl1);
+            const fd1: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn1.socket.handle)) else conn1.socket.handle;
+            if (c.SSL_set_fd(ssl1, fd1) != 1) return;
+            if (c.SSL_accept(ssl1) != 1) return;
+            var req: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl1, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                req_len += r;
+            }
+            var ws_key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            const accept_key = relay_ws.computeAcceptKey(ws_key);
+            var resp_buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&resp_buf);
+            w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                .{accept_key},
+            ) catch return;
+            const hdr = w.buffered();
+            var off: usize = 0;
+            while (off < hdr.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl1, hdr.ptr + off, hdr.len - off, &nw) != 1 or nw == 0) return;
+                off += nw;
+            }
+            var frame: [11]u8 = undefined;
+            frame[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
+            frame[1] = 9;
+            frame[2] = relay_ws.frame_registered;
+            std.mem.writeInt(u64, frame[3..11], 0, .big);
+            off = 0;
+            while (off < frame.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl1, frame[off..].ptr, frame.len - off, &nw) != 1 or nw == 0) return;
+                off += nw;
+            }
+            ev_drop.waitUncancelable(my_io);
+            _ = c.SSL_shutdown(ssl1);
+        }
+    }.run, .{ &tcp_srv, io, sctx, &drop_gen1 });
+    defer {
+        drop_gen1.set(io);
+        srv_group.cancel(io);
+    }
+
+    var ep_t = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0x8E)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 4, .max_timers = 2 },
+    });
+    defer ep_t.deinit();
+
+    const peers_t = [_]endpoint.RelayPeer{.{
+        .remote = (try Identity.fromSeed(@splat(0x8F))).peerId(),
+        .dial_address = .{ .ip4 = .loopback(49220) },
+        .listen_address = .{ .ip4 = .loopback(49221) },
+        .initial = .relay,
+    }};
+    try ep_t.attachRelayPeers(.{
+        .address = srv_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .protocol = .draft2,
+        .role = .listener,
+        .timeout_ms = 5000,
+        .reconnect = .{ .initial_ms = 30, .max_ms = 120, .max_attempts = 4 },
+    }, &peers_t);
+
+    const st_t = ep_t.state.?;
+    try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_timers);
+
+    // Exhaust ALL `Limits.max_timers` slots (2/2) so backoff timer reservation MUST fail.
+    var pinned_timers: u32 = 0;
+    while (st_t.tracker.reserveTimer()) |_| {
+        pinned_timers += 1;
+    } else |_| {}
+    try std.testing.expectEqual(@as(u32, 2), pinned_timers);
+    defer while (pinned_timers > 0) : (pinned_timers -= 1) st_t.tracker.releaseTimer();
+
+    endpoint.unstable_diagnostics.resetScheduleStats(&ep_t);
+    drop_gen1.set(io);
+
+    const dl_off = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        const cur = ep_t.relayStatus().?;
+        if (cur.phase == .offline) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_off) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const off_st = ep_t.relayStatus().?;
+    try std.testing.expectEqual(@TypeOf(off_st.phase).offline, off_st.phase);
+    try std.testing.expectEqual(@as(u64, 1), off_st.generation);
+    try std.testing.expectEqual(@as(u32, 0), off_st.attempts);
+    try std.testing.expectEqual(@as(?anyerror, error.ResourceExhausted), off_st.last_error);
+
+    // Release timers and call `networkChanged()`: terminal `.offline` MUST NOT resurrect or spin!
+    while (pinned_timers > 0) : (pinned_timers -= 1) st_t.tracker.releaseTimer();
+    ep_t.networkChanged();
+    try io.sleep(.fromMilliseconds(80), .awake);
+    const still_off = ep_t.relayStatus().?;
+    try std.testing.expectEqual(@TypeOf(still_off.phase).offline, still_off.phase);
+    try std.testing.expectEqual(@as(u32, 0), still_off.attempts);
+    try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_timers);
+    const snap_off = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_t).reactor;
+    try std.testing.expectEqual(@as(u64, 0), snap_off.empty_turns);
+    try std.testing.expect(snap_off.turns <= 20);
+
+    ep_t.shutdown();
+    try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_workers);
+    try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_timers);
+}
