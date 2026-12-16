@@ -1244,6 +1244,282 @@ fn checkAdmissionReadinessContract(io: std.Io, rt: net.Runtime) !void {
     std.debug.print("[ok] D1 transport-connected != service-admitted readiness contract (sync + async, unapproved + revoked)\n", .{});
 }
 
+// ---------------------------------------------------------------------------
+// 7. S2.1 endpoint progress under saturation, CapacityUnavailable wakes, and Watch
+// ---------------------------------------------------------------------------
+fn checkS21SaturationAndWatchContract(io: std.Io, rt: net.Runtime) !void {
+    const alpn = "contract-s21/v1";
+
+    const WakeCounter = struct {
+        fires: std.atomic.Value(u32) = .init(0),
+        fn wakeFn(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.fires.fetchAdd(1, .acq_rel);
+        }
+    };
+    const Helper = struct {
+        fn awaitOp(my_io: std.Io, ep: *net.Endpoint, target: net.OpId) !net.OpResult {
+            var evs: [32]net.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
+                }
+                if (dr.count == 0) {
+                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                    try my_io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
+        fn retryBusy(my_io: std.Io, comptime f: anytype, args: anytype) !net.OpId {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                return @call(.auto, f, args) catch |e| switch (e) {
+                    error.Busy => {
+                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                        try my_io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return e,
+                };
+            }
+        }
+    };
+
+    var srv_waker = WakeCounter{};
+    var srv = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = try net.Identity.fromSeed(@splat(0xD1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_tracked_memory = 1 * 1024 * 1024,
+            .max_connections = 8,
+            .max_connections_per_peer = 8,
+            .max_streams_per_connection = 64,
+            .max_total_streams = 128,
+            .max_queued_bytes = 512 * 1024,
+            .max_queued_bytes_per_stream = 64 * 1024,
+            .max_workers = 8,
+        },
+    });
+    defer srv.deinit();
+    defer srv.shutdown();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    defer srv.setHostWaker(null) catch {};
+
+    var cli_a = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = try net.Identity.fromSeed(@splat(0xD2)),
+        .limits = .{ .max_streams_per_connection = 64, .max_total_streams = 128 },
+    });
+    defer cli_a.deinit();
+    defer cli_a.shutdown();
+    try cli_a.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var cli_b = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = try net.Identity.fromSeed(@splat(0xD3)),
+        .limits = .{ .max_streams_per_connection = 64, .max_total_streams = 128 },
+    });
+    defer cli_b.deinit();
+    defer cli_b.shutdown();
+    try cli_b.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_a = try cli_a.connect(srv.peerId(), alpn);
+    defer c_a.close();
+    var s_a = try srv.acceptConnectionWithOptions(alpn, io_opts);
+    defer s_a.close();
+
+    var c_b = try cli_b.connect(srv.peerId(), alpn);
+    defer c_b.close();
+    var s_b = try srv.acceptConnectionWithOptions(alpn, io_opts);
+    defer s_b.close();
+
+    // 7a. Saturate ordinary BufferPool on Conn A (`.bulk`) using only public APIs until
+    //     Conn A observes `error.CapacityUnavailable`; verify Conn B still accepts a stream,
+    //     reads a fragmented first frame, classifies `.control` non-blockingly, replies, and closes.
+    var bulk_c: [32]net.Stream = undefined;
+    var bulk_s: [32]net.Stream = undefined;
+    var held_bufs: [32]net.EventBuffer = undefined;
+    var n_bulk: usize = 0;
+    var n_held: usize = 0;
+    defer for (0..n_held) |i| srv.releaseEventBuffer(held_bufs[i]);
+    defer for (0..n_bulk) |i| {
+        bulk_c[i].close();
+        bulk_s[i].close();
+    };
+
+    var saw_pool_cap_unavail = false;
+    while (n_bulk < bulk_c.len) {
+        bulk_c[n_bulk] = try c_a.openStreamWithOptions(.{ .class = .bulk });
+        try bulk_c[n_bulk].writeAllWithOptions("BULK-HOLD", io_opts);
+        bulk_s[n_bulk] = try s_a.acceptStreamWithOptions(io_opts);
+        bulk_s[n_bulk].setClass(.bulk);
+        n_bulk += 1;
+
+        const r_op = try Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &bulk_s[n_bulk - 1], @as(usize, 64) });
+        const r_res = try Helper.awaitOp(io, &srv, r_op);
+        held_bufs[n_held] = r_res.stream_read.buf;
+        n_held += 1;
+
+        const probe_w = Helper.retryBusy(io, net.Endpoint.submitWrite, .{ &srv, &bulk_s[0], "probe" }) catch |e| switch (e) {
+            error.CapacityUnavailable => {
+                saw_pool_cap_unavail = true;
+                break;
+            },
+            else => return e,
+        };
+        _ = try Helper.awaitOp(io, &srv, probe_w);
+    }
+    try check(saw_pool_cap_unavail, "expected CapacityUnavailable when ordinary BufferPool saturates");
+
+    // Conn B progresses BEFORE draining Conn A!
+    var b_c = try c_b.openStreamWithOptions(.{ .class = .control });
+    defer b_c.close();
+    try b_c.writeAllWithOptions("P", io_opts);
+    const acc_b = try Helper.retryBusy(io, net.Endpoint.submitAcceptStream, .{ &srv, &s_b });
+    var b_s = (try Helper.awaitOp(io, &srv, acc_b)).stream_accepted;
+    const f1_op = try Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &b_s, @as(usize, 64) });
+    const f1 = (try Helper.awaitOp(io, &srv, f1_op)).stream_read;
+    try check(std.mem.eql(u8, f1.buf.slice(), "P"), "expected 1st fragment P under pool saturation");
+    srv.releaseEventBuffer(f1.buf);
+
+    try b_c.writeAllWithOptions("ING", io_opts);
+    const f2_op = try Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &b_s, @as(usize, 64) });
+    const f2 = (try Helper.awaitOp(io, &srv, f2_op)).stream_read;
+    try check(std.mem.eql(u8, f2.buf.slice(), "ING"), "expected 2nd fragment ING within 4 KiB initial-read prefix");
+    srv.releaseEventBuffer(f2.buf);
+
+    b_s.setClass(.control);
+    const rep_b = try Helper.retryBusy(io, net.Endpoint.submitWrite, .{ &srv, &b_s, "PONG" });
+    try check((try Helper.awaitOp(io, &srv, rep_b)).stream_written == 4, "expected short control reply write");
+    var b_rx: [4]u8 = undefined;
+    try readExact(&b_c, &b_rx);
+    try check(std.mem.eql(u8, &b_rx, "PONG"), "expected PONG on Conn B under pool saturation");
+    const cls_b = try Helper.retryBusy(io, net.Endpoint.submitCloseStream, .{ &srv, &b_s });
+    try check(b_s.state == null, "submitCloseStream transfers ownership on Ok");
+    _ = try Helper.awaitOp(io, &srv, cls_b);
+
+    // Zero-traffic capacity-return wake: re-arm CapacityUnavailable, release 1 held EventBuffer -> HostWaker fires!
+    try expectErr(error.CapacityUnavailable, Helper.retryBusy(io, net.Endpoint.submitWrite, .{ &srv, &bulk_s[0], "after-rel" }));
+    _ = srv.rearmHostWaker();
+    const wakes_before = srv_waker.fires.load(.acquire);
+    n_held -= 1;
+    srv.releaseEventBuffer(held_bufs[n_held]);
+    const dl_w = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (srv_waker.fires.load(.acquire) == wakes_before) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_w) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const ok_after = try Helper.retryBusy(io, net.Endpoint.submitWrite, .{ &srv, &bulk_s[0], "after-rel" });
+    try check((try Helper.awaitOp(io, &srv, ok_after)).stream_written == 9, "retry write must succeed after capacity wake");
+
+    // Release remaining held buffers before Watch checks.
+    while (n_held > 0) {
+        n_held -= 1;
+        srv.releaseEventBuffer(held_bufs[n_held]);
+    }
+
+    // 7b. Simultaneous ordinary + acceptConnection saturation -> existing connection acceptStream still progresses!
+    var ord_fillers: [300]net.OpId = undefined;
+    var n_ord: usize = 0;
+    while (n_ord < ord_fillers.len) {
+        ord_fillers[n_ord] = Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &bulk_s[0], @as(usize, 64) }) catch |e| switch (e) {
+            error.CapacityUnavailable => break,
+            else => return e,
+        };
+        n_ord += 1;
+    }
+    try check(n_ord > 0, "expected ordinary slot saturation");
+
+    var ac_fillers: [64]net.OpId = undefined;
+    var n_ac: usize = 0;
+    while (n_ac < ac_fillers.len) {
+        ac_fillers[n_ac] = Helper.retryBusy(io, net.Endpoint.submitAcceptConnection, .{ &srv, alpn }) catch |e| switch (e) {
+            error.CapacityUnavailable => break,
+            else => return e,
+        };
+        n_ac += 1;
+    }
+    try check(n_ac > 0, "expected acceptConnection lane saturation");
+
+    var b2_c = try c_b.openStreamWithOptions(.{ .class = .control });
+    defer b2_c.close();
+    try b2_c.writeAllWithOptions("ST-OK", io_opts);
+    const acc_b2 = try Helper.retryBusy(io, net.Endpoint.submitAcceptStream, .{ &srv, &s_b });
+    var b2_s = (try Helper.awaitOp(io, &srv, acc_b2)).stream_accepted;
+    const rd_b2 = try Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &b2_s, @as(usize, 64) });
+    const rd_b2_res = (try Helper.awaitOp(io, &srv, rd_b2)).stream_read;
+    try check(std.mem.eql(u8, rd_b2_res.buf.slice(), "ST-OK"), "existing conn acceptStream + initial read must progress when ordinary + acceptConnection are full");
+    srv.releaseEventBuffer(rd_b2_res.buf);
+    const cls_b2 = try Helper.retryBusy(io, net.Endpoint.submitCloseStream, .{ &srv, &b2_s });
+    _ = try Helper.awaitOp(io, &srv, cls_b2);
+
+    for (ord_fillers[0..n_ord]) |id| srv.cancelOp(id);
+    for (ac_fillers[0..n_ac]) |id| srv.cancelOp(id);
+    var drained_all: usize = 0;
+    var drain_buf: [32]net.EndpointEvent = undefined;
+    const dl_dr = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (drained_all < n_ord + n_ac) {
+        const dr = srv.drainEvents(&drain_buf);
+        drained_all += dr.count;
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_dr) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
+    // 7c. Non-consuming one-shot Watch: RESET_STREAM, STOP_SENDING, FIN+data, empty FIN, cancel, remote close.
+    {
+        // RESET_STREAM
+        var wc_r = try c_b.openStream();
+        defer wc_r.close();
+        try wc_r.writeAllWithOptions("1", io_opts);
+        var ws_r = try s_b.acceptStreamWithOptions(io_opts);
+        defer ws_r.close();
+        var one: [1]u8 = undefined;
+        try readExact(&ws_r, &one);
+        const w_rst = try Helper.retryBusy(io, net.Endpoint.submitWatchStream, .{ &srv, &ws_r });
+        try wc_r.resetWrite(9);
+        try check((try Helper.awaitOp(io, &srv, w_rst)).stream_watch == .read_reset_remote, "expected read_reset_remote");
+
+        // Unidirectional STOP_SENDING
+        var ws_u = try s_b.openUniStream();
+        defer ws_u.close();
+        try ws_u.writeAllWithOptions("2", io_opts);
+        var wc_u = try c_b.acceptStreamWithOptions(io_opts);
+        defer wc_u.close();
+        try readExact(&wc_u, &one);
+        const w_stp = try Helper.retryBusy(io, net.Endpoint.submitWatchStream, .{ &srv, &ws_u });
+        try wc_u.stopRead(3);
+        try check((try Helper.awaitOp(io, &srv, w_stp)).stream_watch == .write_stopped_remote, "expected write_stopped_remote");
+
+        // Empty FIN -> non-consuming `.read_finished` and subsequent submitRead still sees EOF
+        var wc_f = try c_b.openStream();
+        defer wc_f.close();
+        try wc_f.writeAllWithOptions("3", io_opts);
+        var ws_f = try s_b.acceptStreamWithOptions(io_opts);
+        defer ws_f.close();
+        try readExact(&ws_f, &one);
+        const w_fin = try Helper.retryBusy(io, net.Endpoint.submitWatchStream, .{ &srv, &ws_f });
+        try wc_f.finishWrite();
+        try check((try Helper.awaitOp(io, &srv, w_fin)).stream_watch == .read_finished, "expected read_finished on empty FIN");
+        const rd_eof = try Helper.retryBusy(io, net.Endpoint.submitRead, .{ &srv, &ws_f, @as(usize, 16) });
+        try check((try Helper.awaitOp(io, &srv, rd_eof)).stream_read.eof, "watch must not steal EOF");
+
+        // Connection watch cancel + remote close
+        const w_can = try Helper.retryBusy(io, net.Endpoint.submitWatchConnection, .{ &srv, &s_b });
+        srv.cancelOp(w_can);
+        try check((try Helper.awaitOp(io, &srv, w_can)).err == error.Canceled, "expected Canceled on cancelOp(watch)");
+
+        const w_cls = try Helper.retryBusy(io, net.Endpoint.submitWatchConnection, .{ &srv, &s_b });
+        c_b.close();
+        try check((try Helper.awaitOp(io, &srv, w_cls)).connection_watch == .connection_lost, "expected connection_lost on remote close");
+        try check(s_b.isClosed(), "atomic isClosed must reflect remote close");
+    }
+
+    std.debug.print("[ok] S2.1 saturation progress, CapacityUnavailable capacity wakes, accept isolation, and non-consuming Watch verified\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     verifyCompileTimeApiContract();
     std.debug.print("[ok] compile-time public API & error-set contract verified\n", .{});
@@ -1260,6 +1536,7 @@ pub fn main(init: std.process.Init) !void {
     try checkCompileVsRuntimeIceContract(rt);
     try checkPeerAddressContract(init.io, rt);
     try checkAdmissionReadinessContract(init.io, rt);
+    try checkS21SaturationAndWatchContract(init.io, rt);
 
     try check(counting.live_bytes.load(.acquire) == 0, "borrowed host allocator leaked bytes");
     try check(counting.live_allocs.load(.acquire) == 0, "borrowed host allocator leaked allocations");
