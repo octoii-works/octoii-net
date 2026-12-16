@@ -1,6 +1,6 @@
 .{
     .name = .octoii_net,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xd670b13b3dc5d9ff,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

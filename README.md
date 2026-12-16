@@ -19,7 +19,7 @@ Applications can use the Zig library in their own process. When a direct path is
 
 ## Capability Status
 
-See the [roadmap](ROADMAP.md) for the 0.2.0 release criteria and longer-term priorities.
+See the [roadmap](ROADMAP.md) for the release criteria and longer-term priorities.
 
 | Surface | Status | Scope & Boundaries |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ See the [roadmap](ROADMAP.md) for the 0.2.0 release criteria and longer-term pri
 | **Standalone Go Relay** (`octoii-relay`) | **Available (`octoii-relay.v1`)** | Zero-CGO TLS 1.3 WSS blind datagram forwarder with client Ed25519 leaf allowlisting; sole `octoii-relay.v1` wire protocol supporting one stable listener (`route_id = 0`) plus multiple ephemeral dialers (`route_id >= 1`) with contact-authorized return routes and strict fail-closed negotiation (no draft fallback). |
 | **SDK Relay Attachment & Path Probing** | **Experimental** | `attachRelay`, `attachRelayPeers`, `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. API and wire profiles may evolve. |
 | **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
-| **Single-Reactor Event Loop** | **Available (0.2.0 / 0.3.0 in progress)** | Per-Endpoint single-writer Reactor unifying Direct UDP (IPv4/IPv6), steady-state `octoii-relay` WSS, and opt-in `libjuice` ICE wakeups on one executor (`active_workers == 1` steady state), with non-blocking `HostWaker`, budgeted `drainEvents`, O(1) lock-free `cancelOp`, partitioned ordinary/protected/accept/close capacity with `CapacityUnavailable` capacity-return wakes, cumulative 4 KiB initial-read allowance, lock-free `Stream.setClass`/`Connection.isClosed`, and one-shot non-consuming `submitWatchConnection`/`submitWatchStream`. See [RFC-0003](rfcs/0003-zig-sdk-contract.md), [RFC-0006](rfcs/0006-endpoint-reactor.md), and [RFC-0009](rfcs/0009-deterministic-protocol-core.md). |
+| **Single-Reactor Event Loop** | **Available (0.3.0)** | Per-Endpoint single-writer Reactor unifying Direct UDP (IPv4/IPv6), steady-state `octoii-relay` WSS, and opt-in `libjuice` ICE wakeups on one executor (`active_workers == 1` steady state), with non-blocking `HostWaker`, budgeted `drainEvents`, O(1) lock-free `cancelOp`, partitioned ordinary/protected/accept/close capacity with `CapacityUnavailable` capacity-return wakes, cumulative 4 KiB initial-read allowance, lock-free `Stream.setClass`/`Connection.isClosed`, and one-shot non-consuming `submitWatchConnection`/`submitWatchStream`. See [RFC-0003](rfcs/0003-zig-sdk-contract.md), [RFC-0006](rfcs/0006-endpoint-reactor.md), and [RFC-0009](rfcs/0009-deterministic-protocol-core.md). |
 | **Octoii Net Daemon and Control Plane** | **Planned** | The optional daemon would run networking in a separate local process. A separate Control Plane could supply service names and contact hints. |
 
 ---
@@ -152,6 +152,12 @@ zig build exp-sim
 ```
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
+
+### Upgrading from `0.2.0`
+
+**Upgrade Relay clients and servers together.** Only `octoii-relay.v1` is accepted. Remove `RelayProtocol` and `RelayConfig.protocol`. If you need a staged rollout, keep draft clients on their old Relay until the whole group can move. Roll back the group together. Direct connections and address tickets keep their existing formats. See the [Relay migration guide](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030).
+
+Async hosts should handle `CapacityUnavailable` by retaining the input and retrying after a capacity wake. Check exhaustive result switches for the new connection and stream watch events. See the [SDK contract](rfcs/0003-zig-sdk-contract.md).
 
 ### Upgrading from `0.1.0`
 
