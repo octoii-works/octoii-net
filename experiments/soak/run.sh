@@ -69,7 +69,12 @@ if [[ "$HARD_TIMEOUT_S" == "0" ]]; then
     if [[ "$MODE" == "soak" ]]; then
         eff_dur="$DURATION_S"
         if [[ "$eff_dur" == "0" ]]; then eff_dur=60; fi
-        HARD_TIMEOUT_S=$(( eff_dur + 90 ))
+        if [[ "$ICE" == "true" ]]; then
+            # Track A (65%) + Track B (35%) already equal eff_dur, plus ICE renegotiation phase (eff_dur/10 rounds).
+            HARD_TIMEOUT_S=$(( eff_dur + (eff_dur / 3) + 180 ))
+        else
+            HARD_TIMEOUT_S=$(( eff_dur + 120 ))
+        fi
     else
         HARD_TIMEOUT_S=60
     fi

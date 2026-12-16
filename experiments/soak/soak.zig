@@ -1149,6 +1149,9 @@ fn runIceRenegotiationPhase(
     else
         cfg.ice_reneg_rounds;
 
+    const seg_ns: i96 = @as(i96, cfg.segment_s) * std.time.ns_per_s;
+    var next_seg_ns = std.Io.Clock.awake.now(io).nanoseconds + seg_ns;
+
     for (0..ice_rounds) |idx| {
         try exchangeSurvivingTick(io, &app_sp.c, &app_sp.s, seq, &off, stats);
         seq += 1;
@@ -1197,11 +1200,13 @@ fn runIceRenegotiationPhase(
         seq += 1;
 
         stats.ice_reneg_cycles += 1;
-        if (idx + 1 == ice_rounds / 2 or idx + 1 == ice_rounds) {
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= next_seg_ns or idx + 1 == ice_rounds / 2 or idx + 1 == ice_rounds) {
             var lbl_buf: [32]u8 = undefined;
             const lbl = std.fmt.bufPrint(&lbl_buf, "ice_seg_{d}", .{idx + 1}) catch "ice_seg";
             const seg_snaps = [_]net.BudgetSnapshot{ cli.budgetSnapshot(), srv.budgetSnapshot() };
             _ = try sampleCheckpoint(io, lbl, stats, &seg_snaps, counting);
+            next_seg_ns = now_ns + seg_ns;
         }
     }
 
@@ -1213,10 +1218,10 @@ fn runIceRenegotiationPhase(
     pair.c.close();
     pair.s.close();
 
-    // Strict pre-deinit live-quiesce assertion: conns/handshakes/streams/queued/timers == 0;
-    // resident workers <= 6 (2 endpoints * listener/outbound/relay).
+    // Strict single-Reactor pre-deinit live-quiesce assertion: conns/handshakes/streams/queued/timers == 0;
+    // resident workers <= 2 (exactly 1 Reactor per Endpoint even with Relay + ICE attached).
     const eps = [_]*const net.Endpoint{ &cli, &srv };
-    try verifyLiveQuiesceBudget(io, &eps, 6, 2000);
+    try verifyLiveQuiesceBudget(io, &eps, 2, 2000);
     const snaps = [_]net.BudgetSnapshot{ cli.budgetSnapshot(), srv.budgetSnapshot() };
     _ = try sampleCheckpoint(io, "ice_live_quiesce", stats, &snaps, counting);
 
@@ -1623,10 +1628,11 @@ pub fn main(init: std.process.Init) !void {
         surv_conn.c.close();
         surv_conn.s.close();
 
-        // Strict pre-deinit live-quiesce assertion across all 3 live endpoints:
-        // conns=0, handshakes=0, streams=0, queued=0, timers=0; resident workers <= 9.
+        // Strict single-Reactor pre-deinit live-quiesce assertion across all 3 live endpoints:
+        // conns=0, handshakes=0, streams=0, queued=0, timers=0; resident workers <= 3
+        // (exactly 1 unified Reactor per Endpoint even with steady-state Relay WSS attached).
         const live_eps = [_]*const net.Endpoint{ &ep_srv, &ep_cli, &ep_rev };
-        try verifyLiveQuiesceBudget(io, &live_eps, if (use_relay) 9 else 6, 2000);
+        try verifyLiveQuiesceBudget(io, &live_eps, 3, 2000);
         const quiesce_snaps = [_]net.BudgetSnapshot{ ep_srv.budgetSnapshot(), ep_cli.budgetSnapshot(), ep_rev.budgetSnapshot() };
         const live_quiesce = try sampleCheckpoint(io, "track_a_live_quiesce", &stats, &quiesce_snaps, &counting);
         std.debug.print(
@@ -1766,6 +1772,9 @@ pub fn main(init: std.process.Init) !void {
     if (fd_delta_vs_pre != 0) return error.FinalFdLeak;
     if (thread_delta_vs_pre != 0) return error.FinalThreadLeak;
     if (rss_delta_vs_warmup_kib > 32 * 1024) return error.UnboundedRssGrowth;
+    if (cfg.mode == .soak and cfg.duration_s > 0 and stats.elapsedMs(main_io) < @as(u64, cfg.duration_s) * 1000) {
+        return error.SoakEndedEarly;
+    }
 
     std.debug.print("PASS: Stage 5B SDK lifecycle & stability verification complete\n", .{});
 }
