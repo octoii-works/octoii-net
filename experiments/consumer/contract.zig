@@ -43,6 +43,14 @@ fn verifyCompileTimeApiContract() void {
         _ = net.Identity;
         _ = net.AddressCandidate;
         _ = net.CandidateOrigin;
+        _ = net.PeerAddress;
+        _ = net.DirectEndpoint;
+        _ = net.RelayHint;
+        _ = net.PeerAddress.AddressError;
+        _ = net.PeerAddress.AddError;
+        _ = net.PeerAddress.ValidateError;
+        _ = net.PeerAddress.EncodeError;
+        _ = net.PeerAddress.DecodeError;
         _ = net.Limits;
         _ = net.BudgetSnapshot;
         _ = net.StreamClass;
@@ -56,9 +64,47 @@ fn verifyCompileTimeApiContract() void {
         _ = net.ConnectOptions;
         _ = net.StreamOptions;
         _ = net.IoOptions;
+        _ = net.AsyncConnectOptions;
+        _ = net.AsyncConnectAddressOptions;
         _ = net.Endpoint;
         _ = net.Connection;
         _ = net.Stream;
+        _ = net.OpId;
+        _ = net.HostWaker;
+        _ = net.DrainResult;
+        _ = net.EventBuffer;
+        _ = net.EndpointEvent;
+        _ = net.OpResult;
+        _ = net.SubmitError;
+        _ = net.unstable_diagnostics;
+        _ = net.unstable_diagnostics.EngineWakeStats;
+        _ = net.unstable_diagnostics.ScheduleSnapshot;
+        _ = net.unstable_diagnostics.scheduleSnapshot;
+        _ = net.unstable_diagnostics.resetScheduleStats;
+
+        // C2 surface hygiene: forbidden raw OpenSSL, fault-injection, and legacy submodule leaks MUST NOT exist.
+        if (@hasDecl(net, "openssl")) @compileError("raw openssl module must not be publicly exported");
+        if (@hasDecl(net, "endpoint")) @compileError("internal endpoint submodule must not be publicly exported");
+        if (@hasDecl(net, "budget")) @compileError("internal budget submodule must not be publicly exported");
+        if (@hasDecl(net, "identity")) @compileError("internal identity submodule must not be publicly exported");
+        if (@hasDecl(net, "relay_client")) @compileError("internal relay_client submodule must not be publicly exported");
+        if (@hasDecl(net, "peer_address")) @compileError("internal peer_address submodule must not be publicly exported");
+        if (@hasField(net.Config, "cert_spec")) @compileError("test-only cert_spec must not exist on public Config");
+        if (@hasField(net.AsyncConnectOptions, "cancel")) @compileError("AsyncConnectOptions must not accept CancelToken pointer");
+        if (@hasField(net.AsyncConnectAddressOptions, "cancel")) @compileError("AsyncConnectAddressOptions must not accept CancelToken pointer");
+        if (@hasDecl(net.Endpoint, "scheduleSnapshot")) @compileError("scheduleSnapshot must live under unstable_diagnostics");
+        if (@hasDecl(net.Endpoint, "resetScheduleStats")) @compileError("resetScheduleStats must live under unstable_diagnostics");
+        if (@hasDecl(net.Connection, "negotiateAttempt")) @compileError("internal Connection helper leaked");
+        if (@hasDecl(net.Connection, "iceRouteLocked")) @compileError("internal Connection helper leaked");
+        if (@hasDecl(net.Connection, "openStreamInternal")) @compileError("internal Connection helper leaked");
+        if (@hasDecl(net.Connection, "closeStateOnWriter")) @compileError("internal Connection helper leaked");
+        if (@hasDecl(net.Stream, "writeChunkSize")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "effectiveWriteClass")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "classifyStreamWriteState")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "waitWriteCondLocked")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "releaseSslIfReadStoppedAndWriteDoneLocked")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "writeWithDeadline")) @compileError("internal Stream helper leaked");
+        if (@hasDecl(net.Stream, "closeStateOnWriter")) @compileError("internal Stream helper leaked");
 
         // Experimental public exports
         _ = net.RelayStatus;
@@ -84,6 +130,10 @@ fn verifyCompileTimeApiContract() void {
         const unreg_fn: *const fn (*net.Endpoint, []const u8) void = &net.Endpoint.unregisterProtocol;
         const connect_fn: *const fn (*net.Endpoint, net.PeerId, []const u8) net.ConnectError!net.Connection = &net.Endpoint.connect;
         const connect_opt_fn: *const fn (*net.Endpoint, net.PeerId, []const u8, net.ConnectOptions) net.ConnectError!net.Connection = &net.Endpoint.connectWithOptions;
+        const submit_conn_fn: *const fn (*net.Endpoint, net.PeerId, []const u8, net.AsyncConnectOptions) net.SubmitError!net.OpId = &net.Endpoint.submitConnect;
+        const submit_conn_addr_fn: *const fn (*net.Endpoint, net.PeerAddress, []const u8, net.AsyncConnectAddressOptions) net.SubmitError!net.OpId = &net.Endpoint.submitConnectAddress;
+        const submit_write_fn: *const fn (*net.Endpoint, *net.Stream, []const u8) net.SubmitError!net.OpId = &net.Endpoint.submitWrite;
+        const cancel_op_fn: *const fn (*net.Endpoint, net.OpId) void = &net.Endpoint.cancelOp;
         const accept_fn: *const fn (*net.Endpoint, []const u8) net.AcceptError!net.Connection = &net.Endpoint.acceptConnection;
         const accept_opt_fn: *const fn (*net.Endpoint, []const u8, net.IoOptions) net.AcceptError!net.Connection = &net.Endpoint.acceptConnectionWithOptions;
 
@@ -111,7 +161,8 @@ fn verifyCompileTimeApiContract() void {
             accept_opt_fn, open_st_fn,    open_st_opt_fn, open_uni_fn,    open_uni_opt_fn,
             acc_st_fn,     acc_st_opt_fn, wr_fn,          wr_opt_fn,      wra_fn,
             wra_opt_fn,    rd_fn,         rd_opt_fn,      fin_fn,         rst_fn,
-            stop_fn,       compat_rst_fn,
+            stop_fn,       compat_rst_fn, submit_conn_fn, submit_conn_addr_fn,
+            submit_write_fn, cancel_op_fn,
         };
 
         // Named error set contracts
@@ -884,6 +935,198 @@ fn checkPeerAddressContract(io: std.Io, rt: net.Runtime) !void {
     std.debug.print("[ok] Stage 6A PeerAddress ticket, export privacy, no-enroll dial, expiry, and revocation contract\n", .{});
 }
 
+/// D1 contract regression: transport handshake completion (`connect*` / `.connected`)
+/// does NOT imply application service admission! An unapproved or server-revoked peer
+/// may observe either a dial-time error (`AdmissionDenied` / `ConnectionLost`) OR
+/// `.connected` followed by first RPC failure (`ConnectionLost` / `StreamReset` /
+/// `ConnectionClosed`), while the server delivers ZERO accepted connections. Only a
+/// verified application-layer response establishes service readiness.
+fn checkAdmissionReadinessContract(io: std.Io, rt: net.Runtime) !void {
+    const alpn = "contract.readiness/v1";
+
+    const Gate = struct {
+        allowed: net.PeerId,
+        fn admit(ctx: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            if (!std.mem.eql(u8, proto, alpn)) return .deny;
+            return if (peer.eql(self.allowed)) .admit else .deny;
+        }
+    };
+
+    const id_srv = try net.Identity.fromSeed(@splat(0xe1));
+    const id_ok = try net.Identity.fromSeed(@splat(0xe2));
+    const id_unapproved = try net.Identity.fromSeed(@splat(0xe3));
+
+    var srv = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = id_srv,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+
+    var gate = Gate{ .allowed = id_ok.peerId() };
+    try srv.registerProtocol(alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+    });
+    const srv_addr = try srv.address();
+
+    var unapproved = try net.Endpoint.initWithRuntime(rt, .{ .identity = id_unapproved });
+    defer unapproved.deinit();
+    var ok_cli = try net.Endpoint.initWithRuntime(rt, .{ .identity = id_ok });
+    defer ok_cli.deinit();
+
+    const assertNoServiceReplySync = struct {
+        fn run(cli: *net.Endpoint, addr: net.PeerAddress) !void {
+            if (cli.connectAddressWithOptions(addr, alpn, .{ .timeout_ms = 2000 })) |conn_in| {
+                var conn = conn_in;
+                defer conn.close();
+                // Transport handshake may complete before server admission denies & closes:
+                // first RPC MUST fail with a transport error and NEVER return a verified reply.
+                var st = conn.openStream() catch |e| {
+                    try check(e == error.ConnectionLost or e == error.ConnectionClosed, "expected transport error on unapproved openStream");
+                    return;
+                };
+                defer st.close();
+                st.writeAllWithOptions("ping", .{ .timeout_ms = 1000 }) catch |e| {
+                    try check(e == error.ConnectionLost or e == error.ConnectionClosed or e == error.StreamReset or e == error.StreamClosed, "expected transport error on unapproved write");
+                    return;
+                };
+                var buf: [16]u8 = undefined;
+                if (st.readWithOptions(&buf, .{ .timeout_ms = 1500 })) |_| {
+                    return error.UnapprovedPeerReceivedReply;
+                } else |e| {
+                    try check(e == error.ConnectionLost or e == error.ConnectionClosed or e == error.StreamReset or e == error.StreamClosed, "expected transport error on unapproved RPC read");
+                }
+            } else |e| {
+                try check(e == error.AdmissionDenied or e == error.ConnectionLost, "expected AdmissionDenied or ConnectionLost on unapproved connect");
+            }
+        }
+    }.run;
+
+    const assertNoServiceReplyAsync = struct {
+        fn awaitSingle(my_io: std.Io, ep: *net.Endpoint, target: net.OpId) !net.OpResult {
+            var evs: [8]net.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
+                }
+                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                try my_io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+        fn submitWait(my_io: std.Io, comptime f: anytype, args: anytype) !net.OpId {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 2 * std.time.ns_per_s;
+            while (true) {
+                return @call(.auto, f, args) catch |e| switch (e) {
+                    error.Busy => {
+                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                        try my_io.sleep(.fromMilliseconds(1), .awake);
+                        continue;
+                    },
+                    else => return e,
+                };
+            }
+        }
+        fn run(my_io: std.Io, cli: *net.Endpoint, addr: net.PeerAddress) !void {
+            const op_c = try submitWait(my_io, net.Endpoint.submitConnectAddress, .{ cli, addr, alpn, net.AsyncConnectAddressOptions{ .timeout_ms = 2000 } });
+            switch (try awaitSingle(my_io, cli, op_c)) {
+                .connected => |conn_in| {
+                    var conn = conn_in;
+                    defer conn.close();
+                    const op_s = try submitWait(my_io, net.Endpoint.submitOpenStream, .{ cli, &conn, net.StreamOptions{} });
+                    var st = switch (try awaitSingle(my_io, cli, op_s)) {
+                        .stream_opened => |s| s,
+                        .err => |e| {
+                            try check(e == error.ConnectionLost or e == error.ConnectionClosed, "expected transport error on async unapproved openStream");
+                            return;
+                        },
+                        else => return error.UnexpectedResult,
+                    };
+                    defer st.close();
+                    const op_w = try submitWait(my_io, net.Endpoint.submitWrite, .{ cli, &st, "ping" });
+                    switch (try awaitSingle(my_io, cli, op_w)) {
+                        .stream_written => {},
+                        .err => |e| {
+                            try check(e == error.ConnectionLost or e == error.ConnectionClosed or e == error.StreamReset or e == error.StreamClosed, "expected transport error on async unapproved write");
+                            return;
+                        },
+                        else => return error.UnexpectedResult,
+                    }
+                    const op_r = try submitWait(my_io, net.Endpoint.submitRead, .{ cli, &st, @as(usize, 16) });
+                    switch (try awaitSingle(my_io, cli, op_r)) {
+                        .stream_read => |rd| {
+                            cli.releaseEventBuffer(rd.buf);
+                            return error.UnapprovedPeerReceivedReply;
+                        },
+                        .err => |e| {
+                            try check(e == error.ConnectionLost or e == error.ConnectionClosed or e == error.StreamReset or e == error.StreamClosed, "expected transport error on async unapproved read");
+                        },
+                        else => return error.UnexpectedResult,
+                    }
+                },
+                .err => |e| {
+                    try check(e == error.AdmissionDenied or e == error.ConnectionLost, "expected AdmissionDenied or ConnectionLost on async unapproved connect");
+                },
+                else => return error.UnexpectedResult,
+            }
+        }
+    }.run;
+
+    // 1. Unapproved peer (sync & async) -> NEVER gets service reply, server delivers 0 accepts!
+    try assertNoServiceReplySync(&unapproved, srv_addr);
+    try assertNoServiceReplyAsync(io, &unapproved, srv_addr);
+    try expectErr(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 60 }));
+
+    // 2. Positive control: approved peer receives verified application-layer reply.
+    {
+        var g: std.Io.Group = .init;
+        var srv_err: ?anyerror = null;
+        try g.concurrent(io, struct {
+            fn run(ep: *net.Endpoint, out_err: *?anyerror) void {
+                var c = ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+                defer c.close();
+                var s = c.acceptStreamWithOptions(.{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+                defer s.close();
+                var req: [4]u8 = undefined;
+                _ = s.readWithOptions(&req, .{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+                s.writeAllWithOptions("PONG", .{ .timeout_ms = 2000 }) catch |e| {
+                    out_err.* = e;
+                    return;
+                };
+                s.finishWrite() catch {};
+            }
+        }.run, .{ &srv, &srv_err });
+        var c = try ok_cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 2000 });
+        defer c.close();
+        var s = try c.openStream();
+        defer s.close();
+        try s.writeAllWithOptions("PING", .{ .timeout_ms = 2000 });
+        var rep: [4]u8 = undefined;
+        try check((try s.readWithOptions(&rep, .{ .timeout_ms = 2000 })) == 4 and std.mem.eql(u8, &rep, "PONG"), "approved peer expected PONG");
+        try g.await(io);
+        if (srv_err) |e| return e;
+    }
+
+    // 3. Server-revoked peer (sync & async) -> NEVER gets service reply, server delivers 0 accepts!
+    try srv.revokePeer(id_ok.peerId());
+    try assertNoServiceReplySync(&ok_cli, srv_addr);
+    try assertNoServiceReplyAsync(io, &ok_cli, srv_addr);
+    try expectErr(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 60 }));
+
+    std.debug.print("[ok] D1 transport-connected != service-admitted readiness contract (sync + async, unapproved + revoked)\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     verifyCompileTimeApiContract();
     std.debug.print("[ok] compile-time public API & error-set contract verified\n", .{});
@@ -899,6 +1142,7 @@ pub fn main(init: std.process.Init) !void {
     try checkStreamLifecycleCancelPartialAndLimits(init.io, rt);
     try checkCompileVsRuntimeIceContract(rt);
     try checkPeerAddressContract(init.io, rt);
+    try checkAdmissionReadinessContract(init.io, rt);
 
     try check(counting.live_bytes.load(.acquire) == 0, "borrowed host allocator leaked bytes");
     try check(counting.live_allocs.load(.acquire) == 0, "borrowed host allocator leaked allocations");

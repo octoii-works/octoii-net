@@ -955,9 +955,10 @@ EOF
     echo "[ok] Outside-repo packaged SDK consumer verified: $label (optimize=$opt_mode, expect_ice=$expect_ice)"
 }
 
-echo "==> Verifying packaged SDK tarball outside repo (minimal + public API contract)..."
+echo "==> Verifying packaged SDK tarball outside repo (minimal + contract + single-loop host_loop)..."
 run_packaged_consumer "minimal_default" "$REPO_ROOT_PHYS/experiments/consumer/minimal.zig" "ReleaseSafe" "false"
 run_packaged_consumer "contract_default" "$REPO_ROOT_PHYS/experiments/consumer/contract.zig" "Debug" "false"
+run_packaged_consumer "host_loop_default" "$REPO_ROOT_PHYS/experiments/consumer/host_loop.zig" "ReleaseSafe" "false"
 if [[ -n "$LIBJUICE_PREFIX" ]]; then
     run_packaged_consumer "contract_ice" "$REPO_ROOT_PHYS/experiments/consumer/contract.zig" "ReleaseSafe" "true"
 fi

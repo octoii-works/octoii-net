@@ -20,6 +20,7 @@ SYSROOT=""
 BUILD_ONLY="false"
 MINIMAL="false"
 CONTRACT="false"
+HOST_LOOP="false"
 KEEP_TMP="false"
 ICE="false"
 
@@ -66,6 +67,10 @@ while [[ $# -gt 0 ]]; do
             CONTRACT="true"
             shift
             ;;
+        --host-loop)
+            HOST_LOOP="true"
+            shift
+            ;;
         --ice)
             ICE="true"
             shift
@@ -79,6 +84,7 @@ while [[ $# -gt 0 ]]; do
 Usage: run.sh [options]
   --minimal                 Use the minimal public-API consumer (minimal.zig)
   --contract                Use the Stage 5C public API & error contract suite (contract.zig)
+  --host-loop               Use the standalone single-loop kqueue/epoll consumer (host_loop.zig)
   --ice                     Enable optional libjuice ICE support
   --libjuice-prefix PATH    Use prebuilt target libjuice prefix (implies --ice)
   --static-openssl          Link static OpenSSL archives (libssl/libcrypto)
@@ -156,7 +162,10 @@ if [[ "$ICE" == "true" ]]; then
     fi
 fi
 
-if [[ "$CONTRACT" == "true" ]]; then
+if [[ "$HOST_LOOP" == "true" ]]; then
+    cp "$SCRIPT_DIR/host_loop.zig" "$WORK_DIR/src/main.zig"
+    CONSUMER_KIND="host_loop"
+elif [[ "$CONTRACT" == "true" ]]; then
     cp "$SCRIPT_DIR/contract.zig" "$WORK_DIR/src/main.zig"
     CONSUMER_KIND="contract"
 elif [[ "$MINIMAL" == "true" ]]; then
@@ -268,6 +277,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "octoii_net", .module = octoii_dep.module("octoii_net") },
         },

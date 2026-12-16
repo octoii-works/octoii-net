@@ -500,42 +500,102 @@ pub fn main() !void {
     }
     std.debug.print("[ok] 3. remote QUIC MAX_STREAMS credit exhaustion (100/100) + recovery (101st stream opened) verified on single mux\n", .{});
 
-    // 4. Pooled non-blocking submitWrite + submitFinishWrite + submitAcceptStream + submitRead -> peer EOF!
-    const payload = "hello-via-sdk-reactor-and-host-waker!";
-    const op_w = try cli_a.submitWrite(&s1, payload);
-    const op_fin = try cli_a.submitFinishWrite(&s1);
-    const op_acc_s1 = try srv.submitAcceptStream(&srv_a);
-
-    const written = switch (try host.awaitOp(ep_a, op_w, 2)) {
-        .stream_written => |n| n,
-        else => return error.ExpectedWriteComplete,
-    };
-    if (written != payload.len) return error.ShortWrite;
-    switch (try host.awaitOp(ep_a, op_fin, 2)) {
-        .stream_finished => {},
-        else => return error.ExpectedFinishComplete,
+    // 4. Pooled non-blocking B1 bounded `submitWrite` (multi-chunk > 16 KiB advancing by exact `n`)
+    //    + `submitFinishWrite` + `submitAcceptStream` + `submitRead` -> exact byte-for-byte + peer EOF!
+    var payload: [40 * 1024 + 137]u8 = undefined;
+    for (&payload, 0..) |*b, idx| {
+        b.* = @truncate((idx *% 37 +% 19) ^ 0x5A);
     }
-    var srv_s1 = switch (try host.awaitOp(ep_srv, op_acc_s1, 2)) {
-        .stream_accepted => |s| s,
-        else => return error.ExpectedAcceptS1,
-    };
-
+    const op_acc_s1 = try srv.submitAcceptStream(&srv_a);
+    var srv_s1_opt: ?net.Stream = null;
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(alloc);
     var saw_eof = false;
-    while (!saw_eof) {
-        const op_r = try srv.submitRead(&srv_s1, 4096);
-        switch (try host.awaitOp(ep_srv, op_r, 2)) {
-            .stream_read => |rd| {
-                defer srv.releaseEventBuffer(rd.buf);
-                if (rd.buf.len > 0) try received.appendSlice(alloc, rd.buf.slice());
-                if (rd.eof) saw_eof = true;
-            },
-            else => return error.ExpectedReadComplete,
+
+    var send_off: usize = 0;
+    var write_chunks: usize = 0;
+    var active_write: ?net.OpId = try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_a, &s1, payload[0..] });
+    var active_fin: ?net.OpId = null;
+    var fin_done = false;
+    var active_read: ?net.OpId = null;
+
+    const xfer_dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
+    while (!fin_done or !saw_eof) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= xfer_dl) return error.DeadlineExceeded;
+        const any_more = try host.pollAllOnce(4);
+        var progressed = false;
+        if (srv_s1_opt == null) {
+            if (host.takePending(ep_srv, op_acc_s1)) |res| {
+                srv_s1_opt = switch (res) {
+                    .stream_accepted => |s| s,
+                    else => return error.ExpectedAcceptS1,
+                };
+                active_read = try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &srv_s1_opt.?, 4096 });
+                progressed = true;
+            }
+        }
+        if (active_write) |oid_w| {
+            if (host.takePending(ep_a, oid_w)) |res| {
+                const n = switch (res) {
+                    .stream_written => |nw| nw,
+                    else => return error.ExpectedWriteComplete,
+                };
+                if (n == 0 or n > 16 * 1024 or send_off + n > payload.len) return error.InvalidWriteProgress;
+                send_off += n;
+                write_chunks += 1;
+                if (send_off < payload.len) {
+                    active_write = try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_a, &s1, payload[send_off..] });
+                } else {
+                    active_write = null;
+                    active_fin = try host.submitRetry(net.Endpoint.submitFinishWrite, .{ &cli_a, &s1 });
+                }
+                progressed = true;
+            }
+        }
+        if (active_fin) |oid_f| {
+            if (host.takePending(ep_a, oid_f)) |res| {
+                switch (res) {
+                    .stream_finished => {},
+                    else => return error.ExpectedFinishComplete,
+                }
+                active_fin = null;
+                fin_done = true;
+                progressed = true;
+            }
+        }
+        if (active_read) |oid_r| {
+            if (host.takePending(ep_srv, oid_r)) |res| {
+                switch (res) {
+                    .stream_read => |rd| {
+                        defer srv.releaseEventBuffer(rd.buf);
+                        if (rd.buf.len > 0) try received.appendSlice(alloc, rd.buf.slice());
+                        if (rd.eof) {
+                            saw_eof = true;
+                            active_read = null;
+                        } else {
+                            active_read = try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &srv_s1_opt.?, 4096 });
+                        }
+                    },
+                    else => return error.ExpectedReadComplete,
+                }
+                progressed = true;
+            }
+        }
+        if (!progressed and !any_more and (!fin_done or !saw_eof)) {
+            var all_armed = true;
+            for (0..3) |idx| {
+                if (!host.eps[idx].rearmHostWaker()) all_armed = false;
+            }
+            if (all_armed) {
+                const rem_ms = try host.remainingWatchdogMs(xfer_dl);
+                if (!try host.mux.waitOnce(rem_ms)) return error.WaitTimeout;
+            }
         }
     }
-    if (!std.mem.eql(u8, payload, received.items)) return error.PayloadMismatch;
-    std.debug.print("[ok] 4. pooled non-blocking write/acceptStream/read + half-close FIN -> peer EOF (bytes={d})\n", .{received.items.len});
+    var srv_s1 = srv_s1_opt.?;
+    if (write_chunks < 3) return error.ExpectedMultiChunkWrite;
+    if (!std.mem.eql(u8, &payload, received.items)) return error.PayloadMismatch;
+    std.debug.print("[ok] 4. pooled non-blocking B1 submitWrite ({d} chunks, bytes={d})/acceptStream/read + half-close FIN -> peer EOF\n", .{ write_chunks, received.items.len });
 
     // 5. O(1) lock-free `cancelOp` on a parked `submitRead` -> `error.Canceled`.
     const op_parked_read = try cli_a.submitRead(&s1, 1024);
