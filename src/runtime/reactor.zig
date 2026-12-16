@@ -616,8 +616,12 @@ fn reactorLoop(ep: *EndpointState) void {
         const cv6_opt = ep.client_v6_atomic.load(.acquire);
         const relay_opt = ep.relay_session_atomic.load(.acquire);
         if (relay_opt) |rs| {
-            if (relay_session.adoptPendingClientOnReactor(ep, rs)) {
+            const pre_now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+            const rec_pre = relay_session.stepRelayRecoveryOnReactor(ep, rs, pre_now_ns);
+            if (rec_pre.needs_immediate_next) {
                 next_deadline_ns = 0;
+            } else {
+                next_deadline_ns = mergeDeadline(next_deadline_ns, rec_pre.next_deadline_ns);
             }
         }
 
@@ -709,9 +713,12 @@ fn reactorLoop(ep: *EndpointState) void {
         const cv6_cur = ep.client_v6_atomic.load(.acquire);
         const relay_cur = ep.relay_session_atomic.load(.acquire);
 
-        var relay_adopted = false;
+        var relay_rec_work = false;
+        var relay_rec_dl: ?i96 = null;
         if (relay_cur) |rs| {
-            relay_adopted = relay_session.adoptPendingClientOnReactor(ep, rs);
+            const rec_post = relay_session.stepRelayRecoveryOnReactor(ep, rs, now_ns);
+            relay_rec_work = rec_post.did_work;
+            relay_rec_dl = rec_post.next_deadline_ns;
         }
 
         const l_readable = if (l_idx) |idx| wait_out.isReadable(idx) else false;
@@ -723,12 +730,12 @@ fn reactorLoop(ep: *EndpointState) void {
         if (l_readable) _ = ep.listener_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
         if (cv4_readable or cv6_readable) _ = ep.client_sched.udp_rx_wakes.fetchAdd(1, .monotonic);
 
-        var any_work = drained_pre.drained > 0 or relay_adopted;
+        var any_work = drained_pre.drained > 0 or relay_rec_work;
         var l_work = false;
         var c_work = false;
-        var relay_work = relay_adopted;
+        var relay_work = relay_rec_work;
         var relay_needs_immediate = false;
-        var merged_dl: ?i96 = null;
+        var merged_dl: ?i96 = relay_rec_dl;
 
         // Step steady-state WSS Relay ingress BEFORE QUIC stepping so incoming Relay
         // QUIC datagrams advance streams & ACKs on this exact same Reactor turn.

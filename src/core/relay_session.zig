@@ -137,6 +137,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             .service_address = relay_cfg.address,
             .protocol = relay_cfg.protocol,
             .role = relay_cfg.role,
+            .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
             .listener = if (owner == .listener) owner.listener else null,
             .client = if (owner == .client) owner.client else null,
             .strict_routes = true,
@@ -301,6 +302,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
             .service_address = relay_cfg.address,
             .protocol = relay_cfg.protocol,
             .role = relay_cfg.role,
+            .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
             .listener = listener_eng,
             .client = client_eng,
             .strict_routes = false,
@@ -451,7 +453,6 @@ pub fn networkChanged(st: *EndpointState) void {
     defer st.client_init_mutex.unlock(st.io);
     const session = st.relay_session orelse return;
     _ = session.network_epoch.fetchAdd(1, .release);
-    session.wake.broadcast(st.io);
     st.reactor_wake.signal();
     inline for (.{ session.listener, session.client }) |maybe_engine| {
         if (maybe_engine) |engine| {
@@ -527,11 +528,23 @@ pub const RelayPeerSlot = struct {
     client_route: ?*path.Route = null,
 };
 
+pub const PendingAttemptResult = union(enum) {
+    none,
+    succeeded: struct {
+        token: u64,
+        client: *relay.Client,
+        registration: ?*RelayRegistration = null,
+    },
+    failed: struct {
+        token: u64,
+        err: anyerror,
+    },
+};
+
 pub const RelaySession = struct {
     // Protected by client_init_mutex, except for atomics & Reactor-owned steady-state fields.
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     status: recovery.Status = .{},
-    wake: std.Io.Condition = .init,
     network_epoch: std.atomic.Value(u64) = .init(0),
     protocol: relay.Protocol = .draft1,
     role: ?relay.Role = null,
@@ -545,13 +558,14 @@ pub const RelaySession = struct {
 
     // Off-Reactor handshake/reconnect handoff (protected by `ep.client_init_mutex`):
     saved: ?SavedRelay = null,
-    has_pending_client: std.atomic.Value(bool) = .init(false),
-    pending_client: ?*relay.Client = null,
-    pending_initial: bool = false,
-    pending_registration: ?*RelayRegistration = null,
+    has_pending_recovery_event: std.atomic.Value(bool) = .init(false),
+    pending_result: PendingAttemptResult = .none,
 
-    // Reactor-exclusive steady-state WSS link fields (accessed ONLY on the Reactor
-    // thread while running, and torn down in `detachAndFree` after Reactor stops):
+    // Reactor-exclusive steady-state WSS link & Sans-I/O recovery state (accessed ONLY
+    // on the Reactor thread while running, and torn down in `detachAndFree` after Reactor stops):
+    recovery_machine: recovery.Machine = recovery.Machine.init(null),
+    recovery_network_epoch: u64 = 0,
+    backoff_timer_reserved: bool = false,
     active_client: ?*relay.Client = null,
     reactor_wss_gen: u64 = 0,
     reactor_epoch: u64 = 0,
@@ -574,19 +588,31 @@ pub const RelaySession = struct {
             self.ping_deadline_ns = 0;
             ep.tracker.releaseTimer();
         }
+        if (self.backoff_timer_reserved) {
+            self.backoff_timer_reserved = false;
+            ep.tracker.releaseTimer();
+        }
+        _ = self.recovery_machine.onShutdown();
+        self.status = self.recovery_machine.status;
         if (self.active_client) |cli| {
             self.active_client = null;
             cli.close();
         }
-        if (self.pending_client) |cli| {
-            self.pending_client = null;
-            self.has_pending_client.store(false, .release);
-            cli.close();
-        }
-        if (self.pending_registration) |reg| {
-            self.pending_registration = null;
-            reg.failure = error.EndpointClosed;
-            reg.ready.set(ep.io);
+        switch (self.pending_result) {
+            .succeeded => |res| {
+                self.pending_result = .none;
+                self.has_pending_recovery_event.store(false, .release);
+                res.client.close();
+                if (res.registration) |reg| {
+                    reg.failure = error.EndpointClosed;
+                    reg.ready.set(ep.io);
+                }
+            },
+            .failed => {
+                self.pending_result = .none;
+                self.has_pending_recovery_event.store(false, .release);
+            },
+            .none => {},
         }
         if (self.saved) |copy| {
             self.saved = null;
@@ -878,21 +904,33 @@ pub fn openFirstRelay(ep: *EndpointState, config: relay.Config, saved: *?SavedRe
 }
 
 /// Wake any caller blocked in `attachRelay`/`attachRelayPeers` waiting for the Reactor to
-/// adopt `pending_client` if shutdown stopped the Reactor before adoption ran.
+/// adopt a pending registration result if shutdown stopped the Reactor before adoption ran.
 /// Must be called after `reactor_group.cancel` and `group.cancel` have joined.
 pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
     ep.client_init_mutex.lockUncancelable(ep.io);
     defer ep.client_init_mutex.unlock(ep.io);
     const session = ep.relay_session orelse return;
-    if (session.pending_client) |cli| {
-        session.pending_client = null;
-        session.has_pending_client.store(false, .release);
-        cli.close();
+    _ = session.recovery_machine.onShutdown();
+    session.status = session.recovery_machine.status;
+    if (session.backoff_timer_reserved) {
+        session.backoff_timer_reserved = false;
+        ep.tracker.releaseTimer();
     }
-    if (session.pending_registration) |reg| {
-        session.pending_registration = null;
-        reg.failure = error.EndpointClosed;
-        reg.ready.set(ep.io);
+    switch (session.pending_result) {
+        .succeeded => |res| {
+            session.pending_result = .none;
+            session.has_pending_recovery_event.store(false, .release);
+            res.client.close();
+            if (res.registration) |reg| {
+                reg.failure = error.EndpointClosed;
+                reg.ready.set(ep.io);
+            }
+        },
+        .failed => {
+            session.pending_result = .none;
+            session.has_pending_recovery_event.store(false, .release);
+        },
+        .none => {},
     }
 }
 
@@ -927,10 +965,12 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
         return;
     }
     session.saved = saved;
-    session.pending_client = client;
-    session.pending_initial = true;
-    session.pending_registration = registration;
-    session.has_pending_client.store(true, .release);
+    session.pending_result = .{ .succeeded = .{
+        .token = recovery.Machine.initial_attempt_token,
+        .client = client,
+        .registration = registration,
+    } };
+    session.has_pending_recovery_event.store(true, .release);
     // Publish `relay_session_atomic` ONLY after initial handshake succeeds so `session`
     // is never concurrently freed while visible to the Reactor.
     ep.relay_session_atomic.store(session, .release);
@@ -938,85 +978,48 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
     ep.reactor_wake.signal();
 }
 
-/// Short-lived off-Reactor worker for reconnect backoff + TCP+TLS+WS handshake after
-/// steady-state WSS loss. Hands the new `*relay.Client` back to the Reactor and exits.
-fn relayReconnectWorker(ep: *EndpointState, session: *RelaySession) void {
+/// Short-lived off-Reactor worker executing ONE single registration attempt tagged with `token`
+/// (zero sleep/retry loop; backoff timing and retry decisions live strictly in `recovery.Machine`
+/// driven by the single per-Endpoint Reactor).
+fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token: u64, cfg: relay.Config) void {
     const io = ep.io;
-    defer ep.tracker.releaseWorker();
+    defer ep.tracker.releaseTimer();
+    defer ep.tracker.releaseWorker(); // TCP connect helper budget
+    defer ep.tracker.releaseWorker(); // this worker task budget
 
-    const cfg: relay.Config = blk: {
+    const maybe_client = relay.Client.openCancelable(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
-        defer ep.client_init_mutex.unlock(io);
-        const s = session.saved orelse return;
-        break :blk s.config;
-    };
-
-    const client = reconnectRelay(ep, session, cfg) catch |err| {
-        ep.client_init_mutex.lockUncancelable(io);
-        session.status.phase = .offline;
-        session.status.last_error = err;
+        if (!ep.isClosing()) {
+            switch (session.pending_result) {
+                .succeeded => |old| old.client.close(),
+                .failed, .none => {},
+            }
+            session.pending_result = .{ .failed = .{ .token = token, .err = err } };
+            session.has_pending_recovery_event.store(true, .release);
+        }
         ep.client_init_mutex.unlock(io);
+        ep.reactor_wake.signal();
         return;
     };
 
     ep.client_init_mutex.lockUncancelable(io);
     if (ep.isClosing()) {
         ep.client_init_mutex.unlock(io);
-        client.close();
+        maybe_client.close();
         return;
     }
-    if (session.pending_client) |old| old.close();
-    session.pending_client = client;
-    session.pending_initial = false;
-    session.has_pending_client.store(true, .release);
+    switch (session.pending_result) {
+        .succeeded => |old| old.client.close(),
+        .failed, .none => {},
+    }
+    session.pending_result = .{ .succeeded = .{
+        .token = token,
+        .client = maybe_client,
+        .registration = null,
+    } };
+    session.has_pending_recovery_event.store(true, .release);
     ep.client_init_mutex.unlock(io);
     ep.reactor_wake.signal();
-}
-
-pub fn reconnectRelay(ep: *EndpointState, session: *RelaySession, cfg: relay.Config) !*relay.Client {
-    const policy = cfg.reconnect.?;
-    const io = ep.io;
-    var last_error: anyerror = error.ConnectionLost;
-    for (0..policy.max_attempts) |attempt| {
-        if (ep.isClosing()) return error.Canceled;
-        try ep.tracker.reserveTimer();
-        defer ep.tracker.releaseTimer();
-        var random: [1]u8 = undefined;
-        io.random(&random);
-        const delay = policy.delay(@intCast(attempt), random[0]);
-        const deadline = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, delay) * std.time.ns_per_ms;
-        {
-            ep.client_init_mutex.lockUncancelable(io);
-            defer ep.client_init_mutex.unlock(io);
-            session.status.phase = .backoff;
-            const epoch = session.network_epoch.load(.acquire);
-            while (!ep.isClosing() and epoch == session.network_epoch.load(.acquire)) {
-                const now = std.Io.Clock.awake.now(io).nanoseconds;
-                if (now >= deadline) break;
-                const wake_ns = @min(deadline, now + 100 * std.time.ns_per_ms);
-                ep.client_init_mutex.waitTimeoutCond(io, &session.wake, .{
-                    .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = wake_ns } },
-                }) catch |err| switch (err) {
-                    error.Timeout => {},
-                    error.Canceled => return error.Canceled,
-                };
-            }
-            if (ep.isClosing()) return error.Canceled;
-            session.status.phase = .connecting;
-            session.status.attempts = @intCast(attempt + 1);
-        }
-        try ep.tracker.reserveWorker();
-        defer ep.tracker.releaseWorker();
-        return relay.Client.openCancelable(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing) catch |err| {
-            if (!recovery.retryable(err)) return err;
-            last_error = err;
-            ep.client_init_mutex.lockUncancelable(io);
-            session.status.last_error = err;
-            ep.client_init_mutex.unlock(io);
-            continue;
-        };
-    }
-    return last_error;
 }
 
 pub fn activateRelay(ep: *EndpointState, session: *RelaySession, initial: bool, wss_gen: u64) void {
@@ -1208,63 +1211,209 @@ fn mergeDeadlineOpt(a: ?i96, b: ?i96) ?i96 {
     return @min(a.?, b.?);
 }
 
-/// Adopt a newly registered `*relay.Client` handed off by an off-Reactor connect/reconnect
-/// worker. Runs strictly on the single per-Endpoint Reactor writer before building `interests[]`.
-pub fn adoptPendingClientOnReactor(ep: *EndpointState, session: *RelaySession) bool {
+fn drawJitterByte(ep: *EndpointState) u8 {
+    var random: [1]u8 = undefined;
+    ep.io.random(&random);
+    return random[0];
+}
+
+fn syncRecoveryStatus(ep: *EndpointState, session: *RelaySession) void {
+    ep.client_init_mutex.lockUncancelable(ep.io);
+    session.status = session.recovery_machine.status;
+    ep.client_init_mutex.unlock(ep.io);
+}
+
+fn syncBackoffTimerBudget(ep: *EndpointState, session: *RelaySession) void {
+    const need_timer = session.recovery_machine.nextDeadlineNs() != null;
+    if (need_timer and !session.backoff_timer_reserved) {
+        if (ep.tracker.reserveTimer()) |_| {
+            session.backoff_timer_reserved = true;
+        } else |err| {
+            _ = session.recovery_machine.onBackoffTimerUnavailable(err);
+            syncRecoveryStatus(ep, session);
+        }
+    } else if (!need_timer and session.backoff_timer_reserved) {
+        session.backoff_timer_reserved = false;
+        ep.tracker.releaseTimer();
+    }
+}
+
+fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, token: u64, now_ns: i96) void {
     ep.assertReactorWriter();
-    if (!session.has_pending_client.load(.acquire)) return false;
+    syncBackoffTimerBudget(ep, session);
+    syncRecoveryStatus(ep, session);
 
+    if (ep.isClosing()) {
+        _ = session.recovery_machine.onShutdown();
+        syncRecoveryStatus(ep, session);
+        return;
+    }
+
+    const cfg: relay.Config = blk: {
+        ep.client_init_mutex.lockUncancelable(ep.io);
+        defer ep.client_init_mutex.unlock(ep.io);
+        const s = session.saved orelse {
+            _ = session.recovery_machine.onDispatchFailed(token, error.InvalidConfig, now_ns, 0);
+            session.status = session.recovery_machine.status;
+            return;
+        };
+        break :blk s.config;
+    };
+
+    // Reserve bounded off-Reactor attempt budgets (worker + TCP helper + handshake timer).
+    // On capacity exhaustion, unwind cleanly and feed `onDispatchFailed` back to `recovery.Machine`
+    // so the attempt is rescheduled under the existing retry policy with zero busy-spin.
+    ep.tracker.reserveWorker() catch |err| {
+        _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
+        syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
+        return;
+    };
+    ep.tracker.reserveWorker() catch |err| {
+        ep.tracker.releaseWorker();
+        _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
+        syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
+        return;
+    };
+    ep.tracker.reserveTimer() catch |err| {
+        ep.tracker.releaseWorker();
+        ep.tracker.releaseWorker();
+        _ = session.recovery_machine.onDispatchFailed(token, err, now_ns, drawJitterByte(ep));
+        syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
+        return;
+    };
+
+    ep.group.concurrent(ep.io, relayReconnectAttemptWorker, .{ ep, session, token, cfg }) catch {
+        ep.tracker.releaseTimer();
+        ep.tracker.releaseWorker();
+        ep.tracker.releaseWorker();
+        _ = session.recovery_machine.onDispatchFailed(token, error.ConcurrencyUnavailable, now_ns, drawJitterByte(ep));
+        syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
+        return;
+    };
+}
+
+/// Drive the pure Sans-I/O `recovery.Machine` on the single per-Endpoint Reactor writer:
+/// 1) Drain any completed off-Reactor registration attempt (success or failure), installing
+///    only a current, authorized result and discarding stale/post-shutdown clients.
+/// 2) Forward `networkChanged` wakes to cut `.backoff` short (or record during `.connecting`).
+/// 3) Fire due `.backoff` deadlines and dispatch at most one bounded off-Reactor attempt.
+/// Returns `did_work = true` when a state transition ran and `next_deadline_ns` for the OS wait.
+pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, now_ns: i96) ReactorRelayStep {
+    ep.assertReactorWriter();
+    var out: ReactorRelayStep = .{};
     const io = ep.io;
-    ep.client_init_mutex.lockUncancelable(io);
-    const maybe_cli = session.pending_client;
-    session.pending_client = null;
-    session.has_pending_client.store(false, .release);
-    const is_initial = session.pending_initial;
-    session.pending_initial = false;
-    const maybe_reg = session.pending_registration;
-    session.pending_registration = null;
 
-    if (maybe_cli) |cli| {
-        if (ep.isClosing()) {
-            ep.client_init_mutex.unlock(io);
-            cli.close();
-            if (maybe_reg) |reg| {
-                reg.failure = error.EndpointClosed;
-                reg.ready.set(io);
-            }
-            return false;
-        }
-        if (session.active_client) |old| old.close();
-        if (session.ping_deadline_ns != 0) {
-            session.ping_deadline_ns = 0;
-            ep.tracker.releaseTimer();
-        }
-        cli.prepareNonBlockForReactor();
-        const wss_gen = session.status.generation +| 1;
-        activateRelay(ep, session, is_initial, wss_gen);
-        const epoch = session.network_epoch.load(.acquire);
-        session.status = .{ .phase = .online, .generation = wss_gen };
-        session.active_client = cli;
-        session.reactor_wss_gen = wss_gen;
-        session.reactor_epoch = epoch;
-        session.tx_stall_deadline_ns = 0;
+    if (ep.isClosing()) {
+        _ = session.recovery_machine.onShutdown();
+        syncRecoveryStatus(ep, session);
+        syncBackoffTimerBudget(ep, session);
+        return out;
+    }
+
+    // 1. Drain any completed off-Reactor registration attempt (initial or reconnect).
+    if (session.has_pending_recovery_event.load(.acquire)) {
+        ep.client_init_mutex.lockUncancelable(io);
+        const pending = session.pending_result;
+        session.pending_result = .none;
+        session.has_pending_recovery_event.store(false, .release);
         ep.client_init_mutex.unlock(io);
-        if (maybe_reg) |reg| reg.ready.set(io);
-        return true;
+
+        switch (pending) {
+            .none => {},
+            .succeeded => |res| {
+                out.did_work = true;
+                const step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
+                var installed = false;
+                for (step.actions()) |act| switch (act) {
+                    .install_client => |ic| {
+                        installed = true;
+                        out.needs_immediate_next = true;
+                        if (session.active_client) |old| old.close();
+                        if (session.ping_deadline_ns != 0) {
+                            session.ping_deadline_ns = 0;
+                            ep.tracker.releaseTimer();
+                        }
+                        syncBackoffTimerBudget(ep, session);
+                        res.client.prepareNonBlockForReactor();
+                        ep.client_init_mutex.lockUncancelable(io);
+                        activateRelay(ep, session, ic.initial, ic.generation);
+                        const epoch = session.network_epoch.load(.acquire);
+                        session.status = session.recovery_machine.status;
+                        session.active_client = res.client;
+                        session.reactor_wss_gen = ic.generation;
+                        session.reactor_epoch = epoch;
+                        session.recovery_network_epoch = epoch;
+                        session.tx_stall_deadline_ns = 0;
+                        ep.client_init_mutex.unlock(io);
+                        if (res.registration) |reg| reg.ready.set(io);
+                    },
+                    .discard_client => {
+                        res.client.close();
+                        if (res.registration) |reg| {
+                            reg.failure = error.EndpointClosed;
+                            reg.ready.set(io);
+                        }
+                    },
+                    .mark_link_lost, .start_attempt => unreachable,
+                };
+                if (!installed) {
+                    syncRecoveryStatus(ep, session);
+                    syncBackoffTimerBudget(ep, session);
+                }
+            },
+            .failed => |res| {
+                out.did_work = true;
+                const step = session.recovery_machine.onAttemptFailed(res.token, res.err, now_ns, drawJitterByte(ep));
+                syncRecoveryStatus(ep, session);
+                syncBackoffTimerBudget(ep, session);
+                for (step.actions()) |act| switch (act) {
+                    .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                    else => unreachable,
+                };
+            },
+        }
     }
 
-    ep.client_init_mutex.unlock(io);
-    if (maybe_reg) |reg| {
-        reg.failure = error.EndpointClosed;
-        reg.ready.set(io);
+    // 2. Observe host `networkChanged()` transitions without polling.
+    const latest_epoch = session.network_epoch.load(.acquire);
+    if (latest_epoch != session.recovery_network_epoch) {
+        session.recovery_network_epoch = latest_epoch;
+        const step = session.recovery_machine.onNetworkChanged(now_ns);
+        if (step.actions().len > 0) {
+            out.did_work = true;
+            for (step.actions()) |act| switch (act) {
+                .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                else => unreachable,
+            };
+        }
     }
-    return false;
+
+    // 3. Fire due `.backoff` deadline (spurious early wakes are pure no-ops).
+    if (session.recovery_machine.nextDeadlineNs()) |dl| {
+        if (now_ns >= dl) {
+            const step = session.recovery_machine.onDeadline(now_ns);
+            if (step.actions().len > 0) {
+                out.did_work = true;
+                for (step.actions()) |act| switch (act) {
+                    .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                    else => unreachable,
+                };
+            }
+        }
+    }
+
+    out.next_deadline_ns = session.recovery_machine.nextDeadlineNs();
+    return out;
 }
 
 /// Handle steady-state WSS link failure directly on the Reactor writer: close the failed
-/// client, release any active ping timer, fence/fail routes, schedule off-Reactor ICE
-/// cleanup, and spawn a short-lived off-Reactor reconnect worker when policy permits.
-pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySession, failure: anyerror) void {
+/// client, release any active ping timer, drive `recovery.Machine.onLinkLost`, fence/fail
+/// routes, schedule off-Reactor ICE cleanup, and return the next backoff deadline (if any).
+pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySession, failure: anyerror, now_ns: i96) ?i96 {
     ep.assertReactorWriter();
     if (session.active_client) |cli| {
         session.active_client = null;
@@ -1276,31 +1425,25 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
     }
     session.tx_stall_deadline_ns = 0;
 
-    const retry = blk: {
-        ep.client_init_mutex.lockUncancelable(ep.io);
-        defer ep.client_init_mutex.unlock(ep.io);
-        break :blk session.saved != null and !ep.isClosing() and recovery.retryable(failure);
-    };
+    // Synchronize `recovery_network_epoch` before entering `.backoff` so an already-processed
+    // pre-outage `networkChanged` cannot falsely cut the fresh backoff window short.
+    session.recovery_network_epoch = session.network_epoch.load(.acquire);
+    if (ep.isClosing()) _ = session.recovery_machine.onShutdown();
 
-    markRelayLostOnWriter(ep, session, failure, retry);
+    const step = session.recovery_machine.onLinkLost(failure, now_ns, drawJitterByte(ep));
+    var will_retry = false;
+    for (step.actions()) |act| switch (act) {
+        .mark_link_lost => |ml| {
+            will_retry = ml.will_retry;
+            markRelayLostOnWriter(ep, session, ml.err, ml.will_retry);
+        },
+        else => unreachable,
+    };
     ep.scheduleDrainIceOffReactor();
 
-    if (!retry) return;
-
-    if (ep.tracker.reserveWorker()) |_| {
-        ep.group.concurrent(ep.io, relayReconnectWorker, .{ ep, session }) catch {
-            ep.tracker.releaseWorker();
-            ep.client_init_mutex.lockUncancelable(ep.io);
-            session.status.phase = .offline;
-            session.status.last_error = error.ConcurrencyUnavailable;
-            ep.client_init_mutex.unlock(ep.io);
-        };
-    } else |err| {
-        ep.client_init_mutex.lockUncancelable(ep.io);
-        session.status.phase = .offline;
-        session.status.last_error = err;
-        ep.client_init_mutex.unlock(ep.io);
-    }
+    syncRecoveryStatus(ep, session);
+    syncBackoffTimerBudget(ep, session);
+    return session.recovery_machine.nextDeadlineNs();
 }
 
 fn updateTxStallDeadline(session: *RelaySession, client: *const relay.Client, now_ns: i96) error{DeadlineExceeded}!void {
@@ -1335,7 +1478,7 @@ pub fn stepRelayIngressOnReactor(
 
     if (sock_err) {
         out.did_work = true;
-        handleRelayLinkFailureOnReactor(ep, session, error.ConnectionLost);
+        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.ConnectionLost, now_ns);
         return out;
     }
 
@@ -1344,7 +1487,7 @@ pub fn stepRelayIngressOnReactor(
         const was_want_write = !client.wantsRead();
         const progressed = client.flushTxNonBlock() catch |err| {
             out.did_work = true;
-            handleRelayLinkFailureOnReactor(ep, session, err);
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
             return out;
         };
         if (progressed) {
@@ -1354,7 +1497,7 @@ pub fn stepRelayIngressOnReactor(
         }
         updateTxStallDeadline(session, client, now_ns) catch |err| {
             out.did_work = true;
-            handleRelayLinkFailureOnReactor(ep, session, err);
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
             return out;
         };
     }
@@ -1366,7 +1509,7 @@ pub fn stepRelayIngressOnReactor(
             ep.tracker.releaseTimer();
         } else if (now_ns >= session.ping_deadline_ns) {
             out.did_work = true;
-            handleRelayLinkFailureOnReactor(ep, session, error.DeadlineExceeded);
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.DeadlineExceeded, now_ns);
             return out;
         }
     }
@@ -1377,12 +1520,12 @@ pub fn stepRelayIngressOnReactor(
             session.ping_deadline_ns = now_ns + @as(i96, client.io_timeout_ms) * std.time.ns_per_ms;
             client.queuePingNonBlock() catch |err| {
                 out.did_work = true;
-                handleRelayLinkFailureOnReactor(ep, session, err);
+                out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                 return out;
             };
             out.did_work = true;
             updateTxStallDeadline(session, client, now_ns) catch |err| {
-                handleRelayLinkFailureOnReactor(ep, session, err);
+                out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                 return out;
             };
         } else |_| {}
@@ -1396,7 +1539,7 @@ pub fn stepRelayIngressOnReactor(
         if (!allow_sock_read and !client.hasBufferedInput()) break;
         const step = client.stepRecvNonBlock(allow_sock_read) catch |err| {
             out.did_work = true;
-            handleRelayLinkFailureOnReactor(ep, session, err);
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
             return out;
         };
         allow_sock_read = false;
@@ -1427,7 +1570,7 @@ pub fn stepRelayIngressOnReactor(
     }
     updateTxStallDeadline(session, client, now_ns) catch |err| {
         out.did_work = true;
-        handleRelayLinkFailureOnReactor(ep, session, err);
+        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
         return out;
     };
     if (session.ping_deadline_ns != 0) {
@@ -1456,7 +1599,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
     if (client.wantsWrite()) {
         const progressed = client.flushTxNonBlock() catch |err| {
             out.did_work = true;
-            handleRelayLinkFailureOnReactor(ep, session, err);
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
             return out;
         };
         if (progressed) {
@@ -1501,7 +1644,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
             if (now_ns >= pkt.expires) continue;
             client.queueSendToRouteNonBlock(slot.peer, 0, pkt.bytes[0..pkt.len]) catch |err| {
                 out.did_work = true;
-                handleRelayLinkFailureOnReactor(ep, session, err);
+                out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                 return out;
             };
             out.did_work = true;
@@ -1573,7 +1716,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                 }
                 client.queueSendToRouteNonBlock(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]) catch |err| {
                     out.did_work = true;
-                    handleRelayLinkFailureOnReactor(ep, session, err);
+                    out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                     return out;
                 };
                 out.did_work = true;
@@ -1595,7 +1738,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
 
     updateTxStallDeadline(session, client, now_ns) catch |err| {
         out.did_work = true;
-        handleRelayLinkFailureOnReactor(ep, session, err);
+        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
         return out;
     };
     if ((sent_static >= 8 or eph_sent >= 8) and !client.wantsWrite()) {

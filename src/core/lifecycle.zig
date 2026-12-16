@@ -173,14 +173,9 @@ pub fn shutdownFromReactor(self: *EndpointState) void {
 }
 
 fn signalEnginesForShutdown(self: *EndpointState) void {
-    // Broadcast listener, shared client engine, and relay reconnect backoff conditions
-    // so blocked waiters and sleeping workers exit immediately.
+    // Signal Reactor wake and broadcast listener / shared client engine conditions
+    // so blocked waiters and any sleeping backoff deadline exit immediately.
     self.signalAllEngines();
-    self.client_init_mutex.lockUncancelable(self.io);
-    if (self.relay_session) |session| {
-        session.wake.broadcast(self.io);
-    }
-    self.client_init_mutex.unlock(self.io);
     if (self.listener) |l| {
         l.mutex.lockUncancelable(self.io);
         l.cond.broadcast(self.io);

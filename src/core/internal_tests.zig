@@ -7004,3 +7004,249 @@ test "D1: sync writeWithOptions forced-parked cancel under pinned queue ceiling 
     }
     try std.testing.expectEqualStrings("TAIL-OK", tail_buf[0..tgot]);
 }
+
+test "S1+S2: production Reactor Relay recovery reschedules under worker capacity exhaustion without spinning and ignores stale completions" {
+    const builtin = @import("builtin");
+    const relay_ws = @import("../transport/ws.zig");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Generate loopback TLS 1.3 server cert for SAN=DNS:localhost.
+    const seed: [32]u8 = @splat(0x7D);
+    const pkey = c.EVP_PKEY_new_raw_private_key(c.EVP_PKEY_ED25519, null, &seed, seed.len) orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    if (c.X509_set_version(cert, 2) != 1) return error.OpenSslError;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 2) != 1) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -300) == null) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600) == null) return error.OpenSslError;
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.OpenSslError;
+    const subj = c.X509_get_subject_name(cert) orelse return error.OpenSslError;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0) != 1) return error.OpenSslError;
+    if (c.X509_set_issuer_name(cert, subj) != 1) return error.OpenSslError;
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [*:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, @constCast(val)) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca.pem", alloc);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    const bind_addr = std.Io.net.IpAddress{ .ip4 = .loopback(0) };
+    var tcp_srv = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+
+    var drop_gen1 = std.Io.Event.unset;
+    var close_gen2 = std.Io.Event.unset;
+
+    const WsHelper = struct {
+        fn handshakeAndRegister(ssl: *c.SSL) !void {
+            var req: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return error.ReadFailed;
+                req_len += r;
+            }
+            var ws_key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            const accept_key = relay_ws.computeAcceptKey(ws_key);
+            var resp_buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&resp_buf);
+            try w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                .{accept_key},
+            );
+            const hdr = w.buffered();
+            var off: usize = 0;
+            while (off < hdr.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl, hdr.ptr + off, hdr.len - off, &nw) != 1 or nw == 0) return error.WriteFailed;
+                off += nw;
+            }
+            var frame: [11]u8 = undefined;
+            frame[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
+            frame[1] = 9;
+            frame[2] = relay_ws.frame_registered;
+            std.mem.writeInt(u64, frame[3..11], 0, .big);
+            off = 0;
+            while (off < frame.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl, frame[off..].ptr, frame.len - off, &nw) != 1 or nw == 0) return error.WriteFailed;
+                off += nw;
+            }
+        }
+    };
+
+    var srv_group: std.Io.Group = .init;
+    try srv_group.concurrent(io, struct {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ev_drop1: *std.Io.Event, ev_close2: *std.Io.Event) void {
+            // Connection 1 (generation 1): register, wait for drop trigger, then close socket.
+            {
+                const conn1 = ts.accept(my_io) catch return;
+                defer conn1.close(my_io);
+                const ssl1 = c.SSL_new(ctx) orelse return;
+                defer c.SSL_free(ssl1);
+                const fd1: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn1.socket.handle)) else conn1.socket.handle;
+                if (c.SSL_set_fd(ssl1, fd1) != 1) return;
+                if (c.SSL_accept(ssl1) != 1) return;
+                WsHelper.handshakeAndRegister(ssl1) catch return;
+                ev_drop1.waitUncancelable(my_io);
+                _ = c.SSL_shutdown(ssl1);
+            }
+            // Connection 2 (generation 2): accept reconnect once capacity is restored.
+            {
+                const conn2 = ts.accept(my_io) catch return;
+                defer conn2.close(my_io);
+                const ssl2 = c.SSL_new(ctx) orelse return;
+                defer c.SSL_free(ssl2);
+                const fd2: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn2.socket.handle)) else conn2.socket.handle;
+                if (c.SSL_set_fd(ssl2, fd2) != 1) return;
+                if (c.SSL_accept(ssl2) != 1) return;
+                WsHelper.handshakeAndRegister(ssl2) catch return;
+                ev_close2.waitUncancelable(my_io);
+                _ = c.SSL_shutdown(ssl2);
+            }
+        }
+    }.run, .{ &tcp_srv, io, sctx, &drop_gen1, &close_gen2 });
+    defer {
+        drop_gen1.set(io);
+        close_gen2.set(io);
+        srv_group.cancel(io);
+    }
+
+    const id_a = try Identity.fromSeed(@splat(0xA9));
+    const id_peer = try Identity.fromSeed(@splat(0xB9));
+
+    // Exact worker cap = 3 (1 Reactor + 2 transient connect workers during openCancelable).
+    var ep_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = id_a,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_workers = 3, .max_timers = 8 },
+    });
+    defer ep_a.deinit();
+
+    const peers_list = [_]endpoint.RelayPeer{.{
+        .remote = id_peer.peerId(),
+        .dial_address = .{ .ip4 = .loopback(49200) },
+        .listen_address = .{ .ip4 = .loopback(49201) },
+        .initial = .relay,
+    }};
+    try ep_a.attachRelayPeers(.{
+        .address = srv_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .protocol = .draft2,
+        .role = .listener,
+        .timeout_ms = 5000,
+        .reconnect = .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 6 },
+    }, &peers_list);
+
+    const st0 = ep_a.relayStatus().?;
+    try std.testing.expectEqual(@TypeOf(st0.phase).online, st0.phase);
+    try std.testing.expectEqual(@as(u64, 1), st0.generation);
+    try std.testing.expectEqual(@as(u32, 1), ep_a.budgetSnapshot().active_workers);
+    try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_timers);
+
+    // Pin 1 worker slot so only 1 slot remains (< 2 required for off-Reactor reconnect attempt).
+    const st_a = ep_a.state.?;
+    try st_a.tracker.reserveWorker();
+    var worker_pinned = true;
+    defer if (worker_pinned) st_a.tracker.releaseWorker();
+
+    endpoint.unstable_diagnostics.resetScheduleStats(&ep_a);
+    drop_gen1.set(io);
+
+    // Wait until Reactor detects WSS drop, fires the 40ms backoff deadline, hits worker
+    // exhaustion (`ResourceExhausted`), and reschedules into `.backoff` (NOT `.offline`!).
+    const dl_exhaust = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        const cur = ep_a.relayStatus().?;
+        if (cur.phase == .backoff and cur.attempts >= 1 and cur.last_error == @as(?anyerror, error.ResourceExhausted)) break;
+        try std.testing.expect(cur.phase != .offline);
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_exhaust) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    // Verify ZERO sleeping reconnect worker thread and ZERO empty-turn busy-spin during backoff!
+    try std.testing.expectEqual(@as(u32, 2), ep_a.budgetSnapshot().active_workers); // 1 Reactor + 1 pin
+    try std.testing.expectEqual(@as(u32, 1), ep_a.budgetSnapshot().active_timers); // 1 backoff timer
+    const snap_bp = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
+    try std.testing.expectEqual(@as(u64, 0), snap_bp.empty_turns);
+    try std.testing.expect(snap_bp.turns <= 20);
+
+    // Restore worker capacity and notify `networkChanged()` -> cuts backoff short & reaches gen 2 online!
+    st_a.tracker.releaseWorker();
+    worker_pinned = false;
+    ep_a.networkChanged();
+
+    const dl_rec = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (true) {
+        const cur = ep_a.relayStatus().?;
+        if (cur.phase == .online and cur.generation == 2) break;
+        try std.testing.expect(cur.phase != .offline);
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_rec) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const st2 = ep_a.relayStatus().?;
+    try std.testing.expectEqual(@as(u32, 0), st2.attempts);
+    try std.testing.expectEqual(@as(?anyerror, null), st2.last_error);
+    try std.testing.expectEqual(@as(u32, 1), ep_a.budgetSnapshot().active_workers);
+    try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_timers);
+
+    // Inject a stale late failure for initial token 1 while gen 2 is online -> MUST be ignored!
+    {
+        st_a.client_init_mutex.lockUncancelable(io);
+        const rs = st_a.relay_session.?;
+        rs.pending_result = .{ .failed = .{ .token = 1, .err = error.Unauthorized } };
+        rs.has_pending_recovery_event.store(true, .release);
+        st_a.client_init_mutex.unlock(io);
+        st_a.reactor_wake.signal();
+        const dl_drain = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
+        while (st_a.relay_session.?.has_pending_recovery_event.load(.acquire)) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_drain) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        const st_after = ep_a.relayStatus().?;
+        try std.testing.expectEqual(@TypeOf(st_after.phase).online, st_after.phase);
+        try std.testing.expectEqual(@as(u64, 2), st_after.generation);
+        try std.testing.expectEqual(@as(?anyerror, null), st_after.last_error);
+    }
+
+    close_gen2.set(io);
+    ep_a.shutdown();
+    try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_workers);
+    try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_timers);
+}
