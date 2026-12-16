@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const identity = @import("../identity.zig");
+const admission_policy = @import("../routing/admission_policy.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
@@ -984,10 +985,21 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
     const bound_gen: u64 = blk: {
         if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
         defer ep.mutex.unlock(ep.io);
-        if (ep.isClosing()) return error.EndpointClosed;
-        const entry = ep.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
-        if (entry.removed) return error.ProtocolNotRegistered;
-        break :blk entry.generation;
+        const entry = ep.protocols.get(alpn);
+        const snap = admission_policy.ProtocolSnapshot{
+            .exists = entry != null,
+            .removed = if (entry) |e| e.removed else false,
+            .generation = if (entry) |e| e.generation else 0,
+            .allow_direct_ice = if (entry) |e| e.config.allow_direct_ice else false,
+            .has_handler = if (entry) |e| e.config.handler_fn != null else false,
+        };
+        switch (admission_policy.decideBindAccept(ep.isClosing(), snap)) {
+            .bound => |gen| break :blk gen,
+            .reject => |r| return switch (r) {
+                .endpoint_closed => error.EndpointClosed,
+                .protocol_not_registered => error.ProtocolNotRegistered,
+            },
+        }
     };
 
     const id = try as.tryAllocateAcceptConnSlot(ep.io);
@@ -1858,45 +1870,72 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             const alpn = op.alpn_buf[0..op.alpn_len];
             while (true) {
                 ep.mutex.lockUncancelable(ep.io);
-                if (ep.isClosing()) {
-                    ep.mutex.unlock(ep.io);
-                    finishOpOnReactor(ep, as, op, .{ .err = error.EndpointClosed });
-                    return true;
-                }
-                const entry = ep.protocols.get(alpn) orelse {
-                    ep.mutex.unlock(ep.io);
-                    finishOpOnReactor(ep, as, op, .{ .err = error.ProtocolNotRegistered });
-                    return true;
+                const entry = ep.protocols.get(alpn);
+                const snap = admission_policy.ProtocolSnapshot{
+                    .exists = entry != null,
+                    .removed = if (entry) |e| e.removed else false,
+                    .generation = if (entry) |e| e.generation else 0,
+                    .allow_direct_ice = if (entry) |e| e.config.allow_direct_ice else false,
+                    .has_handler = if (entry) |e| e.config.handler_fn != null else false,
                 };
-                if (entry.removed) {
-                    ep.mutex.unlock(ep.io);
-                    finishOpOnReactor(ep, as, op, .{ .err = error.ProtocolNotRegistered });
-                    return true;
+                if (op.protocol_gen == null and snap.isActive()) {
+                    op.protocol_gen = snap.generation;
                 }
-                if (op.protocol_gen) |expected_gen| {
-                    if (entry.generation != expected_gen) {
+                const expected_gen = op.protocol_gen orelse snap.generation;
+                const queue_len: usize = if (entry) |e| e.accept_queue.items.len else 0;
+                switch (admission_policy.decideWaitAccept(.{
+                    .closing = ep.isClosing(),
+                    .canceled = false,
+                    .proto = snap,
+                    .expected_gen = expected_gen,
+                    .queue_len = queue_len,
+                })) {
+                    .endpoint_closed => {
+                        ep.mutex.unlock(ep.io);
+                        finishOpOnReactor(ep, as, op, .{ .err = error.EndpointClosed });
+                        return true;
+                    },
+                    .canceled => {
+                        ep.mutex.unlock(ep.io);
+                        finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+                        return true;
+                    },
+                    .protocol_not_registered => {
                         ep.mutex.unlock(ep.io);
                         finishOpOnReactor(ep, as, op, .{ .err = error.ProtocolNotRegistered });
                         return true;
-                    }
-                } else {
-                    op.protocol_gen = entry.generation;
+                    },
+                    .deadline_exceeded => {
+                        ep.mutex.unlock(ep.io);
+                        finishOpOnReactor(ep, as, op, .{ .err = error.DeadlineExceeded });
+                        return true;
+                    },
+                    .wait => {
+                        ep.mutex.unlock(ep.io);
+                        return false;
+                    },
+                    .pop_candidate => {
+                        const conn = entry.?.accept_queue.orderedRemove(0);
+                        switch (admission_policy.decideDeliverQueued(.{
+                            .conn_revoked = conn.revoked_atomic.load(.acquire),
+                            .peer_op_revoked = ep.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq),
+                            .conn_lost = conn.lost.load(.acquire),
+                            .conn_closed = conn.closed_atomic.load(.acquire),
+                        })) {
+                            .deliver => {
+                                conn.published = true;
+                                ep.mutex.unlock(ep.io);
+                                finishOpOnReactor(ep, as, op, .{ .connection_accepted = .{ .state = conn } });
+                                return true;
+                            },
+                            .discard_revoked, .discard_lost => {
+                                ep.mutex.unlock(ep.io);
+                                connection_mod.closeStateOnWriter(ep, conn);
+                                continue;
+                            },
+                        }
+                    },
                 }
-                if (entry.accept_queue.items.len == 0) {
-                    ep.mutex.unlock(ep.io);
-                    return false;
-                }
-                const conn = entry.accept_queue.orderedRemove(0);
-                const revoked = conn.revoked_atomic.load(.acquire) or ep.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq);
-                if (revoked or conn.lost.load(.acquire) or conn.closed_atomic.load(.acquire)) {
-                    ep.mutex.unlock(ep.io);
-                    connection_mod.closeStateOnWriter(ep, conn);
-                    continue;
-                }
-                conn.published = true;
-                ep.mutex.unlock(ep.io);
-                finishOpOnReactor(ep, as, op, .{ .connection_accepted = .{ .state = conn } });
-                return true;
             }
         },
         .accept_stream => {

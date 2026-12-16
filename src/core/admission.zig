@@ -1,6 +1,7 @@
 // Protocol ALPN registration, generation fencing, accept queue waiting, and off-Reactor admission.
 const std = @import("std");
 const identity = @import("../identity.zig");
+const admission_policy = @import("../routing/admission_policy.zig");
 const path = @import("../routing/path.zig");
 const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
@@ -290,6 +291,17 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
     }
 }
 
+fn protocolSnapshot(entry: ?*const ProtocolEntry) admission_policy.ProtocolSnapshot {
+    const e = entry orelse return .{};
+    return .{
+        .exists = true,
+        .removed = e.removed,
+        .generation = e.generation,
+        .allow_direct_ice = e.config.allow_direct_ice,
+        .has_handler = e.config.handler_fn != null,
+    };
+}
+
 pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: IoOptions) AcceptError!Connection {
     try identity.validateAlpn(alpn);
     if (!st.beginOp()) return error.EndpointClosed;
@@ -303,43 +315,77 @@ pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: I
     st.mutex.lockUncancelable(st.io);
     defer st.mutex.unlock(st.io);
 
-    const initial_entry = st.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
-    if (initial_entry.removed) return error.ProtocolNotRegistered;
-    const expected_gen = initial_entry.generation;
+    const expected_gen = switch (admission_policy.decideBindAccept(st.isClosing(), protocolSnapshot(st.protocols.get(alpn)))) {
+        .bound => |gen| gen,
+        .reject => |r| return switch (r) {
+            .endpoint_closed => error.EndpointClosed,
+            .protocol_not_registered => error.ProtocolNotRegistered,
+        },
+    };
 
     while (true) {
-        if (st.isClosing()) return error.EndpointClosed;
-        if (opts.cancel) |tok| {
-            if (tok.isCanceled()) return error.Canceled;
-        }
-        st.io.checkCancel() catch return error.Canceled;
+        const canceled = (if (opts.cancel) |tok| tok.isCanceled() else false) or
+            blk: {
+                st.io.checkCancel() catch break :blk true;
+                break :blk false;
+            };
+        const entry = st.protocols.get(alpn);
+        const queue_len: usize = if (entry) |e| e.accept_queue.items.len else 0;
+        const now_ns: i96 = if (deadline_ns != null and queue_len == 0)
+            std.Io.Clock.awake.now(st.io).nanoseconds
+        else
+            0;
 
-        const entry = st.protocols.get(alpn) orelse return error.ProtocolNotRegistered;
-        if (entry.removed or entry.generation != expected_gen) return error.ProtocolNotRegistered;
-
-        if (entry.accept_queue.items.len > 0) {
-            const conn = entry.accept_queue.orderedRemove(0);
-            // A restored WSS registration or revocation (even across re-enrollment) must not
-            // publish an old pre-revocation or already-closed connection from the accept queue.
-            const revoked = st.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq);
-            if (revoked or conn.lost.load(.acquire) or conn.closed_atomic.load(.acquire)) {
-                st.mutex.unlock(st.io);
-                closeConnViaReactor(st, conn, if (revoked) error.PeerRevoked else error.ConnectionLost, true, true);
-                if (st.unregisterConnection(conn)) conn.release();
-                conn.release();
-                st.mutex.lockUncancelable(st.io);
-                continue;
-            }
-            conn.published = true;
-            // Queue's ref transfers directly to the returned `Connection` handle!
-            return .{ .state = conn };
+        switch (admission_policy.decideWaitAccept(.{
+            .closing = st.isClosing(),
+            .canceled = canceled,
+            .proto = protocolSnapshot(entry),
+            .expected_gen = expected_gen,
+            .queue_len = queue_len,
+            .now_ns = now_ns,
+            .deadline_ns = deadline_ns,
+        })) {
+            .endpoint_closed => return error.EndpointClosed,
+            .canceled => return error.Canceled,
+            .protocol_not_registered => return error.ProtocolNotRegistered,
+            .deadline_exceeded => return error.DeadlineExceeded,
+            .pop_candidate => {
+                const conn = entry.?.accept_queue.orderedRemove(0);
+                // A restored WSS registration or revocation (even across re-enrollment) must not
+                // publish an old pre-revocation or already-closed connection from the accept queue.
+                switch (admission_policy.decideDeliverQueued(.{
+                    .conn_revoked = conn.revoked_atomic.load(.acquire),
+                    .peer_op_revoked = st.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq),
+                    .conn_lost = conn.lost.load(.acquire),
+                    .conn_closed = conn.closed_atomic.load(.acquire),
+                })) {
+                    .deliver => {
+                        conn.published = true;
+                        // Queue's ref transfers directly to the returned `Connection` handle!
+                        return .{ .state = conn };
+                    },
+                    .discard_revoked => {
+                        st.mutex.unlock(st.io);
+                        closeConnViaReactor(st, conn, error.PeerRevoked, true, true);
+                        if (st.unregisterConnection(conn)) conn.release();
+                        conn.release();
+                        st.mutex.lockUncancelable(st.io);
+                        continue;
+                    },
+                    .discard_lost => {
+                        st.mutex.unlock(st.io);
+                        closeConnViaReactor(st, conn, error.ConnectionLost, true, true);
+                        if (st.unregisterConnection(conn)) conn.release();
+                        conn.release();
+                        st.mutex.lockUncancelable(st.io);
+                        continue;
+                    },
+                }
+            },
+            .wait => {
+                _ = try st.cond.waitCancelable(st.io, &st.mutex, deadline_ns, opts.cancel, null, &st.reactor_wake, &st.sync_wait_timeouts);
+            },
         }
-
-        if (deadline_ns) |dl| {
-            const now = std.Io.Clock.awake.now(st.io).nanoseconds;
-            if (now >= dl) return error.DeadlineExceeded;
-        }
-        _ = try st.cond.waitCancelable(st.io, &st.mutex, deadline_ns, opts.cancel, null, &st.reactor_wake, &st.sync_wait_timeouts);
     }
 }
 
@@ -420,11 +466,16 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     const policy: ?PolicySnap = blk: {
         ep.mutex.lockUncancelable(ep.io);
         defer ep.mutex.unlock(ep.io);
-        if (ep.isClosing()) break :blk null;
-        if (slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq)) break :blk null;
-        const entry = ep.protocols.get(alpn) orelse break :blk null;
-        if (entry.removed) break :blk null;
-        break :blk .{ .config = entry.config, .generation = entry.generation };
+        const entry = ep.protocols.get(alpn);
+        const pre = admission_policy.decideInboundPreCheck(
+            ep.isClosing(),
+            slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq),
+            protocolSnapshot(entry),
+        );
+        switch (pre) {
+            .proceed => |gen| break :blk .{ .config = entry.?.config, .generation = gen },
+            .reject => break :blk null,
+        }
     };
     const policy_snap = policy orelse {
         closeRawSslViaReactor(ep, l, ssl);
@@ -436,14 +487,17 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     // Invoke application admission callback outside all SDK locks.
     const start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
     const decision = proto_cfg.admission_fn(proto_cfg.admission_ctx, peer_id, alpn);
-    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(ep.io).nanoseconds - start_ns, std.time.ns_per_ms);
+    const finish_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
 
     // Fail closed on denial, timeout, shutdown, or revocation race (RFC 0001 §2, §4).
-    if (decision != .admit or
-        elapsed_ms > ep.limits.admission_timeout_ms or
-        ep.isClosing() or
-        ep.isPeerOpRevoked(peer_id, started_rev_seq, &slot.op))
-    {
+    if (admission_policy.decideInboundAfterCallback(.{
+        .admitted = decision == .admit,
+        .started_ns = start_ns,
+        .finished_ns = finish_ns,
+        .timeout_ms = ep.limits.admission_timeout_ms,
+        .closing = ep.isClosing(),
+        .peer_op_revoked = ep.isPeerOpRevoked(peer_id, started_rev_seq, &slot.op),
+    }) != .proceed) {
         closeRawSslViaReactor(ep, l, ssl);
         return;
     }
@@ -485,74 +539,59 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     // or `handlePeerUnavailable` to fence a surviving `.direct` route without fencing this
     // unpublished inbound connection).
     l.mutex.lockUncancelable(ep.io);
+    const port_route = l.port.findRouteByPeer(peer_id);
     var is_ice_route = false;
+    var has_other_alpn_on_ice = false;
+    var route_in = admission_policy.InboundRouteInput{
+        .is_ephemeral = (ephemeral_route != null),
+        .has_port_routes = (l.port.routes.len > 0),
+        .strict_routes = l.port.strict_routes,
+        .port_route_found = (port_route != null),
+        .captured_allow_direct_ice = proto_cfg.allow_direct_ice,
+    };
     if (ephemeral_route) |r| {
-        const outer_ok = peer_id.eql(r.peer) and !r.revoked and !r.failed and !r.detached and !r.relay_failed and l.active_relay_gen != 0 and r.wss_gen == l.active_relay_gen;
-        const port_ok = if (l.port.routes.len > 0) blk: {
-            if (l.port.findRouteByPeer(peer_id)) |route| {
-                break :blk !route.revoked and !route.opening and !route.failed;
-            }
-            break :blk !l.port.strict_routes;
-        } else true;
-        if (!outer_ok or !port_ok) {
-            l.mutex.unlock(ep.io);
-            conn.release();
-            conn.release();
-            return;
+        route_in.eph_peer_matches = peer_id.eql(r.peer);
+        route_in.eph_revoked = r.revoked;
+        route_in.eph_failed = r.failed;
+        route_in.eph_detached = r.detached;
+        route_in.eph_relay_failed = r.relay_failed;
+        route_in.eph_wss_gen = r.wss_gen;
+        route_in.active_relay_gen = l.active_relay_gen;
+        if (port_route) |pr| {
+            route_in.port_route_healthy = !pr.revoked and !pr.opening and !pr.failed;
         }
         if (r.ice_checks != null) {
             is_ice_route = true;
-            if (!proto_cfg.allow_direct_ice) {
-                l.mutex.unlock(ep.io);
-                conn.release();
-                conn.release();
-                return;
-            }
             for (l.connections.items) |other| {
                 if (other.closed or other.ephemeral_route != r) continue;
                 if (!std.mem.eql(u8, other.alpnSlice(), alpn)) {
-                    l.mutex.unlock(ep.io);
-                    conn.release();
-                    conn.release();
-                    return;
+                    has_other_alpn_on_ice = true;
+                    break;
                 }
             }
         }
     } else {
-        if (l.port.routes.len > 0) {
-            const allowed_on_port = if (l.port.findRouteByPeer(peer_id)) |route|
-                route.admitsHandshake(peer_id, started_at_ns)
-            else
-                !l.port.strict_routes;
-            if (!allowed_on_port) {
-                l.mutex.unlock(ep.io);
-                conn.release();
-                conn.release();
-                return;
-            }
-        }
-        if (l.port.findRouteByPeer(peer_id)) |route| {
-            if (route.ice_checks != null) {
+        if (port_route) |pr| {
+            route_in.port_route_healthy = pr.admitsHandshake(peer_id, started_at_ns);
+            if (pr.ice_checks != null) {
                 is_ice_route = true;
-                // Fast-path reject if captured policy already forbids direct ICE; the
-                // authoritative recheck happens atomically under `ep.mutex` at publish time.
-                if (!proto_cfg.allow_direct_ice) {
-                    l.mutex.unlock(ep.io);
-                    conn.release();
-                    conn.release();
-                    return;
-                }
                 for (l.connections.items) |other| {
                     if (other.closed or other.ephemeral_route != null or !other.peer_id.eql(peer_id)) continue;
                     if (!std.mem.eql(u8, other.alpnSlice(), alpn)) {
-                        l.mutex.unlock(ep.io);
-                        conn.release();
-                        conn.release();
-                        return;
+                        has_other_alpn_on_ice = true;
+                        break;
                     }
                 }
             }
         }
+    }
+    route_in.is_ice_route = is_ice_route;
+    route_in.has_other_alpn_on_ice_route = has_other_alpn_on_ice;
+    if (admission_policy.decideInboundRoute(route_in) != .allow) {
+        l.mutex.unlock(ep.io);
+        conn.release();
+        conn.release();
+        return;
     }
     l.connections.ensureUnusedCapacity(alloc, 1) catch {
         l.mutex.unlock(ep.io);
@@ -564,19 +603,27 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     ep.mutex.lockUncancelable(ep.io);
     const fence_rev = slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
     const pentry = ep.protocols.get(alpn);
-    const policy_ok = if (pentry) |pe|
-        (!pe.removed and pe.generation == policy_gen and (!is_ice_route or pe.config.allow_direct_ice))
-    else
-        false;
-    if (ep.isClosing() or conn.lost.load(.acquire) or fence_rev or !policy_ok) {
-        ep.releaseInboundSlotLocked(slot);
-        slot_held = false;
-        ep.mutex.unlock(ep.io);
-        l.mutex.unlock(ep.io);
-        closeConnViaReactor(ep, conn, if (fence_rev) error.PeerRevoked else error.ConnectionClosed, true, false);
-        conn.release();
-        conn.release();
-        return;
+    const publish_decision = admission_policy.decideInboundPublish(.{
+        .closing = ep.isClosing(),
+        .conn_lost = conn.lost.load(.acquire),
+        .peer_op_revoked = fence_rev,
+        .proto = protocolSnapshot(pentry),
+        .expected_gen = policy_gen,
+        .is_ice_route = is_ice_route,
+    });
+    switch (publish_decision) {
+        .publish_handler, .enqueue_accept => {},
+        .reject_revoked, .reject_stale_generation, .reject_direct_ice_disallowed, .reject_closed => {
+            ep.releaseInboundSlotLocked(slot);
+            slot_held = false;
+            ep.mutex.unlock(ep.io);
+            l.mutex.unlock(ep.io);
+            const term_err: anyerror = if (publish_decision == .reject_revoked) error.PeerRevoked else error.ConnectionClosed;
+            closeConnViaReactor(ep, conn, term_err, true, false);
+            conn.release();
+            conn.release();
+            return;
+        },
     }
 
     ep.all_connections.ensureUnusedCapacity(alloc, 1) catch {
