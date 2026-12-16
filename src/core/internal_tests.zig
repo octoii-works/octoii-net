@@ -4208,13 +4208,17 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
     // AFTER its `isPeerOpRevoked` check and right BEFORE `events.pushGuaranteed`!
     const Gate = struct {
         io: std.Io,
-        target_op: std.atomic.Value(u128) = .init(0),
+        mu: std.Io.Mutex = .init,
+        target_op: ?endpoint.OpId = null,
         paused: std.atomic.Value(bool) = .init(false),
         release: std.atomic.Value(bool) = .init(false),
         fn beforePublish(raw: ?*anyopaque, op_id: endpoint.OpId) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            const t = self.target_op.load(.acquire);
-            if (t == 0 or op_id.toInt() != t) return;
+            self.mu.lockUncancelable(self.io);
+            const target = self.target_op;
+            self.mu.unlock(self.io);
+            const t = target orelse return;
+            if (!op_id.eql(t)) return;
             self.paused.store(true, .release);
             while (!self.release.load(.acquire)) {
                 self.io.sleep(.fromMilliseconds(1), .awake) catch {};
@@ -4250,11 +4254,18 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
             as.test_before_publish_ctx = null;
         }
 
-        const gated_op = if (is_read_case)
-            try srv.submitRead(&s_st, 1024)
-        else
-            try srv.submitOpenStream(&s_conn, .{});
-        gate.target_op.store(gated_op.toInt(), .release);
+        // Hold `gate.mu` across submission so `beforePublish` cannot observe `target_op == null`
+        // if the Reactor steps the op immediately before we publish `gated_op`.
+        gate.mu.lockUncancelable(io);
+        const gated_op = blk: {
+            errdefer gate.mu.unlock(io);
+            break :blk if (is_read_case)
+                try srv.submitRead(&s_st, 1024)
+            else
+                try srv.submitOpenStream(&s_conn, .{});
+        };
+        gate.target_op = gated_op;
+        gate.mu.unlock(io);
 
         // Wait until Reactor has passed its `isPeerOpRevoked` check and paused right BEFORE `pushGuaranteed`!
         const dl_p = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
