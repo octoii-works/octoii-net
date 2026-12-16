@@ -7992,8 +7992,21 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             };
         }
         try std.testing.expectEqual(ord_pool_cap, srv_as.pool.ordinary_live);
-        try std.testing.expectError(error.CapacityUnavailable, srv.submitWrite(&s_bulk[0], "blocked"));
-        try std.testing.expectError(error.CapacityUnavailable, srv.submitRead(&s_bulk[0], 64));
+        // Additional ordinary write and read MUST fail with CapacityUnavailable (retrying transient lock Busy).
+        while (true) {
+            if (srv.submitWrite(&s_bulk[0], "blocked")) |_| return error.TestUnexpectedResult else |err| switch (err) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.CapacityUnavailable => break,
+                else => return err,
+            }
+        }
+        while (true) {
+            if (srv.submitRead(&s_bulk[0], 64)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.CapacityUnavailable => break,
+                else => return err,
+            }
+        }
 
         // Also fill ALL `accept_conn_cap` (16/16) slots with long-lived `submitAcceptConnection` ops
         // simultaneously while ALL 256 ordinary slots are full! An existing connection (`s_conn_b`)
@@ -8004,7 +8017,13 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
                 if (try Helper.retryBusyOp(io, srv.submitAcceptConnection(alpn))) |id| break id;
             };
         }
-        try std.testing.expectError(error.CapacityUnavailable, srv.submitAcceptConnection(alpn));
+        while (true) {
+            if (srv.submitAcceptConnection(alpn)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.CapacityUnavailable => break,
+                else => return err,
+            }
+        }
 
         var mb_c = try c_conn_b.openStreamWithOptions(.{ .class = .control });
         defer mb_c.close();
