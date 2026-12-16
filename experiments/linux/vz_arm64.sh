@@ -956,16 +956,19 @@ fi
 if [[ "${MODE}" == "path-policy" ]]; then
     echo "=== [B-E2] Native Linux ARM64 VM 0.4.0 E2 PathPolicy + SO_BINDTODEVICE + Real Interface Deletion ==="
     OSSL_CACHE="/tmp/octoii-ossl-lib64"
-    bash experiments/linux/run.sh \
-        --mode fast \
-        --build-openssl \
-        --openssl-libdir lib64 \
-        --openssl-out "\$OSSL_CACHE" \
-        --skip-relay \
-        --source-cache /work/src-cache \
-        --jobs "${CPUS}"
+    OSSL_BUILD="/tmp/octoii-ossl-build"
+    mkdir -p "\$OSSL_CACHE" "\$OSSL_BUILD"
+    tar -xzf /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz -C "\$OSSL_BUILD"
+    (
+        cd "\$OSSL_BUILD/openssl-${OPENSSL_VERSION}"
+        ./Configure linux-aarch64 --prefix="\$OSSL_CACHE" --libdir=lib64 no-tests no-docs >/dev/null
+        make -j"${CPUS}" >/dev/null
+        make install_sw >/dev/null
+    )
+    rm -rf "\$OSSL_BUILD"
+    echo "[ok] Built pinned OpenSSL ${OPENSSL_VERSION} into \$OSSL_CACHE"
 
-    echo "=== [B-E2.1] Native Linux ReleaseSafe zig build test (includes net_if SO_BINDTODEVICE IPv4/IPv6) ==="
+    echo "=== [B-E2.1] Native Linux ReleaseSafe zig build test -j2 (includes net_if SO_BINDTODEVICE IPv4/IPv6) ==="
     zig build test -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE" --summary all
 
     echo "=== [B-E2.2] Native Linux exp-relay-policy (standalone Go octoii-relay + SO_BINDTODEVICE(lo) + Relay-only) ==="
@@ -979,12 +982,12 @@ if [[ "${MODE}" == "path-policy" ]]; then
     IF_TMP="\$(mktemp -d /tmp/octoii-e2-if.XXXXXX)"
     (cd relay && CGO_ENABLED=0 go build -o "\$IF_TMP/octoii-relay" ./cmd/octoii-relay)
     # Generate self-signed server cert valid for localhost + 198.51.100.1 and allowlist for seeds 0x41 & 0x42
-    "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$IF_TMP/tls.key"
-    "\$OSSL_CACHE/bin/openssl" req -x509 -new -key "\$IF_TMP/tls.key" -out "\$IF_TMP/tls.crt" \
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$IF_TMP/tls.key"
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -x509 -new -key "\$IF_TMP/tls.key" -out "\$IF_TMP/tls.crt" \
         -days 1 -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:198.51.100.1" \
         -addext "extendedKeyUsage=serverAuth"
-    python3 - "\$IF_TMP" <<'PYEOF'
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" python3 - "\$IF_TMP" <<'PYEOF'
 import os, subprocess, sys
 d = sys.argv[1]
 # Compute exact Ed25519 public keys for seeds 0x41*32 and 0x42*32 via OpenSSL
