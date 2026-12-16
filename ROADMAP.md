@@ -1,10 +1,28 @@
 # Octoii Net roadmap
 
-**0.2.0 qualification.** The goal is to run an interactive Ark session through a single host event loop, keep it responsive during file transfers, and shut it down cleanly. A standalone consumer must demonstrate the same transport behavior without Ark.
+**Current release: 0.3.0.** The next release focuses on local network policy. Start with shared dialing decisions and an ICE feasibility study. Keep strict path guarantees experimental until packet-level tests confirm them.
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
-## What is ready for integration
+## 0.4.0 work plan
+
+### E1 · Share network decisions across execution modes
+
+Start with candidate eligibility, expiry and dialing. Give the decision logic an explicit clock and bounded inputs. Let the reactor own sockets, I/O, timers and resource release. Use the same transitions for synchronous calls, host-loop submissions and deterministic replay. Preserve revocation priority, route constraints and exactly-once completion. Exercise cancellation at the same instant as success or expiry, including capacity pressure and late results. Then apply the same boundary to admission, probe timing, path changes and Relay framing where decisions still depend on I/O.
+
+### E3 · Establish the ICE boundary alongside E1
+
+Measure unmodified libjuice at 1, 8 and 32 peers. Record idle wakes, threads, descriptors, memory and actual packet egress. Compare a small externally driven C integration against the baseline before investing in a restricted Zig prototype. Require interoperability with unmodified peers in both roles. Keep the existing backend for supported configurations. Reject restrictions that cannot be enforced.
+
+### E2 · Enforce local path policy
+
+Use the E1 decision boundary to filter candidates and enforce the same constraints at the point of transmission. Cover direct traffic, Relay connections, STUN, ICE, probes, discovery, reconnects and resume. A ticket cannot expand local permission. Verify that Relay-only mode produces no direct traffic. A strict interface restriction must hold when that interface disappears. Ordinary VPN reachability alone cannot prove this.
+
+### E4 · Verify on separate devices
+
+Run a real interactive session and a stalled bulk transfer across LAN and existing VPNs. Check actual interfaces, loss of connectivity, recovery after sleep, revocation and resource cleanup. Record operating systems, networks, unsupported cases and the difference between virtual and physical hosts. Begin device trials as soon as suitable equipment is available.
+
+## Earlier milestones
 
 The following milestones describe changes since **0.1.0**.
 
@@ -16,7 +34,7 @@ The following milestones describe changes since **0.1.0**.
 
 Linux epoll evidence here comes from an ARM64 Linux virtual machine. The tests used controlled local traffic. Windows wake primitives have been cross-compiled. Windows runtime behavior, mobile power use and public NAT traversal remain open.
 
-## D. Qualify 0.2.0
+## Release qualification checklist
 
 Use this checklist for each candidate. Record results against the exact commit or an identical implementation tree, with the platform and procedure in the release evidence.
 
@@ -27,7 +45,7 @@ Use this checklist for each candidate. Record results against the exact commit o
 - [ ] **Platform evidence.** Require green push checks including native Linux x86_64. Record macOS and Linux ARM64 results separately. Distinguish default builds from optional ICE, and cross-link checks from execution. Publish only the platform claims backed by those results.
 - [ ] **Release.** Rehearse packaging from the candidate commit, compare two independent builds, verify the extracted package and Relay, and publish migration notes and known limitations. Tag and publish only after the preceding checks pass.
 
-## After 0.2.0
+## Version roadmap
 
 Each milestone has a user-visible acceptance test. Start real-device trials as soon as hardware is available. A failed trial feeds back into the capability it exercises.
 
@@ -43,17 +61,17 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 | 0.9.0 | Stabilize compatibility | Rehearse upgrades, publish compatibility guarantees and resolve performance regressions. |
 | J · Future | Add optional Control Plane integration | Resolve a service name to an expected identity and permitted routes. Reject stale authorization and silent identity replacement. Show that an independently configured local deployment still works without a hosted account. |
 
-### 0.3.0 priority after the initial recovery slice
+### 0.3.0 regression checks
 
 Verify [endpoint progress under ordinary load](rfcs/0009-deterministic-protocol-core.md#s2-follow-up-endpoint-progress-under-ordinary-load-p0). Saturate ordinary operations on a bulk connection. A separate connection on the same endpoint must still accept a stream, classify its first request and return a short reply. Cancellation and close must progress. Returning capacity must restore eligible work without polling or unrelated traffic. Test each resource separately before combining them.
 
 ### S2.2 · Establish the first Relay wire baseline
 
-After the endpoint progress checks, migrate the Zig client and Go server together to [Relay v1](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030). Verify the shared wire vectors, deliberate rejection of draft clients and servers, and a coordinated upgrade or rollback. Keep independent version numbers for the software and each protocol.
+The Zig client and Go server now use [Relay v1](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030). Verify the shared wire vectors, deliberate rejection of draft clients and servers, and a coordinated upgrade or rollback. Keep independent version numbers for the software and each protocol.
 
 ## Long-term transport work
 
-The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig networking core and a separately deployable Zig Relay. Go remains the supported Relay and interoperability reference. These tracks have independent acceptance criteria and do not block 0.2.0.
+The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig networking core and a separately deployable Zig Relay. Go remains the supported Relay and interoperability reference. These tracks have independent acceptance criteria and can proceed independently of the 0.4.0 policy work.
 
 | Track | First comparison | Decision criterion |
 | --- | --- | --- |
