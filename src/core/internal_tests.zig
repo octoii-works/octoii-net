@@ -5466,7 +5466,19 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
     // Part 2: Sustained readiness budgeted yielding (`batch=2` across 10 writes -> host task yields >= 5 times!).
     var burst_ops: [10]endpoint.OpId = undefined;
     for (0..10) |i| {
-        burst_ops[i] = try cli_b.submitWrite(&st_b, "y");
+        const sub_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        burst_ops[i] = while (true) {
+            break cli_b.submitWrite(&st_b, "y") catch |err| switch (err) {
+                error.Busy => {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= sub_dl) return error.DeadlineExceeded;
+                    if (cli_b.rearmHostWaker()) {
+                        _ = try mux.waitOnce(50);
+                    }
+                    continue;
+                },
+                else => return err,
+            };
+        };
     }
     // Let all 10 complete in `cli_b`'s ring so `has_more` stays true across 5 budgeted batches.
     const cli_b_as = cli_b.state.?.async_state_atomic.load(.acquire).?;
