@@ -1002,19 +1002,27 @@ with open(os.path.join(d, "peers"), "w") as out:
         out.write(pub_raw.hex() + "\n")
 PYEOF
     create_if() {
+        modprobe dummy 2>/dev/null || true
+        modprobe veth 2>/dev/null || true
         if ip link add octoii0 type dummy 2>/dev/null; then
             IF_KIND="dummy"
-        else
-            ip link add octoii0 type veth peer name octoii1
+        elif ip link add octoii0 type veth peer name octoii1 2>/dev/null; then
             ip link set octoii1 up
             IF_KIND="veth"
+        elif ip tuntap add dev octoii0 mode tun 2>/dev/null; then
+            IF_KIND="tun"
+        elif ip link add octoii0 type bridge 2>/dev/null; then
+            IF_KIND="bridge"
+        else
+            echo "[guest] FAIL: could not create transient Linux interface (dummy/veth/tun/bridge unavailable); net_ifaces=\$(ls /sys/class/net)" >&2
+            return 1
         fi
         ip addr add 198.51.100.1/24 dev octoii0
         ip link set octoii0 up
         echo "[guest] created octoii0 (kind=\$IF_KIND, ifindex=\$(cat /sys/class/net/octoii0/ifindex))"
     }
     delete_if() {
-        ip link del octoii0
+        ip link del octoii0 2>/dev/null || ip tuntap del dev octoii0 mode tun
         echo "[guest] deleted octoii0 from Linux kernel"
     }
     create_if
