@@ -89,6 +89,7 @@ test {
     _ = @import("routing/probe.zig");
     _ = @import("routing/adaptive.zig");
     _ = @import("routing/recovery.zig");
+    _ = @import("routing/dial_machine.zig");
     _ = @import("ice/agent.zig");
     _ = @import("ice/control.zig");
     _ = @import("ice/packets.zig");

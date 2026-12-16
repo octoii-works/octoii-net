@@ -8528,3 +8528,143 @@ test "S2.1: one-shot non-consuming submitWatchConnection and submitWatchStream a
     try std.testing.expectEqual(@as(u32, 0), snap.active_workers);
     try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
 }
+
+test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra workers, high-signal error preservation, revocation > deadline, no enrollment write)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "e1-dial-parity/v1";
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE2)),
+    });
+    defer cli.deinit();
+    try cli.setHostWaker(null);
+
+    const silent_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+    defer silent_sink.close(io);
+
+    // 1. Async concurrent racing: Candidate 0 is a blackholed non-expiring sink (timeout=5000ms),
+    //    Candidate 1 is the live server -> wins in < 1000ms on the single Reactor with ZERO extra worker threads,
+    //    cleans up loser handshake slot cleanly, and NEVER writes peer enrollment!
+    var pa_race = PeerAddress.fromPeerId(srv.peerId());
+    try pa_race.addDirect(silent_sink.address, null);
+    try pa_race.addDirect(srv.listenAddress().?, null);
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const op_race = try cli.submitConnectAddress(pa_race, alpn, .{ .timeout_ms = 5000 });
+    var ev_buf: [8]endpoint.EndpointEvent = undefined;
+    var won_conn: ?Connection = null;
+    defer if (won_conn) |*c_h| c_h.close();
+    const wait_dl = t0 + 2 * std.time.ns_per_s;
+    while (won_conn == null) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_race)) {
+                switch (ev.op_completed.result) {
+                    .connected => |cn| won_conn = cn,
+                    else => return error.ExpectedConcurrentRaceWinner,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 1500);
+    var srv_c = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    srv_c.close();
+    won_conn.?.close();
+    won_conn = null;
+    // Steady-state single Reactor worker only (`active_workers == 1`) and 0 leaked handshakes!
+    const snap_after_race = cli.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 1), snap_after_race.active_workers);
+    try std.testing.expectEqual(@as(u32, 0), snap_after_race.active_handshakes);
+    // Explicit `submitConnectAddress` MUST NOT enroll the peer (`connect` by PeerId alone -> `NoRoute`).
+    try std.testing.expectError(error.NoRoute, cli.connectWithOptions(srv.peerId(), alpn, .{ .timeout_ms = 300 }));
+
+    // 2. Async high-signal error preservation: Candidate 0 hits live server with WRONG PeerId
+    //    (`IdentityMismatch`), Candidate 1 is a short-expiring silent sink (`DeadlineExceeded`)
+    //    -> MUST return `IdentityMismatch` (NOT clobbered by `DeadlineExceeded`)!
+    const wrong_peer = (try Identity.fromSeed(@splat(0xE9))).peerId();
+    const now_hi = std.Io.Clock.awake.now(io).nanoseconds;
+    const hi_cands = [_]identity.AddressCandidate{
+        .{ .address = srv.listenAddress().?, .expires_at_ns = null },
+        .{ .address = silent_sink.address, .expires_at_ns = now_hi + 80 * std.time.ns_per_ms },
+    };
+    const op_hi = try cli.submitConnect(wrong_peer, alpn, .{
+        .candidates = &hi_cands,
+        .timeout_ms = 1000,
+    });
+    var hi_err: ?anyerror = null;
+    const hi_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (hi_err == null) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_hi)) {
+                switch (ev.op_completed.result) {
+                    .err => |e| hi_err = e,
+                    .connected => |cn| {
+                        var cc = cn;
+                        cc.close();
+                        return error.UnexpectedConnected;
+                    },
+                    else => return error.UnexpectedEvent,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= hi_dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.IdentityMismatch), hi_err);
+    // Explicit `opts.candidates` override MUST NOT enroll `wrong_peer`.
+    try std.testing.expectError(error.NoRoute, cli.connectWithOptions(wrong_peer, alpn, .{ .timeout_ms = 300 }));
+
+    // 3. Revocation priority over deadline: dial to silent sink with short timeout while peer
+    //    is revoked before completion -> MUST return `PeerRevoked` (even if deadline elapses concurrently!).
+    const rev_peer = (try Identity.fromSeed(@splat(0xEA))).peerId();
+    var pa_rev = PeerAddress.fromPeerId(rev_peer);
+    try pa_rev.addDirect(silent_sink.address, null);
+    const op_rev = try cli.submitConnectAddress(pa_rev, alpn, .{ .timeout_ms = 80 });
+    try io.sleep(.fromMilliseconds(15), .awake);
+    try cli.revokePeer(rev_peer);
+    var rev_err: ?anyerror = null;
+    const rev_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (rev_err == null) {
+        const dr = cli.drainEvents(&ev_buf);
+        for (ev_buf[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(op_rev)) {
+                switch (ev.op_completed.result) {
+                    .err => |e| rev_err = e,
+                    .connected => |cn| {
+                        var cc = cn;
+                        cc.close();
+                        return error.UnexpectedConnected;
+                    },
+                    else => return error.UnexpectedEvent,
+                }
+            }
+        }
+        if (dr.count == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= rev_dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), rev_err);
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+}
