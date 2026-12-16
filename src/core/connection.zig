@@ -67,10 +67,13 @@ pub const ConnectionState = struct {
     deferred_close_next: ?*ConnectionState = null,
     deferred_close_queued: std.atomic.Value(bool) = .init(false),
     deferred_release_next: ?*ConnectionState = null,
-    /// Per-connection active protected & admission async op counts (prevents one connection
-    /// from monopolizing Endpoint-wide protected or admission capacity).
+    /// Per-connection active protected & accept-stream async op counts and exact per-connection
+    /// wait flags (prevents one connection from monopolizing Endpoint-wide capacity AND prevents
+    /// unrelated connections from triggering spurious wakes when this connection hits its own cap).
     active_protected_ops: std.atomic.Value(u32) = .init(0),
-    active_admission_ops: std.atomic.Value(u32) = .init(0),
+    protected_cap_wait: std.atomic.Value(bool) = .init(false),
+    active_accept_stream_ops: std.atomic.Value(u32) = .init(0),
+    accept_stream_cap_wait: std.atomic.Value(bool) = .init(false),
 
     pub fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);

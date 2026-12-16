@@ -8001,8 +8001,17 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         try std.testing.expectError(error.CapacityUnavailable, srv.submitWrite(&s_bulk[0], "blocked"));
         try std.testing.expectError(error.CapacityUnavailable, srv.submitRead(&s_bulk[0], 64));
 
-        // Under SIMULTANEOUS ordinary BufferPool + ordinary OpSlot saturation, Conn B STILL
-        // accepts a stream, reads its initial request, classifies `.control`, replies, and closes!
+        // Also fill ALL `accept_conn_cap` (16/16) slots with long-lived `submitAcceptConnection` ops
+        // simultaneously while ALL 256 ordinary slots are full! An existing connection (`s_conn_b`)
+        // MUST STILL complete `submitAcceptStream`, initial read, short `.control` write, and close!
+        var acc_conn_fillers: [16]endpoint.OpId = undefined;
+        for (0..srv_as.accept_conn_cap) |i| {
+            acc_conn_fillers[i] = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitAcceptConnection(alpn))) |id| break id;
+            };
+        }
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitAcceptConnection(alpn));
+
         var mb_c = try c_conn_b.openStreamWithOptions(.{ .class = .control });
         defer mb_c.close();
         try mb_c.writeAllWithOptions("BOTH-SAT", .{ .timeout_ms = 2000 });
@@ -8029,12 +8038,13 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         };
         _ = try Helper.waitOp(io, &srv, cls_m, 2000);
 
-        // Cleanup combined slot fillers
+        // Cleanup long-lived `submitAcceptConnection` fillers and combined ordinary slot fillers
+        for (acc_conn_fillers[0..srv_as.accept_conn_cap]) |op_id| srv.cancelOp(op_id);
         for (comb_slots) |op_id| srv.cancelOp(op_id);
         var drained_cm: usize = 0;
         var evs_cm: [32]endpoint.EndpointEvent = undefined;
         const dl_cm = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
-        while (drained_cm < srv_as.normal_cap) {
+        while (drained_cm < srv_as.normal_cap + srv_as.accept_conn_cap) {
             const dr = srv.drainEvents(&evs_cm);
             drained_cm += dr.count;
             if (dr.count == 0) {
@@ -8102,7 +8112,8 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         const tas = tiny.state.?.async_state_atomic.load(.acquire).?;
         try std.testing.expect(tas.normal_cap >= 16);
         try std.testing.expect(tas.protected_cap >= 8);
-        try std.testing.expect(tas.admission_cap >= 8);
+        try std.testing.expect(tas.accept_conn_cap >= 4);
+        try std.testing.expect(tas.accept_stream_cap >= 8);
         try std.testing.expect(tas.close_cap >= 8);
         try std.testing.expect(tas.pool.protected_reserve >= 2);
     }
