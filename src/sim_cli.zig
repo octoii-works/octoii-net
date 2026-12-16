@@ -1,0 +1,201 @@
+// RFC-0009 S3 Deterministic Network Simulation & Replay CLI (`zig build exp-sim`).
+//
+// Runs the exact production Sans-I/O protocol decisions and runtime accounting
+// structures inside a virtual-clock, fixed-seed, zero-sleep environment with
+// bit-identical SHA-256 replay verification.
+//
+// Zero OpenSSL, zero libjuice, zero OS network sockets, zero wall-clock sleeps.
+const std = @import("std");
+const builtin = @import("builtin");
+const recovery_sim = @import("sim/recovery_sim.zig");
+const capacity_sim = @import("sim/capacity_sim.zig");
+
+const Scenario = enum {
+    all,
+    thirty_day,
+    capacity,
+};
+
+fn formatDigestHex(digest: [32]u8, out: *[64]u8) []const u8 {
+    const alphabet = "0123456789abcdef";
+    for (digest, 0..) |b, i| {
+        out[i * 2] = alphabet[b >> 4];
+        out[i * 2 + 1] = alphabet[b & 0x0f];
+    }
+    return out[0..64];
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
+    const io = init.io;
+
+    var seed: u64 = 0x5303_0030_2026_0001;
+    var days: u32 = 30;
+    var scenario: Scenario = .all;
+    var replay_check: bool = true;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--seed") and i + 1 < args.len) {
+            i += 1;
+            seed = try std.fmt.parseInt(u64, args[i], 0);
+        } else if (std.mem.eql(u8, arg, "--days") and i + 1 < args.len) {
+            i += 1;
+            days = try std.fmt.parseInt(u32, args[i], 10);
+            if (days == 0 or days > 365) return error.InvalidDays;
+        } else if (std.mem.eql(u8, arg, "--scenario") and i + 1 < args.len) {
+            i += 1;
+            if (std.mem.eql(u8, args[i], "all")) {
+                scenario = .all;
+            } else if (std.mem.eql(u8, args[i], "30day")) {
+                scenario = .thirty_day;
+            } else if (std.mem.eql(u8, args[i], "capacity")) {
+                scenario = .capacity;
+            } else {
+                return error.InvalidScenario;
+            }
+        } else if (std.mem.eql(u8, arg, "--replay-check")) {
+            replay_check = true;
+        } else if (std.mem.eql(u8, arg, "--no-replay-check")) {
+            replay_check = false;
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+
+    std.debug.print(
+        \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
+        \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
+        \\production_logic: recovery.Machine, adaptive.State, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\simulated_env: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard
+        \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
+        \\
+    , .{
+        @tagName(builtin.mode),
+        @tagName(builtin.os.tag),
+        @tagName(builtin.cpu.arch),
+        seed,
+        days,
+        @tagName(scenario),
+        replay_check,
+    });
+
+    if (scenario == .all or scenario == .thirty_day) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const r1 = try recovery_sim.runThirtyDayScenario(io, seed, days);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (r1.final_queued_bytes != 0 or r1.final_timers != 0 or r1.final_workers != 0) {
+            return error.ResourceImbalance;
+        }
+        if (r1.app_requests_replayed != 0 or r1.post_revoke_deliveries != 0 or !r1.identity_preserved) {
+            return error.SecurityInvariantViolation;
+        }
+        if (r1.max_stagnant_turns >= 16) return error.ExcessiveStagnation;
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(r1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const r2 = try recovery_sim.runThirtyDayScenario(io, seed, days);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &r1.digest, &r2.digest)) return error.ReplayDigestMismatch;
+            if (r1.total_turns != r2.total_turns or r1.trace_records != r2.trace_records or r1.final_now_ns != r2.final_now_ns) {
+                return error.ReplayCounterMismatch;
+            }
+        }
+
+        const ns_per_day: i96 = 24 * 60 * 60 * std.time.ns_per_s;
+        const virtual_days = @divTrunc(r1.final_now_ns, ns_per_day);
+        std.debug.print(
+            "[30DAY] PASS virtual_days={d} wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} gen={d} installs={d} discards={d} promotions={d} fallbacks={d} forged_rej={d} dup_ign={d} suspends={d} ws_frames={d} app_sent/fail/replay={d}/{d}/{d} post_revoke={d} id_ok={any} final_q/t/w={d}/{d}/{d} sha256={s}\n",
+            .{
+                virtual_days,
+                wall1_ms,
+                replay_wall_ms,
+                r1.total_turns,
+                r1.trace_records,
+                r1.max_stagnant_turns,
+                r1.final_generation,
+                r1.installs,
+                r1.discards,
+                r1.promotions,
+                r1.fallbacks,
+                r1.forged_probes_rejected,
+                r1.duplicate_probes_ignored,
+                r1.suspend_count,
+                r1.relay_frames_delivered,
+                r1.app_requests_sent,
+                r1.app_requests_failed_no_replay,
+                r1.app_requests_replayed,
+                r1.post_revoke_deliveries,
+                r1.identity_preserved,
+                r1.final_queued_bytes,
+                r1.final_timers,
+                r1.final_workers,
+                hex,
+            },
+        );
+    }
+
+    if (scenario == .all or scenario == .capacity) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const c1 = try capacity_sim.runCombinedCapacityReplay(alloc, io, seed);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (c1.accepted != c1.settled or c1.accepted != c1.drained or c1.double_settle_attempts != 0) {
+            return error.ExactOnceSettlementViolation;
+        }
+        if (c1.post_revoke_deliveries != 0) return error.RevocationFencingViolation;
+        if (c1.final_live_buffers != 0 or c1.final_active_slots != 0 or c1.final_ring_count != 0 or c1.final_tracked_memory != 0 or c1.final_queued_bytes != 0) {
+            return error.ResourceImbalance;
+        }
+        if (c1.max_stagnant_turns >= 16) return error.ExcessiveStagnation;
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(c1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const c2 = try capacity_sim.runCombinedCapacityReplay(alloc, io, seed);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &c1.digest, &c2.digest)) return error.ReplayDigestMismatch;
+            if (c1.accepted != c2.accepted or c1.rejected_capacity != c2.rejected_capacity or c1.settled != c2.settled) {
+                return error.ReplayCounterMismatch;
+            }
+        }
+
+        std.debug.print(
+            "[CAPACITY] PASS wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} accepted={d} cap_rej={d} settled={d} drained={d} dbl_settle={d} canceled={d} revoked_fenced={d} post_revoke={d} host_wakes={d} final_buf/slot/ring/mem/q={d}/{d}/{d}/{d}/{d} sha256={s}\n",
+            .{
+                wall1_ms,
+                replay_wall_ms,
+                c1.total_turns,
+                c1.trace_records,
+                c1.max_stagnant_turns,
+                c1.accepted,
+                c1.rejected_capacity,
+                c1.settled,
+                c1.drained,
+                c1.double_settle_attempts,
+                c1.canceled_settlements,
+                c1.revoked_fenced,
+                c1.post_revoke_deliveries,
+                c1.host_waker_fires,
+                c1.final_live_buffers,
+                c1.final_active_slots,
+                c1.final_ring_count,
+                c1.final_tracked_memory,
+                c1.final_queued_bytes,
+                hex,
+            },
+        );
+    }
+
+    std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
+}

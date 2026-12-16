@@ -303,6 +303,34 @@ pub fn build(b: *std.Build) void {
         "exp-host-loop",
         "Run independent kqueue/epoll external consumer proving HostWaker + budgeted drainEvents + reliable rearm",
     ).dependOn(&run_host_loop.step);
+
+    const sim_seed = b.option([]const u8, "sim-seed", "Fixed PRNG seed (decimal or 0x hex) for exp-sim deterministic replay");
+    const sim_days = b.option([]const u8, "sim-days", "Virtual days (1..365, default 30) for exp-sim 30-day recovery scenario");
+    const sim_scenario = b.option([]const u8, "sim-scenario", "Scenario selector for exp-sim (all, 30day, capacity)");
+    const sim_mod = b.createModule(.{
+        .root_source_file = b.path("src/sim_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const sim_exe = b.addExecutable(.{
+        .name = "exp-sim",
+        .root_module = sim_mod,
+    });
+    const run_sim = b.addRunArtifact(sim_exe);
+    if (sim_seed) |seed| {
+        run_sim.addArgs(&.{ "--seed", seed });
+    }
+    if (sim_days) |days| {
+        run_sim.addArgs(&.{ "--days", days });
+    }
+    if (sim_scenario) |sc| {
+        run_sim.addArgs(&.{ "--scenario", sc });
+    }
+    b.step(
+        "exp-sim",
+        "Run RFC-0009 S3 deterministic virtual-clock simulation and bit-identical SHA-256 replay (zero sockets/sleeps)",
+    ).dependOn(&run_sim.step);
 }
 
 fn linkOpenSsl(
