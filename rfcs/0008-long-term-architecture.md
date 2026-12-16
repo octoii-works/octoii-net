@@ -6,7 +6,7 @@
 
 Octoii Net is an open-source networking component for interactive applications that connect devices. Its job is to reach a specific service on a verified device over a locally permitted path, keep interactive work responsive under load, and tell the application when progress stops.
 
-We design for developers outside Octoii and use real product needs to decide what to build. Ark is the first integration test. A file synchronization application such as Siphon and an existing TCP service are useful tests of whether the design generalizes. They are prospective use cases, not claims of shipped integrations.
+We design for developers outside Octoii and use real product needs to decide what to build. Ark is the first integration test. A file synchronization application and an existing TCP service are useful tests of whether the design generalizes. They are prospective use cases, not claims of shipped integrations.
 
 ## 1. Decisions that should outlive individual libraries
 
@@ -139,7 +139,7 @@ Among eligible paths, consider availability, recent latency, loss, jitter, netwo
 
 A self-hosted Relay should eventually let a provisioned host accept a limited first contact without pre-enrolling the phone. With UDP blocked, it must carry the pairing exchange and subsequent application traffic. Re-pairing a revoked identity must preserve the denial on the execution service until a fresh, targeted approval is durable. Keep the host's desired authorization version separate from the version applied by the Relay.
 
-An optional Control Plane can distribute scoped service names, public identities, expiring contact hints, policy restrictions and relay choices. It cannot widen local policy or replace host approval. Endpoint keys remain on devices. Independently configured deployments must remain usable without a hosted directory. Account management, billing and subscriptions belong outside the networking core.
+An optional Control Plane can distribute scoped service names, public identities, expiring contact hints, policy restrictions and relay choices. It cannot widen local policy or replace host approval. Endpoint keys remain on devices. Independently configured deployments must remain usable without a hosted directory.
 
 ## 7. Verification over the lifetime of the project
 
@@ -160,6 +160,6 @@ Build deterministic tests for the state machines Net owns. Inject time, packet o
 
 **Transport research.** Evaluate externally driven ICE, ngtcp2, UDP relay transport and platform waits one at a time. Keep experiments out of the default dependency graph. Require an application-level benefit or a demonstrated reduction in maintenance cost.
 
-**Integration.** Validate one fixed TCP service before building a general local Agent. Once handle ownership and completion semantics are stable, evaluate a versioned C ABI with opaque handles, explicit buffer release and a callback lifetime barrier. Swift, Kotlin, Rust, Go and other bindings can then share the same implementation. An Agent must isolate local callers and restrict each forwarded service to an authorized target.
+**Integration.** Validate forwarding to one fixed TCP service before deciding whether to build the optional Octoii Net Daemon. Once handle ownership and completion semantics are stable, evaluate a versioned C ABI with opaque handles, explicit buffer release and a callback lifetime barrier. Swift, Kotlin, Rust, Go and other bindings can then share the same implementation. The daemon must isolate local callers and restrict each forwarded service to an authorized target.
 
 Use the [roadmap](../ROADMAP.md) for sequencing, the [reactor contract](0006-endpoint-reactor.md) for execution rules and the [library evaluation](0007-reactor-library-evaluation.md) for measured results. This document records the long-term design rationale. A release claim requires evidence from the corresponding implementation.

@@ -84,9 +84,9 @@ Capabilities below are **not yet shipped** in the current baseline and remain ga
   - Explicit OS-level interface/bind validation without silent fallback to unintended interfaces.
   - End-to-end verification under simulated UDP-blackhole conditions from cold start through Relay establishment and optional later direct promotion.
 
-### 4.3 Dedicated Forwarder / Daemon Integration Mode (**Planned**)
+### 4.3 Octoii Net Daemon (**Planned**)
 
-- **Goal**: Expose Octoii Net's peer-authenticated QUIC and Relay transport over a local out-of-process daemon/forwarder boundary for non-Zig runtimes and sandboxed desktop/mobile hosts.
+- **Goal**: Let applications use authenticated connections and Relay transport through a separate local process. Keep direct library integration available without the daemon.
 - **Acceptance Gates**:
   - Strict local IPC authentication and per-client resource isolation.
   - Full preservation of `PeerId` identity visibility, honest failure reporting, and revocation enforcement across the process boundary.

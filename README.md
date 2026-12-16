@@ -28,7 +28,7 @@ See the [roadmap](ROADMAP.md) for the 0.2.0 release criteria and longer-term pri
 | **SDK Relay Attachment & Path Probing** | **Experimental** | `attachRelay`, `attachRelayPeers`, `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. API and wire profiles may evolve. |
 | **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
 | **Single-Reactor Event Loop** | **Available on main (post-0.1.0, unreleased)** | Per-Endpoint single-writer Reactor unifying Direct UDP (IPv4/IPv6), steady-state `octoii-relay` WSS (`draft1`/`draft2`), and opt-in `libjuice` ICE wakeups on one executor (`active_workers == 1` steady state), with non-blocking `HostWaker`, budgeted `drainEvents`, O(1) lock-free `cancelOp`, and bounded WSS TX/control fairness. See [RFC-0006](rfcs/0006-endpoint-reactor.md) and [RFC-0005](rfcs/0005-verification-and-roadmap.md). |
-| **Daemon / Forwarder & Control Plane** | **Planned** | Process-isolated forwarder mode, strict interface/VPN-aware binding, UDP-blocked first-contact transport, and optional advisory Control Plane. |
+| **Octoii Net Daemon and Control Plane** | **Planned** | The optional daemon would run networking in a separate local process. A separate Control Plane could supply service names and contact hints. |
 
 ---
 

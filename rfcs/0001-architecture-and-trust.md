@@ -15,7 +15,7 @@ Interactive cross-device applications—such as remote terminal multiplexers, li
 - **Explicit failure reporting.** Replaying a non-idempotent command after a silent transport reconnect can corrupt application state; the networking layer must surface loss cleanly and leave retry policy to the application.
 - **Bounded failure domains.** A misbehaving peer, revoked device, saturated transfer, or unavailable relay must stay contained within strict resource and authorization boundaries.
 
-Octoii Net is structured as a modular networking substrate rather than a single monolithic runtime. Today, applications integrate through the embeddable Zig SDK (`octoii_net`) and the standalone Go Relay (`octoii-relay`). Future integration surfaces—such as a dedicated local forwarder/daemon process or an optional self-hosted Control Plane—reuse the exact trust, framing, and isolation boundaries defined in this specification.
+Octoii Net is structured as a modular networking substrate rather than a single monolithic runtime. Today, applications integrate through the embeddable Zig SDK (`octoii_net`) and the standalone Go Relay (`octoii-relay`). Future integration surfaces—such as the optional Octoii Net Daemon or an optional self-hosted Control Plane—reuse the exact trust, framing, and isolation boundaries defined in this specification.
 
 ---
 
@@ -110,7 +110,7 @@ Octoii Net enforces strict honesty at the API boundary:
 | --- | --- | --- | --- |
 | **Embedded Zig SDK (`octoii_net`)** | Available on main | Zig applications can link directly. Other languages need a separate binding. | Owns or borrows `Runtime`; finite `Limits` enforced in-process. |
 | **Standalone Blind Relay (`octoii-relay`)** | Available on main | Self-hosted zero-CGO Go binary for NAT/firewall traversal and multi-process routing. | Terminates TLS/WSS for allowlisted peers only; blind to QUIC plaintext. |
-| **Dedicated Forwarder / Daemon** | Planned | Out-of-process networking sidecar for multi-language or sandboxed hosts. | Isolates network sockets and OpenSSL state from host application process. |
+| **Octoii Net Daemon** | Planned | Out-of-process networking sidecar for multi-language or sandboxed hosts. | Isolates network sockets and OpenSSL state from host application process. |
 | **Optional Control Plane** | Planned | Device directory, signed address distribution, and revocation propagation. | Strictly advisory; cannot decrypt traffic or override local device trust. |
 
 ---
