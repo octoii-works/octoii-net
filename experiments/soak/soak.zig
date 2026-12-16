@@ -1224,7 +1224,25 @@ fn runIceRenegotiationPhase(
     // Check both endpoints against the reservations recorded before dialing.
     // resident workers <= 2 (exactly 1 Reactor per Endpoint even with Relay + ICE attached).
     const eps = [_]*const net.Endpoint{ &cli, &srv };
-    try verifyLiveQuiesceBudget(io, &eps, &attached, 2, 2000);
+    // First enforce the usual two-second drain deadline for all application
+    // resources. Only the listener's one transient v1 control slot may remain.
+    const drain_start = std.Io.Clock.awake.now(io).nanoseconds;
+    const drain_end = drain_start + 2 * std.time.ns_per_s;
+    while (true) {
+        const c = cli.budgetSnapshot();
+        const s = srv.budgetSnapshot();
+        if (c.active_connections == 0 and s.active_connections == 0 and
+            c.active_handshakes == 0 and s.active_handshakes == 0 and
+            c.active_streams == 0 and s.active_streams == 0 and
+            c.active_timers == 0 and s.active_timers == 0 and
+            c.queued_bytes == attached[0] and (s.queued_bytes == 0 or s.queued_bytes == 1200)) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= drain_end) return error.LiveQuiesceBudgetLeak;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    // The listener expires the idle route two seconds after its last packet.
+    // Allow scheduling slack after that deadline, then require exact removal.
+    try verifyLiveQuiesceBudget(io, &eps, &attached, 2, 2500);
+    std.debug.print("ICE_ROUTE_DRAIN elapsed_ms={d}\n", .{@divTrunc(std.Io.Clock.awake.now(io).nanoseconds - drain_start, std.time.ns_per_ms)});
     const snaps = [_]net.BudgetSnapshot{ cli.budgetSnapshot(), srv.budgetSnapshot() };
     _ = try sampleCheckpoint(io, "ice_live_quiesce", stats, &snaps, counting);
 
