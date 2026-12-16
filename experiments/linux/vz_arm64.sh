@@ -63,6 +63,7 @@ WORKTREE_OVERLAY_ALLOWLIST=(
     "rfcs/0005-verification-and-roadmap.md"
     "rfcs/0006-endpoint-reactor.md"
     "rfcs/0007-reactor-library-evaluation.md"
+    "rfcs/0008-long-term-architecture.md"
     "experiments/consumer/matrix.sh"
     "experiments/consumer/run.sh"
     "experiments/ice/upstream.sh"

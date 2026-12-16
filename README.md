@@ -150,6 +150,10 @@ zig build exp-pairing-isolation
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
 
+### Upgrading from `0.1.0`
+
+`0.2.0` includes intentional breaking API cleanups relative to `0.1.0`: synchronous `ConnectOptions.cancel` and `IoOptions.cancel` now take `?*CancelToken` instead of `?*const CancelToken`, raw OpenSSL bindings (`openssl`), `Config.cert_spec`, and legacy submodule re-exports have been removed from the `octoii_net` module, Reactor scheduling counters moved to `octoii_net.unstable_diagnostics`, async dialers use pointer-free `AsyncConnectOptions` / `AsyncConnectAddressOptions` with uniform `cancelOp`, and `submitWrite` uses bounded single-write semantics (`<= 16 KiB` per completion). Additionally, transport handshake completion (`connect*` / `.connected`) does not prove application service admission; treat a verified service-layer response as readiness. See [RFC-0003](rfcs/0003-zig-sdk-contract.md#8-public-surface-boundaries-and-010-to-020-migration-guide) for the full contract and migration checklist.
+
 ---
 
 ## RFCs
@@ -165,6 +169,7 @@ All design specifications, wire formats, operational guides, and verification co
 | [RFC-0005](rfcs/0005-verification-and-roadmap.md) | Verification Methodology, Release Hygiene, and Evolution Roadmap | Living | Measurement rules, pinned dependencies, verification targets, release hygiene, and upcoming capability gates. |
 | [RFC-0006](rfcs/0006-endpoint-reactor.md) | Per-Endpoint Single-Reactor Execution Model | Active (Implemented on main, post-0.1.0) | Single-writer per-Endpoint Reactor unifying Direct, steady-state Relay WSS, and ICE wakeups; multi-socket nearest-deadline wait; strict callback isolation; non-blocking cancel; and quantitative gates. |
 | [RFC-0007](rfcs/0007-reactor-library-evaluation.md) | Reactor and Protocol Library Evaluation | Research | Cross-thread wake measurements, protocol ownership and criteria for adopting a dependency. |
+| [RFC-0008](rfcs/0008-long-term-architecture.md) | Long-Term Architecture | Design direction | Core ownership, Sans-I/O, dependency decisions and adoption criteria. |
 
 ---
 
