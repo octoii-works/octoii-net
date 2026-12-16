@@ -162,8 +162,8 @@ fn runActiveEchoWindow(
     var samples_us: [200]u64 = undefined;
     const n = @min(rounds, samples_us.len);
 
-    net.unstable_diagnostics.resetScheduleStats(&srv);
-    net.unstable_diagnostics.resetScheduleStats(&cli);
+    net.unstable_diagnostics.resetScheduleStats(srv);
+    net.unstable_diagnostics.resetScheduleStats(cli);
     const p0 = try ProcSample.capture();
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
 
@@ -186,7 +186,7 @@ fn runActiveEchoWindow(
     const t1 = std.Io.Clock.awake.now(io).nanoseconds;
     const p1 = try ProcSample.capture();
     const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-    printWindowReport(name, wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
+    printWindowReport(name, wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(srv), net.unstable_diagnostics.scheduleSnapshot(cli));
 
     std.mem.sort(u64, samples_us[0..n], {}, std.sort.asc(u64));
     std.debug.print(
