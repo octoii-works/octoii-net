@@ -1,0 +1,110 @@
+diff -ruN a/include/juice/juice.h b/include/juice/juice.h
+--- a/include/juice/juice.h	2026-11-29 18:37:46
++++ b/include/juice/juice.h	2026-12-16 18:19:06
+@@ -88,6 +88,7 @@
+ 	JUICE_CONCURRENCY_MODE_POLL = 0, // Connections share a single thread
+ 	JUICE_CONCURRENCY_MODE_MUX,      // Connections are multiplexed on a single UDP socket
+ 	JUICE_CONCURRENCY_MODE_THREAD,   // Each connection runs in its own thread
++	JUICE_CONCURRENCY_MODE_EXTERNAL, // Host owns sockets, packet egress policy, and timer polling
+ } juice_concurrency_mode_t;
+ 
+ typedef enum juice_ice_tcp_mode {
+@@ -138,6 +139,27 @@
+ JUICE_EXPORT const char *juice_state_to_string(juice_state_t state);
+ JUICE_EXPORT int juice_mux_listen(const char *bind_address, int local_port, juice_cb_mux_incoming_t cb, void *user_ptr);
+ JUICE_EXPORT int juice_set_ice_tcp_mode(juice_agent_t *agent, juice_ice_tcp_mode_t ice_tcp_mode);
++
++// External I/O boundary (RFC-0008 / E3 evaluation prototype)
++
++typedef int (*juice_cb_ext_send_t)(juice_agent_t *agent, const void *dst_sockaddr,
++                                   size_t dst_sockaddr_len, const char *data, size_t size,
++                                   int ds, void *user_ptr);
++typedef int (*juice_cb_ext_get_addrs_t)(juice_agent_t *agent, void *out_sockaddrs,
++                                        size_t addr_stride, size_t max_count, void *user_ptr);
++typedef void (*juice_cb_ext_wake_t)(juice_agent_t *agent, void *user_ptr);
++
++typedef struct juice_ext_callbacks {
++	juice_cb_ext_send_t cb_send;
++	juice_cb_ext_get_addrs_t cb_get_addrs;
++	juice_cb_ext_wake_t cb_wake;
++	void *user_ptr;
++} juice_ext_callbacks_t;
++
++JUICE_EXPORT int juice_ext_set_callbacks(juice_agent_t *agent, const juice_ext_callbacks_t *callbacks);
++JUICE_EXPORT int juice_ext_recv(juice_agent_t *agent, const char *data, size_t size,
++                                const void *src_sockaddr, size_t src_sockaddr_len);
++JUICE_EXPORT int juice_ext_update(juice_agent_t *agent, int64_t *next_delay_ms);
+ 
+ // ICE server
+ 
+diff -ruN a/src/agent.h b/src/agent.h
+--- a/src/agent.h	2026-11-29 18:37:46
++++ b/src/agent.h	2026-12-16 18:19:06
+@@ -153,6 +153,8 @@
+ 	conn_registry_t *registry;
+ 	int conn_index;
+ 	void *conn_impl;
++	juice_ext_callbacks_t ext_callbacks;
++	bool has_ext_callbacks;
+ 
+ 	thread_t resolver_thread;
+ 	bool resolver_thread_started;
+diff -ruN a/src/conn.c b/src/conn.c
+--- a/src/conn.c	2026-11-29 18:37:46
++++ b/src/conn.c	2026-12-16 18:19:06
+@@ -8,6 +8,7 @@
+ 
+ #include "conn.h"
+ #include "agent.h"
++#include "conn_ext.h"
+ #include "conn_mux.h"
+ #include "conn_poll.h"
+ #include "conn_thread.h"
+@@ -18,7 +19,7 @@
+ 
+ #define INITIAL_REGISTRY_SIZE 16
+ 
+-#define MODE_ENTRIES_SIZE 3
++#define MODE_ENTRIES_SIZE 4
+ 
+ static conn_mode_entry_t mode_entries[MODE_ENTRIES_SIZE] = {
+     {conn_poll_registry_init, conn_poll_registry_cleanup, conn_poll_init, conn_poll_cleanup,
+@@ -29,6 +30,9 @@
+      conn_mux_listen, conn_mux_get_registry, conn_mux_can_release_registry, MUTEX_INITIALIZER, NULL},
+     {NULL, NULL, conn_thread_init, conn_thread_cleanup,
+      conn_thread_lock, conn_thread_unlock, conn_thread_interrupt, conn_thread_send, NULL, conn_thread_get_addrs,
++     NULL, NULL, NULL, MUTEX_INITIALIZER, NULL},
++    {NULL, NULL, conn_ext_init, conn_ext_cleanup,
++     conn_ext_lock, conn_ext_unlock, conn_ext_interrupt, conn_ext_send, NULL, conn_ext_get_addrs,
+      NULL, NULL, NULL, MUTEX_INITIALIZER, NULL}
+ };
+ 
+diff -ruN a/src/juice.c b/src/juice.c
+--- a/src/juice.c	2026-11-29 18:37:46
++++ b/src/juice.c	2026-12-16 18:19:06
+@@ -9,6 +9,7 @@
+ #include "juice.h"
+ #include "addr.h"
+ #include "agent.h"
++#include "conn_ext.h"
+ #include "ice.h"
+ 
+ #ifndef NO_SERVER
+@@ -223,4 +224,17 @@
+ 		return JUICE_ERR_INVALID;
+ 
+ 	return agent_set_ice_tcp_mode(agent, ice_tcp_mode);
++}
++
++JUICE_EXPORT int juice_ext_set_callbacks(juice_agent_t *agent, const juice_ext_callbacks_t *callbacks) {
++	return conn_ext_set_callbacks(agent, callbacks);
++}
++
++JUICE_EXPORT int juice_ext_recv(juice_agent_t *agent, const char *data, size_t size,
++                                const void *src_sockaddr, size_t src_sockaddr_len) {
++	return conn_ext_recv_packet(agent, data, size, src_sockaddr, src_sockaddr_len);
++}
++
++JUICE_EXPORT int juice_ext_update(juice_agent_t *agent, int64_t *next_delay_ms) {
++	return conn_ext_poll_timers(agent, next_delay_ms);
+ }

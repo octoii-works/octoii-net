@@ -231,41 +231,40 @@ static int run_peer_helper(int n_peers, int peer_is_controlling) {
     printf("PORTS %u %u\n", obs.stun_port, obs.trap_port);
     fflush(stdout);
 
-    // If peer_is_controlling == 1, gather first so peer assumes CONTROLLING role!
-    if (peer_is_controlling) {
-        for (int i = 0; i < n_peers; ++i) {
-            if (juice_gather_candidates(slots[i].agent) != JUICE_ERR_SUCCESS) return 5;
-        }
-        uint64_t dl = e3_now_ms() + 10000;
-        while (e3_now_ms() < dl) {
-            int done = 0;
-            for (int i = 0; i < n_peers; ++i) done += slots[i].gather_done;
-            if (done == n_peers) break;
-            msleep_ms(2);
-        }
-        for (int i = 0; i < n_peers; ++i) {
-            char sdp[JUICE_MAX_SDP_STRING_LEN];
-            char enc[JUICE_MAX_SDP_STRING_LEN];
-            juice_get_local_description(slots[i].agent, sdp, sizeof(sdp));
-            encode_sdp_line(sdp, enc, sizeof(enc));
-            printf("SDP %d %s\n", i, enc);
-            pthread_mutex_lock(&slots[i].mu);
-            for (int c = 0; c < slots[i].cand_count; ++c) {
-                printf("CAND %d %s\n", i, slots[i].cands[c]);
-            }
-            pthread_mutex_unlock(&slots[i].mu);
-            printf("DONE %d\n", i);
-        }
-        printf("OFFER_END\n");
-        fflush(stdout);
-    }
-
     char line[MAX_LINE];
     while (fgets(line, sizeof(line), stdin)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
 
-        if (strncmp(line, "SDP ", 4) == 0) {
+        if (strcmp(line, "GATHER_OFFER") == 0) {
+            // Peer is CONTROLLING: gather first and emit offer!
+            (void)peer_is_controlling;
+            for (int i = 0; i < n_peers; ++i) {
+                if (juice_gather_candidates(slots[i].agent) != JUICE_ERR_SUCCESS) return 5;
+            }
+            uint64_t dl = e3_now_ms() + 10000;
+            while (e3_now_ms() < dl) {
+                int done = 0;
+                for (int i = 0; i < n_peers; ++i) done += slots[i].gather_done;
+                if (done == n_peers) break;
+                msleep_ms(2);
+            }
+            for (int i = 0; i < n_peers; ++i) {
+                char sdp[JUICE_MAX_SDP_STRING_LEN];
+                char enc[JUICE_MAX_SDP_STRING_LEN];
+                juice_get_local_description(slots[i].agent, sdp, sizeof(sdp));
+                encode_sdp_line(sdp, enc, sizeof(enc));
+                printf("SDP %d %s\n", i, enc);
+                pthread_mutex_lock(&slots[i].mu);
+                for (int c = 0; c < slots[i].cand_count; ++c) {
+                    printf("CAND %d %s\n", i, slots[i].cands[c]);
+                }
+                pthread_mutex_unlock(&slots[i].mu);
+                printf("DONE %d\n", i);
+            }
+            printf("OFFER_END\n");
+            fflush(stdout);
+        } else if (strncmp(line, "SDP ", 4) == 0) {
             int idx = atoi(line + 4);
             char *sp = strchr(line + 4, ' ');
             if (idx >= 0 && idx < n_peers && sp) {
