@@ -6886,3 +6886,121 @@ test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-sli
         }
     }
 }
+
+test "D1: sync writeWithOptions forced-parked cancel under pinned queue ceiling commits zero bytes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "octoii-d1-sync-cancel/v1";
+
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    const srv_id = try Identity.fromSeed(@splat(0xF1));
+    const cli_id = try Identity.fromSeed(@splat(0xF2));
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    defer srv.shutdown();
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .limits = .{
+            .max_queued_bytes = 64 * 1024,
+            .max_queued_bytes_per_stream = 32 * 1024,
+            .reserved_control_bytes = 8 * 1024,
+        },
+    });
+    defer cli.deinit();
+    defer cli.shutdown();
+    try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStreamWithOptions(.{ .class = .bulk });
+    defer c_st.close();
+    try c_st.writeAllWithOptions("HEAD", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer s_st.close();
+    var head: [4]u8 = undefined;
+    var hgot: usize = 0;
+    while (hgot < head.len) {
+        const n = try s_st.readWithOptions(head[hgot..], .{ .timeout_ms = 2000 });
+        if (n == 0) return error.UnexpectedEof;
+        hgot += n;
+    }
+    try std.testing.expectEqualStrings("HEAD", &head);
+
+    // Deterministically pin the client's endpoint queue budget at 100% so
+    // `availableQueueBytesForClass == 0` mathematically (zero dependence on QUIC window timing).
+    const cli_st = cli.state.?;
+    const room = cli_st.limits.max_queued_bytes - cli_st.tracker.snapshot().queued_bytes;
+    try std.testing.expect(room > 0);
+    try std.testing.expect(cli_st.tracker.tryReservePacket(room));
+    var pinned = true;
+    defer if (pinned) cli_st.tracker.releasePacket(room);
+
+    const WriteRes = union(enum) { pending, written: usize, err: anyerror };
+    var tok: CancelToken = .{};
+    var res: WriteRes = .pending;
+    var g: std.Io.Group = .init;
+    defer g.cancel(io);
+    try g.concurrent(io, struct {
+        fn run(s: *Stream, ctok: *CancelToken, out: *WriteRes) void {
+            if (s.writeWithOptions("must-not-commit-on-cancel", .{ .timeout_ms = 5000, .cancel = ctok })) |n| {
+                out.* = .{ .written = n };
+            } else |e| {
+                out.* = .{ .err = e };
+            }
+        }
+    }.run, .{ &c_st, &tok, &res });
+
+    // Wait deterministically until the writer holds `write_in_progress` (genuinely parked!).
+    const st_ptr = c_st.state.?;
+    const m = st_ptr.conn.owner.mutex();
+    const park_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        m.lockUncancelable(io);
+        const in_prog = st_ptr.write_in_progress;
+        m.unlock(io);
+        if (in_prog) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= park_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    // Empty-slice write MUST still return 0 immediately while the non-empty writer is forced-parked.
+    try std.testing.expectEqual(@as(usize, 0), try c_st.writeWithOptions("", .{ .timeout_ms = 200 }));
+
+    // Cancel forced-parked writer -> MUST return `error.Canceled` with 0 committed bytes!
+    tok.cancel();
+    try g.await(io);
+    switch (res) {
+        .err => |e| try std.testing.expectEqual(error.Canceled, e),
+        .written => return error.UnexpectedWriteWhileBudgetPinned,
+        .pending => return error.UnexpectedPending,
+    }
+
+    // Release pinned budget and prove ZERO bytes from the canceled write leaked onto the stream.
+    cli_st.tracker.releasePacket(room);
+    pinned = false;
+
+    try c_st.writeAllWithOptions("TAIL-OK", .{ .timeout_ms = 2000 });
+    try c_st.finishWrite();
+    var tail_buf: [32]u8 = undefined;
+    var tgot: usize = 0;
+    while (true) {
+        const n = try s_st.readWithOptions(tail_buf[tgot..], .{ .timeout_ms = 2000 });
+        if (n == 0) break;
+        tgot += n;
+    }
+    try std.testing.expectEqualStrings("TAIL-OK", tail_buf[0..tgot]);
+}

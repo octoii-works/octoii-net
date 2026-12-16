@@ -625,57 +625,177 @@ fn checkStreamLifecycleCancelPartialAndLimits(io: std.Io, rt: net.Runtime) !void
 
     // Fill flow-control / queue budget while p_s does not read, tracking exact committed bytes via writeWithOptions.
     // Size > 512 KiB (OpenSSL 3.6.3 initial per-stream receive window) so backpressure is guaranteed.
+    // Note: this endpoint sets `max_queued_bytes_per_stream = 16 KiB`, so a short per-call timeout
+    // can fire while QUIC is still draining 16 KiB chunks into `p_s`'s 512 KiB receive window.
+    // Loop until `DeadlineExceeded` coincides with a truly saturated remote window (`queued_bytes == 0`
+    // or unchanged across consecutive stalled attempts), so no delayed ACK can unblock the parked writer.
     const payload = try rt.allocator.alloc(u8, 768 * 1024);
     defer rt.allocator.free(payload);
     for (payload, 0..) |*b, i| b.* = @truncate((i *% 31 +% 17) ^ (i >> 7));
 
     var committed: usize = 0;
-    var hit_timeout = false;
+    var saturated = false;
+    var prev_stalled_q: ?usize = null;
+    const fill_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     while (committed < payload.len) {
-        if (p_c.writeWithOptions(payload[committed..], .{ .timeout_ms = 60 })) |n| {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= fill_deadline_ns) break;
+        if (p_c.writeWithOptions(payload[committed..], .{ .timeout_ms = 200 })) |n| {
             try check(n > 0, "writeWithOptions returned 0 on non-empty slice");
             committed += n;
+            prev_stalled_q = null;
         } else |e| {
             try check(e == error.DeadlineExceeded, "expected DeadlineExceeded under backpressure");
-            hit_timeout = true;
-            break;
+            const cur_q = cli.budgetSnapshot().queued_bytes;
+            if (cur_q == 0 or (prev_stalled_q != null and prev_stalled_q.? == cur_q)) {
+                saturated = true;
+                break;
+            }
+            prev_stalled_q = cur_q;
         }
     }
-    try check(hit_timeout and committed > 0 and committed < payload.len, "expected partial progress + timeout under backpressure");
+    if (!saturated or committed == 0 or committed >= payload.len) {
+        std.debug.print(
+            "FAIL saturation: saturated={} committed={d}/{d} queued={d}\n",
+            .{ saturated, committed, payload.len, cli.budgetSnapshot().queued_bytes },
+        );
+        return error.ContractCheckFailed;
+    }
 
-    // While a writer is actively blocked in writeWithOptions under backpressure, empty-slice
-    // write/writeAll must return immediately without blocking and still honor CancelToken.
+    const BpWriteResult = union(enum) {
+        pending,
+        written: usize,
+        err: anyerror,
+    };
+    const runBpWriter = struct {
+        fn run(
+            st: *net.Stream,
+            slice: []const u8,
+            tok: *net.CancelToken,
+            ent: *std.atomic.Value(bool),
+            fin: *std.atomic.Value(bool),
+            out: *BpWriteResult,
+        ) void {
+            ent.store(true, .release);
+            if (st.writeWithOptions(slice, .{ .timeout_ms = 3000, .cancel = tok })) |n| {
+                out.* = .{ .written = n };
+            } else |e| {
+                out.* = .{ .err = e };
+            }
+            fin.store(true, .release);
+        }
+    }.run;
+
+    // 1) Under truly saturated MAX_STREAM_DATA (p_s not reading), a parked writer MUST stay blocked
+    //    until canceled (zero bytes committed), empty-slice write/writeAll MUST NOT block behind it,
+    //    and a second concurrent writer serialized on `write_in_progress` MUST also cancel cleanly.
     {
         var bp_cancel: net.CancelToken = .{};
         var bp_ent = std.atomic.Value(bool).init(false);
         var bp_fin = std.atomic.Value(bool).init(false);
-        var bp_err: ?anyerror = null;
+        var bp_res: BpWriteResult = .pending;
+
+        var bp2_cancel: net.CancelToken = .{};
+        var bp2_ent = std.atomic.Value(bool).init(false);
+        var bp2_fin = std.atomic.Value(bool).init(false);
+        var bp2_res: BpWriteResult = .pending;
+
+        const q_before = cli.budgetSnapshot().queued_bytes;
         var bpg: std.Io.Group = .init;
         defer bpg.cancel(io);
-        try bpg.concurrent(io, struct {
-            fn run(st: *net.Stream, slice: []const u8, tok: *net.CancelToken, ent: *std.atomic.Value(bool), fin: *std.atomic.Value(bool), out: *?anyerror) void {
-                ent.store(true, .release);
-                if (st.writeWithOptions(slice, .{ .timeout_ms = 3000, .cancel = tok })) |_| {
-                    out.* = null;
-                } else |e| {
-                    out.* = e;
-                }
-                fin.store(true, .release);
-            }
-        }.run, .{ &p_c, payload[committed..], &bp_cancel, &bp_ent, &bp_fin, &bp_err });
+        try bpg.concurrent(io, runBpWriter, .{ &p_c, payload[committed..], &bp_cancel, &bp_ent, &bp_fin, &bp_res });
         while (!bp_ent.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
         try io.sleep(.fromMilliseconds(25), .awake);
-        try check(!bp_fin.load(.acquire), "backpressured writer completed early");
+        try check(!bp_fin.load(.acquire), "backpressured writer completed early while receive window saturated");
+
+        // Second concurrent writer is deterministically forced-parked behind writer #1 (`write_in_progress`).
+        try bpg.concurrent(io, runBpWriter, .{ &p_c, payload[committed..], &bp2_cancel, &bp2_ent, &bp2_fin, &bp2_res });
+        while (!bp2_ent.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        try io.sleep(.fromMilliseconds(10), .awake);
+        try check(!bp2_fin.load(.acquire), "second serialized writer completed early");
+
+        // Empty-slice checks MUST bypass `write_in_progress` and return immediately.
         try check((try p_c.writeWithOptions("", .{ .timeout_ms = 100 })) == 0, "empty writeWithOptions blocked behind backpressured writer");
         try p_c.writeAllWithOptions("", .{ .timeout_ms = 100 });
         try expectErr(error.Canceled, p_c.writeWithOptions("", .{ .cancel = &pre_cancel }));
+
+        // Cancel forced-parked writer #2 first, then saturated writer #1.
+        bp2_cancel.cancel();
+        const w2_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (!bp2_fin.load(.acquire)) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= w2_dl) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
         bp_cancel.cancel();
         try bpg.await(io);
-        try check(bp_err == @as(?anyerror, error.Canceled), "backpressured writer did not exit with Canceled");
+
+        const q_after = cli.budgetSnapshot().queued_bytes;
+        switch (bp2_res) {
+            .err => |e| if (e != error.Canceled) {
+                std.debug.print("FAIL bp2: expected Canceled, got err={s} (committed={d} q={d}->{d})\n", .{ @errorName(e), committed, q_before, q_after });
+                return error.ContractCheckFailed;
+            },
+            .written => |n| {
+                std.debug.print("FAIL bp2: serialized writer committed n={d} while writer #1 held stream (committed={d} q={d}->{d})\n", .{ n, committed, q_before, q_after });
+                return error.ContractCheckFailed;
+            },
+            .pending => return error.ContractCheckFailed,
+        }
+        switch (bp_res) {
+            .err => |e| if (e != error.Canceled) {
+                std.debug.print("FAIL bp1: expected Canceled, got err={s} (committed={d} q={d}->{d})\n", .{ @errorName(e), committed, q_before, q_after });
+                return error.ContractCheckFailed;
+            },
+            .written => |n| {
+                std.debug.print("FAIL bp1: saturated writer unexpectedly committed n={d} with peer idle (committed={d} q={d}->{d})\n", .{ n, committed, q_before, q_after });
+                return error.ContractCheckFailed;
+            },
+            .pending => return error.ContractCheckFailed,
+        }
     }
 
-    // Now concurrently drain p_s while resuming EXACT remaining bytes payload[committed..] (proving zero bytes
-    // were committed on the failed writeWithOptions call and zero replay occurred!)
+    // 2) Exercise real partial-write progress racing with peer window opening + cancel:
+    //    `p_s` reads a verified 32 KiB prefix while a writer is parked; whether the writer commits
+    //    `n > 0` before cancel or exits `Canceled` with 0 committed, advancing `committed += n`
+    //    MUST deliver the exact 768 KiB stream with zero duplicated or missing bytes.
+    const prefix_read_len: usize = 32 * 1024;
+    {
+        var race_cancel: net.CancelToken = .{};
+        var race_ent = std.atomic.Value(bool).init(false);
+        var race_fin = std.atomic.Value(bool).init(false);
+        var race_res: BpWriteResult = .pending;
+        var rg: std.Io.Group = .init;
+        defer rg.cancel(io);
+        try rg.concurrent(io, runBpWriter, .{ &p_c, payload[committed..], &race_cancel, &race_ent, &race_fin, &race_res });
+        while (!race_ent.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        // Peer reads exact 32 KiB prefix (may advance MAX_STREAM_DATA and allow a partial write).
+        var pre_pos: usize = 0;
+        var pre_tmp: [4096]u8 = undefined;
+        while (pre_pos < prefix_read_len) {
+            const want = @min(pre_tmp.len, prefix_read_len - pre_pos);
+            const n = try p_s.readWithOptions(pre_tmp[0..want], io_opts);
+            try check(n > 0, "unexpected EOF during 32KiB prefix read");
+            try check(std.mem.eql(u8, pre_tmp[0..n], payload[pre_pos .. pre_pos + n]), "32KiB prefix mismatch");
+            pre_pos += n;
+        }
+        race_cancel.cancel();
+        try rg.await(io);
+        switch (race_res) {
+            .written => |n| {
+                try check(n > 0 and committed + n <= payload.len, "invalid partial write count during window update");
+                committed += n;
+            },
+            .err => |e| if (e != error.Canceled) {
+                std.debug.print("FAIL race writer: unexpected err={s} committed={d}\n", .{ @errorName(e), committed });
+                return error.ContractCheckFailed;
+            },
+            .pending => return error.ContractCheckFailed,
+        }
+    }
+
+    // Now concurrently drain remaining `payload[prefix_read_len..]` on p_s while resuming EXACT
+    // remaining bytes `payload[committed..]` (proving zero bytes were committed on canceled calls,
+    // exact accounting on any partial write, zero replay, and zero missing bytes!).
     var rx_err: ?anyerror = null;
     var g: std.Io.Group = .init;
     defer g.cancel(io);
@@ -704,7 +824,7 @@ fn checkStreamLifecycleCancelPartialAndLimits(io: std.Io, rt: net.Runtime) !void
             };
             if (eof != 0) err_out.* = error.UnexpectedTrailingBytes;
         }
-    }.run, .{ &p_s, payload, &rx_err });
+    }.run, .{ &p_s, payload[prefix_read_len..], &rx_err });
 
     try p_c.writeAllWithOptions(payload[committed..], io_opts);
     try p_c.finishWrite();
