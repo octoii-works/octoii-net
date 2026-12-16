@@ -37,15 +37,20 @@ An `Endpoint` can run in two runtime modes with identical resource-budget enforc
 | `Endpoint.init(config)` | Owns an internal `SafeAllocator` and `std.Io.Threaded` runtime. | Default zero-boilerplate integration. |
 | `Endpoint.initWithRuntime(runtime, config)` | Borrows caller-supplied `Runtime{ .allocator, .io }`. | Custom allocators, deterministic leak detection, or shared I/O executors. |
 
-### 2.1 Handle Ownership and Teardown Order
+### 2.1 Handle Ownership, Cancellation Ownership, and Teardown Order
 
 - `Endpoint`, `Connection`, and `Stream` are move-only value handles; callers must not duplicate handles by struct copy.
 - Public methods on `Endpoint`, `Connection`, and `Stream` are synchronized internally for concurrent access across tasks/threads.
-- **Required teardown order**:
+- **Synchronous `CancelToken` ownership**: `CancelToken` is for synchronous operations only (`ConnectOptions.cancel` and `IoOptions.cancel`, taking `?*CancelToken`). A caller passing a non-null `CancelToken` must keep it alive until the synchronous call returns. Asynchronous `submit*` operations never accept `CancelToken` pointers and are canceled uniformly via `Endpoint.cancelOp(op_id)`.
+- **Required synchronous teardown order**:
   1. Close every `Stream` (`stream.close()`).
   2. Close every `Connection` (`conn.close()`).
   3. Call `endpoint.shutdown()` to stop accepting new work, cancel pending operations, and drain active workers within `Limits.drain_timeout_ms`.
   4. Call `endpoint.deinit()` to release all tracked SDK resources.
+- **Required asynchronous teardown order**:
+  1. Submit `submitCloseStream(&stream)` / `submitCloseConnection(&conn)` for open handles (or close them after leaving the loop). Once a `submitClose*` call returns `Ok(OpId)`, handle ownership has transferred to the SDK and the handle must not be used again; if `submitClose*` returns `error.Busy` (or another submit error), ownership remains with the caller and the caller must retry or close synchronously.
+  2. Release every non-empty `EventBuffer` received from `.stream_read` via `endpoint.releaseEventBuffer(buf)`.
+  3. Submit `endpoint.submitShutdown()`, drain events until `.shutdown_complete` arrives, clear any installed `HostWaker` (`setHostWaker(null)`), and then call `endpoint.deinit()`.
 - `shutdown()` and `deinit()` are idempotent. In `initWithRuntime` mode, the caller must keep the borrowed `Runtime` alive until `endpoint.deinit()` returns.
 
 ### 2.2 Callback Lifetime Rules
@@ -79,6 +84,11 @@ An `Endpoint` can run in two runtime modes with identical resource-budget enforc
   - `Connection.peerId()` returns the TLS-authenticated remote `PeerId`.
   - `Connection.alpn()` returns the negotiated ALPN slice valid for the lifetime of the `Connection`.
   - `Connection.isClosed()` reports whether the connection has closed or failed.
+- **Transport Handshake Completion vs. Service Admission Readiness (Sync and Async)**:
+  - Returning a `Connection` from synchronous `connect` / `connectWithOptions` / `connectAddress` / `connectAddressWithOptions`, or delivering `.connected` from asynchronous `submitConnect` / `submitConnectAddress`, proves **only** that the mutual-Ed25519 TLS 1.3 / QUIC transport handshake completed against the expected `PeerId` and negotiated ALPN. It does **not** guarantee that the remote endpoint's `AdmissionFn` admitted the connection or delivered it to `acceptConnection` / `handler_fn`.
+  - Because the listener runs `AdmissionFn` asynchronously off-Reactor after the transport handshake, an unapproved or recently revoked client can observe `connect*` / `.connected` locally before the server's close arrives, and then observe `error.ConnectionLost` on the first stream open, write, or read while the server delivers zero connections to its application handler.
+  - Consequently, `error.AdmissionDenied` is best-effort and is **not guaranteed observable** on the dialer, and `error.ConnectionLost` is an opaque transport failure that **must never be reverse-inferred** as a specific admission or revocation reason.
+  - Applications must use a **verified service-layer response** on an established stream as the readiness/authorization signal, and must **never automatically replay** a request after losing a connection or losing its receipt without application-level reconciliation.
 
 ### 3.3 Single-Loop Non-Blocking Host Integration (`HostWaker` and Async Operations)
 
@@ -92,7 +102,9 @@ In addition to the synchronous methods above, single-loop applications (such as 
   - `submitShutdown` executes teardown directly on the per-Endpoint Reactor (or inline under non-blocking locks on a cold endpoint whose Reactor never started) without spawning an OS thread or consuming extra worker budget.
 - **Full non-blocking lifecycle, options parity, 1-to-1 completion reservation, and O(1) lock-free cancel**:
   - `submitConnect`, `submitConnectAddress`, `submitAcceptConnection`, `submitOpenStream`, `submitOpenUniStream`, `submitAcceptStream`, `submitRead`, `submitWrite`, `submitFinishWrite`, `submitResetWrite`, `submitStopRead`, `submitCloseStream`, `submitCloseConnection`, `submitRevokePeer`, and `submitShutdown` enqueue bounded work onto the Reactor without blocking on synchronous command waits and return an endpoint- and generation-tagged `OpId` whose endpoint tag and slot generation never wrap silently (rejecting exhaustion with `error.ResourceExhausted`).
-  - `submitConnect` and `submitConnectAddress` share the same candidate resolution, `relay_hint`, local Relay restriction precedence, dual-family zero-leak, and per-candidate expiry rules as the synchronous dialers: `ConnectOptions.candidates` is cloned and owned by the operation (zero silent truncation), pre-canceled `opts.cancel` fails immediately with `error.Canceled`, and mid-flight `CancelToken.cancel()` wakes the Reactor promptly (callers passing a non-null `opts.cancel` must keep the token alive until the `OpComplete` event is drained or `shutdown()` returns; prefer `cancelOp(op_id)` for pointer-free cancellation).
+  - `submitConnect(peer_id, alpn, AsyncConnectOptions)` and `submitConnectAddress(peer_addr, alpn, AsyncConnectAddressOptions)` take dedicated pointer-free option structs (`AsyncConnectOptions{ timeout_ms, candidates }` and `AsyncConnectAddressOptions{ timeout_ms }`) with no `CancelToken` pointer. They share the same candidate resolution, `relay_hint`, local Relay restriction precedence, dual-family zero-leak, and per-candidate expiry rules as the synchronous dialers: `AsyncConnectOptions.candidates` is cloned synchronously at submission time (zero caller lifetime dependency after `submitConnect` returns), and all asynchronous cancellation goes uniformly through `Endpoint.cancelOp(op_id)`.
+  - **Bounded single-write semantics (`submitWrite`)**: A single `submitWrite(stream, data)` copies at most `min(data.len, 16 KiB)` into a bounded pooled chunk (so the caller's slice needs no lifetime beyond the call), respects lower stream and `StreamClass` queue ceilings (`Limits.max_queued_bytes_per_stream`, `Limits.max_queued_bytes`), and completes on the **first** underlying transport write progress, delivering `.stream_written = n` with `1 <= n <= min(data.len, 16 KiB)` (never `0` for a non-empty slice). To transmit larger payloads, callers advance their slice offset by `n` and submit the next chunk until finished. Empty-slice `submitWrite(stream, "")` validates stream/connection state and delivers `.stream_written = 0` when active and writable (or the appropriate terminal error such as `StreamClosed`, `StreamReset`, `WrongDirection`, or `ConnectionLost`). A late `cancelOp(op_id)` arriving after transport commit never erases already-committed bytes (the completion reports `.stream_written = n`). Under transport `WANT_WRITE` backpressure, retries preserve the original `retry_len` and pinned `StreamClass` across concurrent `setClass` downgrades, while pre-commit `cancelOp`, `StreamReset`, or `ConnectionLost` release the pooled buffer and per-stream write serialization cleanly.
+  - `submitCloseStream` and `submitCloseConnection` transfer handle ownership into the close operation only upon returning `Ok(OpId)`. If submission returns `error.Busy` (or any other `SubmitError`), the caller retains handle ownership and must retry or close synchronously.
   - `submitAcceptConnection` binds the ALPN's registration generation at submission time, and `submitConnect`/`submitConnectAddress` bind the revocation sequence and reject revoked peers at submission time, so a concurrent `unregisterProtocol`/`registerProtocol` or `revokePeer`/`enrollPeer` before the Reactor's first step cannot revive pre-barrier operations.
   - Every accepted operation pre-reserves a 1-to-1 completion slot in the event ring across disjoint normal, revocation, and shutdown pools, and that slot is not reused until the host claims the completion in `drainEvents` (or `deinit` cleans up undrained resources). Terminal completions are never silently dropped.
   - `submitRevokePeer` uses no worker-pool budget and no normal op slots, performs synchronous logical fencing before returning `Ok(OpId)` (returning `error.Busy` with zero partial fence if contended; once accepted, pre-revocation handles and already-queued read/open results are fenced even across immediate `enrollPeer`), and delivers its honest persistence outcome (`error{OutOfMemory}!void`) reliably.
@@ -193,8 +205,32 @@ The SDK defines seven public error sets: `InitError`, `ConnectError`, `AcceptErr
 | `PeerRevoked` | `Connect`, `StreamOpen`, `StreamAccept`, `StreamRead`, `StreamWrite` | No (until explicit re-enroll) | Local trust policy revoked the peer ([RFC-0002](0002-addressing-and-pairing.md#42-peer-trust-state-machine)). |
 | `IdentityMismatch` | `Connect` | No | Remote TLS leaf `PeerId` did not match the dialed `PeerId`. |
 | `CertificateInvalid` | `Connect` | No | Peer certificate failed Ed25519 self-signature or profile verification. |
-| `ProtocolMismatch` / `AdmissionDenied` | `Connect` | No | Remote listener did not offer the ALPN or its `AdmissionFn` denied access. |
+| `ProtocolMismatch` / `AdmissionDenied` | `Connect` | No | Remote listener did not offer the ALPN or its `AdmissionFn` denied access (`AdmissionDenied` is best-effort; late denials may surface as `ConnectionLost` after handshake—see §3.2). |
 | `ProtocolNotRegistered` | `Accept` | No (until re-registered) | ALPN was never registered or was unregistered concurrently. |
 | `ConnectionClosed` / `EndpointClosed` | Multiple | No | Local handle was closed or endpoint shut down. |
 | `InvalidAlpn` / `InvalidLimits` | `Init`, `Connect`, `Accept` | No (bug) | Fix configuration or ALPN syntax before retrying. |
 | `OutOfMemory` / `OpenSslError` / `ConcurrencyUnavailable` | `Init`, `Connect`, `StreamOpen` | Bounded retry / alert | Allocation, TLS backend, or worker-pool exhaustion. |
+
+Additional scoped error sets: `SubmitError` governs non-blocking `submit*` calls (including transient `error.Busy` on momentary internal lock contention, which arms an automatic `HostWaker` retry wakeup and performs zero partial state mutation), and `PeerAddress` exposes `AddressError`, `AddError`, `ValidateError`, `EncodeError`, and `DecodeError` directly on `PeerAddress`.
+
+---
+
+## 8. Public Surface Boundaries and `0.1.0` to `0.2.0` Migration Guide
+
+### 8.1 Stable vs. Explicitly Unstable Surfaces
+
+- **Core top-level exports**: `Identity`, `PeerId`, `AddressCandidate`, `CandidateOrigin`, `PeerAddress` (with its error sets), `DirectEndpoint`, `RelayHint`, `Endpoint`, `Connection`, `Stream`, `Limits`, `BudgetSnapshot`, `StreamClass`, `Runtime`, `CancelToken`, `Config`, `ProtocolConfig`, `AdmissionFn`, `AdmissionDecision`, `ConnectionHandlerFn`, `ConnectOptions`, `StreamOptions`, `IoOptions`, `AsyncConnectOptions`, `AsyncConnectAddressOptions`, `HostWaker`, `OpId`, `DrainResult`, `EventBuffer`, `EndpointEvent`, `OpResult`, `SubmitError`, and the seven synchronous error sets.
+- **Experimental transport exports**: `RelayBinding`, `RelayPeer`, `RelayProtocol`, `RelayRole`, `RelayStatus`, `RelayPhase`, `ReconnectPolicy`, `PathKind`, `PathReason`, `PathStatus`, `AutoPathConfig`, `IceConfig`, `IceLoopbackFamily`, `IcePrefix`, `IceStunConfig`, and `ice_supported`.
+- **Explicitly unstable diagnostics (`unstable_diagnostics`)**: `EngineWakeStats`, `ScheduleSnapshot`, `scheduleSnapshot`, and `resetScheduleStats` live under `octoii_net.unstable_diagnostics`. They exist for benchmarks and scheduling regression telemetry and may change without notice across minor releases.
+
+### 8.2 Breaking Changes from `0.1.0` to `0.2.0`
+
+`0.2.0` is **not** source-compatible with `0.1.0`. Applications upgrading from `0.1.0` should apply the following targeted updates:
+
+1. **Mutable `CancelToken` pointer on synchronous options**: `ConnectOptions.cancel` and `IoOptions.cancel` changed from `?*const CancelToken` (`0.1.0`) to `?*CancelToken` (`0.2.0`) so each token owns isolated per-token synchronization state. Pass a mutable `*CancelToken` pointer for synchronous calls, and keep the token alive until the call returns.
+2. **Removed raw OpenSSL bindings, `Config.cert_spec`, and legacy submodule re-exports**: The top-level `octoii_net` module no longer re-exports raw `openssl` C bindings or legacy internal submodules (`endpoint`, `budget`, `identity`, `relay_client`, `peer_address`), and `Config.cert_spec` has been removed. Import public types directly from `octoii_net`, and reference address codec errors via `PeerAddress.AddressError`, `PeerAddress.AddError`, `PeerAddress.ValidateError`, `PeerAddress.EncodeError`, and `PeerAddress.DecodeError`.
+3. **Relocated Reactor scheduling diagnostics**: `EngineWakeStats`, `ScheduleSnapshot`, `Endpoint.scheduleSnapshot`, and `Endpoint.resetScheduleStats` moved to `octoii_net.unstable_diagnostics`.
+4. **Removed internal helper methods from `Connection` and `Stream`**: Internal write-retry, SSL-teardown, and ICE negotiation helpers are no longer public methods on `Connection` or `Stream`.
+5. **Single-loop async API contract**: Async dialing uses dedicated pointer-free `AsyncConnectOptions` and `AsyncConnectAddressOptions` with uniform `Endpoint.cancelOp(op_id)` cancellation, and `Endpoint.submitWrite` performs a single bounded write (`1 <= n <= min(data.len, 16 KiB)`) per completion so callers loop by advancing their offset by `n`.
+6. **Transport handshake vs. service admission readiness**: Do not treat a successful `connect*` / `.connected` result as proof of application admission, and do not assert a fixed `error.AdmissionDenied` vs. `error.ConnectionLost` race on denied peers (see §3.2).
+7. **Documentation layout**: The `0.1.0` single-file API reference has been superseded by the root `README`, the `ROADMAP`, and the RFC collection shipped inside the Zig package.

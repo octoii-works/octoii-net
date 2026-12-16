@@ -150,6 +150,10 @@ zig build exp-pairing-isolation
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
 
+### Upgrading from `0.1.0`
+
+`0.2.0` includes intentional breaking API cleanups relative to `0.1.0`: synchronous `ConnectOptions.cancel` and `IoOptions.cancel` now take `?*CancelToken` instead of `?*const CancelToken`, raw OpenSSL bindings (`openssl`), `Config.cert_spec`, and legacy submodule re-exports have been removed from the `octoii_net` module, Reactor scheduling counters moved to `octoii_net.unstable_diagnostics`, async dialers use pointer-free `AsyncConnectOptions` / `AsyncConnectAddressOptions` with uniform `cancelOp`, and `submitWrite` uses bounded single-write semantics (`<= 16 KiB` per completion). Additionally, transport handshake completion (`connect*` / `.connected`) does not prove application service admission; treat a verified service-layer response as readiness. See [RFC-0003](rfcs/0003-zig-sdk-contract.md#8-public-surface-boundaries-and-010-to-020-migration-guide) for the full contract and migration checklist.
+
 ---
 
 ## RFCs
