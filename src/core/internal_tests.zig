@@ -3724,24 +3724,29 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     _ = try s_st.readWithOptions(&seed_buf, .{ .timeout_ms = 2000 });
 
     // Part A: Zero-drain multi-wave normal ops + 20 (>16) lifecycle revokes + shutdown.
-    // Submit 4 waves of 64 writes (= 256 normal slots) WITHOUT draining any completions,
-    // letting each wave complete on the Reactor (releasing its pooled write buffers while
-    // retaining its pre-reserved completion slot until host drain!).
+    // Submit 8 waves of 32 writes (= 256 ordinary slots, staying within ordinary BufferPool
+    // headroom per wave) WITHOUT draining any completions, letting each wave complete on
+    // the Reactor (releasing its pooled write buffers while retaining its pre-reserved
+    // completion slot until host drain!).
     // Switch `c_st` to `.bulk` so wave submissions exercise the exact 256-slot ordinary lane.
     c_st.setClass(.bulk);
     var normal_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer normal_ids.deinit(alloc);
-    for (0..4) |_| {
-        for (0..64) |_| {
+    for (0..8) |_| {
+        for (0..32) |_| {
+            const wave_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
             const oid = while (true) {
                 if (cli.submitWrite(&c_st, "w")) |id| break id else |err| switch (err) {
-                    error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                    error.Busy, error.CapacityUnavailable => {
+                        if (std.Io.Clock.awake.now(io).nanoseconds >= wave_dl) return error.DeadlineExceeded;
+                        try io.sleep(.fromMilliseconds(1), .awake);
+                    },
                     else => return err,
                 }
             };
             try normal_ids.append(alloc, oid.toInt());
         }
-        try io.sleep(.fromMilliseconds(30), .awake);
+        try io.sleep(.fromMilliseconds(20), .awake);
     }
     // Completed-but-undrained ops MUST hold their completion capacity so Wave 5 cannot
     // exceed the 256-slot ordinary cap and cause drops!
@@ -8114,6 +8119,376 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
     try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
     try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_workers);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
+}
+
+test "S2.1: one-shot non-consuming submitWatchConnection and submitWatchStream across directional states and ordinary saturation" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "s21-watch/v1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+    const WakeCounter = struct {
+        fires: std.atomic.Value(u32) = .init(0),
+        fn wakeFn(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.fires.fetchAdd(1, .acq_rel);
+        }
+    };
+    const Helper = struct {
+        fn waitOp(
+            my_io: std.Io,
+            ep: *Endpoint,
+            target: endpoint.OpId,
+            timeout_ms: i64,
+        ) !endpoint.OpResult {
+            var evs: [32]endpoint.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + timeout_ms * std.time.ns_per_ms;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
+                }
+                if (dr.count == 0) {
+                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                    try my_io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
+        fn retryBusy(my_io: std.Io, call_res: anytype) !?@typeInfo(@TypeOf(call_res)).error_union.payload {
+            if (call_res) |v| return v else |err| switch (err) {
+                error.Busy => {
+                    try my_io.sleep(.fromMilliseconds(1), .awake);
+                    return null;
+                },
+                else => return err,
+            }
+        }
+    };
+
+    var srv_waker = WakeCounter{};
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xF1)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{ .max_connections = 8, .max_connections_per_peer = 8, .max_streams_per_connection = 32, .max_total_streams = 64 },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    defer srv.setHostWaker(null) catch {};
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xF2)),
+        .limits = .{ .max_connections = 8, .max_connections_per_peer = 8, .max_streams_per_connection = 32, .max_total_streams = 64 },
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    // 1. Directional RESET_STREAM (zero new data) -> `.read_reset_remote`
+    {
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+        try c_st.writeAllWithOptions("r", .{ .timeout_ms = 2000 });
+        var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer s_st.close();
+        var one: [1]u8 = undefined;
+        _ = try s_st.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+        const w_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        try c_st.resetWrite(42);
+        const res = try Helper.waitOp(io, &srv, w_op, 2000);
+        try std.testing.expectEqual(endpoint.StreamWatchEvent.read_reset_remote, res.stream_watch);
+
+        // Registration recheck: registering a new watch AFTER reset already occurred fires immediately!
+        const w_recheck = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        const res2 = try Helper.waitOp(io, &srv, w_recheck, 2000);
+        try std.testing.expectEqual(endpoint.StreamWatchEvent.read_reset_remote, res2.stream_watch);
+    }
+
+    // 2. Directional STOP_SENDING (zero data on unidirectional stream) -> `.write_stopped_remote`
+    {
+        var s_uni = try s_conn.openUniStream();
+        defer s_uni.close();
+        try s_uni.writeAllWithOptions("s", .{ .timeout_ms = 2000 });
+        var c_uni = try c_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer c_uni.close();
+        var one: [1]u8 = undefined;
+        _ = try c_uni.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+        const w_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_uni))) |id| break id;
+        };
+        try c_uni.stopRead(7);
+        const res = try Helper.waitOp(io, &srv, w_op, 2000);
+        try std.testing.expectEqual(endpoint.StreamWatchEvent.write_stopped_remote, res.stream_watch);
+    }
+
+    // 3. Remote data WITHOUT FIN must NOT falsely trigger `.read_finished`; FIN behind unread
+    //    payload preserves every byte untouched, then fires `.read_finished` non-consumingly
+    //    once unread bytes are drained without stealing EOF from subsequent `submitRead`!
+    {
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+        try c_st.writeAllWithOptions("i", .{ .timeout_ms = 2000 });
+        var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer s_st.close();
+        var one: [1]u8 = undefined;
+        _ = try s_st.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+        const w_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        try c_st.writeAllWithOptions("KEEP-ME-INTACT", .{ .timeout_ms = 2000 });
+        try io.sleep(.fromMilliseconds(40), .awake);
+        var no_ev: [4]endpoint.EndpointEvent = undefined;
+        // Data without FIN must NOT falsely trigger watch!
+        try std.testing.expectEqual(@as(usize, 0), srv.drainEvents(&no_ev).count);
+
+        // Peer now sends FIN behind the 14 unread bytes; OpenSSL keeps `SSL_pending == 14`,
+        // so watch never consumes the 14 bytes.
+        try c_st.finishWrite();
+        try io.sleep(.fromMilliseconds(40), .awake);
+        try std.testing.expectEqual(@as(usize, 0), srv.drainEvents(&no_ev).count);
+
+        // `submitRead` receives all 14 unread bytes intact; draining them exposes the head FIN
+        // so `w_op` fires `.read_finished` non-consumingly right away!
+        const rd1 = while (true) {
+            if (try Helper.retryBusy(io, srv.submitRead(&s_st, 64))) |id| break id;
+        };
+        var got_r1 = false;
+        var got_w = false;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dl_rw = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (!got_r1 or !got_w) {
+            const dr = srv.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(rd1)) {
+                    const r1 = ev.op_completed.result.stream_read;
+                    try std.testing.expect(!r1.eof);
+                    try std.testing.expectEqualStrings("KEEP-ME-INTACT", r1.buf.slice());
+                    srv.releaseEventBuffer(r1.buf);
+                    got_r1 = true;
+                } else if (ev.op_completed.op_id.eql(w_op)) {
+                    try std.testing.expectEqual(endpoint.StreamWatchEvent.read_finished, ev.op_completed.result.stream_watch);
+                    got_w = true;
+                }
+            }
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_rw) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+
+        // Subsequent `submitRead` STILL observes EOF (watch did NOT steal EOF!).
+        const rd2 = while (true) {
+            if (try Helper.retryBusy(io, srv.submitRead(&s_st, 64))) |id| break id;
+        };
+        const r2 = (try Helper.waitOp(io, &srv, rd2, 2000)).stream_read;
+        try std.testing.expect(r2.eof);
+        try std.testing.expectEqual(@as(usize, 0), r2.buf.len);
+    }
+
+    // 4. Remote empty FIN (zero unread bytes) -> immediately fires `.read_finished` non-consumingly
+    //    AND subsequent `submitRead` still observes EOF!
+    {
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+        try c_st.writeAllWithOptions("e", .{ .timeout_ms = 2000 });
+        var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer s_st.close();
+        var one: [1]u8 = undefined;
+        _ = try s_st.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+        const w_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        try c_st.finishWrite();
+        const res = try Helper.waitOp(io, &srv, w_op, 2000);
+        try std.testing.expectEqual(endpoint.StreamWatchEvent.read_finished, res.stream_watch);
+
+        const rd_eof = while (true) {
+            if (try Helper.retryBusy(io, srv.submitRead(&s_st, 64))) |id| break id;
+        };
+        const r_eof = (try Helper.waitOp(io, &srv, rd_eof, 2000)).stream_read;
+        try std.testing.expect(r_eof.eof);
+    }
+
+    // 5. Cancel watch (`cancelOp`) settles exact-once with `error.Canceled`; local close settles `.closed_local`.
+    {
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+        try c_st.writeAllWithOptions("c", .{ .timeout_ms = 2000 });
+        var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        var one: [1]u8 = undefined;
+        _ = try s_st.readWithOptions(&one, .{ .timeout_ms = 2000 });
+
+        const w_cancel = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        srv.cancelOp(w_cancel);
+        const rc = try Helper.waitOp(io, &srv, w_cancel, 2000);
+        try std.testing.expectEqual(@as(anyerror, error.Canceled), rc.err);
+
+        const w_loc = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchStream(&s_st))) |id| break id;
+        };
+        const cls_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitCloseStream(&s_st))) |id| break id;
+        };
+        var got_w = false;
+        var got_cls = false;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (!got_w or !got_cls) {
+            const dr = srv.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(w_loc)) {
+                    try std.testing.expectEqual(endpoint.StreamWatchEvent.closed_local, ev.op_completed.result.stream_watch);
+                    got_w = true;
+                } else if (ev.op_completed.op_id.eql(cls_op)) {
+                    got_cls = true;
+                }
+            }
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // 6. Idle connection remote close + registered watch delivery under FULL ordinary slot saturation!
+    {
+        var c_conn2 = try cli.connect(srv.peerId(), alpn);
+        var s_conn2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s_conn2.close();
+
+        // Register connection watch FIRST, then saturate ALL remaining 255 ordinary slots!
+        const w_conn = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchConnection(&s_conn2))) |id| break id;
+        };
+
+        var sat_c = try c_conn.openStreamWithOptions(.{ .class = .bulk });
+        defer sat_c.close();
+        try sat_c.writeAllWithOptions("b", .{ .timeout_ms = 2000 });
+        var sat_s = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer sat_s.close();
+        var one: [1]u8 = undefined;
+        _ = try sat_s.readWithOptions(&one, .{ .timeout_ms = 2000 });
+        sat_s.setClass(.bulk);
+
+        const srv_as = srv.state.?.async_state_atomic.load(.acquire).?;
+        var fillers: [255]endpoint.OpId = undefined;
+        for (0..srv_as.normal_cap - 1) |i| {
+            fillers[i] = while (true) {
+                if (try Helper.retryBusy(io, srv.submitRead(&sat_s, 64))) |id| break id;
+            };
+        }
+        // New watch under ordinary saturation MUST return CapacityUnavailable (does NOT steal protected pool!).
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitWatchConnection(&s_conn));
+
+        // Close remote `c_conn2` (zero streams, zero app traffic) -> registered `w_conn` MUST still deliver `.connection_lost`!
+        c_conn2.close();
+        const res_w = try Helper.waitOp(io, &srv, w_conn, 3000);
+        try std.testing.expectEqual(endpoint.ConnectionWatchEvent.connection_lost, res_w.connection_watch);
+
+        // Cancel & drain the 255 fillers
+        for (fillers[0 .. srv_as.normal_cap - 1]) |fid| srv.cancelOp(fid);
+        var drained: usize = 0;
+        var evs: [32]endpoint.EndpointEvent = undefined;
+        const dl_f = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (drained < srv_as.normal_cap - 1) {
+            const dr = srv.drainEvents(&evs);
+            drained += dr.count;
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_f) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // 7. Revocation delivers `.peer_revoked` to active connection watch; shutdown delivers `.endpoint_closed`.
+    {
+        const w_rev = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchConnection(&s_conn))) |id| break id;
+        };
+        const rev_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitRevokePeer(cli.peerId()))) |id| break id;
+        };
+        var got_w = false;
+        var got_r = false;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (!got_w or !got_r) {
+            const dr = srv.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(w_rev)) {
+                    try std.testing.expectEqual(endpoint.ConnectionWatchEvent.peer_revoked, ev.op_completed.result.connection_watch);
+                    got_w = true;
+                } else if (ev.op_completed.op_id.eql(rev_op)) {
+                    got_r = true;
+                }
+            }
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // Shutdown settles active watch on a fresh peer with `.endpoint_closed`.
+    {
+        var cli_sd = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = try Identity.fromSeed(@splat(0xF3)),
+        });
+        defer cli_sd.deinit();
+        try cli_sd.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+        var c_sd = try cli_sd.connect(srv.peerId(), alpn);
+        defer c_sd.close();
+        var s_sd = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s_sd.close();
+
+        const w_sd = while (true) {
+            if (try Helper.retryBusy(io, srv.submitWatchConnection(&s_sd))) |id| break id;
+        };
+        const sd_op = while (true) {
+            if (try Helper.retryBusy(io, srv.submitShutdown())) |id| break id;
+        };
+        var got_w = false;
+        var got_sd = false;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (!got_w or !got_sd) {
+            const dr = srv.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(w_sd)) {
+                    try std.testing.expectEqual(endpoint.ConnectionWatchEvent.endpoint_closed, ev.op_completed.result.connection_watch);
+                    got_w = true;
+                } else if (ev.op_completed.op_id.eql(sd_op)) {
+                    got_sd = true;
+                }
+            }
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    const snap = srv.budgetSnapshot();
     try std.testing.expectEqual(@as(u32, 0), snap.active_workers);
     try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
 }

@@ -50,6 +50,37 @@ pub const SubmitError = error{
     ConcurrencyUnavailable,
 };
 
+/// Observed non-consuming termination/lifecycle reason reported by `submitWatchConnection`.
+pub const ConnectionWatchEvent = enum {
+    /// Connection was closed locally.
+    closed_local,
+    /// Peer or transport terminated the connection.
+    connection_lost,
+    /// Peer was revoked locally.
+    peer_revoked,
+    /// Endpoint is shutting down.
+    endpoint_closed,
+};
+
+/// Observed non-consuming directional/lifecycle state reported by `submitWatchStream`.
+/// Watching a stream never consumes buffered unread bytes and never steals EOF from `submitRead`.
+pub const StreamWatchEvent = enum {
+    /// Remote peer sent FIN on the read side (buffered unread bytes may still be read via `submitRead`).
+    read_finished,
+    /// Remote peer aborted the read side via QUIC `RESET_STREAM`.
+    read_reset_remote,
+    /// Remote peer stopped reading the write side via QUIC `STOP_SENDING`.
+    write_stopped_remote,
+    /// Stream (or its owning connection) was closed locally.
+    closed_local,
+    /// Underlying connection terminated remotely or due to transport loss.
+    connection_lost,
+    /// Peer was revoked locally.
+    peer_revoked,
+    /// Endpoint is shutting down.
+    endpoint_closed,
+};
+
 pub const OpResult = union(enum) {
     connected: Connection,
     connection_accepted: Connection,
@@ -65,6 +96,8 @@ pub const OpResult = union(enum) {
     stream_read_stopped: void,
     stream_closed: void,
     connection_closed: void,
+    connection_watch: ConnectionWatchEvent,
+    stream_watch: StreamWatchEvent,
     peer_revoked: error{OutOfMemory}!void,
     shutdown_complete: void,
     err: anyerror,
@@ -98,6 +131,8 @@ const OpKind = enum(u8) {
     stop_read,
     close_stream,
     close_connection,
+    watch_connection,
+    watch_stream,
     revoke_peer,
 };
 
@@ -1197,6 +1232,64 @@ pub fn submitStopRead(ep: *EndpointState, stream: *Stream, app_error_code: u64) 
     return submitStreamCtrl(ep, stream, .stop_read, app_error_code);
 }
 
+/// Non-blocking one-shot termination watch for an idle `Connection`.
+/// Uses the ordinary op lane (never occupies the protected short-control pool), shares
+/// `OpId`/`cancelOp`/`HostWaker`/1:1 completion semantics, rechecks state immediately on
+/// registration, and settles exact-once on connection termination, revocation, cancel, or shutdown.
+pub fn submitWatchConnection(ep: *EndpointState, conn: *Connection) SubmitError!OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+    const cs = conn.state orelse return error.ConnectionClosed;
+    if (cs.endpoint != ep) return error.ConnectionClosed;
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    cs.retain();
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .watch_connection,
+        .conn = cs,
+    };
+    as.tryPushInbox(ep.io, id.index) catch |err| {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+        cs.release();
+        return err;
+    };
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Non-blocking one-shot directional/lifecycle watch for an idle `Stream`.
+/// Never consumes unread data and never steals EOF from `submitRead`. Uses the ordinary op
+/// lane (never occupies the protected short-control pool), shares `OpId`/`cancelOp`/`HostWaker`/1:1
+/// completion semantics, rechecks state immediately on registration, and settles exact-once.
+pub fn submitWatchStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+    const st = stream.state orelse return error.StreamClosed;
+    if (st.conn.endpoint != ep) return error.StreamClosed;
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    st.retain();
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .watch_stream,
+        .stream = st,
+    };
+    as.tryPushInbox(ep.io, id.index) catch |err| {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+        st.release();
+        return err;
+    };
+    ep.reactor_wake.signal();
+    return id;
+}
+
 fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64) SubmitError!OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
@@ -1807,6 +1900,133 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             finishOpOnReactor(ep, as, op, .connection_closed);
             return true;
         },
+        .watch_connection => {
+            const cs = op.conn.?;
+            if (ep.isClosing()) {
+                finishOpOnReactor(ep, as, op, .{ .connection_watch = .endpoint_closed });
+                return true;
+            }
+            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
+                finishOpOnReactor(ep, as, op, .{ .connection_watch = .peer_revoked });
+                return true;
+            }
+            const m = cs.owner.mutex();
+            m.lockUncancelable(ep.io);
+            if (cs.closed) {
+                const ev: ConnectionWatchEvent = if (cs.terminal_err) |e| switch (e) {
+                    error.PeerRevoked => .peer_revoked,
+                    error.EndpointClosed => .endpoint_closed,
+                    error.ConnectionClosed => .closed_local,
+                    else => .connection_lost,
+                } else .connection_lost;
+                m.unlock(ep.io);
+                finishOpOnReactor(ep, as, op, .{ .connection_watch = ev });
+                return true;
+            }
+            m.unlock(ep.io);
+            return false;
+        },
+        .watch_stream => {
+            const st = op.stream.?;
+            const cs = st.conn;
+            if (ep.isClosing()) {
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = .endpoint_closed });
+                return true;
+            }
+            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = .peer_revoked });
+                return true;
+            }
+            const m = cs.owner.mutex();
+            m.lockUncancelable(ep.io);
+            if (cs.closed) {
+                const ev: StreamWatchEvent = if (cs.terminal_err) |e| switch (e) {
+                    error.PeerRevoked => .peer_revoked,
+                    error.EndpointClosed => .endpoint_closed,
+                    error.ConnectionClosed => .closed_local,
+                    else => .connection_lost,
+                } else .connection_lost;
+                m.unlock(ep.io);
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = ev });
+                return true;
+            }
+            if (st.closed_local) {
+                m.unlock(ep.io);
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = .closed_local });
+                return true;
+            }
+            const stream_ssl = st.ssl orelse {
+                m.unlock(ep.io);
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = .closed_local });
+                return true;
+            };
+            // Strictly non-consuming directional inspection via OpenSSL QUIC state queries
+            // and zero-timeout `SSL_poll(..., SSL_POLL_FLAG_NO_HANDLE_EVENTS)`:
+            // never calls `SSL_read_ex` and never mutates `st.remote_fin`, preserving unread
+            // residual bytes and EOF for subsequent `submitRead` calls.
+            var poll_item = c.SSL_POLL_ITEM{
+                .desc = c.SSL_as_poll_descriptor(stream_ssl),
+                .events = c.SSL_POLL_EVENT_R | c.SSL_POLL_EVENT_ER | c.SSL_POLL_EVENT_EW | c.SSL_POLL_EVENT_EC,
+                .revents = 0,
+            };
+            const zero_tv = c.struct_timeval{ .tv_sec = 0, .tv_usec = 0 };
+            var poll_res_count: usize = 0;
+            const poll_ok = (c.SSL_poll(&poll_item, 1, @sizeOf(c.SSL_POLL_ITEM), &zero_tv, c.SSL_POLL_FLAG_NO_HANDLE_EVENTS, &poll_res_count) == 1);
+            const revents: u64 = if (poll_ok) poll_item.revents else 0;
+
+            if (st.can_read and !st.read_stopped_local) {
+                if (st.remote_reset or (revents & c.SSL_POLL_EVENT_ER) != 0) {
+                    st.remote_reset = true;
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .read_reset_remote });
+                    return true;
+                }
+                const rstate = c.SSL_get_stream_read_state(stream_ssl);
+                if (rstate == c.SSL_STREAM_STATE_RESET_REMOTE) {
+                    st.remote_reset = true;
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .read_reset_remote });
+                    return true;
+                }
+                if (rstate == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .connection_lost });
+                    return true;
+                }
+                // Detect remote FIN non-consumingly: either already finished (`st.remote_fin` /
+                // `SSL_STREAM_STATE_FINISHED`) OR `SSL_POLL_EVENT_R` is asserted with 0 pending
+                // unread bytes (empty FIN waiting at head of receive stream; when unread payload
+                // precedes FIN, `SSL_pending > 0` so watch waits rather than consuming data).
+                if (st.remote_fin or rstate == c.SSL_STREAM_STATE_FINISHED or
+                    ((revents & c.SSL_POLL_EVENT_R) != 0 and c.SSL_pending(stream_ssl) == 0))
+                {
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .read_finished });
+                    return true;
+                }
+            }
+            if (st.can_write and !st.write_concluded and !st.write_reset_local) {
+                const wstate = c.SSL_get_stream_write_state(stream_ssl);
+                // Per RFC 9000 §3.5, OpenSSL 3.6.3 responds to peer `STOP_SENDING` by
+                // auto-resetting the local send stream (`SSL_STREAM_STATE_RESET_LOCAL`),
+                // while `!st.write_reset_local` distinguishes that from local `resetWrite()`.
+                if ((revents & c.SSL_POLL_EVENT_EW) != 0 or
+                    wstate == c.SSL_STREAM_STATE_RESET_REMOTE or
+                    wstate == c.SSL_STREAM_STATE_RESET_LOCAL)
+                {
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .write_stopped_remote });
+                    return true;
+                }
+                if (wstate == c.SSL_STREAM_STATE_CONN_CLOSED) {
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .stream_watch = .connection_lost });
+                    return true;
+                }
+            }
+            m.unlock(ep.io);
+            return false;
+        },
         .open_stream => {
             const cs = op.conn.?;
             if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
@@ -2392,6 +2612,8 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
             .revoke_peer => .{ .peer_revoked = if (persist_failed) error.OutOfMemory else {} },
             .close_stream => .stream_closed,
             .close_connection => .connection_closed,
+            .watch_connection => .{ .connection_watch = .endpoint_closed },
+            .watch_stream => .{ .stream_watch = .endpoint_closed },
             else => .{ .err = error.EndpointClosed },
         };
         if (kind == .close_stream) {

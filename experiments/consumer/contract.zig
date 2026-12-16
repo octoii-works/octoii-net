@@ -74,6 +74,8 @@ fn verifyCompileTimeApiContract() void {
         _ = net.DrainResult;
         _ = net.EventBuffer;
         _ = net.EndpointEvent;
+        _ = net.ConnectionWatchEvent;
+        _ = net.StreamWatchEvent;
         _ = net.OpResult;
         _ = net.SubmitError;
         _ = net.unstable_diagnostics;
@@ -133,6 +135,8 @@ fn verifyCompileTimeApiContract() void {
         const submit_conn_fn: *const fn (*net.Endpoint, net.PeerId, []const u8, net.AsyncConnectOptions) net.SubmitError!net.OpId = &net.Endpoint.submitConnect;
         const submit_conn_addr_fn: *const fn (*net.Endpoint, net.PeerAddress, []const u8, net.AsyncConnectAddressOptions) net.SubmitError!net.OpId = &net.Endpoint.submitConnectAddress;
         const submit_write_fn: *const fn (*net.Endpoint, *net.Stream, []const u8) net.SubmitError!net.OpId = &net.Endpoint.submitWrite;
+        const submit_watch_conn_fn: *const fn (*net.Endpoint, *net.Connection) net.SubmitError!net.OpId = &net.Endpoint.submitWatchConnection;
+        const submit_watch_stream_fn: *const fn (*net.Endpoint, *net.Stream) net.SubmitError!net.OpId = &net.Endpoint.submitWatchStream;
         const cancel_op_fn: *const fn (*net.Endpoint, net.OpId) void = &net.Endpoint.cancelOp;
         const accept_fn: *const fn (*net.Endpoint, []const u8) net.AcceptError!net.Connection = &net.Endpoint.acceptConnection;
         const accept_opt_fn: *const fn (*net.Endpoint, []const u8, net.IoOptions) net.AcceptError!net.Connection = &net.Endpoint.acceptConnectionWithOptions;
@@ -162,7 +166,7 @@ fn verifyCompileTimeApiContract() void {
             acc_st_fn,     acc_st_opt_fn, wr_fn,          wr_opt_fn,           wra_fn,
             wra_opt_fn,    rd_fn,         rd_opt_fn,      fin_fn,              rst_fn,
             stop_fn,       compat_rst_fn, submit_conn_fn, submit_conn_addr_fn, submit_write_fn,
-            cancel_op_fn,
+            submit_watch_conn_fn, submit_watch_stream_fn, cancel_op_fn,
         };
 
         // Named error set contracts
@@ -191,6 +195,9 @@ fn verifyCompileTimeApiContract() void {
         }
         for ([_][]const u8{ "EndpointClosed", "ConnectionClosed", "PeerRevoked", "ConnectionLost", "StreamClosed", "StreamReset", "WrongDirection", "ResourceExhausted", "DeadlineExceeded", "Canceled" }) |t| {
             assertHasErrorTag(net.StreamWriteError, t);
+        }
+        for ([_][]const u8{ "EndpointClosed", "ConnectionClosed", "StreamClosed", "WrongDirection", "PeerRevoked", "InvalidAlpn", "ProtocolNotRegistered", "Canceled", "Busy", "CapacityUnavailable", "ResourceExhausted", "OutOfMemory", "ConcurrencyUnavailable" }) |t| {
+            assertHasErrorTag(net.SubmitError, t);
         }
     }
 }

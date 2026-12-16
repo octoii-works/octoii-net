@@ -42,6 +42,8 @@ pub const HostWaker = endpoint.HostWaker;
 pub const DrainResult = endpoint.DrainResult;
 pub const EventBuffer = endpoint.EventBuffer;
 pub const EndpointEvent = endpoint.EndpointEvent;
+pub const ConnectionWatchEvent = endpoint.ConnectionWatchEvent;
+pub const StreamWatchEvent = endpoint.StreamWatchEvent;
 pub const OpResult = endpoint.OpResult;
 pub const SubmitError = endpoint.SubmitError;
 

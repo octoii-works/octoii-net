@@ -66,6 +66,8 @@ pub const HostWaker = async_api.HostWaker;
 pub const DrainResult = async_api.DrainResult;
 pub const EventBuffer = async_api.EventBuffer;
 pub const EndpointEvent = async_api.EndpointEvent;
+pub const ConnectionWatchEvent = async_api.ConnectionWatchEvent;
+pub const StreamWatchEvent = async_api.StreamWatchEvent;
 pub const OpResult = async_api.OpResult;
 pub const SubmitError = async_api.SubmitError;
 
@@ -352,6 +354,16 @@ pub const Endpoint = struct {
     pub fn submitStopRead(self: *Endpoint, stream: *Stream, app_error_code: u64) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitStopRead(st, stream, app_error_code);
+    }
+
+    pub fn submitWatchConnection(self: *Endpoint, conn: *Connection) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitWatchConnection(st, conn);
+    }
+
+    pub fn submitWatchStream(self: *Endpoint, stream: *Stream) SubmitError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitWatchStream(st, stream);
     }
 
     pub fn submitRevokePeer(self: *Endpoint, peer_id: PeerId) SubmitError!OpId {

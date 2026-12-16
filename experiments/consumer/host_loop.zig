@@ -253,7 +253,8 @@ const SingleLoopHost = struct {
         }
     }
 
-    /// Idiomatic non-blocking submit helper: retries `error.Busy` strictly via unlock-wake
+    /// Idiomatic non-blocking submit helper: retries `error.Busy` (lock contention) and
+    /// `error.CapacityUnavailable` (temporary pool/slot saturation) strictly via HostWaker
     /// on the shared OS mux (zero short timeout fallback; overall deadline watchdog fails).
     fn submitRetry(self: *SingleLoopHost, comptime f: anytype, args: anytype) !net.OpId {
         const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + 3 * std.time.ns_per_s;
@@ -261,7 +262,7 @@ const SingleLoopHost = struct {
             if (@call(.auto, f, args)) |op_id| {
                 return op_id;
             } else |err| switch (err) {
-                error.Busy => {
+                error.Busy, error.CapacityUnavailable => {
                     const any_has_more = try self.pollAllOnce(4);
                     if (any_has_more) {
                         _ = try self.remainingWatchdogMs(deadline_ns);
