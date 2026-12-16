@@ -95,5 +95,7 @@ test {
     _ = @import("core/stream.zig");
     _ = @import("core/relay_session.zig");
     _ = @import("core/internal_tests.zig");
+    _ = @import("sim/engine.zig");
+    _ = @import("sim/recovery_sim.zig");
     @import("std").testing.refAllDecls(@This());
 }
