@@ -2,17 +2,17 @@
 
 - **RFC**: 0004
 - **Status**: Active (Standalone `octoii-relay` binary & wire profiles) / Experimental (SDK Relay attachment, authenticated direct probing, opt-in `libjuice` ICE)
-- **Applies To**: `octoii-relay` server, `octoii-relay.draft1` / `octoii-relay.draft2` wire profiles, SDK path management & optional ICE
+- **Applies To**: `octoii-relay` server, `octoii-relay.v1` wire protocol, SDK path management & optional ICE
 
 ---
 
 ## Relay v1 transition for 0.3.0
 
-**Accepted target, pending implementation.** The draft descriptions below document the 0.2.0 baseline. The first numbered profile will be `octoii-relay.v1`. It retains the draft2 message layout and role semantics under a new, explicitly negotiated WebSocket subprotocol. Remove draft selection from the public configuration. Both sides must reject missing, ambiguous, draft or unknown protocol selections without automatic fallback.
+**Implemented for 0.3.0 (breaking cutover from 0.2.0 drafts).** The sole wire profile is now `octoii-relay.v1`. It establishes the first numbered Relay wire baseline, retaining the 8-byte `route_id` framing and single-listener / multi-dialer role semantics under an explicitly negotiated WebSocket subprotocol. Draft protocol selection (`RelayProtocol` and `RelayConfig.protocol`) and all dual-protocol server/client branches have been removed. Both client and server strictly reject missing, ambiguous, mixed, duplicate, legacy draft (`octoii-relay.draft1` / `octoii-relay.draft2`), or unknown protocol selections without automatic fallback.
 
-A registration has exactly one role. Each identity may hold one stable listener and multiple temporary dialer leases. Keep the authenticated sender, exact return authorization, per-identity quotas and session-generation checks. A fresh registration cannot inherit an old return grant. Preserve direct-path survival and never replay operations across a Relay restart.
+A registration has exactly one role (`listener` or `dialer`). Each identity may hold one stable listener (`route_id = 0`) and multiple temporary dialer leases (`route_id >= 1`). Authenticated sender stamping, exact lease-bound return-route authorization, shared per-identity quotas, and WSS session-generation fencing remain strictly enforced. A fresh listener registration never inherits an old return grant. Validated direct paths survive Relay outages, and operations are never automatically replayed across a Relay restart.
 
-For independent codec tests, let K be the 32 bytes from 00 through 1f in ascending order and R be the eight bytes 01 02 03 04 05 06 07 08. Concatenation below is bytewise. These vectors exclude WebSocket framing and masking.
+For independent codec tests, let `K` be the 32 bytes from `00` through `1f` in ascending order and `R` be the eight bytes `01 02 03 04 05 06 07 08`. Concatenation below is bytewise. These vectors exclude WebSocket framing and masking.
 
 | Message | Bytes | Length |
 | --- | --- | ---: |
@@ -22,9 +22,14 @@ For independent codec tests, let K be the 32 bytes from 00 through 1f in ascendi
 | Deliver from temporary route | `03 K R ff` | 42 |
 | Unavailable | `04 K R` | 41 |
 
-Verify both codecs against fixed bytes, including zero route IDs, a 65,495-byte payload, empty and oversized payloads, malformed lengths and incorrect directions. Test negotiation separately from decoding. The identical draft2 payload cannot identify a negotiated version.
+Both the Go Relay and Zig SDK codecs are verified against these exact fixed bytes, including zero route IDs, the exact `65,495`-byte maximum payload (`65,536`-byte binary frame), empty and oversized (`65,496`-byte) payloads, malformed and legacy draft lengths, and incorrect directions (`0x02` rejected on client decode; `0x01`/`0x03`/`0x04` rejected on Relay ingest). Subprotocol negotiation is verified independently of payload decoding, because the identical framing layout cannot distinguish a negotiated version on its own.
 
-Upgrade the Relay and its clients as a set. For a staged migration use separate service addresses for the two cohorts. Roll back both sides together if needed. The 0.1.0 and 0.2.0 releases retain their original identifiers. Existing address tickets, ICE control messages, probe tags and exporter labels stay unchanged. Application ALPNs and external standards have independent owners. Future incompatible extensions require a distinct negotiation decision.
+**Coordinated upgrade, rollback, and independent versioning:**
+
+- Upgrade the `octoii-relay` server and its SDK clients as a coordinated set. Legacy `0.1.0` / `0.2.0` draft clients cannot negotiate with an `octoii-relay.v1` server (rejected with HTTP `400 Bad Request`), and `0.3.0` `octoii-relay.v1` clients reject legacy draft servers (`error.UpgradeRejected`).
+- For a staged migration across deployments, run the `octoii-relay.v1` Relay on a separate service address from the legacy draft cohort and cut clients over by cohort.
+- To roll back, revert both the Relay binary and its client cohort together.
+- Software releases (`0.1.0`, `0.2.0`, `0.3.0`) and wire protocol identifiers (`octoii-relay.v1`) are versioned independently: historical `0.1.0` and `0.2.0` releases retain their original draft identifiers, while `PeerAddress` tickets, ICE control messages, direct probe tags, TLS exporter labels, application ALPNs, and external standards keep their own independent owners and versions. Future incompatible Relay wire extensions require a distinct negotiated subprotocol identifier.
 
 ## 1. Blind Relay Design Principle
 
@@ -42,50 +47,34 @@ The Relay is **cryptographically blind**:
 
 ### 2.1 Transport Upgrade and Authentication
 
-Clients connect over TLS 1.3 (`wss://`) to the configured HTTP URL path (default `/relay`) and present their self-signed Ed25519 leaf certificate. The Relay verifies the certificate's direct Ed25519 signature (`CheckSignature`), checks the 32-byte public key against `AllowedPeers`, and negotiates `Sec-WebSocket-Protocol`:
+Clients connect over TLS 1.3 (`wss://`) to the configured HTTP URL path (default `/relay`) and present their self-signed Ed25519 leaf certificate. The Relay verifies the certificate's direct Ed25519 signature (`CheckSignature`), checks the 32-byte public key against `AllowedPeers`, and strictly negotiates the sole WebSocket subprotocol:
 
-- `octoii-relay.draft1` — Single active session lease per `PeerId`.
-- `octoii-relay.draft2` — Multi-process shared-identity routing supporting one stable listener lease (`route_id = 0`) plus multiple ephemeral dialer routes (`route_id >= 1`) per `PeerId`, selected via HTTP request header `X-Octoii-Relay-Role: listener` or `X-Octoii-Relay-Role: dialer`.
+- `Sec-WebSocket-Protocol: octoii-relay.v1` — Multi-process shared-identity routing supporting one stable listener lease (`route_id = 0`) plus multiple ephemeral dialer routes (`route_id >= 1`) per `PeerId`, selected via HTTP request header `X-Octoii-Relay-Role: listener` or `X-Octoii-Relay-Role: dialer`. Missing, empty, duplicate, mixed, draft, or unknown subprotocol tokens are rejected with `400 Bad Request` without fallback; clients likewise reject any `101 Switching Protocols` response that does not echo the exact single `octoii-relay.v1` subprotocol with compression disabled.
 
 HTTP rejection codes during upgrade:
 
 | HTTP Status | Meaning |
 | --- | --- |
-| `400 Bad Request` | Missing/unsupported subprotocol, invalid `X-Octoii-Relay-Role`, or malformed WebSocket upgrade. |
+| `400 Bad Request` | Missing, empty, duplicate, mixed, draft, or unsupported subprotocol; missing/duplicate/invalid `X-Octoii-Relay-Role`; or malformed WebSocket upgrade. |
 | `401 Unauthorized` | Missing, invalid, or non-Ed25519 client certificate. |
 | `403 Forbidden` | Valid Ed25519 client certificate whose `PeerId` is not in the Relay's allowlist. |
-| `409 Conflict` | Duplicate active lease for the same `PeerId` (`draft1`) or duplicate active `listener` role (`draft2`). |
+| `409 Conflict` | Duplicate active `listener` lease for the same `PeerId`. |
 | `503 Service Unavailable` | Relay shutting down, pending upgrade cap exceeded, live peer cap exceeded, or per-peer session cap exceeded. |
 
 ### 2.2 Frame Formats and Size Limits
 
-All WebSocket messages are binary frames with a maximum total size of **`65,536` bytes** (`MaxFrameBytes`). Multi-byte integers are big-endian.
-
-#### `octoii-relay.draft1` (Max payload: `65,503` bytes)
+All WebSocket messages are binary frames with a maximum total size of **`65,536` bytes** (`MaxFrameBytes`) and a maximum opaque payload of **`65,495` bytes** (`MaxPayloadBytes`). Multi-byte integers are big-endian. Empty payloads (`0` bytes), oversized frames (`> 65,536` bytes), wrong-direction frame types, text frames, and malformed lengths are rejected immediately.
 
 | Frame Type | Direction | Payload Layout |
 | --- | --- | --- |
-| `0x01` (`REGISTERED`) | Relay → Client | Empty (1-byte frame). Confirms lease activation; no datagrams are forwarded before `0x01`. |
-| `0x02` (`SEND`) | Client → Relay | `dest_peer_id(32) \|\| opaque_payload(1..65503)` |
-| `0x03` (`DELIVER`) | Relay → Client | `src_peer_id(32) \|\| opaque_payload(1..65503)` |
-| `0x04` (`PEER_UNAVAILABLE`) | Relay → Client | `dest_peer_id(32)` (rate-limited notification that target is offline or route disallowed) |
-
-#### `octoii-relay.draft2` (Max payload: `65,495` bytes)
-
-| Frame Type | Direction | Payload Layout |
-| --- | --- | --- |
-| `0x01` (`REGISTERED`) | Relay → Client | `assigned_route_id(8 BE)` (`0` for `listener`, monotonic `>= 1` for `dialer`). |
+| `0x01` (`REGISTERED`) | Relay → Client | `assigned_route_id(8 BE)` (`0` for `listener`, monotonic `>= 1` for `dialer`). Confirms lease activation; no datagrams are forwarded before `0x01`. |
 | `0x02` (`SEND`) | Client → Relay | `dest_peer_id(32) \|\| dst_route_id(8 BE) \|\| opaque_payload(1..65495)` |
 | `0x03` (`DELIVER`) | Relay → Client | `src_peer_id(32) \|\| src_route_id(8 BE) \|\| opaque_payload(1..65495)` |
-| `0x04` (`PEER_UNAVAILABLE`) | Relay → Client | `dest_peer_id(32) \|\| dst_route_id(8 BE)` |
+| `0x04` (`PEER_UNAVAILABLE`) | Relay → Client | `dest_peer_id(32) \|\| dst_route_id(8 BE)` (rate-limited notification that target is offline, route expired/unauthorized, or route disallowed) |
 
-#### Cross-Protocol Forwarding Limit
+### 2.3 Return-Route Authorization and Generation Fencing
 
-When a `draft1` client forwards to a `draft2` peer (or vice versa), the Relay validates the **destination protocol's** maximum frame size before enqueueing. A `draft1` payload of `65,496..65,503` bytes targeting a `draft2` peer would exceed `65,536` bytes after adding the 8-byte `route_id`; the Relay rejects the oversized frame cleanly without truncating it or disconnecting the target peer.
-
-### 2.3 `draft2` Return-Route Authorization and Generation Fencing
-
-In `octoii-relay.draft2`, `route_id` is a **locator**, never an authorization capability:
+In `octoii-relay.v1`, `route_id` is a **locator**, never an authorization capability:
 
 - **Stable discovery (`dst_route_id = 0`)**: Any allowed session may send to a peer's active `listener` lease (`route_id = 0`), subject to `AllowRoute(src, dst)`.
 - **Contact-authorized return routes (`dst_route_id >= 1`)**: A non-zero `dialer` route accepts return datagrams **only** from the exact active `listener` lease that the dialer previously contacted, while both sessions remain live and permitted by `AllowRoute`. Unrelated allowed peers, other dialers guessing a `route_id`, closed listener leases, and newly registered replacement listeners cannot send to that dialer until the dialer initiates fresh contact.
@@ -125,8 +114,8 @@ At least one allowed peer key is required; `-tls-cert` and `-tls-key` are mandat
 | `-allow` | *(repeatable)* | Inline allowed 64-hex Ed25519 `PeerId` key. |
 | `-max-pending-upgrades` | `64` | Concurrent pending WebSocket upgrade limit (released immediately after upgrade). |
 | `-max-live-peers` | `1024` | Maximum concurrent live sessions across the Relay. |
-| `-max-sessions-per-peer` | `16` | Maximum concurrent sessions per `PeerId` (`draft2`). |
-| `-max-return-routes-per-dialer` | `32` | Maximum authorized listener return routes per `draft2` dialer session. |
+| `-max-sessions-per-peer` | `16` | Maximum concurrent sessions per `PeerId`. |
+| `-max-return-routes-per-dialer` | `32` | Maximum authorized listener return routes per dialer session. |
 | `-max-queued-bytes-per-peer` | `256 KiB` | Maximum queued egress bytes per peer. |
 | `-max-queued-bytes-total` | `16 MiB` | Aggregate queued egress byte cap across all peers. |
 | `-max-queue-age` | `5s` | Maximum age of a queued datagram before expiration drop. |
@@ -145,7 +134,7 @@ Go services can embed the Relay directly via `relay.NewWithConfig(relay.Config{ 
 | --- | --- | --- |
 | HTTP `401` on connect | Client certificate missing, malformed, or not an Ed25519 self-signed leaf. | Verify client identity certificate generation and TLS 1.3 client auth config. |
 | HTTP `403` on connect | Peer's 32-byte Ed25519 `PeerId` is not in `-allow` / `-allow-file`. | Add the exact 64-hex `PeerId` to the allowlist. |
-| HTTP `409` on connect | Duplicate active session (`draft1`) or second `listener` for the same `PeerId` (`draft2`). | Use `draft2` `dialer` role for ephemeral processes or wait for prior lease expiry (`-ping-interval` + `-pong-timeout`). |
+| HTTP `409` on connect | Duplicate active `listener` lease for the same `PeerId`. | Use the `dialer` role for ephemeral processes or wait for prior lease expiry (`-ping-interval` + `-pong-timeout`). |
 | HTTP `503` on connect | Relay at capacity (`-max-live-peers`, `-max-sessions-per-peer`, `-max-pending-upgrades`) or shutting down. | Inspect active session count or adjust bounded quotas. |
 | Frame `0x04` (`PEER_UNAVAILABLE`) | Target peer offline, `route_id` expired/unauthorized, or `AllowRoute` denied forwarding. | Keep direct connections unaffected; retry Relay dial once target re-registers. |
 
@@ -160,7 +149,8 @@ Go services can embed the Relay directly via `relay.NewWithConfig(relay.Config{ 
 Endpoints attach to a Relay using `Endpoint.attachRelay(RelayConfig, RelayBinding)` (single paired route) or `Endpoint.attachRelayPeers(RelayConfig, []RelayPeer)` (multi-peer bidirectional routes) with an optional `ReconnectPolicy` and inspect state via `Endpoint.relayStatus()`.
 
 - **WSS generation isolation**: When a Relay restarts and both endpoints reconnect onto WSS generation `N+1`, any **existing healthy direct UDP connection** continues uninterrupted. However, if that older direct connection later fails, it terminates honestly with `error.ConnectionLost` rather than silently replaying onto WSS generation `N+1`.
-- **Bounded `draft2` liveness under queue pressure**: `draft2` ephemeral routes reserve bounded control capacity inside `Limits.max_queued_bytes` so liveness probes and replies make bounded progress even when normal application queues are saturated, without exceeding the endpoint's global memory or queue limits.
+- **Bounded ephemeral liveness under queue pressure**: `octoii-relay.v1` ephemeral routes reserve bounded control capacity inside `Limits.max_queued_bytes` so liveness probes and replies make bounded progress even when normal application queues are saturated, without exceeding the endpoint's global memory or queue limits.
+- **Role attachment boundaries**: `attachRelayPeers` and `attachRelay` with `.listener` register the peer's unique stable `listener` lease (`route_id = 0`) and support static direct UDP path switching (`selectPath` / `selectPeerPath` / `AutoPathConfig`). `attachRelay` with `.dialer` registers an ephemeral `dialer` lease (`route_id >= 1`) that starts on `.relay` and upgrades to direct UDP via explicit opt-in `IceConfig` rather than static UDP path switching.
 
 ### 4.2 Authenticated Direct Path Probes (`AutoPathConfig`)
 

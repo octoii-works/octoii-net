@@ -45,8 +45,8 @@ All core and scenario suites are exposed as path-free build targets:
 | `zig build exp-auto-path` | Authenticated 1,200 B UDP direct path promotion, fallback, and recovery on a live QUIC stream. |
 | `zig build exp-relay-mesh` | Three-peer concurrent Relay mesh, mixed direct/relay routes, and revocation isolation. |
 | `zig build exp-relay-topology` | Same-peer, same-ALPN primary + bulk connections across Relay, path switching, and revocation. |
-| `zig build exp-multi-process` | Multi-process shared-identity (`octoii-relay.draft2`) listener + ephemeral dialers E2E suite. |
-| `zig build exp-multi-process-impair -Dlibjuice-prefix=<prefix>` | Multi-process `draft2` impairment, quota rejection, and concurrent stress suite. |
+| `zig build exp-multi-process` | Multi-process shared-identity (`octoii-relay.v1`) listener + ephemeral dialers E2E suite. |
+| `zig build exp-multi-process-impair -Dlibjuice-prefix=<prefix>` | Multi-process `octoii-relay.v1` impairment, quota rejection, and concurrent stress suite. |
 | `zig build exp-pairing-isolation` | Dual-ALPN first-pairing, invitation closure, and target-bound same-identity re-pairing isolation suite. |
 | `go test -race` | Standalone Go Relay protocol, quota, return-route authorization, and race-detector suite (run from the Relay Go module directory). |
 
@@ -72,7 +72,7 @@ The following criteria cover the implemented event loop and proposed networking 
 - **Goal**: Replace fixed-interval polling wakes with a unified per-Endpoint Reactor using exact-deadline event-driven scheduling and non-blocking host wake handoffs so idle endpoints consume negligible CPU while preserving tail latency and thread safety.
 - **Acceptance Gates**:
   - Separate accounting for scheduled turns, real timer expirations, spurious wakeups, and host wake signals across long idle windows spanning Relay keepalive intervals.
-  - Exact nearest-deadline calculation covering both primary listeners and dynamic `draft2` ephemeral routes.
+  - Exact nearest-deadline calculation covering both primary listeners and dynamic `octoii-relay.v1` ephemeral routes.
   - Non-blocking lock-contention regressions proving wake signaling never deadlocks or loses notifications.
   - Bounded pooled buffering (no large per-watch fixed allocations) properly accounted inside `Limits`.
   - Reliable terminal results for asynchronous revocation requests without weakening existing `revokePeer` guarantees.

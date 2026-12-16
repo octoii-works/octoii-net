@@ -47,7 +47,7 @@ Net owns device identity semantics and the relay protocol. Reuse reviewed implem
 
 Keep three scopes distinct. A **peer** identifies a device. A **route** identifies a compatible communication context, including its instance and registration generation. A **path** describes the carrier currently moving packets. Two processes with one device identity can have independent return routes. Closing one process must leave the other usable.
 
-The current Relay allows one stable listener per identity and multiple draft2 dialers. Applications that publish independently must coordinate the listener or use separate application identities. Revoking access to a terminal service must leave an independently authorized sync service intact. Endpoint-wide peer revocation affects all protocols on that endpoint.
+The current Relay (`octoii-relay.v1`) allows one stable listener per identity and multiple ephemeral dialers. Applications that publish independently must coordinate the listener or use separate application identities. Revoking access to a terminal service must leave an independently authorized sync service intact. Endpoint-wide peer revocation affects all protocols on that endpoint.
 
 ## 4. How the reactor drives protocol state
 
