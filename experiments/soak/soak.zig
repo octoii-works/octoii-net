@@ -12,7 +12,8 @@
 // proving zero OS thread, FD, and host-allocator residuals across full load.
 // Post-deinit checkpoints explicitly report `sdk_budget=N/A(no_live_endpoints)`;
 // live-quiesce checkpoints strictly assert connections, handshakes, streams,
-// queued bytes, and timers all return to 0 while reporting resident workers.
+// and timers return to zero. Queues return to their exact attached baselines
+// and the v1 dialer reservation must disappear on shutdown.
 const std = @import("std");
 const net = @import("octoii_net");
 const build_options = @import("build_options");
@@ -890,13 +891,12 @@ fn waitPathKind(io: std.Io, conn: *const net.Connection, want: net.PathKind, tim
     return error.PathWaitTimeout;
 }
 
-/// Strictly verifies ALL ephemeral SDK budget counters (`active_connections`,
-/// `active_handshakes`, `active_streams`, `queued_bytes`, AND `active_timers`)
-/// drain to exact 0 on live quiescent endpoints, while keeping resident endpoint
-/// workers explicitly bounded and reported separately.
+/// Match each endpoint's exact idle queue baseline. A v1 dialer holds a
+/// control reservation until detach, even with no active connections.
 fn verifyLiveQuiesceBudget(
     io: std.Io,
     eps: []const *const net.Endpoint,
+    expected_queued: []const usize,
     max_resident_workers: u32,
     timeout_ms: u32,
 ) !void {
@@ -904,13 +904,13 @@ fn verifyLiveQuiesceBudget(
     while (true) {
         var all_clean = true;
         var total_workers: u32 = 0;
-        for (eps) |ep| {
+        for (eps, expected_queued) |ep, baseline| {
             const s = ep.budgetSnapshot();
             total_workers += s.active_workers;
             if (s.active_connections != 0 or
                 s.active_handshakes != 0 or
                 s.active_streams != 0 or
-                s.queued_bytes != 0 or
+                s.queued_bytes != baseline or
                 s.active_timers != 0)
             {
                 all_clean = false;
@@ -1139,6 +1139,9 @@ fn runIceRenegotiationPhase(
         .ice = .{ .loopback_family = .ip4, .checks = fast_checks },
     });
 
+    const attached = [_]usize{ cli.budgetSnapshot().queued_bytes, srv.budgetSnapshot().queued_bytes };
+    if (attached[0] != 1200 or attached[1] != 0) return error.UnexpectedRelayReservation;
+
     var pair = try connectPair(io, &cli, &srv);
     var app_sp = try openStreamPair(io, &pair.c, &pair.s, .control);
     var seq: u64 = 1;
@@ -1218,15 +1221,18 @@ fn runIceRenegotiationPhase(
     pair.c.close();
     pair.s.close();
 
-    // Strict single-Reactor pre-deinit live-quiesce assertion: conns/handshakes/streams/queued/timers == 0;
+    // Check both endpoints against the reservations recorded before dialing.
     // resident workers <= 2 (exactly 1 Reactor per Endpoint even with Relay + ICE attached).
     const eps = [_]*const net.Endpoint{ &cli, &srv };
-    try verifyLiveQuiesceBudget(io, &eps, 2, 2000);
+    try verifyLiveQuiesceBudget(io, &eps, &attached, 2, 2000);
     const snaps = [_]net.BudgetSnapshot{ cli.budgetSnapshot(), srv.budgetSnapshot() };
     _ = try sampleCheckpoint(io, "ice_live_quiesce", stats, &snaps, counting);
 
     cli.shutdown();
     srv.shutdown();
+    try verifyLiveQuiesceBudget(io, &eps, &.{ 0, 0 }, 0, 2000);
+    const stopped = [_]net.BudgetSnapshot{ cli.budgetSnapshot(), srv.budgetSnapshot() };
+    _ = try sampleCheckpoint(io, "ice_shutdown", stats, &stopped, counting);
 }
 
 fn runTrackBOneCycle(
@@ -1632,7 +1638,7 @@ pub fn main(init: std.process.Init) !void {
         // conns=0, handshakes=0, streams=0, queued=0, timers=0; resident workers <= 3
         // (exactly 1 unified Reactor per Endpoint even with steady-state Relay WSS attached).
         const live_eps = [_]*const net.Endpoint{ &ep_srv, &ep_cli, &ep_rev };
-        try verifyLiveQuiesceBudget(io, &live_eps, 3, 2000);
+        try verifyLiveQuiesceBudget(io, &live_eps, &.{ 0, 0, 0 }, 3, 2000);
         const quiesce_snaps = [_]net.BudgetSnapshot{ ep_srv.budgetSnapshot(), ep_cli.budgetSnapshot(), ep_rev.budgetSnapshot() };
         const live_quiesce = try sampleCheckpoint(io, "track_a_live_quiesce", &stats, &quiesce_snaps, &counting);
         std.debug.print(
