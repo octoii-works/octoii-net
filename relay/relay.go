@@ -1,6 +1,5 @@
-// Package relay implements the RFC 0002 blind WebSocket relay profiles
-// (`octoii-relay.draft1` and `octoii-relay.draft2`) with mutual TLS Ed25519
-// client leaf pinning.
+// Package relay implements the RFC-0004 blind WebSocket relay protocol
+// (`octoii-relay.v1`) with mutual TLS Ed25519 client leaf pinning.
 package relay
 
 import (
@@ -17,14 +16,13 @@ import (
 )
 
 const (
-	// Subprotocol is the RFC 0002 §4 experimental WebSocket subprotocol identifier (single-lease per PeerId).
-	Subprotocol = "octoii-relay.draft1"
-	// SubprotocolV2 is the multi-process shared-identity extension supporting one stable
-	// listener lease (route_id=0) plus multiple Relay-assigned ephemeral dialer routes (route_id>=1)
-	// per authenticated PeerId under shared per-PeerId aggregate quotas.
-	SubprotocolV2 = "octoii-relay.draft2"
+	// Subprotocol is the sole negotiated WebSocket subprotocol identifier for Relay v1.
+	// It supports one stable listener lease (route_id=0) plus multiple Relay-assigned
+	// ephemeral dialer routes (route_id>=1) per authenticated PeerId under shared
+	// per-PeerId aggregate quotas.
+	Subprotocol = "octoii-relay.v1"
 
-	// RoleHeader selects the registration role on `octoii-relay.draft2` upgrades ("listener" or "dialer").
+	// RoleHeader selects the registration role on `octoii-relay.v1` upgrades ("listener" or "dialer").
 	RoleHeader   = "X-Octoii-Relay-Role"
 	RoleListener = "listener"
 	RoleDialer   = "dialer"
@@ -33,30 +31,109 @@ const (
 	MaxFrameBytes = 65536
 	// PeerKeyBytes is the 32-byte raw Ed25519 peer verification key length.
 	PeerKeyBytes = 32
-	// RouteIDBytes is the 8-byte big-endian Relay-assigned ephemeral route identifier length in draft2.
+	// RouteIDBytes is the 8-byte big-endian Relay-assigned route identifier length.
 	RouteIDBytes = 8
-	// MinSendFrameBytes is 1 (type) + 32 (destination key) + 1 (min payload byte) in draft1.
-	MinSendFrameBytes = 1 + PeerKeyBytes + 1
-	// MaxPayloadBytes is the maximum opaque UDP payload length carried in draft1 0x02/0x03 frames.
-	MaxPayloadBytes = MaxFrameBytes - 1 - PeerKeyBytes // 65503
-	// MinSendFrameBytesV2 is 1 (type) + 32 (destination key) + 8 (route_id) + 1 (min payload byte) in draft2.
-	MinSendFrameBytesV2 = 1 + PeerKeyBytes + RouteIDBytes + 1
-	// MaxPayloadBytesV2 is the maximum opaque UDP payload length carried in draft2 0x02/0x03 frames.
-	MaxPayloadBytesV2 = MaxFrameBytes - 1 - PeerKeyBytes - RouteIDBytes // 65495
+	// MinSendFrameBytes is 1 (type) + 32 (peer key) + 8 (route_id) + 1 (min payload byte) = 42.
+	MinSendFrameBytes = 1 + PeerKeyBytes + RouteIDBytes + 1
+	// MaxPayloadBytes is the maximum opaque UDP payload length carried in 0x02/0x03 frames (65,495).
+	MaxPayloadBytes = MaxFrameBytes - 1 - PeerKeyBytes - RouteIDBytes
 
-	// Wire frame types (RFC 0002 §4 and draft2).
-	FrameRegistered  byte = 0x01 // Relay -> Client: empty (draft1) or assigned_route_id(8 BE) (draft2)
-	FrameSend        byte = 0x02 // Client -> Relay: dest(32) [|| dst_route_id(8 BE)] || payload
-	FrameDeliver     byte = 0x03 // Relay -> Client: sender(32) [|| src_route_id(8 BE)] || payload
-	FrameUnavailable byte = 0x04 // Relay -> Client: dest(32) [|| dst_route_id(8 BE)]
+	// Wire frame types (RFC-0004 `octoii-relay.v1`).
+	FrameRegistered  byte = 0x01 // Relay -> Client: assigned_route_id(8 BE)
+	FrameSend        byte = 0x02 // Client -> Relay: dest(32) || dst_route_id(8 BE) || payload(1..65495)
+	FrameDeliver     byte = 0x03 // Relay -> Client: sender(32) || src_route_id(8 BE) || payload(1..65495)
+	FrameUnavailable byte = 0x04 // Relay -> Client: dest(32) || dst_route_id(8 BE)
 )
 
-type wireProtocol uint8
-
-const (
-	protoDraft1 wireProtocol = iota + 1
-	protoDraft2
+var (
+	// ErrInvalidFrame indicates a malformed, oversized, empty-payload, or wrong-direction v1 frame.
+	ErrInvalidFrame = errors.New("relay: invalid v1 wire frame")
 )
+
+// EncodeRegistered encodes an `octoii-relay.v1` 0x01 REGISTERED frame (9 bytes).
+func EncodeRegistered(routeID uint64) []byte {
+	frame := make([]byte, 1+RouteIDBytes)
+	frame[0] = FrameRegistered
+	binary.BigEndian.PutUint64(frame[1:], routeID)
+	return frame
+}
+
+// EncodeSend encodes an `octoii-relay.v1` 0x02 SEND frame (42..65536 bytes).
+func EncodeSend(dst [32]byte, dstRouteID uint64, payload []byte) ([]byte, error) {
+	if len(payload) == 0 || len(payload) > MaxPayloadBytes {
+		return nil, ErrInvalidFrame
+	}
+	frame := make([]byte, 1+PeerKeyBytes+RouteIDBytes+len(payload))
+	frame[0] = FrameSend
+	copy(frame[1:1+PeerKeyBytes], dst[:])
+	binary.BigEndian.PutUint64(frame[1+PeerKeyBytes:1+PeerKeyBytes+RouteIDBytes], dstRouteID)
+	copy(frame[1+PeerKeyBytes+RouteIDBytes:], payload)
+	return frame, nil
+}
+
+// EncodeDeliver encodes an `octoii-relay.v1` 0x03 DELIVER frame (42..65536 bytes).
+func EncodeDeliver(src [32]byte, srcRouteID uint64, payload []byte) ([]byte, error) {
+	if len(payload) == 0 || len(payload) > MaxPayloadBytes {
+		return nil, ErrInvalidFrame
+	}
+	frame := make([]byte, 1+PeerKeyBytes+RouteIDBytes+len(payload))
+	frame[0] = FrameDeliver
+	copy(frame[1:1+PeerKeyBytes], src[:])
+	binary.BigEndian.PutUint64(frame[1+PeerKeyBytes:1+PeerKeyBytes+RouteIDBytes], srcRouteID)
+	copy(frame[1+PeerKeyBytes+RouteIDBytes:], payload)
+	return frame, nil
+}
+
+// EncodeUnavailable encodes an `octoii-relay.v1` 0x04 PEER_UNAVAILABLE frame (41 bytes).
+func EncodeUnavailable(dst [32]byte, dstRouteID uint64) []byte {
+	frame := make([]byte, 1+PeerKeyBytes+RouteIDBytes)
+	frame[0] = FrameUnavailable
+	copy(frame[1:1+PeerKeyBytes], dst[:])
+	binary.BigEndian.PutUint64(frame[1+PeerKeyBytes:], dstRouteID)
+	return frame
+}
+
+// DecodeSend validates and decodes a client-to-relay `octoii-relay.v1` 0x02 SEND frame.
+// Rejects wrong frame types (including server-to-client 0x01/0x03/0x04), empty payloads,
+// truncated frames, and frames exceeding MaxFrameBytes.
+func DecodeSend(data []byte) (dst [32]byte, dstRouteID uint64, payload []byte, err error) {
+	if len(data) < MinSendFrameBytes || len(data) > MaxFrameBytes || data[0] != FrameSend {
+		return dst, 0, nil, ErrInvalidFrame
+	}
+	copy(dst[:], data[1:1+PeerKeyBytes])
+	dstRouteID = binary.BigEndian.Uint64(data[1+PeerKeyBytes : 1+PeerKeyBytes+RouteIDBytes])
+	payload = data[1+PeerKeyBytes+RouteIDBytes:]
+	return dst, dstRouteID, payload, nil
+}
+
+// DecodeRegistered validates and decodes a relay-to-client `octoii-relay.v1` 0x01 REGISTERED frame.
+func DecodeRegistered(data []byte) (uint64, error) {
+	if len(data) != 1+RouteIDBytes || data[0] != FrameRegistered {
+		return 0, ErrInvalidFrame
+	}
+	return binary.BigEndian.Uint64(data[1:]), nil
+}
+
+// DecodeDeliver validates and decodes a relay-to-client `octoii-relay.v1` 0x03 DELIVER frame.
+func DecodeDeliver(data []byte) (src [32]byte, srcRouteID uint64, payload []byte, err error) {
+	if len(data) < MinSendFrameBytes || len(data) > MaxFrameBytes || data[0] != FrameDeliver {
+		return src, 0, nil, ErrInvalidFrame
+	}
+	copy(src[:], data[1:1+PeerKeyBytes])
+	srcRouteID = binary.BigEndian.Uint64(data[1+PeerKeyBytes : 1+PeerKeyBytes+RouteIDBytes])
+	payload = data[1+PeerKeyBytes+RouteIDBytes:]
+	return src, srcRouteID, payload, nil
+}
+
+// DecodeUnavailable validates and decodes a relay-to-client `octoii-relay.v1` 0x04 PEER_UNAVAILABLE frame.
+func DecodeUnavailable(data []byte) (dst [32]byte, dstRouteID uint64, err error) {
+	if len(data) != 1+PeerKeyBytes+RouteIDBytes || data[0] != FrameUnavailable {
+		return dst, 0, ErrInvalidFrame
+	}
+	copy(dst[:], data[1:1+PeerKeyBytes])
+	dstRouteID = binary.BigEndian.Uint64(data[1+PeerKeyBytes:])
+	return dst, dstRouteID, nil
+}
 
 type sessionRole uint8
 
@@ -292,8 +369,8 @@ func (s *Server) QueuedBytes() int64 {
 	return s.totalQueuedBytes.Load()
 }
 
-// ServeHTTP authenticates the mTLS Ed25519 client leaf, negotiates `octoii-relay.draft1`
-// or `octoii-relay.draft2` explicitly, validates local allowlist and role/quota caps,
+// ServeHTTP authenticates the mTLS Ed25519 client leaf, negotiates `octoii-relay.v1`
+// strictly without fallback, validates local allowlist and role/quota caps,
 // upgrades to WebSocket, and serves the framing loop.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -328,49 +405,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Explicit subprotocol negotiation (no silent downgrade).
-	var (
-		proto    wireProtocol
-		protoStr string
-		role     sessionRole
-	)
-	hasV2 := offersSubprotocol(r.Header, SubprotocolV2)
-	hasV1 := offersSubprotocol(r.Header, Subprotocol)
-	switch {
-	case hasV2 && hasV1:
-		// Require an unambiguous protocol offer so draft1 and draft2 framing cannot mix silently.
-		http.Error(w, "ambiguous subprotocol offer", http.StatusBadRequest)
+	// Strict unambiguous subprotocol negotiation: require sole `octoii-relay.v1`
+	// with zero draft, unknown, duplicate, or mixed offers.
+	if !validateSubprotocolOffer(r.Header) {
+		http.Error(w, "unsupported or ambiguous subprotocol", http.StatusBadRequest)
 		return
-	case hasV2:
-		roleVals := r.Header.Values(RoleHeader)
-		if len(roleVals) != 1 {
-			http.Error(w, "missing or duplicate relay role", http.StatusBadRequest)
-			return
-		}
-		switch strings.TrimSpace(roleVals[0]) {
-		case RoleListener:
-			role = roleListener
-		case RoleDialer:
-			role = roleDialer
-		default:
-			http.Error(w, "invalid relay role", http.StatusBadRequest)
-			return
-		}
-		proto = protoDraft2
-		protoStr = SubprotocolV2
-	case hasV1:
-		proto = protoDraft1
-		protoStr = Subprotocol
+	}
+	roleVals := r.Header.Values(RoleHeader)
+	if len(roleVals) != 1 {
+		http.Error(w, "missing or duplicate relay role", http.StatusBadRequest)
+		return
+	}
+	var role sessionRole
+	switch strings.TrimSpace(roleVals[0]) {
+	case RoleListener:
 		role = roleListener
+	case RoleDialer:
+		role = roleDialer
 	default:
-		http.Error(w, "missing required subprotocol", http.StatusBadRequest)
+		http.Error(w, "invalid relay role", http.StatusBadRequest)
 		return
 	}
 
 	// Atomically check shutdown, live session/peer caps, duplicate listener lease,
 	// per-PeerId quota acquisition, and sessionWG.Add(1) under `s.mu`.
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
-	sess := newPeerSession(s, peerKey, proto, role, sessCtx, sessCancel)
+	sess := newPeerSession(s, peerKey, role, sessCtx, sessCancel)
 
 	regErr := s.reserveLease(sess)
 	if regErr != nil {
@@ -395,7 +455,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		Subprotocols:    []string{protoStr},
+		Subprotocols:    []string{Subprotocol},
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	releaseUpgrade()
@@ -403,7 +463,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
-	if conn.Subprotocol() != protoStr {
+	if conn.Subprotocol() != Subprotocol {
 		_ = conn.Close(websocket.StatusProtocolError, "subprotocol required")
 		return
 	}
@@ -411,14 +471,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess.setConn(conn)
 
 	// Send 0x01 registration confirmation within finite deadline before marking session routable.
-	var regFrame []byte
-	if proto == protoDraft1 {
-		regFrame = []byte{FrameRegistered}
-	} else {
-		regFrame = make([]byte, 1+RouteIDBytes)
-		regFrame[0] = FrameRegistered
-		binary.BigEndian.PutUint64(regFrame[1:], sess.routeID)
-	}
+	regFrame := EncodeRegistered(sess.routeID)
 	regCtx, regCancel := context.WithTimeout(sessCtx, s.cfg.RegistrationTimeout)
 	err = conn.Write(regCtx, websocket.MessageBinary, regFrame)
 	regCancel()
@@ -580,32 +633,16 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 		s.sendUnavailable(src, dstKey, dstRouteID)
 		return
 	}
-	// Fail closed if an ephemeral dialer targets a draft1 listener that cannot carry src.routeID back.
-	if dst.proto == protoDraft1 && src.routeID != 0 {
+	if len(payload) == 0 || len(payload) > MaxPayloadBytes {
 		s.mu.RUnlock()
 		s.sendUnavailable(src, dstKey, dstRouteID)
 		return
 	}
 
-	// Enforce destination protocol frame ceiling BEFORE authorization or framing so
-	// cross-version sends (e.g., draft1 65503B -> draft2 max 65495B) fail cleanly with
-	// 0x04 without truncating payloads or disconnecting either peer.
-	var dstFrameLen int
-	if dst.proto == protoDraft1 {
-		dstFrameLen = 1 + PeerKeyBytes + len(payload)
-	} else {
-		dstFrameLen = 1 + PeerKeyBytes + RouteIDBytes + len(payload)
-	}
-	if dstFrameLen > MaxFrameBytes {
-		s.mu.RUnlock()
-		s.sendUnavailable(src, dstKey, dstRouteID)
-		return
-	}
-
-	// Ruling 1: `route_id` is location only, never authorization.
+	// `route_id` is location only, never authorization.
 	// - Non-zero dstRouteID may ONLY be addressed by an active stable listener whose
 	//   exact (listenerKey, listenerLeaseID) was previously contacted by `dst`.
-	// - When an ephemeral dialer contacts a draft2 listener (dstRouteID == 0), record
+	// - When an ephemeral dialer contacts a listener (dstRouteID == 0), record
 	//   a bounded return-route authorization bound to that exact listener lease,
 	//   atomically replacing any stale lease for `dst.key` and pruning dead listeners.
 	if dstRouteID != 0 {
@@ -623,20 +660,11 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	}
 	s.mu.RUnlock()
 
-	var frame []byte
-	if dst.proto == protoDraft1 {
-		// Construct draft1: 0x03 || authenticated_sender_key(32) || unmodified payload.
-		frame = make([]byte, dstFrameLen)
-		frame[0] = FrameDeliver
-		copy(frame[1:1+PeerKeyBytes], src.key[:])
-		copy(frame[1+PeerKeyBytes:], payload)
-	} else {
-		// Construct draft2: 0x03 || authenticated_sender_key(32) || assigned_src_route_id(8 BE) || unmodified payload.
-		frame = make([]byte, dstFrameLen)
-		frame[0] = FrameDeliver
-		copy(frame[1:1+PeerKeyBytes], src.key[:])
-		binary.BigEndian.PutUint64(frame[1+PeerKeyBytes:1+PeerKeyBytes+RouteIDBytes], src.routeID)
-		copy(frame[1+PeerKeyBytes+RouteIDBytes:], payload)
+	// Construct v1: 0x03 || authenticated_sender_key(32) || assigned_src_route_id(8 BE) || unmodified payload.
+	frame, err := EncodeDeliver(src.key, src.routeID, payload)
+	if err != nil {
+		s.sendUnavailable(src, dstKey, dstRouteID)
+		return
 	}
 
 	dst.enqueue(frame, s.cfg.Now())
@@ -646,18 +674,7 @@ func (s *Server) sendUnavailable(src *peerSession, dstKey [32]byte, dstRouteID u
 	if !src.quota.unavailLimiter.AllowN(s.cfg.Now(), 1) {
 		return
 	}
-	var frame []byte
-	if src.proto == protoDraft1 {
-		frame = make([]byte, 1+PeerKeyBytes)
-		frame[0] = FrameUnavailable
-		copy(frame[1:], dstKey[:])
-	} else {
-		frame = make([]byte, 1+PeerKeyBytes+RouteIDBytes)
-		frame[0] = FrameUnavailable
-		copy(frame[1:1+PeerKeyBytes], dstKey[:])
-		binary.BigEndian.PutUint64(frame[1+PeerKeyBytes:], dstRouteID)
-	}
-	src.enqueue(frame, s.cfg.Now())
+	src.enqueue(EncodeUnavailable(dstKey, dstRouteID), s.cfg.Now())
 }
 
 func (s *Server) tryReserveTotalBytes(n int) bool {
@@ -686,7 +703,6 @@ type queuedFrame struct {
 type peerSession struct {
 	server  *Server
 	key     [32]byte
-	proto   wireProtocol
 	role    sessionRole
 	leaseID uint64
 	routeID uint64
@@ -712,11 +728,10 @@ type peerSession struct {
 	notify           chan struct{}
 }
 
-func newPeerSession(srv *Server, key [32]byte, proto wireProtocol, role sessionRole, ctx context.Context, cancel context.CancelFunc) *peerSession {
+func newPeerSession(srv *Server, key [32]byte, role sessionRole, ctx context.Context, cancel context.CancelFunc) *peerSession {
 	return &peerSession{
 		server: srv,
 		key:    key,
-		proto:  proto,
 		role:   role,
 		ctx:    ctx,
 		cancel: cancel,
@@ -958,46 +973,37 @@ func (p *peerSession) readLoop() {
 			_ = conn.Close(websocket.StatusUnsupportedData, "binary frames only")
 			return
 		}
-		if p.proto == protoDraft1 {
-			if len(data) < MinSendFrameBytes || len(data) > MaxFrameBytes || data[0] != FrameSend {
-				_ = conn.Close(websocket.StatusProtocolError, "invalid relay frame")
-				return
-			}
-			if !p.quota.inMsgLimiter.AllowN(p.server.cfg.Now(), 1) {
-				// Per-peer message rate cap exceeded: drop whole payload cleanly.
-				continue
-			}
-			var dstKey [32]byte
-			copy(dstKey[:], data[1:1+PeerKeyBytes])
-			payload := data[1+PeerKeyBytes:]
-			p.server.routePayload(p, dstKey, 0, payload)
-		} else {
-			if len(data) < MinSendFrameBytesV2 || len(data) > MaxFrameBytes || data[0] != FrameSend {
-				_ = conn.Close(websocket.StatusProtocolError, "invalid relay frame")
-				return
-			}
-			if !p.quota.inMsgLimiter.AllowN(p.server.cfg.Now(), 1) {
-				// Shared per-PeerId message rate cap exceeded: drop whole payload cleanly.
-				continue
-			}
-			var dstKey [32]byte
-			copy(dstKey[:], data[1:1+PeerKeyBytes])
-			dstRouteID := binary.BigEndian.Uint64(data[1+PeerKeyBytes : 1+PeerKeyBytes+RouteIDBytes])
-			payload := data[1+PeerKeyBytes+RouteIDBytes:]
-			p.server.routePayload(p, dstKey, dstRouteID, payload)
+		dstKey, dstRouteID, payload, decErr := DecodeSend(data)
+		if decErr != nil {
+			_ = conn.Close(websocket.StatusProtocolError, "invalid relay frame")
+			return
 		}
+		if !p.quota.inMsgLimiter.AllowN(p.server.cfg.Now(), 1) {
+			// Shared per-PeerId message rate cap exceeded: drop whole payload cleanly.
+			continue
+		}
+		p.server.routePayload(p, dstKey, dstRouteID, payload)
 	}
 }
 
-func offersSubprotocol(h http.Header, wanted string) bool {
-	for _, hdr := range h.Values("Sec-WebSocket-Protocol") {
+// validateSubprotocolOffer enforces that the client offers ONLY `octoii-relay.v1`
+// with no missing, empty, duplicate, draft, unknown, or mixed subprotocol tokens.
+func validateSubprotocolOffer(h http.Header) bool {
+	hdrs := h.Values("Sec-WebSocket-Protocol")
+	if len(hdrs) == 0 {
+		return false
+	}
+	count := 0
+	for _, hdr := range hdrs {
 		for _, part := range strings.Split(hdr, ",") {
-			if strings.TrimSpace(part) == wanted {
-				return true
+			tok := strings.TrimSpace(part)
+			if tok == "" || tok != Subprotocol {
+				return false
 			}
+			count++
 		}
 	}
-	return false
+	return count == 1
 }
 
 // tokenBucket is a lightweight mutex-guarded token bucket for rate limiting.

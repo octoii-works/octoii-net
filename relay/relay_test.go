@@ -150,7 +150,7 @@ func startTestRelayServer(t *testing.T, handler http.Handler, path string) (*htt
 	return ts, pool, wsURL
 }
 
-func dialPeer(t *testing.T, wsURL string, pool *x509.CertPool, clientCert *tls.Certificate, subprotos []string) (*websocket.Conn, *http.Response, error) {
+func dialPeerWithHeaders(t *testing.T, wsURL string, pool *x509.CertPool, clientCert *tls.Certificate, subprotos []string, hdr http.Header) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -163,21 +163,39 @@ func dialPeer(t *testing.T, wsURL string, pool *x509.CertPool, clientCert *tls.C
 	tr := &http.Transport{TLSClientConfig: tlsCfg}
 	t.Cleanup(tr.CloseIdleConnections)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	return websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPClient:      &http.Client{Transport: tr},
 		Subprotocols:    subprotos,
+		HTTPHeader:      hdr,
 		CompressionMode: websocket.CompressionDisabled,
 	})
 }
 
-func dialAndRegister(t *testing.T, wsURL string, pool *x509.CertPool, peer testPeer) *websocket.Conn {
+func dialPeer(t *testing.T, wsURL string, pool *x509.CertPool, clientCert *tls.Certificate, subprotos []string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
-	conn, _, err := dialPeer(t, wsURL, pool, &peer.cert, []string{Subprotocol})
+	hdr := http.Header{}
+	hdr.Set(RoleHeader, RoleListener)
+	return dialPeerWithHeaders(t, wsURL, pool, clientCert, subprotos, hdr)
+}
+
+func dialAndRegisterRole(t *testing.T, wsURL string, pool *x509.CertPool, peer testPeer, role string) (*websocket.Conn, uint64) {
+	t.Helper()
+	hdr := http.Header{}
+	hdr.Set(RoleHeader, role)
+	conn, resp, err := dialPeerWithHeaders(t, wsURL, pool, &peer.cert, []string{Subprotocol}, hdr)
 	if err != nil {
-		t.Fatalf("dialPeer failed: %v", err)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dialAndRegisterRole(%s) failed (status=%d): %v", role, status, err)
+	}
+	if conn.Subprotocol() != Subprotocol {
+		conn.CloseNow()
+		t.Fatalf("expected subprotocol %q, got %q", Subprotocol, conn.Subprotocol())
 	}
 	conn.SetReadLimit(MaxFrameBytes)
 
@@ -185,19 +203,40 @@ func dialAndRegister(t *testing.T, wsURL string, pool *x509.CertPool, peer testP
 	defer cancel()
 	typ, data, err := conn.Read(ctx)
 	if err != nil {
+		conn.CloseNow()
 		t.Fatalf("read 0x01 failed: %v", err)
 	}
-	if typ != websocket.MessageBinary || len(data) != 1 || data[0] != FrameRegistered {
-		t.Fatalf("expected 0x01 registration frame, got typ=%v data=%x", typ, data)
+	if typ != websocket.MessageBinary {
+		conn.CloseNow()
+		t.Fatalf("expected binary 0x01 frame, got typ=%v", typ)
 	}
+	routeID, err := DecodeRegistered(data)
+	if err != nil {
+		conn.CloseNow()
+		t.Fatalf("expected 9-byte v1 0x01 frame, got len=%d data=%x (%v)", len(data), data, err)
+	}
+	if role == RoleListener && routeID != 0 {
+		conn.CloseNow()
+		t.Fatalf("listener expected route_id=0, got %d", routeID)
+	}
+	if role == RoleDialer && routeID == 0 {
+		conn.CloseNow()
+		t.Fatalf("dialer expected non-zero route_id, got 0")
+	}
+	return conn, routeID
+}
+
+func dialAndRegister(t *testing.T, wsURL string, pool *x509.CertPool, peer testPeer) *websocket.Conn {
+	t.Helper()
+	conn, _ := dialAndRegisterRole(t, wsURL, pool, peer, RoleListener)
 	return conn
 }
 
 func buildSendFrame(dst [32]byte, payload []byte) []byte {
-	f := make([]byte, 1+PeerKeyBytes+len(payload))
-	f[0] = FrameSend
-	copy(f[1:1+PeerKeyBytes], dst[:])
-	copy(f[1+PeerKeyBytes:], payload)
+	f, err := EncodeSend(dst, 0, payload)
+	if err != nil {
+		panic(err)
+	}
 	return f
 }
 
@@ -231,17 +270,21 @@ func TestRelayRegistrationAndForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("B read: %v", err)
 	}
-	if typ != websocket.MessageBinary || data[0] != FrameDeliver {
-		t.Fatalf("unexpected frame: typ=%v typeByte=0x%02x", typ, data[0])
+	if typ != websocket.MessageBinary {
+		t.Fatalf("unexpected frame type: %v", typ)
 	}
-	if !bytes.Equal(data[1:33], peerA.key[:]) {
-		t.Fatalf("sender key mismatch: relay must stamp authenticated sender key")
+	srcKey, srcRoute, gotPayload, err := DecodeDeliver(data)
+	if err != nil {
+		t.Fatalf("DecodeDeliver failed: %v (data=%x)", err, data)
 	}
-	if !bytes.Equal(data[33:], payload1) {
-		t.Fatalf("payload modified: got %q want %q", data[33:], payload1)
+	if srcKey != peerA.key || srcRoute != 0 {
+		t.Fatalf("sender identity/route mismatch: got key=%x route=%d", srcKey[:4], srcRoute)
+	}
+	if !bytes.Equal(gotPayload, payload1) {
+		t.Fatalf("payload modified: got %q want %q", gotPayload, payload1)
 	}
 
-	// Forward max payload (65,503 bytes) B -> A.
+	// Forward max v1 payload (65,495 bytes -> exact 65,536-byte frame) B -> A.
 	maxPayload := make([]byte, MaxPayloadBytes)
 	for i := range maxPayload {
 		maxPayload[i] = byte(i*17 + 3)
@@ -253,8 +296,9 @@ func TestRelayRegistrationAndForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("A read max: %v", err)
 	}
-	if typ != websocket.MessageBinary || data[0] != FrameDeliver || !bytes.Equal(data[1:33], peerB.key[:]) || !bytes.Equal(data[33:], maxPayload) {
-		t.Fatalf("max payload roundtrip mismatch: len=%d", len(data))
+	srcKey, srcRoute, gotPayload, err = DecodeDeliver(data)
+	if typ != websocket.MessageBinary || err != nil || srcKey != peerB.key || srcRoute != 0 || !bytes.Equal(gotPayload, maxPayload) {
+		t.Fatalf("max payload roundtrip mismatch: len=%d err=%v route=%d", len(data), err, srcRoute)
 	}
 }
 
@@ -451,8 +495,12 @@ func TestRelayDuplicateLeaseAndStaleCallbackFencing(t *testing.T) {
 		t.Fatalf("B write: %v", err)
 	}
 	_, data, err := connA2.Read(ctx)
-	if err != nil || data[0] != FrameDeliver || string(data[33:]) != "after-replace" {
-		t.Fatalf("replacement lease did not receive payload: err=%v data=%x", err, data)
+	if err != nil {
+		t.Fatalf("replacement lease read failed: %v", err)
+	}
+	srcKey, srcRoute, gotPayload, err := DecodeDeliver(data)
+	if err != nil || srcKey != peerB.key || srcRoute != 0 || string(gotPayload) != "after-replace" {
+		t.Fatalf("replacement lease did not receive payload: err=%v route=%d payload=%q", err, srcRoute, gotPayload)
 	}
 }
 
@@ -471,7 +519,7 @@ func TestRelayNoForwardBeforeRegistered(t *testing.T) {
 	// Pre-reserve peerB lease with ready=false (simulating pre-0x01 registration state).
 	unreadyCtx, unreadyCancel := context.WithCancel(context.Background())
 	defer unreadyCancel()
-	unreadyB := newPeerSession(srv, peerB.key, protoDraft1, roleListener, unreadyCtx, unreadyCancel)
+	unreadyB := newPeerSession(srv, peerB.key, roleListener, unreadyCtx, unreadyCancel)
 	if err := srv.reserveLease(unreadyB); err != nil {
 		t.Fatalf("reserveLease: %v", err)
 	}
@@ -494,8 +542,9 @@ func TestRelayNoForwardBeforeRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("A read: %v", err)
 	}
-	if typ != websocket.MessageBinary || len(data) != 33 || data[0] != FrameUnavailable || !bytes.Equal(data[1:33], peerB.key[:]) {
-		t.Fatalf("expected 0x04 unavailable while peerB is pre-0x01, got typ=%v data=%x", typ, data)
+	unavKey, unavRoute, err := DecodeUnavailable(data)
+	if typ != websocket.MessageBinary || err != nil || unavKey != peerB.key || unavRoute != 0 {
+		t.Fatalf("expected v1 0x04 unavailable while peerB is pre-0x01, got typ=%v err=%v data=%x", typ, err, data)
 	}
 
 	unreadyB.qMu.Lock()
@@ -534,22 +583,24 @@ func TestRelayRouteUnavailableAndRateLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// 1. Denied live peer B -> 0x04 || B
+	// 1. Denied live peer B -> 0x04 || B || 0(8)
 	if err := connA.Write(ctx, websocket.MessageBinary, buildSendFrame(peerB.key, []byte("denied"))); err != nil {
 		t.Fatalf("write denied: %v", err)
 	}
 	_, f1, err := connA.Read(ctx)
-	if err != nil || len(f1) != 33 || f1[0] != FrameUnavailable || !bytes.Equal(f1[1:], peerB.key[:]) {
-		t.Fatalf("expected 0x04 for denied peer, got err=%v frame=%x", err, f1)
+	k1, r1, dec1 := DecodeUnavailable(f1)
+	if err != nil || dec1 != nil || k1 != peerB.key || r1 != 0 {
+		t.Fatalf("expected v1 0x04 for denied peer, got err=%v dec=%v frame=%x", err, dec1, f1)
 	}
 
-	// 2. Absent peer -> indistinguishable 0x04 || absent
+	// 2. Absent peer -> indistinguishable 0x04 || absent || 0(8)
 	if err := connA.Write(ctx, websocket.MessageBinary, buildSendFrame(peerAbsent.key, []byte("absent"))); err != nil {
 		t.Fatalf("write absent: %v", err)
 	}
 	_, f2, err := connA.Read(ctx)
-	if err != nil || len(f2) != 33 || f2[0] != FrameUnavailable || !bytes.Equal(f2[1:], peerAbsent.key[:]) {
-		t.Fatalf("expected 0x04 for absent peer, got err=%v frame=%x", err, f2)
+	k2, r2, dec2 := DecodeUnavailable(f2)
+	if err != nil || dec2 != nil || k2 != peerAbsent.key || r2 != 0 {
+		t.Fatalf("expected v1 0x04 for absent peer, got err=%v dec=%v frame=%x", err, dec2, f2)
 	}
 
 	// 3. Burst beyond unavailable burst=2 should be rate-limited (no immediate 3rd 0x04).
@@ -580,8 +631,13 @@ func TestRelayMalformedFramesRejected(t *testing.T) {
 	oversize := make([]byte, MaxFrameBytes+1)
 	oversize[0] = FrameSend
 
-	truncated := make([]byte, 33) // 1 + 32, 0 payload bytes
-	truncated[0] = FrameSend
+	truncatedV1 := make([]byte, 1+PeerKeyBytes+RouteIDBytes) // 41 bytes: 0 payload bytes
+	truncatedV1[0] = FrameSend
+
+	legacyDraft1Send := make([]byte, 1+PeerKeyBytes+1) // 34 bytes: old draft1 send layout
+	legacyDraft1Send[0] = FrameSend
+	copy(legacyDraft1Send[1:1+PeerKeyBytes], peerB.key[:])
+	legacyDraft1Send[1+PeerKeyBytes] = 0xff
 
 	cases := []struct {
 		name string
@@ -590,11 +646,12 @@ func TestRelayMalformedFramesRejected(t *testing.T) {
 	}{
 		{"text_message", websocket.MessageText, buildSendFrame(peerB.key, []byte("hi"))},
 		{"empty_binary", websocket.MessageBinary, nil},
-		{"invalid_dir_0x01", websocket.MessageBinary, []byte{FrameRegistered}},
-		{"invalid_dir_0x03", websocket.MessageBinary, append([]byte{FrameDeliver}, make([]byte, 40)...)},
-		{"invalid_dir_0x04", websocket.MessageBinary, append([]byte{FrameUnavailable}, peerB.key[:]...)},
-		{"unknown_type_0x99", websocket.MessageBinary, append([]byte{0x99}, make([]byte, 40)...)},
-		{"truncated_send_zero_payload", websocket.MessageBinary, truncated},
+		{"invalid_dir_0x01", websocket.MessageBinary, EncodeRegistered(0)},
+		{"invalid_dir_0x03", websocket.MessageBinary, append([]byte{FrameDeliver}, make([]byte, 41)...)},
+		{"invalid_dir_0x04", websocket.MessageBinary, EncodeUnavailable(peerB.key, 0)},
+		{"unknown_type_0x99", websocket.MessageBinary, append([]byte{0x99}, make([]byte, 41)...)},
+		{"truncated_send_zero_payload", websocket.MessageBinary, truncatedV1},
+		{"legacy_draft1_short_send", websocket.MessageBinary, legacyDraft1Send},
 		{"oversize_frame", websocket.MessageBinary, oversize},
 	}
 
@@ -667,7 +724,10 @@ func TestRelayLimitsQueueAgeAndGracefulShutdown(t *testing.T) {
 	srv.mu.RLock()
 	sessB := srv.listeners[peerB.key]
 	srv.mu.RUnlock()
-	staleFrame := append([]byte{FrameDeliver}, append(peerA.key[:], []byte("stale")...)...)
+	staleFrame, err := EncodeDeliver(peerA.key, 0, []byte("stale"))
+	if err != nil {
+		t.Fatalf("EncodeDeliver: %v", err)
+	}
 	sessB.enqueue(staleFrame, nowFn().Add(-200*time.Millisecond))
 
 	// Verify Shutdown cleanly closes all live sessions and returns promptly with 0 live peers & 0 queued bytes.

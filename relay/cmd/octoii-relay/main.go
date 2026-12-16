@@ -38,8 +38,8 @@ func main() {
 
 		maxPendingUpgrades = flag.Int("max-pending-upgrades", 64, "Maximum concurrent pending WebSocket upgrades")
 		maxLivePeers       = flag.Int("max-live-peers", 1024, "Maximum concurrent live sessions")
-		maxSessionsPerPeer = flag.Int("max-sessions-per-peer", 16, "Maximum concurrent sessions per PeerId (draft2)")
-		maxReturnRoutes    = flag.Int("max-return-routes-per-dialer", 32, "Maximum authorized listener return routes per dialer session (draft2)")
+		maxSessionsPerPeer = flag.Int("max-sessions-per-peer", 16, "Maximum concurrent sessions per PeerId")
+		maxReturnRoutes    = flag.Int("max-return-routes-per-dialer", 32, "Maximum authorized listener return routes per dialer session")
 		maxQueuedPerPeer   = flag.Int("max-queued-bytes-per-peer", 256*1024, "Maximum queued egress bytes per peer")
 		maxQueuedTotal     = flag.Int("max-queued-bytes-total", 16*1024*1024, "Maximum aggregate queued egress bytes")
 		maxQueueAge        = flag.Duration("max-queue-age", 5*time.Second, "Maximum age of a queued relay payload")
@@ -115,7 +115,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("octoii-relay listening on %s (path=%s subprotocols=%s,%s allowed_peers=%d)", *listenAddr, *wsPath, relay.Subprotocol, relay.SubprotocolV2, len(allowed))
+		log.Printf("octoii-relay listening on %s (path=%s subprotocol=%s allowed_peers=%d)", *listenAddr, *wsPath, relay.Subprotocol, len(allowed))
 		errCh <- httpSrv.ListenAndServeTLS("", "")
 	}()
 
