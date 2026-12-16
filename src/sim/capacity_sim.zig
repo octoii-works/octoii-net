@@ -96,6 +96,58 @@ pub const CapEvent = union(enum) {
     shutdown,
 };
 
+pub const CapFaultInjection = struct {
+    /// Bypass drain-time revocation-epoch fencing (ONLY for negative-control testing).
+    bypass_drain_epoch_fence: bool = false,
+};
+
+/// Independent Simulation-Layer Audit Observer for S2.1 capacity & revocation replay.
+/// Tracks its own peer revocation/epoch truth independently of `CapacityWorld`'s drain
+/// gating, verifying BOTH `peer_revoked` AND `start_rev_seq < peer_last_revoke_seq`
+/// (revocation epoch) whenever an event is delivered to the application.
+pub const CapacityObserver = struct {
+    pub const max_peers = 4;
+
+    peer_revoked: [max_peers]bool = @splat(false),
+    peer_last_revoke_seq: [max_peers]u64 = @splat(0),
+    post_revoke_deliveries: u64 = 0,
+    double_settle_attempts: u64 = 0,
+    audited_claims: u64 = 0,
+    audited_app_deliveries: u64 = 0,
+
+    pub fn observeRevoke(self: *CapacityObserver, peer_idx: u8, revoke_seq: u64) void {
+        if (peer_idx >= max_peers) return;
+        self.peer_revoked[peer_idx] = true;
+        self.peer_last_revoke_seq[peer_idx] = revoke_seq;
+    }
+
+    pub fn observeReenroll(self: *CapacityObserver, peer_idx: u8) void {
+        if (peer_idx >= max_peers) return;
+        self.peer_revoked[peer_idx] = false;
+        // Preserve `peer_last_revoke_seq[peer_idx]` so pre-revocation ops remain fenced!
+    }
+
+    pub fn observeDuplicateSettle(self: *CapacityObserver) void {
+        self.double_settle_attempts += 1;
+    }
+
+    pub fn observeHostClaim(self: *CapacityObserver, peer_idx: u8, start_rev_seq: u64, delivered_to_app: bool) void {
+        self.audited_claims += 1;
+        if (!delivered_to_app) return;
+        self.audited_app_deliveries += 1;
+        if (peer_idx < max_peers) {
+            if (self.peer_revoked[peer_idx] or start_rev_seq < self.peer_last_revoke_seq[peer_idx]) {
+                self.post_revoke_deliveries += 1;
+            }
+        }
+    }
+
+    pub fn checkInvariants(self: *const CapacityObserver) !void {
+        if (self.post_revoke_deliveries > 0) return error.PostRevokeDeliveryDetected;
+        if (self.double_settle_attempts > 0) return error.DoubleSettleDetected;
+    }
+};
+
 pub const CapSummary = struct {
     seed: u64,
     final_now_ns: i96,
@@ -111,6 +163,8 @@ pub const CapSummary = struct {
     canceled_settlements: u64,
     revoked_fenced: u64,
     post_revoke_deliveries: u64,
+    audited_claims: u64,
+    audited_app_deliveries: u64,
     host_waker_fires: u64,
     final_live_buffers: usize,
     final_active_slots: u32,
@@ -171,12 +225,14 @@ pub const CapacityWorld = struct {
     ops: [max_tracked_ops]PendingOp = @splat(.{}),
     held_bufs: [max_tracked_ops]HeldBuf = @splat(.{}),
 
-    // --- Simulated environment ---
+    // --- Simulated environment & independent audit observer ---
     clock: VirtualClock = VirtualClock.init(),
     queue: Queue = Queue.init(),
     trace: TraceRecorder,
     guard: ZeroProgressGuard = .{},
     shut_down: bool = false,
+    faults: CapFaultInjection = .{},
+    observer: CapacityObserver = .{},
 
     // --- Observable counters ---
     baseline_tracked_memory: usize = 0,
@@ -186,10 +242,8 @@ pub const CapacityWorld = struct {
     rejected_oom: u64 = 0,
     settled: u64 = 0,
     drained: u64 = 0,
-    double_settle_attempts: u64 = 0,
     canceled_settlements: u64 = 0,
     revoked_fenced: u64 = 0,
-    post_revoke_deliveries: u64 = 0,
 
     fn hostWakeCallback(ctx: ?*anyopaque) void {
         const self: *CapacityWorld = @ptrCast(@alignCast(ctx.?));
@@ -365,7 +419,7 @@ pub const CapacityWorld = struct {
     fn settleOp(self: *CapacityWorld, op: *PendingOp, seq: u64) void {
         const alloc = self.budget_alloc.allocator();
         if (op.settled) {
-            self.double_settle_attempts += 1;
+            self.observer.observeDuplicateSettle();
             return;
         }
         op.settled = true;
@@ -526,20 +580,24 @@ pub const CapacityWorld = struct {
                 const dr = self.ring.tryDrainOrArmWake(self.io, out[0..want]);
                 for (out[0..dr.count]) |ev| {
                     self.drained += 1;
-                    // Linearize claimed event against revocation at drain time (same as production `drainEvents`).
-                    const late_revoked = !ev.revoked and !ev.canceled and self.isPeerOpRevoked(ev.peer_idx, ev.start_rev_seq);
+                    // Linearize claimed event against revocation & revocation epoch at drain time
+                    // (same as production `drainEvents`), unless fault-injected for negative control.
+                    const late_revoked = !self.faults.bypass_drain_epoch_fence and
+                        !ev.revoked and !ev.canceled and self.isPeerOpRevoked(ev.peer_idx, ev.start_rev_seq);
                     if (late_revoked) {
                         self.revoked_fenced += 1;
                         if (ev.buf.len > 0) self.pool.releaseNonBlocking(self.io, alloc, ev.buf);
+                        self.observer.observeHostClaim(ev.peer_idx, ev.start_rev_seq, false);
                         self.trace.record(self.clock.now_ns, seq, @intFromEnum(CapTraceTag.revoked_publish_fenced), ev.peer_idx, 1);
                     } else if (!ev.canceled and !ev.revoked) {
-                        if (ev.peer_idx < max_peers and self.peer_revoked[ev.peer_idx]) {
-                            self.post_revoke_deliveries += 1;
-                        }
+                        // Independent observer checks BOTH `peer_revoked` AND `start_rev_seq < peer_last_revoke_seq`!
+                        self.observer.observeHostClaim(ev.peer_idx, ev.start_rev_seq, true);
                         if (ev.buf.len > 0) {
                             // Host holds the returned `EventBuffer` until explicit `release_held_buf` (or auto-releases if tag==0).
                             self.storeHeldBuf(@truncate(self.drained), ev.buf);
                         }
+                    } else {
+                        self.observer.observeHostClaim(ev.peer_idx, ev.start_rev_seq, false);
                     }
                     self.slots.releaseSlotWithWake(ev.op_id, self.io);
                     self.trace.record(self.clock.now_ns, seq, @intFromEnum(CapTraceTag.op_drained), self.drained, @intFromEnum(ev.lane));
@@ -562,6 +620,7 @@ pub const CapacityWorld = struct {
                 self.revocation_seq += 1;
                 self.peer_revoked[peer_idx] = true;
                 self.peer_last_revoke_seq[peer_idx] = self.revocation_seq;
+                self.observer.observeRevoke(peer_idx, self.revocation_seq);
                 self.trace.record(self.clock.now_ns, seq, @intFromEnum(CapTraceTag.peer_revoked), peer_idx, self.revocation_seq);
                 // Immediately settle all active in-flight ops for revoked peer with `revoked=true`.
                 for (&self.ops) |*op| {
@@ -573,6 +632,7 @@ pub const CapacityWorld = struct {
             .reenroll_peer => |peer_idx| {
                 if (peer_idx >= max_peers) return;
                 self.peer_revoked[peer_idx] = false;
+                self.observer.observeReenroll(peer_idx);
                 self.trace.record(self.clock.now_ns, seq, @intFromEnum(CapTraceTag.peer_reenrolled), peer_idx, self.revocation_seq);
             },
             .want_read_burst => |wb| {
@@ -624,6 +684,14 @@ pub const CapacityWorld = struct {
             if (dr.count == 0) break;
             for (out[0..dr.count]) |ev| {
                 self.drained += 1;
+                const late_revoked = !self.faults.bypass_drain_epoch_fence and
+                    !ev.revoked and !ev.canceled and self.isPeerOpRevoked(ev.peer_idx, ev.start_rev_seq);
+                if (late_revoked) {
+                    self.revoked_fenced += 1;
+                    self.observer.observeHostClaim(ev.peer_idx, ev.start_rev_seq, false);
+                } else {
+                    self.observer.observeHostClaim(ev.peer_idx, ev.start_rev_seq, !ev.canceled and !ev.revoked);
+                }
                 if (ev.buf.len > 0) self.pool.releaseNonBlocking(self.io, alloc, ev.buf);
                 self.slots.releaseSlotWithWake(ev.op_id, self.io);
             }
@@ -652,10 +720,12 @@ pub const CapacityWorld = struct {
             .rejected_oom = self.rejected_oom,
             .settled = self.settled,
             .drained = self.drained,
-            .double_settle_attempts = self.double_settle_attempts,
+            .double_settle_attempts = self.observer.double_settle_attempts,
             .canceled_settlements = self.canceled_settlements,
             .revoked_fenced = self.revoked_fenced,
-            .post_revoke_deliveries = self.post_revoke_deliveries,
+            .post_revoke_deliveries = self.observer.post_revoke_deliveries,
+            .audited_claims = self.observer.audited_claims,
+            .audited_app_deliveries = self.observer.audited_app_deliveries,
             .host_waker_fires = self.host_wake_count.load(.acquire),
             .final_live_buffers = self.pool.live_buffers,
             .final_active_slots = @intCast(self.slots.active_count.load(.acquire)),
@@ -755,6 +825,7 @@ pub fn runCombinedCapacityReplay(backing_alloc: std.mem.Allocator, io: std.Io, s
     _ = try w.schedule((t_ms + 100) * ns_per_ms, .shutdown);
     try w.runAll();
     w.drainAllAndRelease();
+    try w.observer.checkInvariants();
     return w.summary();
 }
 
@@ -1002,8 +1073,11 @@ test "S3 M2: fixed-seed combined S2.1 capacity + cancel + revoke + PeerAddress e
 
     try std.testing.expect(r1.accepted > 20);
     try std.testing.expect(r1.rejected_capacity > 0);
+    try std.testing.expect(r1.revoked_fenced > 0);
     try std.testing.expectEqual(r1.accepted, r1.settled);
     try std.testing.expectEqual(r1.accepted, r1.drained);
+    try std.testing.expectEqual(r1.drained, r1.audited_claims);
+    try std.testing.expect(r1.audited_app_deliveries > 0);
     try std.testing.expectEqual(@as(u64, 0), r1.double_settle_attempts);
     try std.testing.expectEqual(@as(u64, 0), r1.post_revoke_deliveries);
     try std.testing.expectEqual(@as(usize, 0), r1.final_live_buffers);
@@ -1022,4 +1096,70 @@ test "S3 M2: fixed-seed combined S2.1 capacity + cancel + revoke + PeerAddress e
     try std.testing.expectEqual(@as(u32, 0), r_other.final_active_slots);
     try std.testing.expectEqual(@as(usize, 0), r_other.final_tracked_memory);
     try std.testing.expectEqual(@as(usize, 0), r_other.final_queued_bytes);
+}
+
+test "S3 M2 negative controls: observer catches post-reenroll revocation-epoch leak (even when peer_revoked=false) and double settlement" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // Negative control 1: Pre-revocation op completes into ring at T=50ms -> revoke at T=50ms ->
+    // immediate re-enroll at T=51ms (so `peer_revoked[0]` is FALSE again!) -> drain at T=60ms with
+    // `bypass_drain_epoch_fence = true`. Observer MUST catch it via `start_rev_seq < peer_last_revoke_seq`!
+    {
+        var w = try CapacityWorld.init(alloc, io, 0xC001, .{}, 8, 4, 2, 4, 4, 2, 4, 4, 4);
+        defer w.deinit();
+        w.faults.bypass_drain_epoch_fence = true;
+
+        _ = try w.schedule(10 * ns_per_ms, .{ .submit_op = .{
+            .tag = 10,
+            .peer_idx = 0,
+            .owner_id = 1,
+            .lane = .ordinary,
+            .buf_bytes = 4096,
+            .complete_after_ms = 0,
+        } });
+        // Complete BEFORE revoke so completion sits in ring with `revoked=false`, then revoke + immediate re-enroll!
+        _ = try w.schedule(50 * ns_per_ms, .{ .complete_tag = 10 });
+        _ = try w.schedule(50 * ns_per_ms, .{ .revoke_peer = 0 });
+        _ = try w.schedule(51 * ns_per_ms, .{ .reenroll_peer = 0 });
+        _ = try w.schedule(60 * ns_per_ms, .{ .drain_host = 16 });
+        _ = try w.schedule(70 * ns_per_ms, .{ .release_held_buf = 0 });
+        try w.runAll();
+        w.drainAllAndRelease();
+
+        // Confirm `peer_revoked[0]` is FALSE (re-enrolled), yet epoch check caught the violation!
+        try std.testing.expectEqual(false, w.peer_revoked[0]);
+        try std.testing.expectEqual(false, w.observer.peer_revoked[0]);
+        try std.testing.expectEqual(@as(u64, 1), w.observer.post_revoke_deliveries);
+        try std.testing.expectError(error.PostRevokeDeliveryDetected, w.observer.checkInvariants());
+    }
+
+    // Negative control 2: Attempting duplicate settlement on an already-settled op fails with DoubleSettleDetected!
+    {
+        var w = try CapacityWorld.init(alloc, io, 0xC002, .{}, 8, 4, 2, 4, 4, 2, 4, 4, 4);
+        defer w.deinit();
+        _ = try w.schedule(10 * ns_per_ms, .{ .submit_op = .{
+            .tag = 77,
+            .peer_idx = 0,
+            .owner_id = 1,
+            .lane = .ordinary,
+            .buf_bytes = 4096,
+            .complete_after_ms = 5,
+        } });
+        try w.runAll();
+        // Force a direct second `settleOp` call on the already-settled PendingOp entry!
+        var found: ?*PendingOp = null;
+        for (&w.ops) |*op| {
+            if (op.tag == 77) {
+                found = op;
+                break;
+            }
+        }
+        try std.testing.expect(found != null);
+        w.settleOp(found.?, 999);
+        w.drainAllAndRelease();
+
+        try std.testing.expectEqual(@as(u64, 1), w.observer.double_settle_attempts);
+        try std.testing.expectError(error.DoubleSettleDetected, w.observer.checkInvariants());
+    }
 }
