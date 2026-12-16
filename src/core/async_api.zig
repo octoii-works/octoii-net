@@ -1454,7 +1454,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 .unidirectional = op.unidirectional,
                 .can_read = !op.unidirectional,
                 .can_write = true,
-                .service_class = op.class,
+                .service_class = .init(op.class),
             };
             cs.retain();
             cs.streams.append(alloc, st) catch {
@@ -1657,7 +1657,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             }
 
             const slice = op.buf_storage[0..op.buf_len];
-            const write_class = stream_mod.effectiveWriteClass(st.service_class, op.pinned_class);
+            const write_class = stream_mod.effectiveWriteClass(st.service_class.load(.acquire), op.pinned_class);
             const avail_cap = @min(slice.len, ep.tracker.availableQueueBytesForClass(st.tracked_queued_bytes, write_class));
             const chunk_cap = stream_mod.writeChunkSize(avail_cap, op.retry_len);
             if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytesForClass(&st.tracked_queued_bytes, chunk_cap, write_class)) {

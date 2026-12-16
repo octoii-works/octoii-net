@@ -67,6 +67,10 @@ pub const ConnectionState = struct {
     deferred_close_next: ?*ConnectionState = null,
     deferred_close_queued: std.atomic.Value(bool) = .init(false),
     deferred_release_next: ?*ConnectionState = null,
+    /// Per-connection active protected & admission async op counts (prevents one connection
+    /// from monopolizing Endpoint-wide protected or admission capacity).
+    active_protected_ops: std.atomic.Value(u32) = .init(0),
+    active_admission_ops: std.atomic.Value(u32) = .init(0),
 
     pub fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -130,6 +134,7 @@ pub const ConnectionState = struct {
             return;
         }
         self.closed = true;
+        self.closed_atomic.store(true, .release);
         if (terminal_err) |err| if (err == error.ConnectionLost) self.lost.store(true, .release);
         if (self.probe_keys) |*keys| {
             std.crypto.secureZero(u8, std.mem.asBytes(keys));
@@ -345,6 +350,7 @@ pub const ConnectionState = struct {
                 .unidirectional = (stype != c.SSL_STREAM_TYPE_BIDI),
                 .can_read = (stype & c.SSL_STREAM_TYPE_READ) != 0,
                 .can_write = (stype & c.SSL_STREAM_TYPE_WRITE) != 0,
+                .initial_read_budget = .init(if ((stype & c.SSL_STREAM_TYPE_READ) != 0) stream_mod.initial_read_prefix_bytes else 0),
             };
             self.retain(); // held by StreamState until StreamState is destroyed
             self.streams.append(alloc, st) catch {
@@ -694,12 +700,11 @@ pub const Connection = struct {
         return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
     }
 
+    /// Lock-free atomic state check: returns `true` if this handle was closed locally,
+    /// its underlying connection terminated, or its peer was revoked.
     pub fn isClosed(self: *const Connection) bool {
         const st = self.state orelse return true;
-        const m = st.owner.mutex();
-        m.lockUncancelable(st.endpoint.io);
-        defer m.unlock(st.endpoint.io);
-        return st.closed;
+        return st.closed_atomic.load(.acquire) or st.revoked_atomic.load(.acquire);
     }
 
     /// ADR 0001: Open a bidirectional QUIC stream on this connection.
@@ -818,7 +823,7 @@ pub const Connection = struct {
                     .unidirectional = op.unidirectional,
                     .can_read = !op.unidirectional,
                     .can_write = true,
-                    .service_class = op.class,
+                    .service_class = .init(op.class),
                 };
                 op.cs.retain(); // held by StreamState until StreamState is destroyed
                 op.cs.streams.append(alloc, st) catch {

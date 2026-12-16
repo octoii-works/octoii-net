@@ -7476,3 +7476,71 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
     try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_workers);
     try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_timers);
 }
+
+test "S2.1: Stream.setClass, Stream.class, and Connection.isClosed are lock-free nonblocking under owner.mutex hold" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "s21-nonblock/v1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE4)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE5)),
+    });
+    defer cli.deinit();
+    try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn = try cli.connect(srv.peerId(), alpn);
+    defer c_conn.close();
+    var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn.close();
+
+    var c_st = try c_conn.openStream();
+    defer c_st.close();
+    try c_st.writeAllWithOptions("hi", .{ .timeout_ms = 2000 });
+    var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer s_st.close();
+
+    // Newly accepted peer-initiated stream starts with 4 KiB initial-read prefix budget.
+    try std.testing.expectEqual(@as(u16, 4096), s_st.state.?.initial_read_budget.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 0), c_st.state.?.initial_read_budget.load(.acquire));
+
+    var held = std.atomic.Value(bool).init(false);
+    var g: std.Io.Group = .init;
+    const owner_m = s_st.state.?.conn.owner.mutex();
+    try g.concurrent(io, struct {
+        fn hold(my_io: std.Io, m: *std.Io.Mutex, rdy: *std.atomic.Value(bool)) void {
+            m.lockUncancelable(my_io);
+            defer m.unlock(my_io);
+            rdy.store(true, .release);
+            my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+        }
+    }.hold, .{ io, owner_m, &held });
+    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expect(!s_conn.isClosed());
+    try std.testing.expectEqual(budget.StreamClass.interactive, s_st.class());
+    s_st.setClass(.control);
+    try std.testing.expectEqual(budget.StreamClass.control, s_st.class());
+    // Explicit classification retires initial_read_budget and never refreshes it.
+    try std.testing.expectEqual(@as(u16, 0), s_st.state.?.initial_read_budget.load(.acquire));
+    s_st.setClass(.bulk);
+    try std.testing.expectEqual(budget.StreamClass.bulk, s_st.class());
+    try std.testing.expectEqual(@as(u16, 0), s_st.state.?.initial_read_budget.load(.acquire));
+    const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
+
+    try g.await(io);
+    try std.testing.expect(dt_us < 10_000);
+}

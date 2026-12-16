@@ -6,7 +6,7 @@ const PeerId = @import("../identity.zig").PeerId;
 /// ceilings so `.bulk` streams stay below `Limits.max_queued_bytes` and leave
 /// queue admission headroom for `.interactive`/`.control` streams and transport
 /// datagrams sharing the same endpoint.
-pub const StreamClass = enum {
+pub const StreamClass = enum(u8) {
     control,
     interactive,
     bulk,

@@ -290,6 +290,7 @@ pub fn stepClientLocked(
     res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, ssl_dl);
     res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextPortDeadlineNs(&eng.port, now_ns));
 
+    if (eng.class_upgrade_wake.swap(false, .acq_rel)) res.did_work = true;
     _ = control_ready;
     if (res.did_work) {
         eng.io_progress_seq +%= 1;
@@ -583,6 +584,7 @@ pub fn stepListenerLocked(
         res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextEphemeralRouteDeadlineNs(ep, l, r, now_ns));
     }
 
+    if (l.class_upgrade_wake.swap(false, .acq_rel)) res.did_work = true;
     _ = control_ready;
     if (res.did_work) {
         l.io_progress_seq +%= 1;

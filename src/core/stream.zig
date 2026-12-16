@@ -19,6 +19,10 @@ const mapWriteTerminalError = types.mapWriteTerminalError;
 const EndpointState = endpoint_state.EndpointState;
 const ConnectionState = connection_mod.ConnectionState;
 
+/// Cumulative initial-read prefix budget granted once per peer-initiated inbound stream
+/// before host classification (RFC-0009 S2.1).
+pub const initial_read_prefix_bytes: u16 = 4096;
+
 pub const StreamState = struct {
     refs: std.atomic.Value(u32) = .init(1),
     conn: *ConnectionState,
@@ -27,7 +31,13 @@ pub const StreamState = struct {
     unidirectional: bool,
     can_read: bool,
     can_write: bool,
-    service_class: StreamClass = .interactive,
+    service_class: std.atomic.Value(StreamClass) = .init(.interactive),
+    /// Remaining cumulative protected initial-read bytes for an unclassified inbound stream.
+    /// Initialized to `initial_read_prefix_bytes` on peer-initiated accept, decremented only
+    /// by actual read bytes delivered, cleared on explicit `setClass`, and never refreshed.
+    initial_read_budget: std.atomic.Value(u16) = .init(0),
+    /// Guards at most one active protected initial read per stream at a time.
+    initial_read_active: std.atomic.Value(bool) = .init(false),
     write_in_progress: bool = false,
     write_concluded: bool = false,
     write_reset_local: bool = false,
@@ -81,33 +91,22 @@ pub const Stream = struct {
         return self.state.?.unidirectional;
     }
 
-    /// Return the local advisory service class for this stream.
+    /// Return the local advisory service class for this stream (lock-free, nonblocking).
     pub fn class(self: *const Stream) StreamClass {
         const st = self.state orelse return .interactive;
-        const cs = st.conn;
-        const m = cs.owner.mutex();
-        m.lockUncancelable(cs.endpoint.io);
-        defer m.unlock(cs.endpoint.io);
-        return st.service_class;
+        return st.service_class.load(.acquire);
     }
 
-    /// Update the local advisory service class for this stream (useful for tagging
-    /// accepted inbound streams as `.control`, `.interactive`, or `.bulk`).
+    /// Update the local advisory service class for this stream without blocking on any
+    /// engine or Reactor lock (useful for classifying accepted inbound streams as
+    /// `.control`, `.interactive`, or `.bulk`). Any in-flight write retry keeps its
+    /// pinned class until completion; subsequent writes observe the new class.
     pub fn setClass(self: *Stream, new_class: StreamClass) void {
         const st = self.state orelse return;
-        const cs = st.conn;
-        const ep = cs.endpoint;
-        if (!ep.beginOp()) return;
-        defer ep.endOp();
-
-        st.retain();
-        defer st.release();
-
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        st.service_class = new_class;
-        cs.owner.cond().broadcast(ep.io);
-        m.unlock(ep.io);
+        st.initial_read_budget.store(0, .release);
+        const prev = st.service_class.swap(new_class, .acq_rel);
+        if (prev == new_class) return;
+        st.conn.owner.notifyClassChanged();
     }
 
     /// Write at least one byte (unless `data.len == 0`) from caller-owned `data`.
@@ -304,7 +303,7 @@ pub const Stream = struct {
 
                 // Compute available queue budget under per-stream limit and class-partitioned endpoint ceiling.
                 // Once an attempt is submitted to OpenSSL, keep its class pinned until this call completes.
-                const write_class = effectiveWriteClass(self.st.service_class, self.pinned_class);
+                const write_class = effectiveWriteClass(self.st.service_class.load(.acquire), self.pinned_class);
                 const avail_cap = @min(self.data.len, self.ep.tracker.availableQueueBytesForClass(self.st.tracked_queued_bytes, write_class));
                 const chunk_cap = writeChunkSize(avail_cap, self.retry_len);
 

@@ -66,6 +66,8 @@ pub const ListenerEngine = struct {
     reactor_wake: *wake.WakeSignal = undefined,
     rr_cursor: usize = 0,
     io_progress_seq: u64 = 0,
+    /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
+    class_upgrade_wake: std.atomic.Value(bool) = .init(false),
 };
 
 pub const PendingDial = struct {
@@ -98,6 +100,8 @@ pub const ClientEngine = struct {
     reactor_wake: *wake.WakeSignal = undefined,
     rr_cursor: usize = 0,
     io_progress_seq: u64 = 0,
+    /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
+    class_upgrade_wake: std.atomic.Value(bool) = .init(false),
 };
 
 pub const TransportOwner = union(enum) {
@@ -129,6 +133,19 @@ pub const TransportOwner = union(enum) {
             .listener => |l| l.reactor_wake,
             .client => |cl| cl.reactor_wake,
         };
+    }
+
+    pub fn notifyClassChanged(self: TransportOwner) void {
+        switch (self) {
+            .listener => |l| {
+                l.class_upgrade_wake.store(true, .release);
+                l.reactor_wake.signal();
+            },
+            .client => |cl| {
+                cl.class_upgrade_wake.store(true, .release);
+                cl.reactor_wake.signal();
+            },
+        }
     }
 
     pub fn ioProgressSeqLocked(self: TransportOwner) u64 {
