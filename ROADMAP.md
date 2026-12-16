@@ -40,6 +40,16 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 | I · 0.6.0 | Connect an existing service | Reach a single authorized TCP service from an unmodified client. Verify destination binding, local caller isolation, backpressure and revocation. Use those results to decide whether a shared Agent is justified. |
 | J · Future | Add optional Control Plane integration | Resolve a service name to an expected identity and permitted routes. Reject stale authorization and silent identity replacement. Show that an independently configured local deployment still works without a hosted account. |
 
+## Long-term transport work
+
+The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig networking core and a separately deployable Zig Relay. Go remains the supported Relay and interoperability reference. These tracks have independent acceptance criteria and do not block 0.2.0.
+
+| Track | First comparison | Decision criterion |
+| --- | --- | --- |
+| Relay transport | UDP and WSS on the same server under loss and congestion | Improve interactive tail latency where UDP is reachable. Preserve WSS fallback, peer authorization and quotas. |
+| QUIC paths | A validated standby path versus switching after failure | Shorten handover interruptions within device power, data and local policy limits. |
+| Relay implementation | Go and Zig with identical WSS clients, workloads and limits | Demonstrate protocol parity, predictable memory, sustained throughput, tail latency and a tested rollback before changing the default. |
+
 ## What would justify 1.0?
 
 An application can upgrade using documented API and wire compatibility rules. Operators can reproduce a release, identify supported platforms and diagnose failed connections. Physical network tests establish the recovery limits. Developers can choose embedding or independent processes without inheriting a mandatory hosted service.

@@ -12,13 +12,14 @@ We design for developers outside Octoii and use real product needs to decide wha
 
 | Decision | Consequence |
 | --- | --- |
-| Keep the networking core in Zig with C dependencies. | A consumer building the core should need no Rust or Go toolchain. The standalone Go Relay builds and ships separately. Other languages can drive clients or serve as research references. |
+| Keep the networking core in Zig with C dependencies. | A consumer building the core should need no Rust or Go toolchain. The current Go Relay builds and ships separately. Other languages can drive clients or serve as research references. |
 | Adopt Sans-I/O for protocol logic we own. | Supply time, network input and local decisions explicitly. Return work, events and deadlines to the runtime. Isolate dependencies that require their own sockets, clocks or threads. |
 | Keep one logical reactor per endpoint. | A single executor advances mutable transport state. Blocking and event-driven callers submit work to that same owner. |
 | Permit replacement of OpenSSL QUIC. | Compare complete implementations against identical workloads. Retain the current transport until a candidate demonstrates a material advantage and passes the correctness gates. |
+| Target a Zig Relay alongside the Zig core. | Preserve independent deployment and protocol compatibility. Keep Go as the supported server and reference implementation until a Zig candidate passes the migration gates. |
 | Keep deployment independent. | Applications may embed Net, run it in a separate process or integrate with an optional Control Plane. An Octoii account, an always-on proxy and a virtual network interface are never prerequisites for core operation. |
 
-The first three decisions constrain new work now. A different QUIC implementation, externally driven ICE, UDP relay transport, host-driven execution and a stable C ABI remain proposals. This RFC introduces no new wire format or public API.
+The implementation language and the choice of relay transport are separate decisions. A different QUIC implementation, externally driven ICE, UDP relay transport, host-driven execution and a stable C ABI remain proposals. This RFC introduces no new wire format or public API.
 
 ## 2. One service, from lookup to recovery
 
@@ -109,6 +110,26 @@ A prototype must cover UDP over IPv4 and IPv6, host and server-reflexive candida
 Retain secure WebSocket transport for environments where direct UDP is unavailable. Wslay becomes a candidate if maintaining frame parsing, fragmentation and control handling becomes costly. It would leave TLS, HTTP upgrade, relay authorization, backpressure and reconnection to Net.
 
 Evaluate a UDP Relay only for networks where both devices can reach a public UDP service but cannot reach each other directly. Compare it with WSS under loss and congestion, especially when TCP retransmission delays unrelated inner streams. Require authenticated routing, bounded queues, quotas, congestion behavior, revocation and generation isolation before deployment. Keep application traffic encrypted end to end.
+
+### Relay implementation and migration
+
+The long-term target is a standalone Zig Relay with a forwarding core that an application could also embed. Embedding must require an explicit operator decision. An ordinary endpoint never becomes a relay by joining a network.
+
+Separate session control from packet forwarding within one deployable service. Session control owns registration, leases, contact permissions and revocation. Forwarding enforces those decisions, accounts for queue space and schedules traffic fairly. The optional Control Plane stays outside the packet path. Reuse framing, clocks, buffer accounting and platform I/O where their contracts match. A relay handles many independent sessions, so measure its concurrency needs separately from the per-endpoint reactor.
+
+1. **Establish a Go baseline.** Record idle memory per session, CPU per delivered byte, useful throughput, p99 forwarding delay during bulk traffic, queue drops and recovery time under reconnect churn. Include a small self-hosted machine.
+2. **Compare like for like.** Run both servers against unchanged clients over WSS with identical quotas, TLS requirements, payloads and link conditions. Exercise both relay drafts, duplicate registration, stale return routes, cancellation, slow readers and restart. Verify that neither implementation needs the inner traffic keys.
+3. **Switch only after parity.** Require equivalent behavior, bounded resource use and a demonstrated operational or maintenance benefit. Rehearse rolling back to Go with the same client configuration. Document which sessions need to reconnect. Keep the Go default if the evidence is inconclusive.
+
+A UDP prototype can proceed independently. Compare WSS and UDP on the same implementation before attributing any improvement to a language change. Preserve WSS for networks that block UDP. Evaluate MASQUE [CONNECT-UDP](https://www.rfc-editor.org/rfc/rfc9298.html) as a design reference while retaining peer-scoped routing and explicit destination authorization.
+
+### Multipath and delivery semantics
+
+Evaluate [Multipath QUIC](https://www.rfc-editor.org/rfc/rfc10069.html) as a transport capability when comparing QUIC implementations. The existing carrier switch selects one active path. Simultaneous QUIC paths require negotiated support, explicit mapping to locally permitted carriers and a scheduler. Address discovery remains a separate responsibility.
+
+Start with a validated standby path during Wi-Fi to cellular handover. Compare interruption time, terminal p99, battery cost and cellular bytes against single-path recovery. Verify fallback with a single-path peer. Only then evaluate stream placement, selective redundancy or bandwidth aggregation. Never duplicate application operations to test packet redundancy.
+
+Use reliable streams for commands, terminal bytes, files and approvals. Consider [QUIC DATAGRAM](https://www.rfc-editor.org/rfc/rfc9221.html) for replaceable updates such as cursor positions. Evaluate expiry, forward error correction and congestion algorithms separately when a workload justifies their bandwidth and CPU costs. Protocol version changes alone do not establish performance gains.
 
 ## 6. Path policy and optional coordination
 
