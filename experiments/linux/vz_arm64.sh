@@ -36,7 +36,7 @@ REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 # shellcheck source=../release/deps.env
 source "$REPO_ROOT/experiments/release/deps.env"
 
-MODE="full" # smoke | multi-process | path-policy | full
+MODE="full" # smoke | multi-process | path-policy | e4 | full
 GIT_REF="HEAD"
 OVERLAY_WORKTREE="false"
 OVERLAY_FILES=()
@@ -119,10 +119,11 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: experiments/linux/vz_arm64.sh [options]
-  --mode smoke|multi-process|path-policy|full
+  --mode smoke|multi-process|path-policy|e4|full
                           Verification scope inside ARM64 Linux VM (default: full;
                           multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race;
-                          path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery)
+                          path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery;
+                          e4 runs 0.4.0 E4 cross-interface acceptance rehearsal + multi-interface octoii0/octoii1 + minimal consumer + unit tests)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -149,8 +150,8 @@ USAGE
     esac
 done
 
-if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "full" ]]; then
-    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', or 'full', got '$MODE'" >&2
+if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "e4" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', 'e4', or 'full', got '$MODE'" >&2
     exit 2
 fi
 
@@ -950,6 +951,35 @@ bash experiments/linux/run.sh --self-test
 
 if [[ "${MODE}" == "smoke" ]]; then
     echo "ALL_LINUX_ARM64_VM_SMOKE_CHECKS_PASSED"
+    exit 0
+fi
+
+if [[ "${MODE}" == "e4" ]]; then
+    echo "=== [E4-VM] Native Linux ARM64 VM 0.4.0 E4 Cross-Interface Acceptance Rehearsal ==="
+    OSSL_CACHE="/tmp/octoii-ossl-lib64"
+    OSSL_BUILD="/tmp/octoii-ossl-build"
+    mkdir -p "\$OSSL_CACHE" "\$OSSL_BUILD"
+    tar -xzf /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz -C "\$OSSL_BUILD"
+    (
+        cd "\$OSSL_BUILD/openssl-${OPENSSL_VERSION}"
+        ./Configure linux-aarch64 --prefix="\$OSSL_CACHE" --libdir=lib64 no-tests no-docs >/dev/null
+        make -j"${CPUS}" >/dev/null
+        make install_sw >/dev/null
+    )
+    rm -rf "\$OSSL_BUILD"
+    echo "[ok] Built pinned OpenSSL ${OPENSSL_VERSION} into \$OSSL_CACHE"
+
+    echo "=== [E4-VM.1] Standalone public-API exp-e4-accept + octoii-relay + multi-interface (lo / octoii0 / octoii1) + real ip link del/add ==="
+    ./experiments/e4/rehearse.sh --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE" --linux-multi-if
+
+    echo "=== [E4-VM.2] Native Linux packaged minimal consumer (zero-ICE, PathPolicy + SO_BINDTODEVICE(lo)) ==="
+    ./experiments/consumer/run.sh --minimal --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE"
+
+    echo "=== [E4-VM.3] Native Linux ReleaseSafe zig build test -j2 ==="
+    zig build test -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE" --summary all
+
+    rm -rf "\$OSSL_CACHE"
+    echo "ALL_LINUX_ARM64_VM_E4_CHECKS_PASSED"
     exit 0
 fi
 

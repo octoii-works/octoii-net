@@ -414,6 +414,7 @@ if [[ "$LINUX_MULTI_IF" == "true" ]]; then
     echo "--- [Case 5] Linux Multi-Interface (octoii0 vs octoii1) Cross-Interface & Real Kernel Link Deletion ---"
     create_octoii_if() {
         local dev="$1" ip4="$2" ip6="$3"
+        modprobe dummy 2>/dev/null || true
         if ! ip link add "$dev" type dummy 2>/dev/null; then
             ip tuntap add dev "$dev" mode tun
         fi
@@ -452,9 +453,14 @@ if [[ "$LINUX_MULTI_IF" == "true" ]]; then
     for _ in $(seq 1 60); do [[ -s "$MDIR/cross/h.ready" ]] && break; sleep 0.05; done
     CTICKET="$(sed -n 's/.*ticket=\([^ ]*\).*/\1/p' "$MDIR/cross/h.ready")"
     "$ACCEPT_BIN" client --identity "$MDIR/cross/client.seed" --ticket "$CTICKET" --iface "octoii0" --forbidden-trap "$T_LO_ADDR" --expect-fail-connect --label "neg_octoii0_vs_octoii1" >"$MDIR/cross/c.out" 2>"$MDIR/cross/c.err"
+    check_log_clean "client(neg_octoii0_vs_octoii1)" 0 "$MDIR/cross/c.err"
     grep "E4_NEG_PASS" "$MDIR/cross/c.err"
+    set +e
     kill -TERM "$CHPID" 2>/dev/null || true
-    wait "$CHPID" 2>/dev/null || true
+    wait "$CHPID"
+    CH_RC=$?
+    set -e
+    check_log_clean "host(neg_octoii0_vs_octoii1)" "$CH_RC" "$MDIR/cross/h.err"
 
     # Case 5c: Relay-only + pinned to octoii0 with REAL `ip link del octoii0` -> `SIGUSR1` -> recreate `octoii0` (new ifindex!) -> `SIGUSR1`!
     L5DIR="$WORK/case_linux_link_outage"
