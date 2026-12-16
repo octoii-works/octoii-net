@@ -5789,7 +5789,7 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     var ca_ptr: [*c]u8 = null;
     const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
     try tmp.dir.writeFile(io, .{ .sub_path = "ca.pem", .data = ca_ptr[0..ca_len] });
-    const ca_path_z = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/ca.pem", .{tmp.sub_path}, 0);
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca.pem", alloc);
     defer alloc.free(ca_path_z);
 
     const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
@@ -6268,6 +6268,7 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
     //    wrong ALPN + denied admission + bad `CA:TRUE` cert concurrently on ONE client Endpoint.
     {
         const good_id = try Identity.fromSeed(@splat(0xC4));
+        const other_id = try Identity.fromSeed(@splat(0xC8));
         const deny_id = try Identity.fromSeed(@splat(0xC5));
         const ca_id = try Identity.fromSeed(@splat(0xC6));
         const fake_id = try Identity.fromSeed(@splat(0xC7));
@@ -6286,6 +6287,14 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
         defer good_srv.shutdown();
         try good_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
 
+        var other_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = other_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer other_srv.deinit();
+        defer other_srv.shutdown();
+        try other_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
         var deny_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = deny_id,
             .listen_address = .{ .ip4 = .loopback(0) },
@@ -6303,7 +6312,7 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
         try ca_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
 
         try cli.enrollPeer(good_id.peerId(), &.{.{ .address = good_srv.listenAddress().? }});
-        try cli.enrollPeer(fake_id.peerId(), &.{.{ .address = good_srv.listenAddress().? }});
+        try cli.enrollPeer(fake_id.peerId(), &.{.{ .address = other_srv.listenAddress().? }});
         try cli.enrollPeer(deny_id.peerId(), &.{.{ .address = deny_srv.listenAddress().? }});
         try cli.enrollPeer(ca_id.peerId(), &.{.{ .address = ca_srv.listenAddress().? }});
 
@@ -6321,9 +6330,17 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
                 var ss = sc.acceptStreamWithOptions(.{ .timeout_ms = 2000 }) catch return;
                 defer ss.close();
                 var b: [16]u8 = undefined;
-                const n = ss.readWithOptions(&b, .{ .timeout_ms = 2000 }) catch return;
-                ss.writeAllWithOptions(b[0..n], .{ .timeout_ms = 2000 }) catch return;
+                var got: usize = 0;
+                while (got < "5way-ok".len) {
+                    const n = ss.readWithOptions(b[got..], .{ .timeout_ms = 2000 }) catch return;
+                    if (n == 0) return;
+                    got += n;
+                }
+                ss.writeAllWithOptions(b[0..got], .{ .timeout_ms = 2000 }) catch return;
                 ss.finishWrite() catch {};
+                // Wait for client FIN before closing `sc` so we never race CONNECTION_CLOSE against reply delivery.
+                var eof_b: [8]u8 = undefined;
+                _ = ss.readWithOptions(&eof_b, .{ .timeout_ms = 2000 }) catch {};
             }
         }.acceptAndEcho, .{ &good_srv, alpn });
         try g.concurrent(io, struct {
@@ -6334,8 +6351,14 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
                 defer s_h.close();
                 s_h.writeAllWithOptions("5way-ok", .{ .timeout_ms = 2000 }) catch return;
                 var b: [16]u8 = undefined;
-                const n = s_h.readWithOptions(&b, .{ .timeout_ms = 2000 }) catch return;
-                if (std.mem.eql(u8, b[0..n], "5way-ok")) ok.store(true, .release);
+                var got: usize = 0;
+                while (got < "5way-ok".len) {
+                    const n = s_h.readWithOptions(b[got..], .{ .timeout_ms = 2000 }) catch return;
+                    if (n == 0) break;
+                    got += n;
+                }
+                s_h.finishWrite() catch {};
+                if (std.mem.eql(u8, b[0..got], "5way-ok")) ok.store(true, .release);
             }
         }.run, .{ &cli, good_id.peerId(), alpn, &good_ok });
         try g.concurrent(io, struct {
