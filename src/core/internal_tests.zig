@@ -6825,12 +6825,19 @@ test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-sli
         }
 
         // 3d. Peer connection close while `submitWrite` is parked -> `error.ConnectionLost`, 0 leaks.
+        // Use a dedicated fresh connection so 3c's exhausted connection-level MAX_DATA window
+        // cannot block the initial stream frame before 3d's backpressure loop begins.
         {
-            var c_st = try c_conn.openStream();
+            var c_conn_d = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+            defer c_conn_d.close();
+            var s_conn_d = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+            defer s_conn_d.close();
+
+            var c_st = try c_conn_d.openStream();
             defer c_st.close();
             const op0 = try cli.submitWrite(&c_st, "!");
             _ = try awaitOp(io, &cli, op0, 2000);
-            var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            var s_st = try s_conn_d.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
             defer s_st.close();
 
             var parked_op: ?endpoint.OpId = null;
@@ -6847,7 +6854,7 @@ test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-sli
             }
             const op_lost = parked_op orelse return error.ExpectedBackpressure;
             s_st.close();
-            s_conn.close();
+            s_conn_d.close();
             const res_lost = try awaitOp(io, &cli, op_lost, 3000);
             switch (res_lost) {
                 .err => |e| try std.testing.expect(e == error.ConnectionLost or e == error.StreamReset),
