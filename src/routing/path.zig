@@ -147,7 +147,10 @@ pub fn parseQuicHeader(datagram: []const u8) ?QuicHeader {
 /// implementations must not reenter the SDK, wait for traffic or retain slices.
 pub const Carrier = struct {
     context: *anyopaque,
-    send: *const fn (*anyopaque, []const u8) void,
+    /// Returns `true` iff the carrier backend accepted the datagram for local
+    /// transmission; returns `false` if local submission was explicitly rejected
+    /// (e.g. policy invalid, handle closed, or backend error).
+    send: *const fn (*anyopaque, []const u8) bool,
     receive: *const fn (*anyopaque, []u8) ?usize,
 };
 
@@ -195,10 +198,7 @@ pub const Route = struct {
     count: usize = 0,
 
     pub fn sendDirect(self: *const Route, socket: *const std.Io.net.Socket, io: std.Io, data: []const u8) bool {
-        if (self.carrier) |c| {
-            c.send(c.context, data);
-            return true;
-        }
+        if (self.carrier) |c| return c.send(c.context, data);
         if (self.ice_checks != null) return false; // Never send UDP to a synthetic ICE tuple.
         const dest = self.direct();
         socket.send(io, &dest, data) catch return false;

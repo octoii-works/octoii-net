@@ -317,13 +317,13 @@ const Juice = struct {
         return .{ .context = self, .send = send, .receive = receive };
     }
 
-    fn send(ctx: *anyopaque, data: []const u8) void {
+    fn send(ctx: *anyopaque, data: []const u8) bool {
         const self: *Juice = @ptrCast(@alignCast(ctx));
-        if (!self.isPolicyValid()) return;
-        const h = self.handle orelse return;
+        if (!self.isPolicyValid()) return false;
+        const h = self.handle orelse return false;
         var scratch: [probe.size]u8 = undefined;
         const packet = packets.encode(data, &scratch);
-        _ = c.juice_send(h, packet.ptr, packet.len);
+        return c.juice_send(h, packet.ptr, packet.len) == c.JUICE_ERR_SUCCESS;
     }
 
     fn enqueue(_: ?*c.juice_agent_t, data: [*c]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void {

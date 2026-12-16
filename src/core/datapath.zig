@@ -111,6 +111,7 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
             .send => {
                 const conns = engine.connections.items;
                 var sent = false;
+                var send_failed = false;
                 if (conns.len > 0) {
                     if (state.misses > 0) route.probe_cursor +%= 1;
                     const start_idx = route.probe_cursor % conns.len;
@@ -125,16 +126,36 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
                         var packet: [probe.size]u8 = undefined;
                         probe.request(&packet, tx, keys.send);
                         if (!route.sendDirect(&port.socket, ep.io, &packet)) {
-                            state.cancelUnsent(now, route.tracker);
+                            send_failed = true;
+                            out.did_work = true;
+                            switch (state.onSendFailed(now, route.active == .direct, route.tracker)) {
+                                .retry_later => {},
+                                .fallback_local_unavailable => {
+                                    route.choose(.relay, .address_changed);
+                                    if (route.ice_checks != null) {
+                                        route.ice_epoch +%= 1;
+                                        ep.detachRouteIceLocked(route, .address_changed);
+                                    }
+                                    if (route.failed or route.direct_relay_lost) {
+                                        route.direct_relay_lost = false;
+                                        for (engine.connections.items) |c_item| {
+                                            if (!c_item.closed and c_item.ephemeral_route == null and c_item.peer_id.eql(route.peer)) {
+                                                c_item.closeLocked(error.ConnectionLost, false);
+                                            }
+                                        }
+                                    }
+                                },
+                            }
                             break;
                         }
+                        state.onSendSucceeded();
                         route.probe_cursor = idx;
                         sent = true;
                         out.did_work = true;
                         break;
                     }
                 }
-                if (!sent and state.challenge == null) {
+                if (!sent and !send_failed and state.challenge == null) {
                     // Idle bindings generate no network traffic.
                     state.deferIdle(now);
                 }

@@ -561,13 +561,13 @@ fn runAdaptiveProbeSuite(
     var clock = VirtualClock{};
     var direct = false;
 
-    // 1. Local send failure (`cancelUnsent`): must release timer immediately and count ZERO remote misses!
+    // 1. Transient local send failure (`onSendFailed`): must release timer immediately and count ZERO remote misses!
     {
         var tx: probe.Tx = undefined;
         rand.bytes(&tx);
         if (s.tick(clock.now_ns, direct, &tracker) != .send) return error.ExpectedAdaptiveSend;
         if (!s.start(clock.now_ns, tx, &tracker)) return error.ExpectedTimerReserve;
-        s.cancelUnsent(clock.now_ns, &tracker);
+        if (s.onSendFailed(clock.now_ns, direct, &tracker) != .retry_later) return error.ExpectedRetryLater;
         if (s.misses != 0 or tracker.snapshot().active_timers != 0) {
             obs.unsent_false_misses += 1;
         } else {

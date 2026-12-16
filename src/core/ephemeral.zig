@@ -282,7 +282,7 @@ pub const EphemeralRelayRoute = struct {
             if (self.failed or self.revoked or self.detached) continue;
             if (self.active == .direct) {
                 if (self.carrier) |car| {
-                    car.send(car.context, buf[0..pkt.len]);
+                    _ = car.send(car.context, buf[0..pkt.len]);
                 }
                 continue;
             }
@@ -577,7 +577,7 @@ pub fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *
                 if (!state.handleRequest(now_ns)) return;
                 var buf: [probe.size]u8 = undefined;
                 probe.success(&buf, message.tx, keys.send, r.logical);
-                if (r.carrier) |car| car.send(car.context, &buf);
+                if (r.carrier) |car| _ = car.send(car.context, &buf);
             },
             .success => {
                 if (state.reply(now_ns, message.tx, &ep.tracker) and r.active == .relay) {
@@ -646,6 +646,7 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
             .send => {
                 const conns = l.connections.items;
                 var sent = false;
+                var send_failed = false;
                 if (conns.len > 0) {
                     if (state.misses > 0) r.probe_cursor +%= 1;
                     const start_idx = r.probe_cursor % conns.len;
@@ -656,20 +657,42 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                         const keys = conn.probeKeys() orelse continue;
                         var tx: probe.Tx = undefined;
                         ep.io.random(&tx);
-                        if (r.carrier) |car| {
-                            if (!state.start(now_ns, tx, &ep.tracker)) break;
-                            var packet: [probe.size]u8 = undefined;
-                            probe.request(&packet, tx, keys.send);
-                            car.send(car.context, &packet);
-                            r.probe_cursor = idx;
-                            sent = true;
+                        if (!state.start(now_ns, tx, &ep.tracker)) break;
+                        var packet: [probe.size]u8 = undefined;
+                        probe.request(&packet, tx, keys.send);
+                        const send_ok = if (r.carrier) |car| car.send(car.context, &packet) else false;
+                        if (!send_ok) {
+                            send_failed = true;
                             out.did_work = true;
+                            switch (state.onSendFailed(now_ns, r.active == .direct, &ep.tracker)) {
+                                .retry_later => {},
+                                .fallback_local_unavailable => {
+                                    r.choose(.relay, .address_changed);
+                                    r.last_activity_ns = now_ns;
+                                    if (r.ice_checks != null) {
+                                        r.ice_epoch +%= 1;
+                                        detachEphemeralIceLocked(ep, r, .address_changed);
+                                    }
+                                    if (r.relay_failed) {
+                                        r.failed = true;
+                                        for (l.connections.items) |c_item| {
+                                            if (!c_item.closed and c_item.ephemeral_route == r) {
+                                                c_item.closeLocked(error.ConnectionLost, false);
+                                            }
+                                        }
+                                    }
+                                },
+                            }
                             break;
                         }
+                        state.onSendSucceeded();
+                        r.probe_cursor = idx;
+                        sent = true;
+                        out.did_work = true;
                         break;
                     }
                 }
-                if (!sent and state.challenge == null) {
+                if (!sent and !send_failed and state.challenge == null) {
                     state.deferIdle(now_ns);
                 }
             },

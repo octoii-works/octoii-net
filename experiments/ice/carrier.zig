@@ -17,15 +17,18 @@ pub const Queue = struct {
         return .{ .context = self, .send = send, .receive = receive };
     }
 
-    fn transmit(self: *Queue, data: []const u8) void {
-        if (self == &single) return sendIce(data.ptr, data.len);
-        if (!self.ready.load(.acquire)) return;
-        const agent = self.agent.?;
+    fn transmit(self: *Queue, data: []const u8) bool {
+        if (self == &single) {
+            sendIce(data.ptr, data.len);
+            return true;
+        }
+        if (!self.ready.load(.acquire)) return false;
+        const agent = self.agent orelse return false;
         if (self.outage.load(.acquire)) {
             if (data[0] & 0x40 != 0) _ = self.dropped.fetchAdd(1, .monotonic);
-            return;
+            return true;
         }
-        if (juice_send(agent, data.ptr, data.len) != 0) @panic("ICE send failed");
+        return juice_send(agent, data.ptr, data.len) == 0;
     }
 };
 
@@ -33,10 +36,10 @@ var single: Queue = .{};
 extern fn juice_send(agent: *anyopaque, bytes: [*]const u8, len: usize) c_int;
 extern fn sendIce(bytes: [*]const u8, len: usize) void;
 
-fn send(ctx: *anyopaque, data: []const u8) void {
+fn send(ctx: *anyopaque, data: []const u8) bool {
     const q: *Queue = @ptrCast(@alignCast(ctx));
     var packet: [probe.size]u8 = undefined;
-    q.transmit(packets.encode(data, &packet));
+    return q.transmit(packets.encode(data, &packet));
 }
 
 export fn queueIce(bytes: [*]const u8, len: usize) c_int {

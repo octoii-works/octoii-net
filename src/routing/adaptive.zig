@@ -19,6 +19,7 @@ pub const Config = struct {
 
 pub const Reason = enum { initial, manual, direct_validated, direct_timeout, address_changed };
 pub const Action = enum { wait, send, fallback };
+pub const SendFailOutcome = enum { retry_later, fallback_local_unavailable };
 
 pub const State = struct {
     config: Config,
@@ -29,6 +30,9 @@ pub const State = struct {
     challenge: ?struct { tx: probe.Tx, sent: i96, expires: i96 } = null,
     hits: u8 = 0,
     misses: u8 = 0,
+    /// Consecutive local-submission failures (socket error / carrier rejected send),
+    /// tracked separately from remote probe timeout `misses`.
+    local_send_failures: u8 = 0,
     rtt_ns: ?u64 = null,
     /// Monotonic generation incremented on every `networkChanged` so stale path evidence
     /// is explicitly fenced across network transitions.
@@ -71,12 +75,36 @@ pub const State = struct {
         self.next = now +| 100 * ms;
     }
 
-    /// Cancel an un-transmitted challenge when local socket/carrier send fails immediately,
-    /// releasing its timer without incrementing `misses` (RFC-0009 §S2: never start a remote
-    /// probe timeout for a packet that failed to leave the local endpoint).
-    pub fn cancelUnsent(self: *State, now: i96, tracker: *Tracker) void {
+    /// Record that the transport/carrier backend accepted the probe packet locally.
+    pub fn onSendSucceeded(self: *State) void {
+        self.local_send_failures = 0;
+    }
+
+    /// Record that local socket/carrier submission explicitly failed (`sendDirect == false`):
+    /// - Releases the probe timer immediately without incrementing remote `misses` (RFC-0009 §S2).
+    /// - Transient failures back off cleanly (preventing busy-spin).
+    /// - Persistent local unavailability (`>= max(3, config.fail_after)` consecutive failures)
+    ///   while `direct == true` triggers `.fallback_local_unavailable` with `min_dwell_ms` armed.
+    pub fn onSendFailed(self: *State, now: i96, direct: bool, tracker: *Tracker) SendFailOutcome {
         self.cancel(tracker);
-        self.next = now +| 100 * ms;
+        self.local_send_failures +|= 1;
+        const threshold: u8 = @max(@as(u8, 3), self.config.fail_after);
+        if (direct and self.local_send_failures >= threshold) {
+            self.hits = 0;
+            self.local_send_failures = 0;
+            self.promote_at = now +| @as(i96, self.config.min_dwell_ms) * ms;
+            self.next = now +| @as(i96, self.config.interval_ms) * ms;
+            return .fallback_local_unavailable;
+        }
+        const base_ns: i96 = @min(@as(i96, 100) * ms, @as(i96, self.config.interval_ms) * ms);
+        if (direct) {
+            self.next = now +| base_ns;
+        } else {
+            const max_ns: i96 = @as(i96, self.config.interval_ms) * ms << 3;
+            const shift: u3 = @intCast(@min(self.local_send_failures - 1, 3));
+            self.next = now +| @min(base_ns << shift, max_ns);
+        }
+        return .retry_later;
     }
 
     pub fn tick(self: *State, now: i96, direct: bool, tracker: *Tracker) Action {
@@ -110,6 +138,7 @@ pub const State = struct {
         self.cancel(tracker);
         self.rtt_ns = @intCast(now - c.sent);
         self.misses = 0;
+        self.local_send_failures = 0;
         self.hits +|= 1;
         return self.hits >= self.config.promote_after and now >= self.promote_at;
     }
@@ -154,27 +183,58 @@ test "wake invalidates outstanding checks and the earlier receive window" {
     try std.testing.expectEqual(Action.send, s.tick(20, false, &tracker));
 }
 
-test "cancelUnsent releases timer without counting remote miss and handleRequest rate-limits" {
+test "onSendFailed distinguishes transient vs persistent local send failures and handleRequest rate-limits" {
     var tracker = Tracker.init(.{}, std.testing.io);
     var s = State{ .config = .{ .interval_ms = 200, .timeout_ms = 50, .min_dwell_ms = 500, .promote_after = 2, .fail_after = 2 } };
     const tx: probe.Tx = @splat(9);
 
+    // Transient local send failures #1 and #2: release timer immediately, keep remote `misses == 0`,
+    // back off 100ms (zero busy-spin), do NOT prematurely trigger fallback!
     try std.testing.expect(s.start(100 * ms, tx, &tracker));
     try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
     try std.testing.expectEqual(150 * ms, s.nextDeadlineNs());
-
-    // Local send failure cancels challenge without recording a remote miss or fallback.
-    s.cancelUnsent(100 * ms, &tracker);
+    try std.testing.expectEqual(SendFailOutcome.retry_later, s.onSendFailed(100 * ms, true, &tracker));
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
     try std.testing.expectEqual(@as(u8, 0), s.misses);
+    try std.testing.expectEqual(@as(u8, 1), s.local_send_failures);
     try std.testing.expectEqual(200 * ms, s.nextDeadlineNs());
     try std.testing.expectEqual(Action.wait, s.tick(199 * ms, true, &tracker));
     try std.testing.expectEqual(Action.send, s.tick(200 * ms, true, &tracker));
 
+    // Success resets `local_send_failures` streak cleanly!
+    try std.testing.expect(s.start(200 * ms, tx, &tracker));
+    s.onSendSucceeded();
+    try std.testing.expectEqual(@as(u8, 0), s.local_send_failures);
+    s.cancel(&tracker);
+
+    // Persistent local unavailability while `direct == true` (3 consecutive failures >= max(3, fail_after)):
+    // returns `.fallback_local_unavailable`, clears timer & hits, arms `promote_at` dwell!
+    for (0..3) |attempt| {
+        const t = (300 + @as(i96, @intCast(attempt)) * 100) * ms;
+        try std.testing.expect(s.start(t, tx, &tracker));
+        const outcome = s.onSendFailed(t, true, &tracker);
+        try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
+        try std.testing.expectEqual(@as(u8, 0), s.misses);
+        if (attempt < 2) {
+            try std.testing.expectEqual(SendFailOutcome.retry_later, outcome);
+        } else {
+            try std.testing.expectEqual(SendFailOutcome.fallback_local_unavailable, outcome);
+            try std.testing.expectEqual(t + 500 * ms, s.promote_at);
+        }
+    }
+
+    // While already on Relay (`direct == false`), local send failures back off exponentially without fallback.
+    try std.testing.expect(s.start(700 * ms, tx, &tracker));
+    try std.testing.expectEqual(SendFailOutcome.retry_later, s.onSendFailed(700 * ms, false, &tracker));
+    try std.testing.expectEqual(800 * ms, s.nextDeadlineNs());
+    try std.testing.expect(s.start(800 * ms, tx, &tracker));
+    try std.testing.expectEqual(SendFailOutcome.retry_later, s.onSendFailed(800 * ms, false, &tracker));
+    try std.testing.expectEqual(1000 * ms, s.nextDeadlineNs());
+
     // Inbound request rate-limit (50ms) and peer receive window (3 * interval_ms = 600ms).
-    try std.testing.expect(s.handleRequest(300 * ms));
-    try std.testing.expect(!s.handleRequest(349 * ms));
-    try std.testing.expect(s.handleRequest(350 * ms));
-    try std.testing.expect(s.isPeerDirectReceiveAllowed(949 * ms));
-    try std.testing.expect(!s.isPeerDirectReceiveAllowed(950 * ms));
+    try std.testing.expect(s.handleRequest(1100 * ms));
+    try std.testing.expect(!s.handleRequest(1149 * ms));
+    try std.testing.expect(s.handleRequest(1150 * ms));
+    try std.testing.expect(s.isPeerDirectReceiveAllowed(1749 * ms));
+    try std.testing.expect(!s.isPeerDirectReceiveAllowed(1750 * ms));
 }

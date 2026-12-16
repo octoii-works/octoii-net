@@ -1619,10 +1619,11 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
         cli_to_srv: Queue = .{},
         blackhole: std.atomic.Value(bool) = .init(false),
 
-        fn sendFromServer(raw: *anyopaque, data: []const u8) void {
+        fn sendFromServer(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.blackhole.load(.acquire)) return;
+            if (self.blackhole.load(.acquire)) return true; // Simulates network drop after local submit.
             self.srv_to_cli.push(data);
+            return true;
         }
         fn recvAtServer(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2416,19 +2417,21 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
         c2s: Q = .{},
         s2c: Q = .{},
         blackhole: std.atomic.Value(bool) = .init(false),
-        fn cliSend(raw: *anyopaque, data: []const u8) void {
+        fn cliSend(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.blackhole.load(.acquire)) return;
+            if (self.blackhole.load(.acquire)) return true;
             self.c2s.push(self.io, data);
+            return true;
         }
         fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.s2c.pop(self.io, out);
         }
-        fn srvSend(raw: *anyopaque, data: []const u8) void {
+        fn srvSend(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.blackhole.load(.acquire)) return;
+            if (self.blackhole.load(.acquire)) return true;
             self.s2c.push(self.io, data);
+            return true;
         }
         fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2732,19 +2735,21 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
         srv_wake: *wake.WakeSignal,
         c2s: Q = .{},
         s2c: Q = .{},
-        fn cliSend(raw: *anyopaque, data: []const u8) void {
+        fn cliSend(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.c2s.push(self.io, data);
             self.srv_wake.signal();
+            return true;
         }
         fn cliRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.s2c.pop(self.io, out);
         }
-        fn srvSend(raw: *anyopaque, data: []const u8) void {
+        fn srvSend(raw: *anyopaque, data: []const u8) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.s2c.push(self.io, data);
             self.cli_wake.signal();
+            return true;
         }
         fn srvRecv(raw: *anyopaque, out: []u8) ?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -9105,4 +9110,229 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     try std.testing.expect(srv_conn.isClosed());
     try std.testing.expectEqual(@as(usize, 0), ep_srv.budgetSnapshot().queued_bytes);
     try std.testing.expectEqual(@as(u32, 0), ep_srv.budgetSnapshot().active_timers);
+}
+
+test "E1 carrier local send rejection distinguishes transient retry vs persistent local-unavailable fallback on static and ephemeral routes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const alpn = "octoii.e1.carrier-send-fail/1";
+
+    const srv_id = try Identity.fromSeed(@splat(0x94));
+    const cli_id = try Identity.fromSeed(@splat(0x95));
+    const cli_peer = cli_id.peerId();
+
+    var srv_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer srv_ep.deinit();
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv_ep.registerProtocol(alpn, .{ .admission_fn = admitAll, .allow_direct_ice = true });
+
+    var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer cli_ep.deinit();
+
+    // Establish a real QUIC connection on `srv_ep` so `conn.probeKeys()` returns valid TLS exporter keys.
+    var cli_conn = try cli_ep.connectWithOptions(srv_id.peerId(), alpn, .{
+        .timeout_ms = 2000,
+        .candidates = &.{.{ .address = srv_ep.listenAddress().? }},
+    });
+    defer cli_conn.close();
+    var srv_conn = try srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
+    defer srv_conn.close();
+
+    const ControllableCarrier = struct {
+        accept_send: std.atomic.Value(bool) = .init(false),
+        send_calls: std.atomic.Value(u32) = .init(0),
+
+        fn sendFn(raw: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.send_calls.fetchAdd(1, .acq_rel);
+            return self.accept_send.load(.acquire);
+        }
+        fn recvFn(_: *anyopaque, _: []u8) ?usize {
+            return null;
+        }
+        fn carrier(self: *@This()) path.Carrier {
+            return .{ .context = self, .send = sendFn, .receive = recvFn };
+        }
+    };
+
+    const st = srv_ep.state.?;
+    const l = st.listener.?;
+    const cfg = adaptive.Config{
+        .interval_ms = 100,
+        .timeout_ms = 50,
+        .min_dwell_ms = 400,
+        .promote_after = 2,
+        .fail_after = 2,
+    };
+
+    // Part A: Static route (`datapath.tickPaths`) — transient local send failure vs persistent local unavailability.
+    {
+        var car = ControllableCarrier{};
+        var static_route = path.Route{
+            .logical = .{ .ip4 = .loopback(49501) },
+            .peer = cli_peer,
+            .active = .direct,
+            .opening = false,
+            .tracker = &st.tracker,
+            .carrier = car.carrier(),
+            .auto = .{ .config = cfg },
+            .reason = .direct_validated,
+        };
+        var route_ptrs = [_]*path.Route{&static_route};
+
+        l.mutex.lockUncancelable(io);
+        const saved_routes = l.port.routes;
+        l.port.routes = &route_ptrs;
+        defer {
+            l.port.routes = saved_routes;
+            static_route.stopProbing();
+            l.mutex.unlock(io);
+        }
+
+        // 1. Transient local rejection #1: timer returned immediately, remote `misses == 0`,
+        //    route stays `.direct`, `next` backed off (> now, no busy-spin!).
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        static_route.auto.?.next = t0 - 1;
+        tickPaths(st, l);
+        try std.testing.expectEqual(@as(u32, 1), car.send_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+        try std.testing.expectEqual(@as(u8, 0), static_route.auto.?.misses);
+        try std.testing.expectEqual(@as(u8, 1), static_route.auto.?.local_send_failures);
+        try std.testing.expectEqual(path.Kind.direct, static_route.active);
+        try std.testing.expect(static_route.auto.?.next > t0);
+
+        // 2. Backend recovers on next probe: accepted send resets `local_send_failures == 0` and reserves 1 timer!
+        car.accept_send.store(true, .release);
+        static_route.auto.?.next = std.Io.Clock.awake.now(io).nanoseconds - 1;
+        tickPaths(st, l);
+        try std.testing.expectEqual(@as(u8, 0), static_route.auto.?.local_send_failures);
+        try std.testing.expectEqual(@as(u32, 1), st.tracker.snapshot().active_timers);
+        static_route.auto.?.cancel(&st.tracker);
+
+        // 3. Persistent local unavailability (3 consecutive rejections while `.direct`):
+        //    falls back explicitly to `.relay` (`.address_changed`), releases timer, `misses == 0`!
+        car.accept_send.store(false, .release);
+        for (0..3) |attempt| {
+            static_route.auto.?.next = std.Io.Clock.awake.now(io).nanoseconds - 1;
+            tickPaths(st, l);
+            try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+            try std.testing.expectEqual(@as(u8, 0), static_route.auto.?.misses);
+            if (attempt < 2) {
+                try std.testing.expectEqual(path.Kind.direct, static_route.active);
+            } else {
+                try std.testing.expectEqual(path.Kind.relay, static_route.active);
+                try std.testing.expectEqual(adaptive.Reason.address_changed, static_route.reason);
+                try std.testing.expectEqual(@as(u64, 1), static_route.switches);
+            }
+        }
+    }
+
+    // Part B: Ephemeral route (`ephemeral.tickEphemeralIceLocked`) with `relay_failed = true`:
+    //         transient failure stays `.direct`; persistent local carrier failure falls back AND
+    //         closes the surviving-direct connection with `ConnectionLost` (zero leaked timers)!
+    {
+        const tickEphOnReactor = struct {
+            fn f(ep_st: *EndpointState, eng: *ListenerEngine) void {
+                const Op = struct {
+                    node: cmd.CmdNode,
+                    ep: *EndpointState,
+                    engine: *ListenerEngine,
+                    fn exec(node: *cmd.CmdNode) void {
+                        const op: *@This() = @fieldParentPtr("node", node);
+                        op.engine.mutex.lockUncancelable(op.ep.io);
+                        const now = std.Io.Clock.awake.now(op.ep.io).nanoseconds;
+                        _ = ephemeral.tickEphemeralIceLocked(op.ep, op.engine, now);
+                        op.engine.mutex.unlock(op.ep.io);
+                    }
+                };
+                var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep_st, .engine = eng };
+                if (!ep_st.submitReactorCmd(&op.node)) {
+                    eng.mutex.lockUncancelable(ep_st.io);
+                    defer eng.mutex.unlock(ep_st.io);
+                    _ = ephemeral.tickEphemeralIceLocked(ep_st, eng, std.Io.Clock.awake.now(ep_st.io).nanoseconds);
+                }
+            }
+        }.f;
+
+        var car = ControllableCarrier{};
+        const cs = srv_conn.state.?;
+        const eph = try st.allocator().create(ephemeral.EphemeralRelayRoute);
+        eph.* = .{
+            .refs = .init(2), // 1 ref held by `l.ephemeral_routes` + 1 ref held by this test
+            .endpoint = st,
+            .peer = cli_peer,
+            .route_id = 88,
+            .wss_gen = 1,
+            .dgram_pair = try openssl.DgramPair.init(8192),
+            .listener_ssl = null,
+            .logical = .{ .ip4 = .loopback(49502) },
+            .created_ns = 0,
+            .last_activity_ns = 0,
+            .active_refs = 1,
+            .carrier = car.carrier(),
+            .active = .direct,
+            .auto = .{ .config = cfg },
+            .reason = .direct_validated,
+            .relay_failed = true,
+        };
+        defer {
+            var removed_from_list = false;
+            l.mutex.lockUncancelable(io);
+            cs.ephemeral_route = null;
+            for (l.ephemeral_routes.items, 0..) |item, idx| {
+                if (item == eph) {
+                    _ = l.ephemeral_routes.swapRemove(idx);
+                    removed_from_list = true;
+                    break;
+                }
+            }
+            l.mutex.unlock(io);
+            if (removed_from_list) eph.release();
+            eph.release();
+        }
+
+        l.mutex.lockUncancelable(io);
+        try l.ephemeral_routes.append(st.allocator(), eph);
+        cs.ephemeral_route = eph;
+        l.mutex.unlock(io);
+
+        // 2 transient local rejections: stay `.direct`, connection still open, 0 timers, 0 remote misses.
+        for (0..2) |_| {
+            l.mutex.lockUncancelable(io);
+            eph.auto.?.next = std.Io.Clock.awake.now(io).nanoseconds - 1;
+            l.mutex.unlock(io);
+            tickEphOnReactor(st, l);
+            l.mutex.lockUncancelable(io);
+            try std.testing.expectEqual(path.Kind.direct, eph.active);
+            try std.testing.expect(!eph.failed);
+            try std.testing.expect(!cs.closed);
+            try std.testing.expectEqual(@as(u8, 0), eph.auto.?.misses);
+            try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+            l.mutex.unlock(io);
+        }
+
+        // 3rd consecutive local rejection (persistent local unavailability while `relay_failed = true`):
+        // falls back to `.relay`, marks `eph.failed = true`, and terminates `cs` with `ConnectionLost`!
+        l.mutex.lockUncancelable(io);
+        eph.auto.?.next = std.Io.Clock.awake.now(io).nanoseconds - 1;
+        l.mutex.unlock(io);
+        tickEphOnReactor(st, l);
+        l.mutex.lockUncancelable(io);
+        try std.testing.expectEqual(path.Kind.relay, eph.active);
+        try std.testing.expectEqual(adaptive.Reason.address_changed, eph.reason);
+        try std.testing.expect(eph.failed);
+        try std.testing.expect(cs.closed);
+        try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), cs.terminal_err);
+        try std.testing.expectEqual(@as(u32, 0), st.tracker.snapshot().active_timers);
+        l.mutex.unlock(io);
+    }
 }
