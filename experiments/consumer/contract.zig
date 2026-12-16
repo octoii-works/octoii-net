@@ -156,13 +156,13 @@ fn verifyCompileTimeApiContract() void {
         const compat_rst_fn: *const fn (*net.Stream, u64) void = &net.Stream.reset;
 
         _ = .{
-            init_fn,       init_rt_fn,    revoke_fn,      enroll_fn,      update_fn,
-            reg_fn,        unreg_fn,      connect_fn,     connect_opt_fn, accept_fn,
-            accept_opt_fn, open_st_fn,    open_st_opt_fn, open_uni_fn,    open_uni_opt_fn,
-            acc_st_fn,     acc_st_opt_fn, wr_fn,          wr_opt_fn,      wra_fn,
-            wra_opt_fn,    rd_fn,         rd_opt_fn,      fin_fn,         rst_fn,
-            stop_fn,       compat_rst_fn, submit_conn_fn, submit_conn_addr_fn,
-            submit_write_fn, cancel_op_fn,
+            init_fn,       init_rt_fn,    revoke_fn,      enroll_fn,           update_fn,
+            reg_fn,        unreg_fn,      connect_fn,     connect_opt_fn,      accept_fn,
+            accept_opt_fn, open_st_fn,    open_st_opt_fn, open_uni_fn,         open_uni_opt_fn,
+            acc_st_fn,     acc_st_opt_fn, wr_fn,          wr_opt_fn,           wra_fn,
+            wra_opt_fn,    rd_fn,         rd_opt_fn,      fin_fn,              rst_fn,
+            stop_fn,       compat_rst_fn, submit_conn_fn, submit_conn_addr_fn, submit_write_fn,
+            cancel_op_fn,
         };
 
         // Named error set contracts
@@ -884,7 +884,12 @@ fn checkStreamLifecycleCancelPartialAndLimits(io: std.Io, rt: net.Runtime) !void
     srv.shutdown(); // idempotent
     try sg.await(io);
     try check(acc_finished.load(.acquire), "acceptConnection did not finish after shutdown");
-    try check(acc_err == @as(?anyerror, error.EndpointClosed), "shutdown did not wake acceptConnection with EndpointClosed");
+    if (acc_err) |err| {
+        if (err != error.EndpointClosed) {
+            std.debug.print("shutdown accept returned {s}, expected EndpointClosed\n", .{@errorName(err)});
+            return err;
+        }
+    } else return error.UnexpectedConnectionDuringShutdown;
     try expectErr(error.EndpointClosed, srv.enrollPeer(cli.peerId(), &.{}));
     try expectErr(error.EndpointClosed, srv.updatePeerCandidates(cli.peerId(), &.{}));
     try expectErr(error.EndpointClosed, srv.registerProtocol("x/v1", .{ .admission_fn = admitAll }));
@@ -1199,43 +1204,28 @@ fn checkAdmissionReadinessContract(io: std.Io, rt: net.Runtime) !void {
     try assertNoServiceReplyAsync(io, &unapproved, srv_addr);
     try expectErr(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 60 }));
 
-    // 2. Positive control: approved peer receives verified application-layer reply.
+    // Keep the connection alive until the client verifies PONG and the response FIN.
+    // Closing immediately after finishWrite can discard a response still in flight.
     {
-        var g: std.Io.Group = .init;
-        var srv_err: ?anyerror = null;
-        try g.concurrent(io, struct {
-            fn run(ep: *net.Endpoint, out_err: *?anyerror) void {
-                var c = ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 }) catch |e| {
-                    out_err.* = e;
-                    return;
-                };
-                defer c.close();
-                var s = c.acceptStreamWithOptions(.{ .timeout_ms = 2000 }) catch |e| {
-                    out_err.* = e;
-                    return;
-                };
-                defer s.close();
-                var req: [4]u8 = undefined;
-                _ = s.readWithOptions(&req, .{ .timeout_ms = 2000 }) catch |e| {
-                    out_err.* = e;
-                    return;
-                };
-                s.writeAllWithOptions("PONG", .{ .timeout_ms = 2000 }) catch |e| {
-                    out_err.* = e;
-                    return;
-                };
-                s.finishWrite() catch {};
-            }
-        }.run, .{ &srv, &srv_err });
         var c = try ok_cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 2000 });
         defer c.close();
+        var peer = try srv.acceptConnectionWithOptions(alpn, io_opts);
+        defer peer.close();
         var s = try c.openStream();
         defer s.close();
-        try s.writeAllWithOptions("PING", .{ .timeout_ms = 2000 });
-        var rep: [4]u8 = undefined;
-        try check((try s.readWithOptions(&rep, .{ .timeout_ms = 2000 })) == 4 and std.mem.eql(u8, &rep, "PONG"), "approved peer expected PONG");
-        try g.await(io);
-        if (srv_err) |e| return e;
+        try s.writeAllWithOptions("PING", io_opts);
+        var handler = try peer.acceptStreamWithOptions(io_opts);
+        defer handler.close();
+        var buf: [4]u8 = undefined;
+        try readExact(&handler, &buf);
+        try check(std.mem.eql(u8, &buf, "PING"), "expected PING from approved peer");
+        try handler.writeAllWithOptions("PONG", io_opts);
+        try handler.finishWrite();
+        try readExact(&s, &buf);
+        try check(std.mem.eql(u8, &buf, "PONG"), "approved peer expected PONG");
+        try check(try s.readWithOptions(&buf, io_opts) == 0, "missing response FIN");
+        try s.finishWrite();
+        try check(try handler.readWithOptions(&buf, io_opts) == 0, "missing request FIN");
     }
 
     // 3. Server-revoked peer (sync & async) -> NEVER gets service reply, server delivers 0 accepts!
