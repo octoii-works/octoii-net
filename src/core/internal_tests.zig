@@ -3727,6 +3727,8 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     // Submit 4 waves of 64 writes (= 256 normal slots) WITHOUT draining any completions,
     // letting each wave complete on the Reactor (releasing its pooled write buffers while
     // retaining its pre-reserved completion slot until host drain!).
+    // Switch `c_st` to `.bulk` so wave submissions exercise the exact 256-slot ordinary lane.
+    c_st.setClass(.bulk);
     var normal_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer normal_ids.deinit(alloc);
     for (0..4) |_| {
@@ -3742,14 +3744,14 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
         try io.sleep(.fromMilliseconds(30), .awake);
     }
     // Completed-but-undrained ops MUST hold their completion capacity so Wave 5 cannot
-    // exceed the 256-slot normal cap and cause drops!
+    // exceed the 256-slot ordinary cap and cause drops!
     try std.testing.expectEqual(@as(usize, 256), normal_ids.items.len);
     while (true) {
         if (cli.submitWrite(&c_st, "overflow")) |_| {
-            return error.ExpectedResourceExhausted;
+            return error.ExpectedCapacityUnavailable;
         } else |err| switch (err) {
             error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
-            error.ResourceExhausted => break,
+            error.CapacityUnavailable => break,
             else => return err,
         }
     }
@@ -3901,7 +3903,8 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     try io.sleep(.fromMilliseconds(50), .awake);
 
     // Exhaust ALL remaining worker budget on `srv` (so `reserveWorker()` returns ResourceExhausted)
-    // AND exhaust ALL remaining normal op slots (254 more writes -> 256/256 full)!
+    // AND exhaust ALL ordinary op slots (256/256 full via `.bulk` empty writes)!
+    s_st.setClass(.bulk);
     const srv_st = srv.state.?;
     var held_workers: usize = 0;
     while (srv_st.tracker.reserveWorker()) |_| {
@@ -3916,11 +3919,11 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
             try filler_ids.append(alloc, fid.toInt());
         } else |err| switch (err) {
             error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
-            error.ResourceExhausted => break,
+            error.CapacityUnavailable => break,
             else => return err,
         }
     }
-    try std.testing.expectEqual(@as(usize, 254), filler_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 256), filler_ids.items.len);
 
     // 1. `submitRevokePeer` MUST succeed even when ALL workers AND ALL normal op slots are exhausted!
     const op_rev = while (true) {
@@ -5026,8 +5029,11 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
     }
 
-    // 5. Hold `as.inbox_mu` (80ms) -> `submitWrite` returns `error.Busy` in < 25ms (0 leaked slots/pool bufs) & wakes!
+    // 5. Hold `as.inbox_mu` (80ms) -> `.bulk` `submitWrite` returns `error.Busy` in < 25ms
+    //    (0 leaked slots/pool bufs) & wakes; hold `as.protected_inbox.mu` (80ms) -> short
+    //    `.interactive` `submitWrite` returns `error.Busy` in < 25ms & wakes!
     {
+        c_st.setClass(.bulk);
         const before_slots = cli_as.slots.active_count.load(.acquire);
         const before_wakes = cli_waker.fires.load(.acquire);
         var held = std.atomic.Value(bool).init(false);
@@ -5049,6 +5055,28 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(dt_us < 25_000);
         try std.testing.expectEqual(before_slots, cli_as.slots.active_count.load(.acquire));
         try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+
+        c_st.setClass(.interactive);
+        const before_slots_p = cli_as.slots.active_count.load(.acquire);
+        const before_wakes_p = cli_waker.fires.load(.acquire);
+        var held_p = std.atomic.Value(bool).init(false);
+        try g.concurrent(io, struct {
+            fn holdP(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+                as_ptr.protected_inbox.mu.lockUncancelable(my_io);
+                defer as_ptr.protected_inbox.mu.unlock(my_io);
+                ready.store(true, .release);
+                my_io.sleep(.fromMilliseconds(80), .awake) catch {};
+            }
+        }.holdP, .{ io, cli_as, &held_p });
+        while (!held_p.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+
+        const tp0 = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectError(error.Busy, cli.submitWrite(&c_st, "prot-busy"));
+        const dtp_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - tp0, std.time.ns_per_us);
+        try g.await(io);
+        try std.testing.expect(dtp_us < 25_000);
+        try std.testing.expectEqual(before_slots_p, cli_as.slots.active_count.load(.acquire));
+        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes_p);
     }
 
     // 6. Hold `as.pool.mu` (80ms): `submitWrite("x")` returns `error.Busy`, AND `releaseEventBuffer`
@@ -7543,4 +7571,549 @@ test "S2.1: Stream.setClass, Stream.class, and Connection.isClosed are lock-free
 
     try g.await(io);
     try std.testing.expect(dt_us < 10_000);
+}
+
+test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combined saturation with zero-traffic capacity wakes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "s21-progress/v1";
+
+    const AdmitAll = struct {
+        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    };
+    const WakeCounter = struct {
+        fires: std.atomic.Value(u32) = .init(0),
+        fn wakeFn(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.fires.fetchAdd(1, .acq_rel);
+        }
+    };
+    const Helper = struct {
+        fn waitOp(
+            my_io: std.Io,
+            ep: *Endpoint,
+            target: endpoint.OpId,
+            timeout_ms: i64,
+        ) !endpoint.OpResult {
+            var evs: [32]endpoint.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + timeout_ms * std.time.ns_per_ms;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
+                }
+                if (dr.count == 0) {
+                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                    try my_io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+        }
+        fn retryBusyOp(my_io: std.Io, call_res: anytype) !?@typeInfo(@TypeOf(call_res)).error_union.payload {
+            if (call_res) |v| return v else |err| switch (err) {
+                error.Busy => {
+                    try my_io.sleep(.fromMilliseconds(1), .awake);
+                    return null;
+                },
+                else => return err,
+            }
+        }
+    };
+
+    var srv_waker = WakeCounter{};
+    // Small deterministic limits: max_tracked_memory = 1 MiB -> pool_cap = 16 (ordinary = 12, protected = 4, per-owner = 2).
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE6)),
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_tracked_memory = 1 * 1024 * 1024,
+            .max_connections = 8,
+            .max_connections_per_peer = 8,
+            .max_streams_per_connection = 64,
+            .max_total_streams = 128,
+            .max_queued_bytes = 512 * 1024,
+            .max_queued_bytes_per_stream = 64 * 1024,
+            .max_workers = 8,
+        },
+    });
+    defer srv.deinit();
+    try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    defer srv.setHostWaker(null) catch {};
+
+    // Two separate client endpoints sharing the same server Endpoint (and testing same peer identity too).
+    var cli_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE7)),
+        .limits = .{ .max_streams_per_connection = 64, .max_total_streams = 128 },
+    });
+    defer cli_a.deinit();
+    try cli_a.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var cli_b = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = try Identity.fromSeed(@splat(0xE7)), // same peer identity, separate process/endpoint!
+        .limits = .{ .max_streams_per_connection = 64, .max_total_streams = 128 },
+    });
+    defer cli_b.deinit();
+    try cli_b.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+    var c_conn_a = try cli_a.connect(srv.peerId(), alpn);
+    defer c_conn_a.close();
+    var s_conn_a = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn_a.close();
+
+    var c_conn_b = try cli_b.connect(srv.peerId(), alpn);
+    defer c_conn_b.close();
+    var s_conn_b = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s_conn_b.close();
+
+    const srv_st = srv.state.?;
+    const srv_as = srv_st.async_state_atomic.load(.acquire).?;
+    const ord_pool_cap = srv_as.pool.ordinaryCap();
+    try std.testing.expectEqual(@as(usize, 12), ord_pool_cap);
+    try std.testing.expectEqual(@as(usize, 4), srv_as.pool.protected_reserve);
+    try std.testing.expectEqual(@as(usize, 2), srv_as.pool.max_protected_per_owner);
+
+    // =========================================================================
+    // PHASE 1: BufferPool ordinary saturation ONLY (12/12 ordinary buffers held)
+    // =========================================================================
+    {
+        var bulk_c: [12]endpoint.Stream = undefined;
+        var bulk_s: [12]endpoint.Stream = undefined;
+        var held_bufs: [12]endpoint.EventBuffer = undefined;
+        var n_open: usize = 0;
+        var n_held: usize = 0;
+        defer for (0..n_held) |i| srv.releaseEventBuffer(held_bufs[i]);
+        defer for (0..n_open) |i| {
+            bulk_c[i].close();
+            bulk_s[i].close();
+        };
+
+        for (0..ord_pool_cap) |i| {
+            bulk_c[i] = try c_conn_a.openStreamWithOptions(.{ .class = .bulk });
+            try bulk_c[i].writeAllWithOptions("BULK-FILL", .{ .timeout_ms = 2000 });
+            bulk_s[i] = try s_conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            bulk_s[i].setClass(.bulk);
+            n_open += 1;
+
+            const rop = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitRead(&bulk_s[i], 64))) |id| break id;
+            };
+            const res = try Helper.waitOp(io, &srv, rop, 2000);
+            held_bufs[n_held] = res.stream_read.buf;
+            n_held += 1;
+        }
+        try std.testing.expectEqual(ord_pool_cap, srv_as.pool.ordinary_live);
+
+        // 1a. Verify pressure ACTUALLY occurred: Conn A bulk write gets `CapacityUnavailable` (NOT ResourceExhausted)!
+        const sat_w_err = while (true) {
+            if (srv.submitWrite(&bulk_s[0], "should-backpressure")) |_| unreachable else |e| switch (e) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                else => break e,
+            }
+        };
+        try std.testing.expectEqual(error.CapacityUnavailable, sat_w_err);
+
+        // 1b. Per-connection protected cap: Conn A opens 2 unclassified streams and holds 2 protected
+        //     read buffers (its per-conn cap = 2). Conn A's 3rd unclassified stream CANNOT steal the
+        //     remaining 2 protected buffers from Conn B!
+        var hog_c: [2]endpoint.Stream = undefined;
+        var hog_s: [2]endpoint.Stream = undefined;
+        var hog_bufs: [2]endpoint.EventBuffer = undefined;
+        var n_hog: usize = 0;
+        var n_hog_bufs: usize = 0;
+        defer for (0..n_hog_bufs) |i| srv.releaseEventBuffer(hog_bufs[i]);
+        defer for (0..n_hog) |i| {
+            hog_c[i].close();
+            hog_s[i].close();
+        };
+        for (0..2) |i| {
+            hog_c[i] = try c_conn_a.openStream();
+            try hog_c[i].writeAllWithOptions("HOG", .{ .timeout_ms = 2000 });
+            hog_s[i] = try s_conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            n_hog += 1;
+            const hr = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitRead(&hog_s[i], 64))) |id| break id;
+            };
+            const hres = try Helper.waitOp(io, &srv, hr, 2000);
+            hog_bufs[n_hog_bufs] = hres.stream_read.buf;
+            n_hog_bufs += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), srv_as.pool.protected_live);
+
+        // 1c. BEFORE draining Conn A: Conn B accepts a new stream, reads a FRAGMENTED first frame
+        //     ("A" + "BCD" + "EFGH-CTRL") within the 4 KiB cumulative initial-read prefix,
+        //     verifies empty read & cancel do NOT burn prefix, classifies `.control`, sends reply,
+        //     AND opens a new `.interactive` stream from server to Conn B!
+        var ctrl_c = try c_conn_b.openStreamWithOptions(.{ .class = .control });
+        defer ctrl_c.close();
+        try ctrl_c.writeAllWithOptions("A", .{ .timeout_ms = 2000 });
+
+        const acc_b_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_b))) |id| break id;
+        };
+        var ctrl_s = (try Helper.waitOp(io, &srv, acc_b_op, 2000)).stream_accepted;
+        defer ctrl_s.close();
+        try std.testing.expectEqual(@as(u16, 4096), ctrl_s.state.?.initial_read_budget.load(.acquire));
+
+        // Empty read (max_bytes = 0) does NOT burn initial-read prefix!
+        const empty_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 0))) |id| break id;
+        };
+        const empty_res = try Helper.waitOp(io, &srv, empty_op, 2000);
+        try std.testing.expectEqual(@as(usize, 0), empty_res.stream_read.buf.len);
+        try std.testing.expectEqual(@as(u16, 4096), ctrl_s.state.?.initial_read_budget.load(.acquire));
+
+        // Fragment 1: 1 byte ("A") -> deducts EXACTLY 1 byte (4096 -> 4095)!
+        const f1_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+        };
+        const f1_res = (try Helper.waitOp(io, &srv, f1_op, 2000)).stream_read;
+        try std.testing.expectEqualStrings("A", f1_res.buf.slice());
+        srv.releaseEventBuffer(f1_res.buf);
+        try std.testing.expectEqual(@as(u16, 4095), ctrl_s.state.?.initial_read_budget.load(.acquire));
+
+        // Fragment 2 ("BCD") + Fragment 3 ("EFGH-CTRL") -> cumulative deduction!
+        try ctrl_c.writeAllWithOptions("BCD", .{ .timeout_ms = 2000 });
+        const f2_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+        };
+        const f2_res = (try Helper.waitOp(io, &srv, f2_op, 2000)).stream_read;
+        try std.testing.expectEqualStrings("BCD", f2_res.buf.slice());
+        srv.releaseEventBuffer(f2_res.buf);
+        try std.testing.expectEqual(@as(u16, 4092), ctrl_s.state.?.initial_read_budget.load(.acquire));
+
+        try ctrl_c.writeAllWithOptions("EFGH-CTRL", .{ .timeout_ms = 2000 });
+        const f3_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+        };
+        const f3_res = (try Helper.waitOp(io, &srv, f3_op, 2000)).stream_read;
+        try std.testing.expectEqualStrings("EFGH-CTRL", f3_res.buf.slice());
+        srv.releaseEventBuffer(f3_res.buf);
+        try std.testing.expectEqual(@as(u16, 4083), ctrl_s.state.?.initial_read_budget.load(.acquire));
+
+        // Classify non-blockingly and send short control reply while Conn A STILL holds 12/12 ordinary + 2 hog buffers!
+        ctrl_s.setClass(.control);
+        const rep_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitWrite(&ctrl_s, "CTRL-OK"))) |id| break id;
+        };
+        const rep_n = (try Helper.waitOp(io, &srv, rep_op, 2000)).stream_written;
+        try std.testing.expectEqual(@as(usize, 7), rep_n);
+        var cli_rx: [16]u8 = undefined;
+        const rn = try ctrl_c.readWithOptions(cli_rx[0..7], .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("CTRL-OK", cli_rx[0..rn]);
+
+        // Server initiates a new `.interactive` stream on Conn B while ordinary pool is saturated!
+        const open_int_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitOpenStream(&s_conn_b, .{ .class = .interactive }))) |id| break id;
+        };
+        var int_s = (try Helper.waitOp(io, &srv, open_int_op, 2000)).stream_opened;
+        defer int_s.close();
+        const int_w = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitWrite(&int_s, "INT-PUSH"))) |id| break id;
+        };
+        try std.testing.expectEqual(@as(usize, 8), (try Helper.waitOp(io, &srv, int_w, 2000)).stream_written);
+        var int_c = try c_conn_b.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer int_c.close();
+        const irn = try int_c.readWithOptions(cli_rx[0..8], .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("INT-PUSH", cli_rx[0..irn]);
+
+        // 1d. Zero-traffic capacity-return wake: park an ordinary read on Conn A (data already arrived!)
+        //     AND register host write interest (`CapacityUnavailable`), then call `releaseEventBuffer`
+        //     with ZERO unrelated traffic -> BOTH HostWaker AND parked Reactor read wake immediately!
+        try bulk_c[0].writeAllWithOptions("WAKE-ME", .{ .timeout_ms = 2000 });
+        try io.sleep(.fromMilliseconds(20), .awake);
+        const parked_ord_read = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&bulk_s[0], 64))) |id| break id;
+        };
+        try io.sleep(.fromMilliseconds(30), .awake);
+        var tmp_evs: [8]endpoint.EndpointEvent = undefined;
+        try std.testing.expectEqual(@as(usize, 0), srv.drainEvents(&tmp_evs).count);
+        // Re-arm host write interest + rearmHostWaker.
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitWrite(&bulk_s[0], "HOST-WAKE"));
+        _ = srv.rearmHostWaker();
+        const wakes_before = srv_waker.fires.load(.acquire);
+
+        // Release ONE ordinary buffer with ZERO unrelated packets -> wakes BOTH HostWaker & parked read!
+        n_held -= 1;
+        srv.releaseEventBuffer(held_bufs[n_held]);
+        const dl_wake = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (srv_waker.fires.load(.acquire) == wakes_before) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wake) return error.DeadlineExceeded;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        const parked_res = (try Helper.waitOp(io, &srv, parked_ord_read, 2000)).stream_read;
+        try std.testing.expectEqualStrings("WAKE-ME", parked_res.buf.slice());
+        srv.releaseEventBuffer(parked_res.buf);
+
+        // Retrying the previously rejected host write now succeeds immediately!
+        const retry_w = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitWrite(&bulk_s[0], "HOST-WAKE"))) |id| break id;
+        };
+        try std.testing.expectEqual(@as(usize, 9), (try Helper.waitOp(io, &srv, retry_w, 2000)).stream_written);
+    }
+
+    // =========================================================================
+    // PHASE 2: Ordinary OpSlotTable saturation ONLY (256/256) + Combined saturation
+    // =========================================================================
+    {
+        var idle_c = try c_conn_a.openStreamWithOptions(.{ .class = .bulk });
+        defer idle_c.close();
+        try idle_c.writeAllWithOptions("x", .{ .timeout_ms = 2000 });
+        var idle_s = try s_conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer idle_s.close();
+        var one: [1]u8 = undefined;
+        _ = try idle_s.readWithOptions(&one, .{ .timeout_ms = 2000 });
+        idle_s.setClass(.bulk);
+
+        // Fill ALL 256 ordinary slots with pending bulk reads on Conn A.
+        var sat_ops: [256]endpoint.OpId = undefined;
+        for (0..srv_as.normal_cap) |i| {
+            sat_ops[i] = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitRead(&idle_s, 64))) |id| break id;
+            };
+        }
+        // Verify ordinary slot pressure returns `CapacityUnavailable` (NOT ResourceExhausted).
+        const slot_err = while (true) {
+            if (srv.submitRead(&idle_s, 64)) |_| unreachable else |e| switch (e) {
+                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                else => break e,
+            }
+        };
+        try std.testing.expectEqual(error.CapacityUnavailable, slot_err);
+
+        // BEFORE draining Conn A: Conn B STILL succeeds with:
+        // - submitAcceptConnection (new Conn C connects & is accepted!)
+        // - submitAcceptStream + initial read + short `.control` write
+        // - submitOpenStream(.interactive) + short interactive write
+        // - submitCloseStream + submitCloseConnection!
+        const acc_c_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitAcceptConnection(alpn))) |id| break id;
+        };
+        var c_conn_c = try cli_b.connect(srv.peerId(), alpn);
+        defer c_conn_c.close();
+        var s_conn_c = (try Helper.waitOp(io, &srv, acc_c_op, 3000)).connection_accepted;
+
+        var c_st_c = try c_conn_c.openStreamWithOptions(.{ .class = .control });
+        defer c_st_c.close();
+        try c_st_c.writeAllWithOptions("PING-UNDER-SLOT-SAT", .{ .timeout_ms = 2000 });
+
+        const acc_st_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_c))) |id| break id;
+        };
+        var s_st_c = (try Helper.waitOp(io, &srv, acc_st_op, 2000)).stream_accepted;
+        const rd_c_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&s_st_c, 64))) |id| break id;
+        };
+        const rd_c = (try Helper.waitOp(io, &srv, rd_c_op, 2000)).stream_read;
+        try std.testing.expectEqualStrings("PING-UNDER-SLOT-SAT", rd_c.buf.slice());
+        srv.releaseEventBuffer(rd_c.buf);
+
+        s_st_c.setClass(.control);
+        const wr_c_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitWrite(&s_st_c, "PONG-OK"))) |id| break id;
+        };
+        try std.testing.expectEqual(@as(usize, 7), (try Helper.waitOp(io, &srv, wr_c_op, 2000)).stream_written);
+        var pbuf: [16]u8 = undefined;
+        const pn = try c_st_c.readWithOptions(pbuf[0..7], .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("PONG-OK", pbuf[0..pn]);
+
+        // Close stream & connection via dedicated `close` lane while ALL 256 ordinary slots remain full!
+        const cls_st_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitCloseStream(&s_st_c))) |id| break id;
+        };
+        try std.testing.expect(s_st_c.state == null);
+        _ = try Helper.waitOp(io, &srv, cls_st_op, 2000);
+
+        const cls_cn_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitCloseConnection(&s_conn_c))) |id| break id;
+        };
+        try std.testing.expect(s_conn_c.state == null);
+        _ = try Helper.waitOp(io, &srv, cls_cn_op, 2000);
+
+        // Slot capacity-return wake: arm ordinary slot wait, cancel + drain 1 ordinary op -> HostWaker fires!
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitRead(&idle_s, 64));
+        _ = srv.rearmHostWaker();
+        srv.cancelOp(sat_ops[0]);
+        _ = try Helper.waitOp(io, &srv, sat_ops[0], 2000);
+        // After draining sat_ops[0], `releaseSlotWithWake` freed slot 0 and armed retry wake!
+        try std.testing.expect(!srv.rearmHostWaker());
+        const freed_op = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&idle_s, 64))) |id| break id;
+        };
+        sat_ops[0] = freed_op;
+
+        // Clean up all 256 ordinary ops.
+        for (sat_ops) |op_id| srv.cancelOp(op_id);
+        var drained: usize = 0;
+        var evs: [32]endpoint.EndpointEvent = undefined;
+        const dl_d = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (drained < srv_as.normal_cap) {
+            const dr = srv.drainEvents(&evs);
+            drained += dr.count;
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_d) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // =========================================================================
+    // PHASE 2B: COMBINED saturation (BOTH ordinary BufferPool 12/12 AND ordinary OpSlots 256/256!)
+    //           + weighted Reactor fairness (ordinary ops still progress under sustained protected load)
+    // =========================================================================
+    {
+        var c_bulk: [12]endpoint.Stream = undefined;
+        var s_bulk: [12]endpoint.Stream = undefined;
+        var c_held: [12]endpoint.EventBuffer = undefined;
+        var n_cb: usize = 0;
+        var n_ch: usize = 0;
+        defer for (0..n_ch) |i| srv.releaseEventBuffer(c_held[i]);
+        defer for (0..n_cb) |i| {
+            c_bulk[i].close();
+            s_bulk[i].close();
+        };
+
+        for (0..ord_pool_cap) |i| {
+            c_bulk[i] = try c_conn_a.openStreamWithOptions(.{ .class = .bulk });
+            try c_bulk[i].writeAllWithOptions("COMB", .{ .timeout_ms = 2000 });
+            s_bulk[i] = try s_conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            s_bulk[i].setClass(.bulk);
+            n_cb += 1;
+            const rop = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitRead(&s_bulk[i], 64))) |id| break id;
+            };
+            c_held[n_ch] = (try Helper.waitOp(io, &srv, rop, 2000)).stream_read.buf;
+            n_ch += 1;
+        }
+        var comb_slots: [256]endpoint.OpId = undefined;
+        for (0..srv_as.normal_cap) |i| {
+            comb_slots[i] = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitRead(&s_bulk[0], 64))) |id| break id;
+            };
+        }
+        try std.testing.expectEqual(ord_pool_cap, srv_as.pool.ordinary_live);
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitWrite(&s_bulk[0], "blocked"));
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitRead(&s_bulk[0], 64));
+
+        // Under SIMULTANEOUS ordinary BufferPool + ordinary OpSlot saturation, Conn B STILL
+        // accepts a stream, reads its initial request, classifies `.control`, replies, and closes!
+        var mb_c = try c_conn_b.openStreamWithOptions(.{ .class = .control });
+        defer mb_c.close();
+        try mb_c.writeAllWithOptions("BOTH-SAT", .{ .timeout_ms = 2000 });
+        const acc_m = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_b))) |id| break id;
+        };
+        var mb_s = (try Helper.waitOp(io, &srv, acc_m, 2000)).stream_accepted;
+        const rd_m = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitRead(&mb_s, 64))) |id| break id;
+        };
+        const rd_m_res = (try Helper.waitOp(io, &srv, rd_m, 2000)).stream_read;
+        try std.testing.expectEqualStrings("BOTH-SAT", rd_m_res.buf.slice());
+        srv.releaseEventBuffer(rd_m_res.buf);
+        mb_s.setClass(.control);
+        const wr_m = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitWrite(&mb_s, "BOTH-OK"))) |id| break id;
+        };
+        try std.testing.expectEqual(@as(usize, 7), (try Helper.waitOp(io, &srv, wr_m, 2000)).stream_written);
+        var mb_rx: [16]u8 = undefined;
+        const mn = try mb_c.readWithOptions(mb_rx[0..7], .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("BOTH-OK", mb_rx[0..mn]);
+        const cls_m = while (true) {
+            if (try Helper.retryBusyOp(io, srv.submitCloseStream(&mb_s))) |id| break id;
+        };
+        _ = try Helper.waitOp(io, &srv, cls_m, 2000);
+
+        // Cleanup combined slot fillers
+        for (comb_slots) |op_id| srv.cancelOp(op_id);
+        var drained_cm: usize = 0;
+        var evs_cm: [32]endpoint.EndpointEvent = undefined;
+        const dl_cm = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (drained_cm < srv_as.normal_cap) {
+            const dr = srv.drainEvents(&evs_cm);
+            drained_cm += dr.count;
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_cm) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // =========================================================================
+    // PHASE 3: Handle preservation on rejected close + Small-memory scaling check
+    // =========================================================================
+    {
+        var st_keep_c = try c_conn_b.openStream();
+        defer st_keep_c.close();
+        try st_keep_c.writeAllWithOptions("k", .{ .timeout_ms = 2000 });
+        var st_keep_s = try s_conn_b.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer st_keep_s.close();
+
+        // Pause Reactor stepping & fill all `close_cap` slots with stop_read ops -> next submitCloseStream
+        // MUST return `CapacityUnavailable` AND leave `st_keep_s.state` intact with caller!
+        srv_as.test_pause_step.store(true, .release);
+        defer srv_as.test_pause_step.store(false, .release);
+        var close_fillers: [32]endpoint.OpId = undefined;
+        for (0..srv_as.close_cap) |i| {
+            close_fillers[i] = while (true) {
+                if (try Helper.retryBusyOp(io, srv.submitStopRead(&st_keep_s, 0))) |id| break id;
+            };
+        }
+        try std.testing.expectError(error.CapacityUnavailable, srv.submitCloseStream(&st_keep_s));
+        try std.testing.expect(st_keep_s.state != null);
+
+        srv_as.test_pause_step.store(false, .release);
+        srv_st.reactor_wake.signal();
+        var drained_c: usize = 0;
+        var evs: [32]endpoint.EndpointEvent = undefined;
+        const dl_c = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (drained_c < srv_as.close_cap) {
+            const dr = srv.drainEvents(&evs);
+            drained_c += dr.count;
+            if (dr.count == 0) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_c) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(2), .awake);
+            }
+        }
+    }
+
+    // Verify small-memory Endpoint (`384 KiB`) scales disjoint pools cleanly without OOM.
+    {
+        var tiny = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = try Identity.fromSeed(@splat(0xE8)),
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .limits = .{
+                .max_tracked_memory = 384 * 1024,
+                .max_connections = 4,
+                .max_connections_per_peer = 4,
+                .max_streams_per_connection = 8,
+                .max_total_streams = 16,
+            },
+        });
+        defer tiny.deinit();
+        var tiny_waker = WakeCounter{};
+        try tiny.setHostWaker(.{ .ctx = &tiny_waker, .wake_fn = WakeCounter.wakeFn });
+        defer tiny.setHostWaker(null) catch {};
+        const tas = tiny.state.?.async_state_atomic.load(.acquire).?;
+        try std.testing.expect(tas.normal_cap >= 16);
+        try std.testing.expect(tas.protected_cap >= 8);
+        try std.testing.expect(tas.admission_cap >= 8);
+        try std.testing.expect(tas.close_cap >= 8);
+        try std.testing.expect(tas.pool.protected_reserve >= 2);
+    }
+
+    // Final resource balance check.
+    s_conn_a.close();
+    s_conn_b.close();
+    c_conn_a.close();
+    c_conn_b.close();
+    srv.shutdown();
+    try std.testing.expectEqual(@as(usize, 0), srv_as.pool.live_buffers);
+    try std.testing.expectEqual(@as(usize, 0), srv_as.slots.active_count.load(.acquire));
+    const snap = srv.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_workers);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_timers);
 }

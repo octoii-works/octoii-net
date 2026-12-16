@@ -44,6 +44,7 @@ pub const SubmitError = error{
     ProtocolNotRegistered,
     Canceled,
     Busy,
+    CapacityUnavailable,
     ResourceExhausted,
     OutOfMemory,
     ConcurrencyUnavailable,
@@ -124,21 +125,70 @@ const AsyncOpRecord = struct {
     pinned_class: ?StreamClass = null,
     /// True once this write op holds `st.write_in_progress`.
     holds_write_lock: bool = false,
+    /// True when this read op is eligible to draw from `BufferPool`'s protected reserve.
+    use_protected_buf: bool = false,
+    /// True while this read op holds `st.initial_read_active` for the 4 KiB cumulative prefix.
+    is_initial_read: bool = false,
+    /// Non-null when this op incremented `cs.active_protected_ops` (decremented on finish/abort).
+    counted_protected_conn: ?*ConnectionState = null,
+    /// Non-null when this op incremented `cs.active_admission_ops` (decremented on finish/abort).
+    counted_admission_conn: ?*ConnectionState = null,
+};
+
+const LaneInbox = struct {
+    mu: sync.WakeableMutex = .{},
+    buf: []u16 = &.{},
+    head: usize = 0,
+    count: usize = 0,
+
+    fn tryPush(self: *LaneInbox, io: std.Io, slot_idx: u16) error{ Busy, CapacityUnavailable }!void {
+        if (!self.mu.tryLockOrArmWake()) return error.Busy;
+        defer self.mu.unlock(io);
+        if (self.count >= self.buf.len) return error.CapacityUnavailable;
+        const tail = (self.head + self.count) % self.buf.len;
+        self.buf[tail] = slot_idx;
+        self.count += 1;
+    }
+
+    fn pop(self: *LaneInbox, io: std.Io) ?u16 {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.count == 0) return null;
+        const idx = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len;
+        self.count -= 1;
+        return idx;
+    }
 };
 
 pub const AsyncState = struct {
     normal_cap: u16,
+    protected_cap: u16,
+    admission_cap: u16,
+    close_cap: u16,
     revoke_cap: u16,
+    protected_end: u16,
+    admission_end: u16,
+    close_end: u16,
+    revoke_end: u16,
+    max_protected_ops_per_conn: u32,
+    max_admission_ops_per_conn: u32,
     slots: async_ops.OpSlotTable,
     ops: []AsyncOpRecord,
     pool: async_ops.BufferPool,
     events: async_ops.EventRing(QueuedEvent),
 
-    /// Non-blocking bounded inbox of newly submitted normal slot indices.
+    /// Non-blocking bounded inbox of newly submitted ordinary slot indices.
     inbox_mu: sync.WakeableMutex = .{},
     inbox: []u16,
     inbox_head: usize = 0,
     inbox_count: usize = 0,
+
+    /// Disjoint bounded inboxes for protected (initial read / short control / interactive),
+    /// admission (`acceptConnection` / `acceptStream`), and close/abort ops.
+    protected_inbox: LaneInbox = .{},
+    admission_inbox: LaneInbox = .{},
+    close_inbox: LaneInbox = .{},
 
     /// Dedicated priority inbox for `submitRevokePeer` Reactor teardowns (never blocked by normal ops).
     revoke_inbox_mu: sync.WakeableMutex = .{},
@@ -158,8 +208,11 @@ pub const AsyncState = struct {
     reactor_close_conns: ?*ConnectionState = null,
     reactor_release_conns: ?*ConnectionState = null,
 
-    /// Round-robin cursor for fair per-turn stepping across active async ops.
+    /// Per-lane round-robin cursors for weighted fair stepping across connections and lanes.
     rr_cursor: usize = 0,
+    protected_rr_cursor: usize = 0,
+    admission_rr_cursor: usize = 0,
+    close_rr_cursor: usize = 0,
 
     /// Zero-spawn Reactor-driven shutdown coordination (`submitShutdown` never calls `std.Thread.spawn`).
     shutdown_mu: sync.WakeableMutex = .{},
@@ -180,9 +233,39 @@ pub const AsyncState = struct {
 
     pub fn create(ep: *EndpointState) error{ OutOfMemory, ResourceExhausted }!*AsyncState {
         const alloc = ep.allocator();
-        const normal_cap: u16 = async_ops.max_async_ops_default;
-        const revoke_cap: u16 = async_ops.revoke_async_ops_cap;
-        const total_cap: u16 = normal_cap + revoke_cap + async_ops.shutdown_async_ops_cap;
+
+        // Scale disjoint lane capacities cleanly inside `Limits.max_tracked_memory` so small
+        // budgets (e.g. 256 KiB - 512 KiB) preserve all 6 isolated partitions and 1-to-1
+        // completion guarantees without exhausting tracked memory on metadata alone.
+        var normal_cap: u16 = async_ops.max_async_ops_default;
+        var protected_cap: u16 = async_ops.protected_async_ops_default;
+        var admission_cap: u16 = async_ops.admission_async_ops_default;
+        var close_cap: u16 = async_ops.close_async_ops_default;
+        var revoke_cap: u16 = async_ops.revoke_async_ops_cap;
+        if (ep.limits.max_tracked_memory < 1024 * 1024) {
+            const per_slot = @sizeOf(async_ops.OpSlotMeta) + @sizeOf(AsyncOpRecord) + @sizeOf(QueuedEvent) + @sizeOf(u16);
+            const max_slots = (ep.limits.max_tracked_memory / 3) / @max(per_slot, 1);
+            if (max_slots < 401) {
+                if (max_slots >= 120) {
+                    normal_cap = 64;
+                    protected_cap = 20;
+                    admission_cap = 12;
+                    close_cap = 12;
+                    revoke_cap = 8;
+                } else {
+                    normal_cap = 16;
+                    protected_cap = 8;
+                    admission_cap = 8;
+                    close_cap = 8;
+                    revoke_cap = 4;
+                }
+            }
+        }
+        const protected_end: u16 = normal_cap + protected_cap;
+        const admission_end: u16 = protected_end + admission_cap;
+        const close_end: u16 = admission_end + close_cap;
+        const revoke_end: u16 = close_end + revoke_cap;
+        const total_cap: u16 = revoke_end + async_ops.shutdown_async_ops_cap;
 
         const self = try alloc.create(AsyncState);
         errdefer alloc.destroy(self);
@@ -197,6 +280,15 @@ pub const AsyncState = struct {
         const inbox = try alloc.alloc(u16, normal_cap);
         errdefer alloc.free(inbox);
 
+        const protected_inbox_buf = try alloc.alloc(u16, protected_cap);
+        errdefer alloc.free(protected_inbox_buf);
+
+        const admission_inbox_buf = try alloc.alloc(u16, admission_cap);
+        errdefer alloc.free(admission_inbox_buf);
+
+        const close_inbox_buf = try alloc.alloc(u16, close_cap);
+        errdefer alloc.free(close_inbox_buf);
+
         const revoke_inbox = try alloc.alloc(u16, revoke_cap);
         errdefer alloc.free(revoke_inbox);
 
@@ -205,22 +297,48 @@ pub const AsyncState = struct {
         var events = try async_ops.EventRing(QueuedEvent).initExact(alloc, total_cap);
         errdefer events.deinit(alloc);
 
-        const max_pool_bufs = @max(@as(usize, 16), @min(@as(usize, async_ops.BufferPool.max_pending_returns), ep.limits.max_tracked_memory / (async_ops.default_pool_chunk_bytes * 4)));
+        const max_pool_bufs = @max(
+            @as(usize, 6),
+            @min(@as(usize, async_ops.BufferPool.max_pending_returns), ep.limits.max_tracked_memory / (async_ops.default_pool_chunk_bytes * 4)),
+        );
+        const protected_bufs = @max(@as(usize, 2), @min(max_pool_bufs / 4, max_pool_bufs -| 2));
+        const max_prot_per_owner = @max(@as(usize, 1), protected_bufs / 2);
 
         self.* = .{
             .normal_cap = normal_cap,
+            .protected_cap = protected_cap,
+            .admission_cap = admission_cap,
+            .close_cap = close_cap,
             .revoke_cap = revoke_cap,
+            .protected_end = protected_end,
+            .admission_end = admission_end,
+            .close_end = close_end,
+            .revoke_end = revoke_end,
+            .max_protected_ops_per_conn = @max(@as(u32, 2), @as(u32, protected_cap / 4)),
+            .max_admission_ops_per_conn = @max(@as(u32, 2), @as(u32, admission_cap / 8)),
             .slots = slots,
             .ops = ops,
-            .pool = .{ .max_live_buffers = max_pool_bufs },
+            .pool = .{
+                .max_live_buffers = max_pool_bufs,
+                .protected_reserve = protected_bufs,
+                .max_protected_per_owner = max_prot_per_owner,
+            },
             .events = events,
             .inbox = inbox,
+            .protected_inbox = .{ .buf = protected_inbox_buf },
+            .admission_inbox = .{ .buf = admission_inbox_buf },
+            .close_inbox = .{ .buf = close_inbox_buf },
             .revoke_inbox = revoke_inbox,
         };
+        self.slots.configureLanes(normal_cap, protected_end, admission_end, close_end, revoke_end, self, retryWakeEvents);
+        self.pool.setCapacityWakes(ep.io, &ep.reactor_wake, self, retryWakeEvents);
         self.events.mu.setRetryWake(self, retryWakeEvents);
         self.slots.mu.setRetryWake(self, retryWakeEvents);
         self.pool.mu.setRetryWake(self, retryWakeEvents);
         self.inbox_mu.setRetryWake(self, retryWakeEvents);
+        self.protected_inbox.mu.setRetryWake(self, retryWakeEvents);
+        self.admission_inbox.mu.setRetryWake(self, retryWakeEvents);
+        self.close_inbox.mu.setRetryWake(self, retryWakeEvents);
         self.revoke_inbox_mu.setRetryWake(self, retryWakeEvents);
         self.shutdown_mu.setRetryWake(self, retryWakeEvents);
         ep.mutex.setRetryWake(self, retryWakeEvents);
@@ -233,26 +351,154 @@ pub const AsyncState = struct {
         self.events.triggerRetryWake(io);
     }
 
-    pub fn tryAllocateNormalSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
-        return self.slots.tryAllocateSlotInRange(io, 0, self.normal_cap);
+    fn tryClaimPerConnQuota(counter: *std.atomic.Value(u32), max_cap: u32) bool {
+        var cur = counter.load(.acquire);
+        while (cur < max_cap) {
+            if (counter.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else return true;
+        }
+        return false;
     }
 
-    pub fn tryAllocateRevokeSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
-        return self.slots.tryAllocateSlotInRange(io, self.normal_cap, self.normal_cap + self.revoke_cap);
+    fn releasePerConnQuota(self: *AsyncState, counter: *std.atomic.Value(u32), lane_bit: u8, io: std.Io) void {
+        const prev = counter.fetchSub(1, .seq_cst);
+        std.debug.assert(prev > 0);
+        if ((self.slots.slot_wait_mask.load(.seq_cst) & lane_bit) != 0) {
+            const old_mask = self.slots.slot_wait_mask.fetchAnd(~lane_bit, .acq_rel);
+            if ((old_mask & lane_bit) != 0) {
+                self.events.triggerRetryWake(io);
+            }
+        }
     }
 
-    pub fn tryAllocateShutdownSlot(self: *AsyncState, io: std.Io) error{ Busy, ResourceExhausted }!OpId {
-        const start = self.normal_cap + self.revoke_cap;
-        return self.slots.tryAllocateSlotInRange(io, start, start + async_ops.shutdown_async_ops_cap);
+    pub fn tryAllocateNormalSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, 0, self.normal_cap, async_ops.slot_lane_ordinary);
     }
 
-    fn tryPushInbox(self: *AsyncState, io: std.Io, slot_idx: u16) error{ Busy, ResourceExhausted }!void {
+    pub fn tryAllocateProtectedSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.normal_cap, self.protected_end, async_ops.slot_lane_protected);
+    }
+
+    pub fn tryAllocateAdmissionSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.protected_end, self.admission_end, async_ops.slot_lane_admission);
+    }
+
+    pub fn tryAllocateCloseSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.admission_end, self.close_end, async_ops.slot_lane_close);
+    }
+
+    pub fn tryAllocateRevokeSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.close_end, self.revoke_end, async_ops.slot_lane_revoke);
+    }
+
+    pub fn tryAllocateShutdownSlot(self: *AsyncState, io: std.Io) error{ Busy, CapacityUnavailable, ResourceExhausted }!OpId {
+        return self.slots.tryAllocateSlotInRange(io, self.revoke_end, self.revoke_end + async_ops.shutdown_async_ops_cap, async_ops.slot_lane_shutdown);
+    }
+
+    const SlotLease = struct {
+        id: OpId,
+        is_protected: bool = false,
+        is_admission: bool = false,
+        counted_protected: bool = false,
+        counted_admission: bool = false,
+    };
+
+    /// Allocate a slot in the `protected` lane subject to `cs`'s per-connection cap; if either
+    /// the per-connection cap or `protected` lane is temporarily full, transparently falls back
+    /// to the `ordinary` lane before returning `CapacityUnavailable` (arming capacity wakes on
+    /// both lanes with Dekker recheck so returning capacity on either lane wakes the host!).
+    fn tryAllocateProtectedOrOrdinary(
+        self: *AsyncState,
+        io: std.Io,
+        cs: *ConnectionState,
+    ) error{ Busy, CapacityUnavailable, ResourceExhausted }!SlotLease {
+        if (tryClaimPerConnQuota(&cs.active_protected_ops, self.max_protected_ops_per_conn)) {
+            if (self.tryAllocateProtectedSlot(io)) |id| {
+                return .{ .id = id, .is_protected = true, .counted_protected = true };
+            } else |err| switch (err) {
+                error.Busy => {
+                    _ = cs.active_protected_ops.fetchSub(1, .acq_rel);
+                    return error.Busy;
+                },
+                error.CapacityUnavailable, error.ResourceExhausted => {
+                    _ = cs.active_protected_ops.fetchSub(1, .acq_rel);
+                    // Protected lane full; try ordinary lane before returning pressure.
+                },
+            }
+        } else {
+            // Register interest on protected lane and Dekker-recheck per-conn quota once.
+            _ = self.slots.slot_wait_mask.fetchOr(async_ops.slot_lane_protected, .seq_cst);
+            if (tryClaimPerConnQuota(&cs.active_protected_ops, self.max_protected_ops_per_conn)) {
+                if (self.tryAllocateProtectedSlot(io)) |id| {
+                    return .{ .id = id, .is_protected = true, .counted_protected = true };
+                } else |err| switch (err) {
+                    error.Busy => {
+                        _ = cs.active_protected_ops.fetchSub(1, .acq_rel);
+                        return error.Busy;
+                    },
+                    error.CapacityUnavailable, error.ResourceExhausted => {
+                        _ = cs.active_protected_ops.fetchSub(1, .acq_rel);
+                    },
+                }
+            }
+        }
+        const id = try self.tryAllocateNormalSlot(io);
+        return .{ .id = id };
+    }
+
+    /// Allocate a slot in the `admission` lane for `submitAcceptStream`, subject to `cs`'s
+    /// per-connection cap, falling back to `ordinary` when `cs` already holds its admission cap.
+    fn tryAllocateAdmissionOrOrdinary(
+        self: *AsyncState,
+        io: std.Io,
+        cs: *ConnectionState,
+    ) error{ Busy, CapacityUnavailable, ResourceExhausted }!SlotLease {
+        if (tryClaimPerConnQuota(&cs.active_admission_ops, self.max_admission_ops_per_conn)) {
+            if (self.tryAllocateAdmissionSlot(io)) |id| {
+                return .{ .id = id, .is_admission = true, .counted_admission = true };
+            } else |err| switch (err) {
+                error.Busy => {
+                    _ = cs.active_admission_ops.fetchSub(1, .acq_rel);
+                    return error.Busy;
+                },
+                error.CapacityUnavailable, error.ResourceExhausted => {
+                    _ = cs.active_admission_ops.fetchSub(1, .acq_rel);
+                },
+            }
+        } else {
+            _ = self.slots.slot_wait_mask.fetchOr(async_ops.slot_lane_admission, .seq_cst);
+            if (tryClaimPerConnQuota(&cs.active_admission_ops, self.max_admission_ops_per_conn)) {
+                if (self.tryAllocateAdmissionSlot(io)) |id| {
+                    return .{ .id = id, .is_admission = true, .counted_admission = true };
+                } else |err| switch (err) {
+                    error.Busy => {
+                        _ = cs.active_admission_ops.fetchSub(1, .acq_rel);
+                        return error.Busy;
+                    },
+                    error.CapacityUnavailable, error.ResourceExhausted => {
+                        _ = cs.active_admission_ops.fetchSub(1, .acq_rel);
+                    },
+                }
+            }
+        }
+        const id = try self.tryAllocateNormalSlot(io);
+        return .{ .id = id };
+    }
+
+    fn tryPushInbox(self: *AsyncState, io: std.Io, slot_idx: u16) error{ Busy, CapacityUnavailable }!void {
         if (!self.inbox_mu.tryLockOrArmWake()) return error.Busy;
         defer self.inbox_mu.unlock(io);
-        if (self.inbox_count >= self.inbox.len) return error.ResourceExhausted;
+        if (self.inbox_count >= self.inbox.len) return error.CapacityUnavailable;
         const tail = (self.inbox_head + self.inbox_count) % self.inbox.len;
         self.inbox[tail] = slot_idx;
         self.inbox_count += 1;
+    }
+
+    fn tryPushLaneInbox(self: *AsyncState, io: std.Io, lease: SlotLease) error{ Busy, CapacityUnavailable }!void {
+        if (lease.is_protected) return self.protected_inbox.tryPush(io, lease.id.index);
+        if (lease.is_admission) return self.admission_inbox.tryPush(io, lease.id.index);
+        return self.tryPushInbox(io, lease.id.index);
     }
 
     fn popInbox(self: *AsyncState, io: std.Io) ?u16 {
@@ -480,8 +726,9 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
             }
             out[total_drained] = ev;
             total_drained += 1;
-            // Lock-free O(1) slot release ONLY AFTER the host has claimed its completion event.
-            as.slots.releaseSlot(ev.op_completed.op_id);
+            // Lock-free O(1) slot release ONLY AFTER the host has claimed its completion event,
+            // waking any host submission waiting on `CapacityUnavailable` for this slot's lane.
+            as.slots.releaseSlotWithWake(ev.op_completed.op_id, ep.io);
         }
         has_more = dr.has_more;
         contended = dr.contended;
@@ -681,7 +928,7 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
         break :blk entry.generation;
     };
 
-    const id = try as.tryAllocateNormalSlot(ep.io);
+    const id = try as.tryAllocateAdmissionSlot(ep.io);
     var rec = AsyncOpRecord{
         .active = false,
         .id = id,
@@ -691,9 +938,9 @@ pub fn submitAcceptConnection(ep: *EndpointState, alpn: []const u8) SubmitError!
     };
     @memcpy(rec.alpn_buf[0..alpn.len], alpn);
     as.ops[id.index] = rec;
-    as.tryPushInbox(ep.io, id.index) catch |err| {
+    as.admission_inbox.tryPush(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+        as.slots.releaseSlotWithWake(id, ep.io);
         return err;
     };
     ep.reactor_wake.signal();
@@ -709,25 +956,29 @@ pub fn submitAcceptStream(ep: *EndpointState, conn: *Connection) SubmitError!OpI
     if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
+    const lease = try as.tryAllocateAdmissionOrOrdinary(ep.io, cs);
     cs.retain();
-    as.ops[id.index] = .{
+    as.ops[lease.id.index] = .{
         .active = false,
-        .id = id,
+        .id = lease.id,
         .kind = .accept_stream,
         .conn = cs,
+        .counted_admission_conn = if (lease.counted_admission) cs else null,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
-        as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+    as.tryPushLaneInbox(ep.io, lease) catch |err| {
+        as.ops[lease.id.index] = .{};
+        if (lease.counted_admission) as.releasePerConnQuota(&cs.active_admission_ops, async_ops.slot_lane_admission, ep.io);
+        as.slots.releaseSlotWithWake(lease.id, ep.io);
         cs.release();
         return err;
     };
     ep.reactor_wake.signal();
-    return id;
+    return lease.id;
 }
 
 /// Non-blocking stream close taking ownership of `stream` (never blocks host on Reactor).
+/// Uses the dedicated `close` lane so saturated ordinary/protected/admission traffic
+/// cannot block handle reclamation; leaves `stream` intact if rejected.
 pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
@@ -735,8 +986,8 @@ pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
     if (st.conn.endpoint != ep) return error.StreamClosed;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
-    // Transfer caller handle's ref into the async close op.
+    const id = try as.tryAllocateCloseSlot(ep.io);
+    // Transfer caller handle's ref into the async close op only after slot reservation.
     stream.state = null;
     as.ops[id.index] = .{
         .active = false,
@@ -744,9 +995,9 @@ pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
         .kind = .close_stream,
         .stream = st,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
+    as.close_inbox.tryPush(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+        as.slots.releaseSlotWithWake(id, ep.io);
         stream.state = st;
         return err;
     };
@@ -755,6 +1006,8 @@ pub fn submitCloseStream(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
 }
 
 /// Non-blocking connection close taking ownership of `conn` (never blocks host on Reactor).
+/// Uses the dedicated `close` lane so saturated ordinary/protected/admission traffic
+/// cannot block handle reclamation; leaves `conn` intact if rejected.
 pub fn submitCloseConnection(ep: *EndpointState, conn: *Connection) SubmitError!OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
@@ -762,8 +1015,8 @@ pub fn submitCloseConnection(ep: *EndpointState, conn: *Connection) SubmitError!
     if (cs.endpoint != ep) return error.ConnectionClosed;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
-    // Transfer caller handle's ref into the async close op.
+    const id = try as.tryAllocateCloseSlot(ep.io);
+    // Transfer caller handle's ref into the async close op only after slot reservation.
     conn.state = null;
     as.ops[id.index] = .{
         .active = false,
@@ -771,9 +1024,9 @@ pub fn submitCloseConnection(ep: *EndpointState, conn: *Connection) SubmitError!
         .kind = .close_connection,
         .conn = cs,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
+    as.close_inbox.tryPush(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+        as.slots.releaseSlotWithWake(id, ep.io);
         conn.state = cs;
         return err;
     };
@@ -789,24 +1042,29 @@ pub fn submitOpenStream(ep: *EndpointState, conn: *Connection, unidirectional: b
     if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
+    const lease: AsyncState.SlotLease = if (opts.class != .bulk)
+        try as.tryAllocateProtectedOrOrdinary(ep.io, cs)
+    else
+        .{ .id = try as.tryAllocateNormalSlot(ep.io) };
     cs.retain();
-    as.ops[id.index] = .{
+    as.ops[lease.id.index] = .{
         .active = false,
-        .id = id,
+        .id = lease.id,
         .kind = .open_stream,
         .conn = cs,
         .unidirectional = unidirectional,
         .class = opts.class,
+        .counted_protected_conn = if (lease.counted_protected) cs else null,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
-        as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+    as.tryPushLaneInbox(ep.io, lease) catch |err| {
+        as.ops[lease.id.index] = .{};
+        if (lease.counted_protected) as.releasePerConnQuota(&cs.active_protected_ops, async_ops.slot_lane_protected, ep.io);
+        as.slots.releaseSlotWithWake(lease.id, ep.io);
         cs.release();
         return err;
     };
     ep.reactor_wake.signal();
-    return id;
+    return lease.id;
 }
 
 pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitError!OpId {
@@ -818,23 +1076,53 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
+    const cs = st.conn;
+    const cls = st.service_class.load(.acquire);
+    const rem_prefix = st.initial_read_budget.load(.acquire);
+
+    // Cumulative 4 KiB initial-read prefix (at most one active protected initial read per stream;
+    // never burned on Busy/CapacityUnavailable/empty read/cancel, never refreshed on resubmit).
+    var claimed_initial = false;
+    if (rem_prefix > 0 and max_bytes > 0) {
+        if (st.initial_read_active.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+            claimed_initial = true;
+        }
+    }
+    errdefer if (claimed_initial) st.initial_read_active.store(false, .release);
+
+    const short_class_eligible = (cls != .bulk and max_bytes <= async_ops.protected_chunk_bytes);
+    const want_protected = claimed_initial or short_class_eligible;
+
+    const lease: AsyncState.SlotLease = if (want_protected)
+        try as.tryAllocateProtectedOrOrdinary(ep.io, cs)
+    else
+        .{ .id = try as.tryAllocateNormalSlot(ep.io) };
+
+    const effective_max: usize = if (claimed_initial and lease.is_protected)
+        @min(max_bytes, @as(usize, rem_prefix))
+    else
+        @min(max_bytes, as.pool.chunk_bytes);
+
     st.retain();
-    as.ops[id.index] = .{
+    as.ops[lease.id.index] = .{
         .active = false,
-        .id = id,
+        .id = lease.id,
         .kind = .read,
         .stream = st,
-        .max_read_bytes = @min(max_bytes, as.pool.chunk_bytes),
+        .max_read_bytes = effective_max,
+        .use_protected_buf = lease.is_protected,
+        .is_initial_read = claimed_initial,
+        .counted_protected_conn = if (lease.counted_protected) cs else null,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
-        as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+    as.tryPushLaneInbox(ep.io, lease) catch |err| {
+        as.ops[lease.id.index] = .{};
+        if (lease.counted_protected) as.releasePerConnQuota(&cs.active_protected_ops, async_ops.slot_lane_protected, ep.io);
+        as.slots.releaseSlotWithWake(lease.id, ep.io);
         st.release();
         return err;
     };
     ep.reactor_wake.signal();
-    return id;
+    return lease.id;
 }
 
 /// Non-blocking single bounded stream write: copies at most `min(data.len, 16 KiB)`
@@ -851,29 +1139,50 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
+    const cs = st.conn;
     const take = @min(data.len, as.pool.chunk_bytes);
-    const buf: []u8 = if (take > 0) try as.pool.tryAcquireOrArmWake(ep.io, ep.allocator(), take) else &.{};
+    const cls = st.service_class.load(.acquire);
+    const short_eligible = (cls != .bulk and take <= async_ops.protected_chunk_bytes);
+
+    const lease: AsyncState.SlotLease = if (short_eligible)
+        try as.tryAllocateProtectedOrOrdinary(ep.io, cs)
+    else
+        .{ .id = try as.tryAllocateNormalSlot(ep.io) };
+    errdefer {
+        if (lease.counted_protected) as.releasePerConnQuota(&cs.active_protected_ops, async_ops.slot_lane_protected, ep.io);
+        as.slots.releaseSlotWithWake(lease.id, ep.io);
+    }
+
+    const buf: []u8 = if (take > 0)
+        try as.pool.tryAcquireClassOrArmWake(
+            ep.io,
+            ep.allocator(),
+            take,
+            lease.is_protected,
+            if (lease.is_protected) @intFromPtr(cs) else 0,
+        )
+    else
+        &.{};
     errdefer if (buf.len > 0) as.pool.releaseNonBlocking(ep.io, ep.allocator(), buf);
     if (take > 0) @memcpy(buf[0..take], data[0..take]);
 
-    const id = try as.tryAllocateNormalSlot(ep.io);
     st.retain();
-    as.ops[id.index] = .{
+    as.ops[lease.id.index] = .{
         .active = false,
-        .id = id,
+        .id = lease.id,
         .kind = .write,
         .stream = st,
         .buf_storage = buf,
         .buf_len = take,
+        .counted_protected_conn = if (lease.counted_protected) cs else null,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
-        as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+    as.tryPushLaneInbox(ep.io, lease) catch |err| {
+        as.ops[lease.id.index] = .{};
         st.release();
         return err;
     };
     ep.reactor_wake.signal();
-    return id;
+    return lease.id;
 }
 
 pub fn submitFinishWrite(ep: *EndpointState, stream: *Stream) SubmitError!OpId {
@@ -898,23 +1207,52 @@ fn submitStreamCtrl(ep: *EndpointState, stream: *Stream, kind: OpKind, code: u64
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
-    const id = try as.tryAllocateNormalSlot(ep.io);
+    const cs = st.conn;
+
+    // Aborts (`reset_write` / `stop_read`) shed load via the dedicated `close` lane;
+    // `finish_write` on non-bulk streams uses protected/ordinary fallback.
+    if (kind == .reset_write or kind == .stop_read) {
+        const id = try as.tryAllocateCloseSlot(ep.io);
+        st.retain();
+        as.ops[id.index] = .{
+            .active = false,
+            .id = id,
+            .kind = kind,
+            .stream = st,
+            .app_error_code = code,
+        };
+        as.close_inbox.tryPush(ep.io, id.index) catch |err| {
+            as.ops[id.index] = .{};
+            as.slots.releaseSlotWithWake(id, ep.io);
+            st.release();
+            return err;
+        };
+        ep.reactor_wake.signal();
+        return id;
+    }
+
+    const lease: AsyncState.SlotLease = if (st.service_class.load(.acquire) != .bulk)
+        try as.tryAllocateProtectedOrOrdinary(ep.io, cs)
+    else
+        .{ .id = try as.tryAllocateNormalSlot(ep.io) };
     st.retain();
-    as.ops[id.index] = .{
+    as.ops[lease.id.index] = .{
         .active = false,
-        .id = id,
+        .id = lease.id,
         .kind = kind,
         .stream = st,
         .app_error_code = code,
+        .counted_protected_conn = if (lease.counted_protected) cs else null,
     };
-    as.tryPushInbox(ep.io, id.index) catch |err| {
-        as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+    as.tryPushLaneInbox(ep.io, lease) catch |err| {
+        as.ops[lease.id.index] = .{};
+        if (lease.counted_protected) as.releasePerConnQuota(&cs.active_protected_ops, async_ops.slot_lane_protected, ep.io);
+        as.slots.releaseSlotWithWake(lease.id, ep.io);
         st.release();
         return err;
     };
     ep.reactor_wake.signal();
-    return id;
+    return lease.id;
 }
 
 /// Non-blocking peer revocation with synchronous logical fencing BEFORE return,
@@ -1038,7 +1376,46 @@ pub const AsyncStepResult = struct {
     has_more: bool = false,
 };
 
-/// Bounded per-turn Reactor stepping for non-blocking async operations.
+fn stepLaneRange(
+    ep: *EndpointState,
+    as: *AsyncState,
+    start_idx: usize,
+    end_idx: usize,
+    cursor: *usize,
+    budget_limit: usize,
+    res: *AsyncStepResult,
+) usize {
+    if (budget_limit == 0 or start_idx >= end_idx) return 0;
+    const len = end_idx - start_idx;
+    var stepped: usize = 0;
+    var scanned: usize = 0;
+    const start = cursor.* % len;
+    while (scanned < len and stepped < budget_limit) : (scanned += 1) {
+        const idx = start_idx + ((start + scanned) % len);
+        const op = &as.ops[idx];
+        if (!op.active) continue;
+
+        // Check O(1) lock-free cancel flag FIRST (except ownership-taking close ops which always finish closing).
+        if (op.kind != .close_stream and op.kind != .close_connection and as.slots.isCanceled(op.id)) {
+            finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+            res.did_work = true;
+            stepped += 1;
+            continue;
+        }
+
+        if (advanceOpOnReactor(ep, as, op)) {
+            res.did_work = true;
+            stepped += 1;
+        }
+    }
+    cursor.* = (start + @max(scanned, 1)) % len;
+    return stepped;
+}
+
+/// Bounded per-turn Reactor stepping for non-blocking async operations with weighted
+/// per-lane fairness: `close`, `admission`, and `protected` progress immediately under
+/// ordinary saturation while reserving guaranteed per-turn stepping budget for `ordinary`
+/// work so sustained protected traffic cannot permanently starve bulk transfers or watches.
 /// Executes strictly on the owning Reactor thread (`ep.assertReactorWriter()`).
 pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     ep.assertReactorWriter();
@@ -1083,9 +1460,31 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     }
     if (drained_rev == max_batch) res.has_more = true;
 
-    // 1. Drain newly submitted normal slot indices from bounded inbox.
-    // `inbox_mu` provides the release/acquire ownership handoff from host thread to Reactor;
-    // the Reactor NEVER touches `as.ops[idx]` until `popInbox` activates it here.
+    // 1. Drain newly submitted slot indices from each disjoint lane inbox (bounded).
+    var drained_close_in: usize = 0;
+    while (drained_close_in < max_batch) : (drained_close_in += 1) {
+        const idx = as.close_inbox.pop(ep.io) orelse break;
+        as.ops[idx].active = true;
+        res.did_work = true;
+    }
+    if (drained_close_in == max_batch) res.has_more = true;
+
+    var drained_adm_in: usize = 0;
+    while (drained_adm_in < max_batch) : (drained_adm_in += 1) {
+        const idx = as.admission_inbox.pop(ep.io) orelse break;
+        as.ops[idx].active = true;
+        res.did_work = true;
+    }
+    if (drained_adm_in == max_batch) res.has_more = true;
+
+    var drained_prot_in: usize = 0;
+    while (drained_prot_in < max_batch) : (drained_prot_in += 1) {
+        const idx = as.protected_inbox.pop(ep.io) orelse break;
+        as.ops[idx].active = true;
+        res.did_work = true;
+    }
+    if (drained_prot_in == max_batch) res.has_more = true;
+
     var drained_in: usize = 0;
     while (drained_in < max_batch) : (drained_in += 1) {
         const idx = as.popInbox(ep.io) orelse break;
@@ -1094,32 +1493,35 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     }
     if (drained_in == max_batch) res.has_more = true;
 
-    // 2. Advance active async ops in round-robin order up to `max_batch` completions/steps.
-    const cap = as.normal_cap;
-    if (cap == 0) return res;
-    var stepped: usize = 0;
-    var scanned: usize = 0;
-    const start = as.rr_cursor % cap;
-    while (scanned < cap and stepped < max_batch) : (scanned += 1) {
-        const idx = (start + scanned) % cap;
-        const op = &as.ops[idx];
-        if (!op.active) continue;
+    // 2. Weighted fair stepping across disjoint lanes (reserving at least 25% of `max_batch`
+    //    for `ordinary` so sustained protected traffic cannot starve ordinary ops/watches, while
+    //    rolling any unused quota to remaining lanes).
+    const ord_floor = @max(@as(usize, 1), max_batch / 4);
+    const non_ord_cap = max_batch -| ord_floor;
+    const close_q = @max(@as(usize, 1), non_ord_cap / 3);
+    const adm_q = @max(@as(usize, 1), non_ord_cap / 4);
+    const prot_q = non_ord_cap -| close_q -| adm_q;
 
-        // Check O(1) lock-free cancel flag FIRST (except ownership-taking close ops which always finish closing).
-        if (op.kind != .close_stream and op.kind != .close_connection and as.slots.isCanceled(op.id)) {
-            finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
-            res.did_work = true;
-            stepped += 1;
-            continue;
-        }
+    var total_stepped: usize = 0;
+    total_stepped += stepLaneRange(ep, as, as.admission_end, as.close_end, &as.close_rr_cursor, close_q, &res);
+    total_stepped += stepLaneRange(ep, as, as.protected_end, as.admission_end, &as.admission_rr_cursor, adm_q, &res);
+    total_stepped += stepLaneRange(ep, as, as.normal_cap, as.protected_end, &as.protected_rr_cursor, @max(prot_q, non_ord_cap -| total_stepped), &res);
 
-        if (advanceOpOnReactor(ep, as, op)) {
-            res.did_work = true;
-            stepped += 1;
-        }
+    const ord_budget = max_batch -| total_stepped;
+    total_stepped += stepLaneRange(ep, as, 0, as.normal_cap, &as.rr_cursor, ord_budget, &res);
+
+    // Roll leftover turn budget back to protected/close/admission if ordinary had spare capacity.
+    if (total_stepped < max_batch) {
+        total_stepped += stepLaneRange(ep, as, as.admission_end, as.close_end, &as.close_rr_cursor, max_batch - total_stepped, &res);
     }
-    as.rr_cursor = (start + @max(scanned, 1)) % cap;
-    if (stepped >= max_batch) res.has_more = true;
+    if (total_stepped < max_batch) {
+        total_stepped += stepLaneRange(ep, as, as.normal_cap, as.protected_end, &as.protected_rr_cursor, max_batch - total_stepped, &res);
+    }
+    if (total_stepped < max_batch) {
+        total_stepped += stepLaneRange(ep, as, as.protected_end, as.admission_end, &as.admission_rr_cursor, max_batch - total_stepped, &res);
+    }
+
+    if (total_stepped >= max_batch) res.has_more = true;
     return res;
 }
 
@@ -1129,7 +1531,7 @@ pub fn nextDeadlineNs(ep: *EndpointState) ?i96 {
     ep.assertReactorWriter();
     const as = ep.async_state_atomic.load(.acquire) orelse return null;
     var earliest: ?i96 = null;
-    for (as.ops[0..as.normal_cap]) |*op| {
+    for (as.ops[0..as.close_end]) |*op| {
         if (!op.active) continue;
         const dl: i96 = if (op.dial_machine) |dm| dm.nextEffectiveDeadlineNs() else op.deadline_ns;
         if (dl == 0) continue;
@@ -1146,6 +1548,9 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     const dial_m = op.dial_machine;
     const buf = op.buf_storage;
     const held_write = op.holds_write_lock;
+    const was_initial_read = op.is_initial_read;
+    const counted_prot_conn = op.counted_protected_conn;
+    const counted_adm_conn = op.counted_admission_conn;
     const result_conn: ?*ConnectionState = switch (result_in) {
         .connected, .connection_accepted => |c_val| c_val.state,
         else => null,
@@ -1154,6 +1559,34 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
 
     op.* = .{};
     as.slots.markCompleted(id);
+
+    if (was_initial_read) {
+        if (st_ref) |st| {
+            // Deduct ONLY actual bytes delivered from the 4 KiB cumulative initial-read prefix;
+            // canceled/empty reads deduct 0 bytes, and resubmission never refreshes the budget.
+            switch (result_in) {
+                .stream_read => |rd| {
+                    if (rd.buf.len > 0) {
+                        var cur = st.initial_read_budget.load(.acquire);
+                        while (cur > 0) {
+                            const deduct: u16 = @intCast(@min(@as(usize, cur), rd.buf.len));
+                            if (st.initial_read_budget.cmpxchgWeak(cur, cur - deduct, .acq_rel, .acquire)) |actual| {
+                                cur = actual;
+                            } else break;
+                        }
+                    }
+                },
+                else => {},
+            }
+            st.initial_read_active.store(false, .release);
+        }
+    }
+    if (counted_prot_conn) |cs| {
+        as.releasePerConnQuota(&cs.active_protected_ops, async_ops.slot_lane_protected, ep.io);
+    }
+    if (counted_adm_conn) |cs| {
+        as.releasePerConnQuota(&cs.active_admission_ops, async_ops.slot_lane_admission, ep.io);
+    }
 
     if (dial_m) |dm| {
         dm.cleanupAndDestroy(ep);
@@ -1538,10 +1971,26 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             }
 
             // Acquire a pooled read buffer ONLY when attempting to read (never statically
-            // pinned per idle watch!). Return to pool immediately on WANT_READ.
-            const raw_buf = as.pool.acquire(ep.io, ep.allocator(), op.max_read_bytes) catch {
-                m.unlock(ep.io);
-                return false;
+            // pinned per idle watch!). Protected initial reads and short control/interactive
+            // reads draw from reserved protected buffer headroom with per-connection fairness.
+            // Temporary pool saturation arms Reactor capacity-return wake and parks cleanly;
+            // hard allocator OOM fails immediately rather than parking forever.
+            const raw_buf = as.pool.acquireClassForReactor(
+                ep.io,
+                ep.allocator(),
+                op.max_read_bytes,
+                op.use_protected_buf,
+                if (op.use_protected_buf) @intFromPtr(cs) else 0,
+            ) catch |err| switch (err) {
+                error.CapacityUnavailable => {
+                    m.unlock(ep.io);
+                    return false;
+                },
+                error.OutOfMemory => {
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .err = error.OutOfMemory });
+                    return true;
+                },
             };
             var read_bytes: usize = 0;
             const rc = c.SSL_read_ex(stream_ssl, raw_buf.ptr, op.max_read_bytes, &read_bytes);
@@ -1896,6 +2345,15 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
     while (as.popRevokeInbox(ep.io)) |idx| {
         as.ops[idx].active = true;
     }
+    while (as.close_inbox.pop(ep.io)) |idx| {
+        as.ops[idx].active = true;
+    }
+    while (as.admission_inbox.pop(ep.io)) |idx| {
+        as.ops[idx].active = true;
+    }
+    while (as.protected_inbox.pop(ep.io)) |idx| {
+        as.ops[idx].active = true;
+    }
     while (as.popInbox(ep.io)) |idx| {
         as.ops[idx].active = true;
     }
@@ -1909,8 +2367,16 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
         const dial_m = op.dial_machine;
         const buf = op.buf_storage;
         const held_write = op.holds_write_lock;
+        const was_initial_read = op.is_initial_read;
+        const counted_prot_conn = op.counted_protected_conn;
+        const counted_adm_conn = op.counted_admission_conn;
         op.* = .{};
         as.slots.markCompleted(id);
+        if (was_initial_read) {
+            if (st_ref) |st| st.initial_read_active.store(false, .release);
+        }
+        if (counted_prot_conn) |cs| _ = cs.active_protected_ops.fetchSub(1, .acq_rel);
+        if (counted_adm_conn) |cs| _ = cs.active_admission_ops.fetchSub(1, .acq_rel);
         if (dial_m) |dm| dm.cleanupAndDestroy(ep);
         if (held_write) {
             if (st_ref) |st| {
@@ -1959,12 +2425,18 @@ pub fn deinit(ep: *EndpointState) void {
 
     // Enforce HostWaker callback completion barrier before destroying AsyncState.
     as.events.setWaker(ep.io, null);
+    as.pool.setCapacityWakes(ep.io, null, null, null);
+    as.slots.on_slot_freed_ctx = null;
+    as.slots.on_slot_freed_fn = null;
     ep.mutex.setRetryWake(null, null);
     ep.client_init_mutex.setRetryWake(null, null);
     as.events.mu.setRetryWake(null, null);
     as.slots.mu.setRetryWake(null, null);
     as.pool.mu.setRetryWake(null, null);
     as.inbox_mu.setRetryWake(null, null);
+    as.protected_inbox.mu.setRetryWake(null, null);
+    as.admission_inbox.mu.setRetryWake(null, null);
+    as.close_inbox.mu.setRetryWake(null, null);
     as.revoke_inbox_mu.setRetryWake(null, null);
     as.shutdown_mu.setRetryWake(null, null);
 
@@ -2015,6 +2487,9 @@ pub fn deinit(ep: *EndpointState) void {
     as.events.deinit(alloc);
     as.pool.deinit(alloc);
     alloc.free(as.revoke_inbox);
+    alloc.free(as.close_inbox.buf);
+    alloc.free(as.admission_inbox.buf);
+    alloc.free(as.protected_inbox.buf);
     alloc.free(as.inbox);
     alloc.free(as.ops);
     as.slots.deinit(alloc);
