@@ -9,7 +9,7 @@ const Address = std.Io.net.IpAddress;
 const PeerId = @import("../identity.zig").PeerId;
 const Tracker = @import("../runtime/budget.zig").BudgetTracker;
 
-pub const Kind = enum { direct, relay };
+pub const Kind = @import("path_decision.zig").PathKind;
 
 /// Strictly loopback-bound address family for experimental public SDK ICE bindings.
 /// Wildcard dual-stack sockets are never exposed in the public SDK.

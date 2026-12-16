@@ -2,6 +2,7 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
+const path_decision = @import("../routing/path_decision.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const liveness_mod = @import("../routing/liveness.zig");
@@ -749,8 +750,21 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
         var detached: ?*EphemeralRelayRoute = null;
         l.mutex.lockUncancelable(io);
         for (l.ephemeral_routes.items, 0..) |r, idx| {
-            if (r.route_id == route_id and r.peer.eql(peer) and r.wss_gen == wss_gen and !r.relay_failed) {
-                if (!ep.isClosing() and r.active == .direct and r.carrier != null) {
+            if (r.route_id != route_id or !r.peer.eql(peer)) continue;
+            switch (path_decision.decideEphemeralRelayLoss(.{
+                .is_peer_unavailable_frame = true,
+                .closing = ep.isClosing(),
+                .active = r.active,
+                .has_carrier = r.carrier != null,
+                .revoked = r.revoked,
+                .failed = r.failed,
+                .detached = r.detached,
+                .relay_failed = r.relay_failed,
+                .event_wss_gen = wss_gen,
+                .route_wss_gen = r.wss_gen,
+            })) {
+                .ignore => continue,
+                .survive_direct_fence_relay => {
                     // Validated direct ICE route survives Relay 0x04; permanently fence
                     // its Relay leg so it never touches Relay again or re-attaches later,
                     // and reject any unpublished/queued connections from the lost lease.
@@ -774,24 +788,26 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
                     }
                     l.cond.broadcast(io);
                     break;
-                }
-                _ = l.ephemeral_routes.swapRemove(idx);
-                if (r.ice_checks != null) {
-                    r.ice_epoch +%= 1;
-                    detachEphemeralIceLocked(ep, r, .address_changed);
-                }
-                r.stopProbing();
-                r.failed = true;
-                r.detached = true;
-                r.clearPackets();
-                r.releaseControlBudget();
-                closePendingForEphemeralLocked(ep, l, r);
-                for (l.connections.items) |conn| {
-                    if (conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
-                }
-                detached = r;
-                l.cond.broadcast(io);
-                break;
+                },
+                .teardown_route => {
+                    _ = l.ephemeral_routes.swapRemove(idx);
+                    if (r.ice_checks != null) {
+                        r.ice_epoch +%= 1;
+                        detachEphemeralIceLocked(ep, r, .address_changed);
+                    }
+                    r.stopProbing();
+                    r.failed = true;
+                    r.detached = true;
+                    r.clearPackets();
+                    r.releaseControlBudget();
+                    closePendingForEphemeralLocked(ep, l, r);
+                    for (l.connections.items) |conn| {
+                        if (conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                    }
+                    detached = r;
+                    l.cond.broadcast(io);
+                    break;
+                },
             }
         }
         l.mutex.unlock(io);
@@ -804,10 +820,19 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
     if (slot.client_route) |cr| {
         const cl = session.client.?;
         cl.mutex.lockUncancelable(io);
-        // Ignore stale/delayed 0x04 notifications from a superseded WSS generation so
-        // they can never pollute a newly established lease.
-        if (wss_gen == 0 or cr.wss_gen == wss_gen) {
-            if (cr.active == .relay) {
+        switch (path_decision.decideStaticRelayLoss(.{
+            .is_peer_unavailable_frame = true,
+            .is_client_route = true,
+            .is_dialer_role = session.role == .dialer,
+            .closing = ep.isClosing(),
+            .active = cr.active,
+            .has_carrier = cr.carrier != null,
+            .has_ice_agent = cr.ice_agent != null,
+            .event_wss_gen = wss_gen,
+            .route_wss_gen = cr.wss_gen,
+        })) {
+            .ignore_stale_gen, .noop_survive_direct => {},
+            .close_relay_connections => {
                 if (session.role == .dialer and cr.ice_agent != null) {
                     cr.ice_epoch +%= 1;
                     ep.detachRouteIceLocked(cr, .address_changed);
@@ -823,27 +848,41 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
                     }
                 }
                 cl.cond.broadcast(io);
-            } else if (session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
+            },
+            .survive_direct_fence_relay => {
                 // Validated direct ICE on a v1 ephemeral dialer survives 0x04(target, 0);
                 // fence its Relay leg so any subsequent direct failure terminates with
                 // `ConnectionLost` instead of falling back onto a missing/replaced listener lease.
                 cr.direct_relay_lost = true;
                 cr.clear();
                 cl.cond.broadcast(io);
-            }
+            },
         }
         cl.mutex.unlock(io);
     }
     if (slot.listener_route) |lr| {
         const l = session.listener.?;
         l.mutex.lockUncancelable(io);
-        if ((wss_gen == 0 or lr.wss_gen == wss_gen) and lr.active == .relay) {
-            lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
-            lr.clear();
-            for (l.connections.items) |conn| {
-                if (conn.ephemeral_route == null and conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
-            }
-            l.cond.broadcast(io);
+        switch (path_decision.decideStaticRelayLoss(.{
+            .is_peer_unavailable_frame = true,
+            .is_client_route = false,
+            .is_dialer_role = session.role == .dialer,
+            .closing = ep.isClosing(),
+            .active = lr.active,
+            .has_carrier = lr.carrier != null,
+            .has_ice_agent = lr.ice_agent != null,
+            .event_wss_gen = wss_gen,
+            .route_wss_gen = lr.wss_gen,
+        })) {
+            .close_relay_connections => {
+                lr.last_loss_ns = std.Io.Clock.awake.now(io).nanoseconds;
+                lr.clear();
+                for (l.connections.items) |conn| {
+                    if (conn.ephemeral_route == null and conn.peer_id.eql(peer)) conn.closeLocked(error.ConnectionLost, false);
+                }
+                l.cond.broadcast(io);
+            },
+            .ignore_stale_gen, .survive_direct_fence_relay, .noop_survive_direct => {},
         }
         l.mutex.unlock(io);
     }
@@ -1085,7 +1124,17 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
         var ei: usize = 0;
         while (ei < l.ephemeral_routes.items.len) {
             const r = l.ephemeral_routes.items[ei];
-            if (!ep.isClosing() and r.active == .direct and r.carrier != null and !r.revoked and !r.failed and !r.detached) {
+            if (path_decision.decideEphemeralRelayLoss(.{
+                .is_peer_unavailable_frame = false,
+                .closing = ep.isClosing(),
+                .active = r.active,
+                .has_carrier = r.carrier != null,
+                .revoked = r.revoked,
+                .failed = r.failed,
+                .detached = r.detached,
+                .relay_failed = r.relay_failed,
+                .route_wss_gen = r.wss_gen,
+            }) == .survive_direct_fence_relay) {
                 // Validated direct ICE route survives Relay WSS disconnect/restart.
                 // Permanently fence its Relay leg (`relay_failed = true`, `wss_gen = 0`)
                 // so it never re-attaches to a future WSS generation; close any pending
@@ -1163,24 +1212,36 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
                 cr.failed = true;
                 cr.wss_gen = 0;
                 cr.clear();
-                if (session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
-                    // Validated direct ICE route survives Relay WSS outage; fence it from
-                    // silently re-attaching to a future v1 WSS generation on fallback.
-                    cr.direct_relay_lost = true;
-                } else if (!ep.isClosing() and cr.active == .relay) {
-                    if (session.role == .dialer and cr.ice_agent != null) {
-                        cr.ice_epoch +%= 1;
-                        ep.detachRouteIceLocked(cr, .address_changed);
-                    }
-                    for (cl.connections.items) |conn| {
-                        if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
-                    }
-                    for (cl.pending_dials.items) |d| {
-                        if (d.peer_id.eql(slot.peer)) {
-                            d.state = .failed;
-                            d.err = error.ConnectionLost;
+                switch (path_decision.decideStaticRelayLoss(.{
+                    .is_peer_unavailable_frame = false,
+                    .is_client_route = true,
+                    .is_dialer_role = session.role == .dialer,
+                    .closing = ep.isClosing(),
+                    .active = cr.active,
+                    .has_carrier = cr.carrier != null,
+                    .has_ice_agent = cr.ice_agent != null,
+                })) {
+                    .survive_direct_fence_relay => {
+                        // Validated direct ICE route survives Relay WSS outage; fence it from
+                        // silently re-attaching to a future v1 WSS generation on fallback.
+                        cr.direct_relay_lost = true;
+                    },
+                    .close_relay_connections => {
+                        if (session.role == .dialer and cr.ice_agent != null) {
+                            cr.ice_epoch +%= 1;
+                            ep.detachRouteIceLocked(cr, .address_changed);
                         }
-                    }
+                        for (cl.connections.items) |conn| {
+                            if (conn.peer_id.eql(slot.peer)) conn.closeLocked(error.ConnectionLost, false);
+                        }
+                        for (cl.pending_dials.items) |d| {
+                            if (d.peer_id.eql(slot.peer)) {
+                                d.state = .failed;
+                                d.err = error.ConnectionLost;
+                            }
+                        }
+                    },
+                    .ignore_stale_gen, .noop_survive_direct => {},
                 }
             }
         }

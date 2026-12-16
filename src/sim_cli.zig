@@ -76,7 +76,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine, admission_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
         \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
@@ -299,15 +299,17 @@ pub fn main(init: std.process.Init) !void {
 
         if (a1.stale_gen_deliveries != 0 or a1.post_revoke_deliveries != 0 or a1.disallowed_ice_admissions != 0 or
             a1.premature_liveness_timeouts != 0 or a1.missed_half_timeout_retries != 0 or
-            a1.stale_net_gen_accepts != 0 or a1.unsent_false_misses != 0)
+            a1.stale_net_gen_accepts != 0 or a1.unsent_false_misses != 0 or a1.stale_04_teardowns != 0)
         {
             return error.SecurityInvariantViolation;
         }
         if (a1.final_queued_bytes != 0 or a1.final_active_timers != 0) return error.ResourceImbalance;
         if (a1.stale_gen_fenced == 0 or a1.revoked_fenced == 0 or a1.ice_downgrade_fenced == 0 or
             a1.wss_gen_fenced == 0 or a1.liveness_budget_defers == 0 or a1.liveness_queued_expiries == 0 or
-            a1.liveness_half_retries == 0 or a1.liveness_forged_rejected == 0 or a1.liveness_dead_reclaims == 0 or
-            a1.adaptive_unsent_cancels == 0 or a1.adaptive_net_invalidations == 0 or a1.equal_ts_cases == 0)
+            a1.liveness_partial_tcp_waits == 0 or a1.liveness_half_retries == 0 or a1.liveness_forged_rejected == 0 or
+            a1.liveness_dead_reclaims == 0 or a1.adaptive_unsent_cancels == 0 or
+            a1.adaptive_local_unavail_fallbacks == 0 or a1.adaptive_net_invalidations == 0 or
+            a1.path_direct_survivals == 0 or a1.path_stale_04_ignored == 0 or a1.equal_ts_cases == 0)
         {
             return error.InsufficientCoverage;
         }
@@ -326,7 +328,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         std.debug.print(
-            "[ADMISSION-PROBE] PASS wall_ms={d} replay_wall_ms={d} trace={d} fence_gen/rev/ice/wss={d}/{d}/{d}/{d} live_defer/qexp/retry/forged/dead={d}/{d}/{d}/{d}/{d} adapt_unsent/netgen={d}/{d} eq_ts={d} viol={d}/{d}/{d}/{d}/{d}/{d}/{d} final_q/t={d}/{d} sha256={s}\n",
+            "[ADMISSION-PROBE] PASS wall_ms={d} replay_wall_ms={d} trace={d} fence_gen/rev/ice/wss={d}/{d}/{d}/{d} live_defer/qexp/ptcp/retry/forged/dead={d}/{d}/{d}/{d}/{d}/{d} adapt_unsent/unavail/netgen={d}/{d}/{d} path_surv/s04={d}/{d} eq_ts={d} viol={d}/{d}/{d}/{d}/{d}/{d}/{d}/{d} final_q/t={d}/{d} sha256={s}\n",
             .{
                 wall1_ms,
                 replay_wall_ms,
@@ -337,11 +339,15 @@ pub fn main(init: std.process.Init) !void {
                 a1.wss_gen_fenced,
                 a1.liveness_budget_defers,
                 a1.liveness_queued_expiries,
+                a1.liveness_partial_tcp_waits,
                 a1.liveness_half_retries,
                 a1.liveness_forged_rejected,
                 a1.liveness_dead_reclaims,
                 a1.adaptive_unsent_cancels,
+                a1.adaptive_local_unavail_fallbacks,
                 a1.adaptive_net_invalidations,
+                a1.path_direct_survivals,
+                a1.path_stale_04_ignored,
                 a1.equal_ts_cases,
                 a1.stale_gen_deliveries,
                 a1.post_revoke_deliveries,
@@ -350,6 +356,7 @@ pub fn main(init: std.process.Init) !void {
                 a1.missed_half_timeout_retries,
                 a1.stale_net_gen_accepts,
                 a1.unsent_false_misses,
+                a1.stale_04_teardowns,
                 a1.final_queued_bytes,
                 a1.final_active_timers,
                 hex,

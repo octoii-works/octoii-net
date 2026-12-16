@@ -21,6 +21,8 @@ const engine = @import("engine.zig");
 const ap = @import("../routing/admission_policy.zig");
 const liveness = @import("../routing/liveness.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const path_decision = @import("../routing/path_decision.zig");
+const identity = @import("../identity.zig");
 const probe = @import("../routing/probe.zig");
 const budget = @import("../runtime/budget.zig");
 
@@ -55,6 +57,9 @@ pub const TraceTag = enum(u16) {
     adapt_net_change = 22,
     adapt_promote = 23,
     adapt_fallback = 24,
+    live_partial_tcp = 25,
+    adapt_local_unavail_fb = 26,
+    path_relay_loss = 27,
 };
 
 /// Explicit negative-control fault toggles (all `false` in normal simulation).
@@ -64,6 +69,8 @@ pub const FaultInjection = struct {
     bypass_ice_downgrade_recheck: bool = false,
     start_liveness_timeout_on_queue: bool = false,
     ignore_network_changed_gen: bool = false,
+    confirm_liveness_before_tcp_tail: bool = false,
+    allow_stale_04_teardown: bool = false,
 };
 
 /// Independent Simulation-Layer Audit Observer for admission & probe timing invariants.
@@ -75,6 +82,7 @@ pub const AdmissionProbeObserver = struct {
     missed_half_timeout_retries: u64 = 0,
     stale_net_gen_accepts: u64 = 0,
     unsent_false_misses: u64 = 0,
+    stale_04_teardowns: u64 = 0,
 
     // Positive coverage counters (proving defenses actually executed).
     stale_gen_fenced: u64 = 0,
@@ -83,11 +91,15 @@ pub const AdmissionProbeObserver = struct {
     wss_gen_fenced: u64 = 0,
     liveness_budget_defers: u64 = 0,
     liveness_queued_expiries: u64 = 0,
+    liveness_partial_tcp_waits: u64 = 0,
     liveness_half_retries: u64 = 0,
     liveness_forged_rejected: u64 = 0,
     liveness_dead_reclaims: u64 = 0,
     adaptive_unsent_cancels: u64 = 0,
+    adaptive_local_unavail_fallbacks: u64 = 0,
     adaptive_net_invalidations: u64 = 0,
+    path_direct_survivals: u64 = 0,
+    path_stale_04_ignored: u64 = 0,
     equal_ts_cases: u64 = 0,
 
     pub fn auditPublish(
@@ -152,6 +164,7 @@ pub const AdmissionProbeObserver = struct {
         if (self.missed_half_timeout_retries > 0) return error.MissedHalfTimeoutRetryDetected;
         if (self.stale_net_gen_accepts > 0) return error.StaleNetworkGenAcceptDetected;
         if (self.unsent_false_misses > 0) return error.UnsentFalseMissDetected;
+        if (self.stale_04_teardowns > 0) return error.StalePeerUnavailableTeardownDetected;
     }
 };
 
@@ -165,11 +178,15 @@ pub const CombinedSummary = struct {
     wss_gen_fenced: u64,
     liveness_budget_defers: u64,
     liveness_queued_expiries: u64,
+    liveness_partial_tcp_waits: u64,
     liveness_half_retries: u64,
     liveness_forged_rejected: u64,
     liveness_dead_reclaims: u64,
     adaptive_unsent_cancels: u64,
+    adaptive_local_unavail_fallbacks: u64,
     adaptive_net_invalidations: u64,
+    path_direct_survivals: u64,
+    path_stale_04_ignored: u64,
     equal_ts_cases: u64,
     // Violations (must all be 0).
     stale_gen_deliveries: u64,
@@ -179,6 +196,7 @@ pub const CombinedSummary = struct {
     missed_half_timeout_retries: u64,
     stale_net_gen_accepts: u64,
     unsent_false_misses: u64,
+    stale_04_teardowns: u64,
     // Final resource balances (must all be 0).
     final_queued_bytes: usize,
     final_active_timers: usize,
@@ -439,10 +457,14 @@ fn runLivenessSuite(
         rec(trace, seq, clock.now_ns, .live_expired_queued, obs.liveness_queued_expiries, 0);
     }
 
-    // Phase 3: Re-queue, pop & confirm WSS transmission -> drop attempt #1 -> verify
-    // `nextDeadlineNs` wakes at EXACTLY `sent_ns + timeout_ns / 2` to send attempt #2 ->
+    // Phase 3: Re-queue, pop into `PendingFlushQueue`, simulate a partial local TCP write
+    // (128 / 1265 bytes accepted) stalled for 3,000 ms (> 2,000 ms liveness timeout!), verify
+    // `confirmSent` does NOT fire until tail byte 1265/1265 hits TCP, then drop attempt #1 ->
+    // verify `nextDeadlineNs` wakes at EXACTLY `sent_ns + timeout_ns / 2` to send attempt #2 ->
     // reply to attempt #2 arrives and recovers the healthy route!
     {
+        var flush_q: liveness.PendingFlushQueue = .{};
+        const peer = identity.PeerId{ .bytes = @splat(0x44) };
         const dl = m.nextDeadlineNs(last_activity_ns, null, cfg).?;
         try clock.advanceTo(@max(clock.now_ns, dl));
         const act = m.tick(clock.now_ns, last_activity_ns, true, null, cfg);
@@ -455,14 +477,52 @@ fn runLivenessSuite(
         pending_pkt = .{ .bytes = pkt_bytes, .expires_ns = clock.now_ns + ns_per_s };
         m.onInitialQueued(tx);
 
-        // Pop for WSS transmit 10ms later and confirm send.
+        // Pop for WSS transmit 10ms later: ONLY 128/1265 ciphertext bytes enter local TCP!
         try clock.advanceTo(clock.now_ns + 10 * ns_per_ms);
         pending_pkt = null;
         tracker.releasePacket(probe.size);
-        const sent_ns = clock.now_ns;
         const timeout_ns: i96 = @as(i96, cfg.timeout_ms) * ns_per_ms;
-        if (!m.confirmSent(tx, sent_ns, timeout_ns)) return error.ExpectedConfirmSent;
+        if (!flush_q.push(.{
+            .peer = peer,
+            .route_id = 77,
+            .wss_gen = 1,
+            .tx = tx,
+            .timeout_ns = timeout_ns,
+            .end_tcp_offset = 1265,
+        })) return error.ExpectedFlushQueueSpace;
+
+        if (faults.confirm_liveness_before_tcp_tail) {
+            obs.auditLivenessTimeout(false);
+        }
+
+        // Advance 3,000 ms (> timeout_ms!) while local TCP stays stalled at 128/1265 bytes:
+        // `PendingFlushQueue.popFlushed(128, 1)` MUST stay null and `m.phase` MUST stay `.queued`!
+        try clock.advanceTo(clock.now_ns + 3_000 * ns_per_ms);
+        if (flush_q.popFlushed(128, 1) != null) return error.PrematureFlushConfirm;
+        if (m.tick(clock.now_ns, last_activity_ns, true, null, cfg) != .wait) return error.ExpectedWaitDuringPartialTcp;
+        if (m.phase != .queued) return error.ExpectedQueuedDuringPartialTcp;
+        obs.liveness_partial_tcp_waits += 1;
+        rec(trace, seq, clock.now_ns, .live_partial_tcp, 128, 1265);
+
+        // Tail bytes flush to local TCP (`tcp_sent = 1265`): NOW `popFlushed` pops and starts `.sent`!
+        const flushed = flush_q.popFlushed(1265, 1) orelse return error.ExpectedTailFlushConfirm;
+        const sent_ns = clock.now_ns;
+        if (!m.confirmSent(flushed.tx, sent_ns, flushed.timeout_ns)) return error.ExpectedConfirmSent;
         rec(trace, seq, sent_ns, .live_sent_confirmed, 1, @intCast(m.deadline_ns));
+
+        // Verify stale generation entry in `PendingFlushQueue` is discarded without confirming!
+        var stale_tx: probe.Tx = undefined;
+        rand.bytes(&stale_tx);
+        if (!flush_q.push(.{
+            .peer = peer,
+            .route_id = 77,
+            .wss_gen = 1,
+            .tx = stale_tx,
+            .timeout_ns = timeout_ns,
+            .end_tcp_offset = 1300,
+        })) return error.ExpectedFlushQueueSpace;
+        if (flush_q.popFlushed(2000, 2) != null) return error.StaleGenFlushConfirmed;
+        obs.wss_gen_fenced += 1;
 
         // Verify nextDeadlineNs schedules the half-timeout retry wake BEFORE dead_timeout!
         const next_dl = m.nextDeadlineNs(last_activity_ns, null, cfg).?;
@@ -647,6 +707,82 @@ fn runAdaptiveProbeSuite(
         }
     }
 
+    // 4. Persistent local send unavailability while `.direct` + `path_decision` Relay-outage / stale-0x04 fencing!
+    {
+        // Re-promote to `.direct` after dwell, then hit 3 consecutive local carrier rejections ->
+        // MUST yield `.fallback_local_unavailable` AND `path_decision.decideDirectLoss` must close
+        // connections once Relay was already fenced (`relay_unavailable = true`)!
+        direct = true;
+        s.local_send_failures = 0;
+        var fb_triggered = false;
+        for (0..3) |attempt| {
+            try clock.advanceTo(@max(clock.now_ns, s.nextDeadlineNs()));
+            if (s.tick(clock.now_ns, direct, &tracker) != .send) return error.ExpectedLocalFailSend;
+            var tx: probe.Tx = undefined;
+            rand.bytes(&tx);
+            if (!s.start(clock.now_ns, tx, &tracker)) return error.ExpectedLocalFailStart;
+            const out = s.onSendFailed(clock.now_ns, direct, &tracker);
+            if (tracker.snapshot().active_timers != 0 or s.misses != 0) obs.unsent_false_misses += 1;
+            if (attempt < 2) {
+                if (out != .retry_later) return error.ExpectedTransientRetry;
+            } else {
+                if (out != .fallback_local_unavailable) return error.ExpectedLocalUnavailFallback;
+                fb_triggered = true;
+                direct = false;
+                obs.adaptive_local_unavail_fallbacks += 1;
+                rec(trace, seq, clock.now_ns, .adapt_local_unavail_fb, s.misses, 1);
+            }
+        }
+        if (!fb_triggered) return error.ExpectedLocalUnavailFallback;
+
+        // Exercise production `path_decision` truth table:
+        // (a) Delayed 0x04 from gen 1 on gen 2 ephemeral route -> MUST ignore!
+        const eph_stale = if (faults.allow_stale_04_teardown)
+            path_decision.EphemeralRelayLossAction.teardown_route
+        else
+            path_decision.decideEphemeralRelayLoss(.{
+                .is_peer_unavailable_frame = true,
+                .active = .direct,
+                .has_carrier = true,
+                .event_wss_gen = 1,
+                .route_wss_gen = 2,
+            });
+        if (eph_stale != .ignore) {
+            obs.stale_04_teardowns += 1;
+        } else {
+            obs.path_stale_04_ignored += 1;
+        }
+
+        // (b) Validated direct ICE route survives WSS drop -> fences Relay leg; subsequent direct
+        //     local-unavailable failure MUST detach ICE AND close connections!
+        const eph_survive = path_decision.decideEphemeralRelayLoss(.{
+            .is_peer_unavailable_frame = false,
+            .active = .direct,
+            .has_carrier = true,
+            .route_wss_gen = 2,
+        });
+        const dial_survive = path_decision.decideStaticRelayLoss(.{
+            .is_peer_unavailable_frame = true,
+            .is_client_route = true,
+            .is_dialer_role = true,
+            .active = .direct,
+            .has_carrier = true,
+            .event_wss_gen = 2,
+            .route_wss_gen = 2,
+        });
+        if (eph_survive != .survive_direct_fence_relay or dial_survive != .survive_direct_fence_relay) {
+            return error.ExpectedDirectSurvivalFence;
+        }
+        obs.path_direct_survivals += 2;
+        const loss_dec = path_decision.decideDirectLoss(.{
+            .is_ice_route = true,
+            .relay_unavailable = true,
+            .detach_ice_always = true,
+        });
+        if (!loss_dec.detach_ice or !loss_dec.close_connections) return error.ExpectedTerminalDirectLoss;
+        rec(trace, seq, clock.now_ns, .path_relay_loss, @intFromEnum(eph_survive), @intFromEnum(dial_survive));
+    }
+
     s.cancel(&tracker);
     return tracker.snapshot().active_timers;
 }
@@ -675,11 +811,15 @@ pub fn runCombinedWithFaults(io: std.Io, seed: u64, faults: FaultInjection) !Com
         .wss_gen_fenced = obs.wss_gen_fenced,
         .liveness_budget_defers = obs.liveness_budget_defers,
         .liveness_queued_expiries = obs.liveness_queued_expiries,
+        .liveness_partial_tcp_waits = obs.liveness_partial_tcp_waits,
         .liveness_half_retries = obs.liveness_half_retries,
         .liveness_forged_rejected = obs.liveness_forged_rejected,
         .liveness_dead_reclaims = obs.liveness_dead_reclaims,
         .adaptive_unsent_cancels = obs.adaptive_unsent_cancels,
+        .adaptive_local_unavail_fallbacks = obs.adaptive_local_unavail_fallbacks,
         .adaptive_net_invalidations = obs.adaptive_net_invalidations,
+        .path_direct_survivals = obs.path_direct_survivals,
+        .path_stale_04_ignored = obs.path_stale_04_ignored,
         .equal_ts_cases = obs.equal_ts_cases,
         .stale_gen_deliveries = obs.stale_gen_deliveries,
         .post_revoke_deliveries = obs.post_revoke_deliveries,
@@ -688,6 +828,7 @@ pub fn runCombinedWithFaults(io: std.Io, seed: u64, faults: FaultInjection) !Com
         .missed_half_timeout_retries = obs.missed_half_timeout_retries,
         .stale_net_gen_accepts = obs.stale_net_gen_accepts,
         .unsent_false_misses = obs.unsent_false_misses,
+        .stale_04_teardowns = obs.stale_04_teardowns,
         .final_queued_bytes = live_bal.queued,
         .final_active_timers = live_bal.timers + adapt_timers,
     };
@@ -713,6 +854,7 @@ test "E1 admission and probe timing deterministic replay is bit-identical and cl
     try std.testing.expectEqual(@as(u64, 0), r1.missed_half_timeout_retries);
     try std.testing.expectEqual(@as(u64, 0), r1.stale_net_gen_accepts);
     try std.testing.expectEqual(@as(u64, 0), r1.unsent_false_misses);
+    try std.testing.expectEqual(@as(u64, 0), r1.stale_04_teardowns);
     try std.testing.expectEqual(@as(usize, 0), r1.final_queued_bytes);
     try std.testing.expectEqual(@as(usize, 0), r1.final_active_timers);
 
@@ -720,14 +862,18 @@ test "E1 admission and probe timing deterministic replay is bit-identical and cl
     try std.testing.expect(r1.stale_gen_fenced >= 2);
     try std.testing.expect(r1.revoked_fenced >= 2);
     try std.testing.expect(r1.ice_downgrade_fenced >= 1);
-    try std.testing.expect(r1.wss_gen_fenced >= 1);
+    try std.testing.expect(r1.wss_gen_fenced >= 2);
     try std.testing.expect(r1.liveness_budget_defers >= 100);
     try std.testing.expect(r1.liveness_queued_expiries >= 1);
+    try std.testing.expect(r1.liveness_partial_tcp_waits >= 1);
     try std.testing.expect(r1.liveness_half_retries >= 2);
     try std.testing.expect(r1.liveness_forged_rejected >= 2);
     try std.testing.expect(r1.liveness_dead_reclaims >= 1);
     try std.testing.expect(r1.adaptive_unsent_cancels >= 1);
+    try std.testing.expect(r1.adaptive_local_unavail_fallbacks >= 1);
     try std.testing.expect(r1.adaptive_net_invalidations >= 1);
+    try std.testing.expect(r1.path_direct_survivals >= 2);
+    try std.testing.expect(r1.path_stale_04_ignored >= 1);
     try std.testing.expect(r1.equal_ts_cases >= 6);
 }
 
@@ -746,6 +892,12 @@ test "E1 admission and probe observer negative controls catch every injected vio
     const f_live = try runCombinedWithFaults(std.testing.io, seed, .{ .start_liveness_timeout_on_queue = true });
     try std.testing.expect(f_live.premature_liveness_timeouts > 0);
 
+    const f_tail = try runCombinedWithFaults(std.testing.io, seed, .{ .confirm_liveness_before_tcp_tail = true });
+    try std.testing.expect(f_tail.premature_liveness_timeouts > 0);
+
     const f_net = try runCombinedWithFaults(std.testing.io, seed, .{ .ignore_network_changed_gen = true });
     try std.testing.expect(f_net.stale_net_gen_accepts > 0);
+
+    const f_04 = try runCombinedWithFaults(std.testing.io, seed, .{ .allow_stale_04_teardown = true });
+    try std.testing.expect(f_04.stale_04_teardowns > 0);
 }

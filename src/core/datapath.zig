@@ -1,6 +1,7 @@
 // UDP/direct datagram dispatch and adaptive path ticks.
 const std = @import("std");
 const path = @import("../routing/path.zig");
+const path_decision = @import("../routing/path_decision.zig");
 const probe = @import("../routing/probe.zig");
 const ice = @import("../ice/agent.zig");
 const endpoint_state = @import("endpoint_state.zig");
@@ -97,12 +98,17 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
             .fallback => {
                 out.did_work = true;
                 route.choose(.relay, .direct_timeout);
-                if (route.failed or route.direct_relay_lost) {
+                const d = path_decision.decideDirectLoss(.{
+                    .is_ice_route = route.ice_checks != null,
+                    .relay_unavailable = route.failed or route.direct_relay_lost,
+                    .detach_ice_always = false,
+                });
+                if (d.detach_ice) {
+                    route.ice_epoch +%= 1;
+                    ep.detachRouteIceLocked(route, .direct_timeout);
+                }
+                if (d.close_connections) {
                     route.direct_relay_lost = false;
-                    if (route.ice_checks != null) {
-                        route.ice_epoch +%= 1;
-                        ep.detachRouteIceLocked(route, .direct_timeout);
-                    }
                     for (engine.connections.items) |conn| {
                         if (!conn.closed and conn.ephemeral_route == null and conn.peer_id.eql(route.peer)) conn.closeLocked(error.ConnectionLost, false);
                     }
@@ -132,11 +138,16 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
                                 .retry_later => {},
                                 .fallback_local_unavailable => {
                                     route.choose(.relay, .address_changed);
-                                    if (route.ice_checks != null) {
+                                    const d = path_decision.decideDirectLoss(.{
+                                        .is_ice_route = route.ice_checks != null,
+                                        .relay_unavailable = route.failed or route.direct_relay_lost,
+                                        .detach_ice_always = true,
+                                    });
+                                    if (d.detach_ice) {
                                         route.ice_epoch +%= 1;
                                         ep.detachRouteIceLocked(route, .address_changed);
                                     }
-                                    if (route.failed or route.direct_relay_lost) {
+                                    if (d.close_connections) {
                                         route.direct_relay_lost = false;
                                         for (engine.connections.items) |c_item| {
                                             if (!c_item.closed and c_item.ephemeral_route == null and c_item.peer_id.eql(route.peer)) {

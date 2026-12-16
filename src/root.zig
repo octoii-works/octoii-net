@@ -86,6 +86,7 @@ test {
     _ = @import("transport/ws.zig");
     _ = @import("transport/relay_client.zig");
     _ = @import("routing/path.zig");
+    _ = @import("routing/path_decision.zig");
     _ = @import("routing/probe.zig");
     _ = @import("routing/adaptive.zig");
     _ = @import("routing/liveness.zig");

@@ -1,6 +1,7 @@
 // Per-instance `octoii-relay.v1` ephemeral route state, liveness probing, and ICE isolation.
 const std = @import("std");
 const path = @import("../routing/path.zig");
+const path_decision = @import("../routing/path_decision.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const liveness_mod = @import("../routing/liveness.zig");
@@ -636,7 +637,16 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                 out.did_work = true;
                 r.choose(.relay, .direct_timeout);
                 r.last_activity_ns = now_ns;
-                if (r.relay_failed) {
+                const d = path_decision.decideDirectLoss(.{
+                    .is_ice_route = r.ice_checks != null,
+                    .relay_unavailable = r.relay_failed,
+                    .detach_ice_always = false,
+                });
+                if (d.detach_ice) {
+                    r.ice_epoch +%= 1;
+                    detachEphemeralIceLocked(ep, r, .direct_timeout);
+                }
+                if (d.close_connections) {
                     r.failed = true;
                     for (l.connections.items) |conn| {
                         if (!conn.closed and conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
@@ -669,11 +679,16 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                                 .fallback_local_unavailable => {
                                     r.choose(.relay, .address_changed);
                                     r.last_activity_ns = now_ns;
-                                    if (r.ice_checks != null) {
+                                    const d = path_decision.decideDirectLoss(.{
+                                        .is_ice_route = r.ice_checks != null,
+                                        .relay_unavailable = r.relay_failed,
+                                        .detach_ice_always = true,
+                                    });
+                                    if (d.detach_ice) {
                                         r.ice_epoch +%= 1;
                                         detachEphemeralIceLocked(ep, r, .address_changed);
                                     }
-                                    if (r.relay_failed) {
+                                    if (d.close_connections) {
                                         r.failed = true;
                                         for (l.connections.items) |c_item| {
                                             if (!c_item.closed and c_item.ephemeral_route == r) {
