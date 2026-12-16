@@ -301,10 +301,14 @@ printf '%s\n%s\n' "$HOST_PEER" "$CLIENT_PEER" > "$RDIR/peers"
 
 # Generate ephemeral self-signed Ed25519 TLS cert for localhost / 127.0.0.1 / 198.51.100.1
 OPENSSL_BIN="openssl"
-if [[ -n "$OPENSSL_PREFIX" && -x "$OPENSSL_PREFIX/bin/openssl" ]]; then
-    OPENSSL_BIN="$OPENSSL_PREFIX/bin/openssl"
+OPENSSL_LD=""
+if openssl version 2>/dev/null | grep -q '^OpenSSL 3\.'; then
+    OPENSSL_BIN="openssl"
 elif [[ -x "/opt/homebrew/opt/openssl@3/bin/openssl" ]]; then
     OPENSSL_BIN="/opt/homebrew/opt/openssl@3/bin/openssl"
+elif [[ -n "$OPENSSL_PREFIX" && -x "$OPENSSL_PREFIX/bin/openssl" ]]; then
+    OPENSSL_BIN="$OPENSSL_PREFIX/bin/openssl"
+    OPENSSL_LD="${OPENSSL_PREFIX}/lib64:${OPENSSL_PREFIX}/lib"
 fi
 cat > "$RDIR/openssl.cnf" <<'EOF'
 [req]
@@ -319,9 +323,17 @@ keyUsage = critical,digitalSignature,keyCertSign
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:localhost,IP:127.0.0.1,IP:198.51.100.1
 EOF
-"$OPENSSL_BIN" genpkey -algorithm ED25519 -out "$RDIR/tls.key" 2>"$RDIR/openssl.err"
-"$OPENSSL_BIN" req -x509 -new -key "$RDIR/tls.key" -out "$RDIR/tls.crt" \
-    -days 1 -config "$RDIR/openssl.cnf" 2>>"$RDIR/openssl.err"
+if ! LD_LIBRARY_PATH="${OPENSSL_LD:+${OPENSSL_LD}:}${LD_LIBRARY_PATH:-}" "$OPENSSL_BIN" genpkey -algorithm ED25519 -out "$RDIR/tls.key" 2>"$RDIR/openssl.err"; then
+    echo "FAIL: openssl genpkey failed:" >&2
+    cat "$RDIR/openssl.err" >&2
+    exit 1
+fi
+if ! LD_LIBRARY_PATH="${OPENSSL_LD:+${OPENSSL_LD}:}${LD_LIBRARY_PATH:-}" "$OPENSSL_BIN" req -x509 -new -key "$RDIR/tls.key" -out "$RDIR/tls.crt" \
+    -days 1 -config "$RDIR/openssl.cnf" 2>>"$RDIR/openssl.err"; then
+    echo "FAIL: openssl req -x509 failed:" >&2
+    cat "$RDIR/openssl.err" >&2
+    exit 1
+fi
 
 RELAY_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 "$RELAY_BIN" -listen "127.0.0.1:${RELAY_PORT}" -tls-cert "$RDIR/tls.crt" -tls-key "$RDIR/tls.key" -allow-file "$RDIR/peers" -max-live-peers 4 >"$RDIR/relay1.out" 2>"$RDIR/relay1.err" &
