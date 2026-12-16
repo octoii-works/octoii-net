@@ -123,6 +123,14 @@ pub const Client = struct {
     tx_out_buf: [16 * 1024]u8 = undefined,
     tx_out_off: usize = 0,
     tx_out_len: usize = 0,
+    /// Monotonic cumulative ciphertext bytes accepted by local TCP (`tryTcpSendNonBlock`).
+    /// Used to determine the exact instant a queued WebSocket frame's last ciphertext byte
+    /// has been handed to local TCP under partial writes / `EAGAIN` backpressure.
+    tx_tcp_bytes_sent: u64 = 0,
+    /// Test-only deterministic non-blocking TCP write byte budget (`-1` = unlimited,
+    /// `0` = return EAGAIN, `> 0` = cap write and decrement by bytes sent). Compiled out
+    /// of non-test builds.
+    test_tx_byte_budget: if (builtin.is_test) std.atomic.Value(i64) else void = if (builtin.is_test) .init(-1) else {},
     /// Tracks whether buffered RX bytes are currently unactionable until TCP readiness.
     rx_blocked: RxBlocked = .none,
     /// Bounded 1-slot deferred Pong buffer used when a server Ping arrives while TCP TX
@@ -291,6 +299,11 @@ pub const Client = struct {
         return staged + wbio_pending;
     }
 
+    /// Cumulative ciphertext bytes accepted by local TCP on this WSS connection.
+    pub fn txTcpBytesSent(self: *const Client) u64 {
+        return self.tx_tcp_bytes_sent;
+    }
+
     /// True while staged ciphertext, OpenSSL `wbio` bytes, or a deferred Pong await TCP write.
     pub fn wantsWrite(self: *const Client) bool {
         return self.tx_out_off < self.tx_out_len or c.BIO_ctrl_pending(self.wbio) > 0 or self.pending_pong_len != null;
@@ -323,6 +336,7 @@ pub const Client = struct {
                 const slice = self.tx_out_buf[self.tx_out_off..self.tx_out_len];
                 const sent = try self.tryTcpSendNonBlock(slice);
                 if (sent == 0) break;
+                self.tx_tcp_bytes_sent +|= sent;
                 self.tx_out_off += sent;
                 progressed = true;
                 if (self.tx_out_off == self.tx_out_len) {
@@ -369,14 +383,18 @@ pub const Client = struct {
     /// Encode one RFC 0002 `0x02` frame into OpenSSL `wbio` and flush non-blockingly.
     /// Rejects with `error.WouldBlock` if prior ciphertext/control is still pending so
     /// in-memory `wbio` stays strictly bounded under TCP backpressure.
-    pub fn queueSendToRouteNonBlock(self: *Client, dst: PeerId, dst_route_id: u64, data: []const u8) !void {
+    /// Returns the exact cumulative `txTcpBytesSent()` watermark at which the LAST
+    /// ciphertext byte of this frame has been handed to local TCP.
+    pub fn queueSendToRouteNonBlock(self: *Client, dst: PeerId, dst_route_id: u64, data: []const u8) !u64 {
         try self.checkCanceled();
         if (self.wantsWrite()) return error.WouldBlock;
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
         const frame = try ws.encodeSendFrame(&self.tx_buf, dst, dst_route_id, data, mask);
         try self.tlsWriteNonBlock(frame);
+        const frame_end_tcp_offset: u64 = self.tx_tcp_bytes_sent +| self.txPendingBytes();
         _ = try self.flushTxNonBlock();
+        return frame_end_tcp_offset;
     }
 
     /// Enqueue a WebSocket Ping frame non-blockingly and arm `ping_token`.
@@ -640,30 +658,51 @@ pub const Client = struct {
 
     fn tryTcpSendNonBlock(self: *Client, slice: []const u8) error{ConnectionLost}!usize {
         if (slice.len == 0) return 0;
+        var bounded = slice;
+        if (builtin.is_test) {
+            const rem = self.test_tx_byte_budget.load(.acquire);
+            if (rem == 0) return 0;
+            if (rem > 0) {
+                const cap: usize = @intCast(rem);
+                if (bounded.len > cap) bounded = bounded[0..cap];
+            }
+        }
+        var sent: usize = 0;
         if (wake.is_posix) {
             const flags: u32 = std.c.MSG.DONTWAIT |
                 (if (@hasDecl(std.c.MSG, "NOSIGNAL")) std.c.MSG.NOSIGNAL else 0);
             while (true) {
-                const rc = std.c.send(self.tcp.socket.handle, slice.ptr, slice.len, flags);
+                const rc = std.c.send(self.tcp.socket.handle, bounded.ptr, bounded.len, flags);
                 if (rc < 0) {
                     const e = std.posix.errno(rc);
                     if (e == .INTR) continue;
                     if (e == .AGAIN) return 0;
                     return error.ConnectionLost;
                 }
-                return @intCast(rc);
+                sent = @intCast(rc);
+                break;
             }
         } else if (wake.is_windows) {
             const ws2 = std.os.windows.ws2_32;
-            const rc = ws2.send(self.tcp.socket.handle, slice.ptr, @intCast(@min(slice.len, std.math.maxInt(c_int))), 0);
+            const rc = ws2.send(self.tcp.socket.handle, bounded.ptr, @intCast(@min(bounded.len, std.math.maxInt(c_int))), 0);
             if (rc == ws2.SOCKET_ERROR) {
                 if (ws2.WSAGetLastError() == ws2.WSAEWOULDBLOCK) return 0;
                 return error.ConnectionLost;
             }
-            return @intCast(rc);
+            sent = @intCast(rc);
         } else {
             return error.ConnectionLost;
         }
+        if (builtin.is_test and sent > 0) {
+            var cur = self.test_tx_byte_budget.load(.acquire);
+            while (cur > 0) {
+                const next = @max(@as(i64, 0), cur - @as(i64, @intCast(sent)));
+                if (self.test_tx_byte_budget.cmpxchgWeak(cur, next, .acq_rel, .acquire)) |prev| {
+                    cur = prev;
+                } else break;
+            }
+        }
+        return sent;
     }
 
     fn tlsWriteNonBlock(self: *Client, data: []const u8) !void {
@@ -1938,7 +1977,8 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         defer cli.close();
         cli.prepareNonBlockForReactor();
 
-        try cli.queueSendToRouteNonBlock(peer_b, 88, "nb-hello");
+        const nb_end = try cli.queueSendToRouteNonBlock(peer_b, 88, "nb-hello");
+        try std.testing.expect(nb_end > 0);
         try cli.queuePingNonBlock();
         while (cli.wantsWrite()) {
             _ = try cli.flushTxNonBlock();
@@ -2277,10 +2317,11 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         // remains true even after loopback TCP drains in-flight segments into the server's recv buffer.
         var filler: [1024]u8 = @splat(0xAB);
         var queued_data: usize = 0;
+        var last_end_offset: u64 = 0;
         var steady_stalls: usize = 0;
         while (steady_stalls < 15 and queued_data < 4096) {
             if (!cli.wantsWrite()) {
-                try cli.queueSendToRouteNonBlock(peer_b, 90, &filler);
+                last_end_offset = try cli.queueSendToRouteNonBlock(peer_b, 90, &filler);
                 queued_data += 1;
                 steady_stalls = 0;
             } else {
@@ -2293,6 +2334,9 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             }
         }
         try std.testing.expect(cli.wantsWrite());
+        // Last queued frame is still buffered in local `tx_out_buf`/`wbio`: cumulative TCP bytes sent
+        // MUST remain strictly below `last_end_offset` until local TCP actually accepts the tail byte!
+        try std.testing.expect(cli.txTcpBytesSent() < last_end_offset);
         // Additional data send while backpressured MUST reject with `WouldBlock` and keep `txPendingBytes()` bounded!
         try std.testing.expectError(error.WouldBlock, cli.queueSendToRouteNonBlock(peer_b, 90, &filler));
         try std.testing.expectError(error.WouldBlock, cli.queuePingNonBlock());
@@ -2375,7 +2419,9 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 }
             }
         }
-        // All 520 Server Pings + 20 unmatched Pongs were individually accounted as `.control`!
+        // All 520 Server Pings + 20 unmatched Pongs were individually accounted as `.control`,
+        // and the stalled frame's tail byte has now been handed to local TCP!
+        try std.testing.expect(cli.txTcpBytesSent() >= last_end_offset);
         try std.testing.expectEqual(@as(usize, 540), ctrl_items);
         try g.await(io);
         try std.testing.expectEqual(@as(usize, 520), server_pongs_seen.load(.acquire));

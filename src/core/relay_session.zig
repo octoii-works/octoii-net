@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const liveness_mod = @import("../routing/liveness.zig");
 const recovery = @import("../routing/recovery.zig");
 const cmd = @import("../runtime/cmd.zig");
 const relay = @import("../transport/relay_client.zig");
@@ -557,6 +558,9 @@ pub const RelaySession = struct {
     ping_deadline_ns: i96 = 0,
     tx_stall_deadline_ns: i96 = 0,
     rr_cursor: usize = 0,
+    /// Bounded Reactor-exclusive tracker confirming ephemeral liveness probes ONLY when
+    /// their final ciphertext byte has actually been handed to local TCP.
+    pending_liveness_flushes: liveness_mod.PendingFlushQueue = .{},
 
     pub fn findPeerSlot(self: *const RelaySession, peer: PeerId) ?*const RelayPeerSlot {
         for (self.peers) |*slot| {
@@ -579,6 +583,7 @@ pub const RelaySession = struct {
         }
         _ = self.recovery_machine.onShutdown();
         self.status = self.recovery_machine.status;
+        self.pending_liveness_flushes.clear();
         if (self.active_client) |cli| {
             self.active_client = null;
             cli.close();
@@ -1345,6 +1350,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                         session.reactor_epoch = epoch;
                         session.recovery_network_epoch = epoch;
                         session.tx_stall_deadline_ns = 0;
+                        session.pending_liveness_flushes.clear();
                         ep.client_init_mutex.unlock(io);
                         if (res.registration) |reg| reg.ready.set(io);
                     },
@@ -1421,6 +1427,7 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
         ep.tracker.releaseTimer();
     }
     session.tx_stall_deadline_ns = 0;
+    session.pending_liveness_flushes.clear();
 
     // Synchronize `recovery_network_epoch` before entering `.backoff` so an already-processed
     // pre-outage `networkChanged` cannot falsely cut the fresh backoff window short.
@@ -1456,6 +1463,40 @@ fn updateTxStallDeadline(session: *RelaySession, client: *const relay.Client, no
     } else {
         session.tx_stall_deadline_ns = 0;
     }
+}
+
+/// Confirm any queued ephemeral liveness probes whose final ciphertext byte has now been
+/// handed to local TCP (`client.txTcpBytesSent() >= entry.end_tcp_offset`). Discards stale
+/// entries from superseded WSS generations automatically.
+fn reconcilePendingLivenessFlushes(
+    ep: *EndpointState,
+    session: *RelaySession,
+    client: *const relay.Client,
+    next_dl: *?i96,
+) bool {
+    if (session.pending_liveness_flushes.len == 0) return false;
+    const l = session.listener orelse {
+        session.pending_liveness_flushes.clear();
+        return false;
+    };
+    const wss_gen = session.reactor_wss_gen;
+    const tcp_sent = client.txTcpBytesSent();
+    var confirmed_any = false;
+    while (session.pending_liveness_flushes.popFlushed(tcp_sent, wss_gen)) |entry| {
+        const sent_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+        l.mutex.lockUncancelable(ep.io);
+        if (l.active_relay_gen == entry.wss_gen) {
+            if (findExistingEphemeralRouteLocked(l, entry.peer, entry.route_id, entry.wss_gen)) |r| {
+                r.confirmLivenessSentLocked(entry.tx, sent_ns, entry.timeout_ns);
+                if (r.nextLivenessDeadlineNs(l)) |dl| {
+                    next_dl.* = mergeDeadlineOpt(next_dl.*, dl);
+                }
+                confirmed_any = true;
+            }
+        }
+        l.mutex.unlock(ep.io);
+    }
+    return confirmed_any;
 }
 
 /// Steady-state Reactor ingress step for an active WSS Relay link:
@@ -1494,6 +1535,7 @@ pub fn stepRelayIngressOnReactor(
             out.did_work = true;
             session.tx_stall_deadline_ns = 0;
             if (was_want_write and client.wantsRead()) unblocked_from_write = true;
+            _ = reconcilePendingLivenessFlushes(ep, session, client, &out.next_deadline_ns);
         }
         updateTxStallDeadline(session, client, now_ns) catch |err| {
             out.did_work = true;
@@ -1565,6 +1607,12 @@ pub fn stepRelayIngressOnReactor(
         }
     }
 
+    // `stepRecvNonBlock` may flush pending ciphertext while servicing RX; reconcile any
+    // liveness probe whose tail byte just completed local TCP delivery.
+    if (reconcilePendingLivenessFlushes(ep, session, client, &out.next_deadline_ns)) {
+        out.did_work = true;
+    }
+
     if ((rx_count == 16 and !client.isRxBlocked()) or client.hasBufferedInput()) {
         out.needs_immediate_next = true;
     }
@@ -1605,6 +1653,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
         if (progressed) {
             out.did_work = true;
             session.tx_stall_deadline_ns = 0;
+            _ = reconcilePendingLivenessFlushes(ep, session, client, &out.next_deadline_ns);
         }
     }
 
@@ -1642,7 +1691,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
             };
             empty_streak = 0;
             if (now_ns >= pkt.expires) continue;
-            client.queueSendToRouteNonBlock(slot.peer, 0, pkt.bytes[0..pkt.len]) catch |err| {
+            _ = client.queueSendToRouteNonBlock(slot.peer, 0, pkt.bytes[0..pkt.len]) catch |err| {
                 out.did_work = true;
                 out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                 return out;
@@ -1653,8 +1702,9 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
     }
 
     // Fair round-robin outbound drain across dynamic v1 ephemeral routes (up to 8 packets/turn).
-    // Dedicated control packets drain ahead of data packets and backfill `.sent` ONLY after
-    // `queueSendToRouteNonBlock` succeeds outside `l.mutex`.
+    // Dedicated control packets drain ahead of data packets; initial liveness probes transition
+    // `.queued -> .sent` ONLY once `client.txTcpBytesSent()` reaches the frame's final ciphertext
+    // byte watermark (`end_tcp_offset`), never merely when queued into `wbio`/`tx_out_buf`.
     var eph_sent: usize = 0;
     if (session.role == .listener and !client.wantsWrite()) {
         if (session.listener) |l| {
@@ -1662,11 +1712,12 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                 const Popped = struct {
                     peer: PeerId,
                     route_id: u64,
-                    is_liveness: bool,
+                    is_initial_liveness: bool,
                     liveness_tx: probe.Tx,
                     liveness_timeout_ns: i96,
                     pkt: path.Packet,
                 };
+                const can_track_flush = session.pending_liveness_flushes.hasSpace();
                 const maybe_popped: ?Popped = blk: {
                     l.mutex.lockUncancelable(io);
                     defer l.mutex.unlock(io);
@@ -1678,21 +1729,24 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                         const r = l.ephemeral_routes.items[l.eph_rr_cursor % n];
                         l.eph_rr_cursor = (l.eph_rr_cursor + 1) % n;
                         if (r.wss_gen != wss_gen or r.relay_failed or r.revoked or r.failed or r.detached) continue;
-                        if (r.popControlPacket()) |cp| {
-                            break :blk .{
-                                .peer = r.peer,
-                                .route_id = r.route_id,
-                                .is_liveness = true,
-                                .liveness_tx = r.liveness.tx,
-                                .liveness_timeout_ns = timeout_ns,
-                                .pkt = cp,
-                            };
+                        const is_initial = (r.liveness.phase == .queued);
+                        if (!is_initial or can_track_flush) {
+                            if (r.popControlPacket()) |cp| {
+                                break :blk .{
+                                    .peer = r.peer,
+                                    .route_id = r.route_id,
+                                    .is_initial_liveness = is_initial,
+                                    .liveness_tx = r.liveness.tx,
+                                    .liveness_timeout_ns = timeout_ns,
+                                    .pkt = cp,
+                                };
+                            }
                         }
                         if (r.popPacket()) |p| {
                             break :blk .{
                                 .peer = r.peer,
                                 .route_id = r.route_id,
-                                .is_liveness = false,
+                                .is_initial_liveness = false,
                                 .liveness_tx = @splat(0),
                                 .liveness_timeout_ns = 0,
                                 .pkt = p,
@@ -1703,7 +1757,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                 };
                 const item = maybe_popped orelse break;
                 if (now_ns >= item.pkt.expires) {
-                    if (item.is_liveness) {
+                    if (item.is_initial_liveness) {
                         l.mutex.lockUncancelable(io);
                         if (l.active_relay_gen == wss_gen) {
                             if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
@@ -1714,24 +1768,22 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                     }
                     continue;
                 }
-                client.queueSendToRouteNonBlock(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]) catch |err| {
+                const end_tcp_offset = client.queueSendToRouteNonBlock(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]) catch |err| {
                     out.did_work = true;
                     out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
                     return out;
                 };
                 out.did_work = true;
-                if (item.is_liveness) {
-                    const sent_ns = std.Io.Clock.awake.now(io).nanoseconds;
-                    l.mutex.lockUncancelable(io);
-                    if (l.active_relay_gen == wss_gen) {
-                        if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
-                            r.confirmLivenessSentLocked(item.liveness_tx, sent_ns, item.liveness_timeout_ns);
-                            if (r.nextLivenessDeadlineNs(l)) |dl| {
-                                out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, dl);
-                            }
-                        }
-                    }
-                    l.mutex.unlock(io);
+                if (item.is_initial_liveness) {
+                    _ = session.pending_liveness_flushes.push(.{
+                        .peer = item.peer,
+                        .route_id = item.route_id,
+                        .wss_gen = wss_gen,
+                        .tx = item.liveness_tx,
+                        .timeout_ns = item.liveness_timeout_ns,
+                        .end_tcp_offset = end_tcp_offset,
+                    });
+                    _ = reconcilePendingLivenessFlushes(ep, session, client, &out.next_deadline_ns);
                 }
                 eph_sent += 1;
             }

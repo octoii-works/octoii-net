@@ -8668,3 +8668,441 @@ test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra w
     try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), rev_err);
     try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
 }
+
+test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial write stall, then half-timeout retries and reclaims dead peer" {
+    const builtin = @import("builtin");
+    const relay_ws = @import("../transport/ws.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Generate self-signed localhost TLS server cert/CA for the loopback mock WSS relay.
+    const seed: [32]u8 = @splat(0x91);
+    const pkey = c.EVP_PKEY_new_raw_private_key(c.EVP_PKEY_ED25519, null, &seed, seed.len) orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    if (c.X509_set_version(cert, 2) != 1) return error.OpenSslError;
+    if (c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 9) != 1) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -300) == null) return error.OpenSslError;
+    if (c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600) == null) return error.OpenSslError;
+    if (c.X509_set_pubkey(cert, pkey) != 1) return error.OpenSslError;
+    const subj = c.X509_get_subject_name(cert) orelse return error.OpenSslError;
+    if (c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0) != 1) return error.OpenSslError;
+    if (c.X509_set_issuer_name(cert, subj) != 1) return error.OpenSslError;
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [*:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, @constCast(val)) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca_flush.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca_flush.pem", alloc);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const relay_addr = tcp_srv.socket.address;
+
+    const srv_id = try Identity.fromSeed(@splat(0x92));
+    const cli_id = try Identity.fromSeed(@splat(0x93));
+    const srv_peer = srv_id.peerId();
+    const cli_peer = cli_id.peerId();
+    const dialer_route_id: u64 = 77;
+
+    const MockRelay = struct {
+        ts: *std.Io.net.Server,
+        io: std.Io,
+        ctx: *c.SSL_CTX,
+        srv_peer: PeerId,
+        cli_peer: PeerId,
+        route_id: u64,
+        stop: std.atomic.Value(bool) = .init(false),
+        drop_next_probes: std.atomic.Value(u32) = .init(0),
+        srv_probes_seen: std.atomic.Value(u32) = .init(0),
+        srv_write_mu: std.Io.Mutex = .init,
+        cli_write_mu: std.Io.Mutex = .init,
+        srv_ssl: ?*c.SSL = null,
+        cli_ssl: ?*c.SSL = null,
+        both_ready: std.Io.Event = .unset,
+
+        fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
+            var off: usize = 0;
+            while (off < data.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl, data.ptr + off, data.len - off, &nw) != 1 or nw == 0) return false;
+                off += nw;
+            }
+            return true;
+        }
+
+        fn sendServerWsBinary(ssl: *c.SSL, mu: *std.Io.Mutex, my_io: std.Io, payload: []const u8) bool {
+            var hdr: [4]u8 = undefined;
+            var hlen: usize = 2;
+            hdr[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
+            if (payload.len < 126) {
+                hdr[1] = @intCast(payload.len);
+            } else {
+                hdr[1] = 126;
+                std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+                hlen = 4;
+            }
+            mu.lockUncancelable(my_io);
+            defer mu.unlock(my_io);
+            return tlsWriteAll(ssl, hdr[0..hlen]) and tlsWriteAll(ssl, payload);
+        }
+
+        fn tlsReadExact(ssl: *c.SSL, out: []u8) bool {
+            var off: usize = 0;
+            while (off < out.len) {
+                var nr: usize = 0;
+                if (c.SSL_read_ex(ssl, out.ptr + off, out.len - off, &nr) != 1 or nr == 0) return false;
+                off += nr;
+            }
+            return true;
+        }
+
+        fn acceptAndUpgrade(self: *@This(), assigned_route_id: u64) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+            const conn = self.ts.accept(self.io) catch return null;
+            const ssl = c.SSL_new(self.ctx) orelse {
+                conn.close(self.io);
+                return null;
+            };
+            const fd: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            }
+            var req: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
+                    c.SSL_free(ssl);
+                    conn.close(self.io);
+                    return null;
+                }
+                req_len += r;
+            }
+            var ws_key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            const accept_key = relay_ws.computeAcceptKey(ws_key);
+            var resp_buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&resp_buf);
+            w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol ++ "\r\n\r\n",
+                .{accept_key},
+            ) catch {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            };
+            if (!tlsWriteAll(ssl, w.buffered())) {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            }
+            var reg: [9]u8 = undefined;
+            reg[0] = relay_ws.frame_registered;
+            std.mem.writeInt(u64, reg[1..9], assigned_route_id, .big);
+            var dummy_mu: std.Io.Mutex = .init;
+            if (!sendServerWsBinary(ssl, &dummy_mu, self.io, &reg)) {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            }
+            return .{ .conn = conn, .ssl = ssl };
+        }
+
+        fn pumpFrom(self: *@This(), src_ssl: *c.SSL, from_srv: bool) void {
+            self.both_ready.waitUncancelable(self.io);
+            var payload_buf: [4096]u8 = undefined;
+            var deliver_buf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var hdr2: [2]u8 = undefined;
+                if (!tlsReadExact(src_ssl, &hdr2)) return;
+                const opcode: u4 = @truncate(hdr2[0] & 0x0f);
+                const masked = (hdr2[1] & 0x80) != 0;
+                var plen: usize = hdr2[1] & 0x7f;
+                if (plen == 126) {
+                    var ext: [2]u8 = undefined;
+                    if (!tlsReadExact(src_ssl, &ext)) return;
+                    plen = std.mem.readInt(u16, &ext, .big);
+                } else if (plen == 127) {
+                    var ext8: [8]u8 = undefined;
+                    if (!tlsReadExact(src_ssl, &ext8)) return;
+                    plen = @intCast(std.mem.readInt(u64, &ext8, .big));
+                }
+                var mask: [4]u8 = @splat(0);
+                if (masked and !tlsReadExact(src_ssl, &mask)) return;
+                if (plen > payload_buf.len) return;
+                if (plen > 0 and !tlsReadExact(src_ssl, payload_buf[0..plen])) return;
+                if (masked) {
+                    for (payload_buf[0..plen], 0..) |*b, idx| b.* ^= mask[idx & 3];
+                }
+                if (opcode == relay_ws.opcode_close) return;
+                if (opcode != relay_ws.opcode_binary or plen < 41 or payload_buf[0] != relay_ws.frame_send) continue;
+
+                const data = payload_buf[41..plen];
+                if (from_srv and probe.isProbe(data)) {
+                    _ = self.srv_probes_seen.fetchAdd(1, .acq_rel);
+                    var cur = self.drop_next_probes.load(.acquire);
+                    var dropped = false;
+                    while (cur > 0) {
+                        if (self.drop_next_probes.cmpxchgWeak(cur, cur - 1, .acq_rel, .acquire)) |prev| {
+                            cur = prev;
+                        } else {
+                            dropped = true;
+                            break;
+                        }
+                    }
+                    if (dropped) continue;
+                }
+
+                // Rewrite `0x02(dst, dst_route_id, data)` -> `0x03(src_peer, src_route_id, data)`.
+                deliver_buf[0] = relay_ws.frame_deliver;
+                const src_peer = if (from_srv) self.srv_peer else self.cli_peer;
+                const src_rid: u64 = if (from_srv) 0 else self.route_id;
+                @memcpy(deliver_buf[1..33], &src_peer.bytes);
+                std.mem.writeInt(u64, deliver_buf[33..41], src_rid, .big);
+                @memcpy(deliver_buf[41 .. 41 + data.len], data);
+
+                if (from_srv) {
+                    if (self.cli_ssl) |dst| {
+                        _ = sendServerWsBinary(dst, &self.cli_write_mu, self.io, deliver_buf[0 .. 41 + data.len]);
+                    }
+                } else {
+                    if (self.srv_ssl) |dst| {
+                        _ = sendServerWsBinary(dst, &self.srv_write_mu, self.io, deliver_buf[0 .. 41 + data.len]);
+                    }
+                }
+            }
+        }
+
+        fn run(self: *@This()) void {
+            const s1 = self.acceptAndUpgrade(0) orelse return;
+            defer {
+                _ = c.SSL_shutdown(s1.ssl);
+                c.SSL_free(s1.ssl);
+                s1.conn.close(self.io);
+            }
+            self.srv_ssl = s1.ssl;
+
+            const s2 = self.acceptAndUpgrade(self.route_id) orelse return;
+            defer {
+                _ = c.SSL_shutdown(s2.ssl);
+                c.SSL_free(s2.ssl);
+                s2.conn.close(self.io);
+            }
+            self.cli_ssl = s2.ssl;
+            self.both_ready.set(self.io);
+
+            var g: std.Io.Group = .init;
+            g.concurrent(self.io, pumpFrom, .{ self, s1.ssl, true }) catch return;
+            self.pumpFrom(s2.ssl, false);
+            self.stop.store(true, .release);
+            g.cancel(self.io);
+        }
+    };
+
+    var mock = MockRelay{
+        .ts = &tcp_srv,
+        .io = io,
+        .ctx = sctx,
+        .srv_peer = srv_peer,
+        .cli_peer = cli_peer,
+        .route_id = dialer_route_id,
+    };
+    var relay_grp: std.Io.Group = .init;
+    try relay_grp.concurrent(io, MockRelay.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        mock.both_ready.set(io);
+        relay_grp.cancel(io);
+    }
+
+    const alpn = "octoii.e1.liveness-flush/1";
+    var ep_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer ep_srv.deinit();
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try ep_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+    try ep_srv.attachRelay(.{
+        .address = relay_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .role = .listener,
+        .timeout_ms = 2500,
+    }, .{
+        .role = .listener,
+        .remote = cli_peer,
+        .logical = .{ .ip4 = .loopback(49401) },
+        .initial = .relay,
+    });
+
+    var ep_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer ep_cli.deinit();
+    try ep_cli.attachRelay(.{
+        .address = relay_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .role = .dialer,
+        .timeout_ms = 2500,
+    }, .{
+        .role = .dialer,
+        .remote = srv_peer,
+        .logical = .{ .ip4 = .loopback(49402) },
+        .initial = .relay,
+    });
+
+    var cli_conn = try ep_cli.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 3000 });
+    defer cli_conn.close();
+    var srv_conn = try ep_srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer srv_conn.close();
+
+    var cli_st = try cli_conn.openStream();
+    defer cli_st.close();
+    try cli_st.writeAll("before-stall");
+    var srv_st = try srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+    defer srv_st.close();
+    const readExactStream = struct {
+        fn f(st: *endpoint.Stream, out: []u8) !void {
+            var off: usize = 0;
+            while (off < out.len) {
+                const n = try st.readWithOptions(out[off..], .{ .timeout_ms = 2000 });
+                if (n == 0) return error.EndOfStream;
+                off += n;
+            }
+        }
+    }.f;
+    var rbuf: [64]u8 = undefined;
+    try readExactStream(&srv_st, rbuf[0.."before-stall".len]);
+    try std.testing.expectEqualStrings("before-stall", rbuf[0.."before-stall".len]);
+    try srv_st.writeAll("ok-before");
+    try readExactStream(&cli_st, rbuf[0.."ok-before".len]);
+    try std.testing.expectEqualStrings("ok-before", rbuf[0.."ok-before".len]);
+
+    // Configure short liveness thresholds on `ep_srv`'s ListenerEngine and arm a deterministic
+    // 128-byte TCP write budget so the upcoming 1,200B liveness probe is PARTIALLY written to TCP
+    // and remains buffered in `tx_out_buf`/`wbio` across > `ephemeral_liveness_timeout_ms`!
+    const st_srv = ep_srv.state.?;
+    const l = st_srv.listener.?;
+    const session = st_srv.relay_session.?;
+    const rcli = session.active_client.?;
+    {
+        l.mutex.lockUncancelable(io);
+        l.ephemeral_liveness_quiet_ms = 60;
+        l.ephemeral_liveness_timeout_ms = 200;
+        l.mutex.unlock(io);
+    }
+    rcli.test_tx_byte_budget.store(128, .release);
+    st_srv.reactor_wake.signal();
+
+    // 1. Wait until the liveness probe has been popped & partially written to TCP (`wantsWrite() == true`
+    //    and `r.liveness.phase == .queued` with `r.liveness_pending_pkt == null`).
+    const wait_part_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        l.mutex.lockUncancelable(io);
+        const partially_flushed = if (l.ephemeral_routes.items.len == 1)
+            (l.ephemeral_routes.items[0].liveness.phase == .queued and
+                l.ephemeral_routes.items[0].liveness_pending_pkt == null and
+                rcli.wantsWrite())
+        else
+            false;
+        l.mutex.unlock(io);
+        if (partially_flushed) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_part_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    // 2. Hold the partial TCP write stall for 320 ms (> 200 ms liveness timeout, < 2500 ms WSS io_timeout)!
+    //    Remote liveness timeout MUST NOT have started and the healthy route MUST stay alive!
+    try io.sleep(.fromMilliseconds(320), .awake);
+    {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        const r = l.ephemeral_routes.items[0];
+        try std.testing.expectEqual(ephemeral.LivenessState.queued, r.liveness.phase);
+        try std.testing.expect(!r.failed);
+        try std.testing.expect(rcli.wantsWrite());
+    }
+    try std.testing.expectEqual(@as(u32, 0), mock.srv_probes_seen.load(.acquire));
+
+    // 3. Unblock local TCP writes while dropping probe attempt #1 (`drop_next_probes = 1`):
+    //    tail byte flushes -> `.sent` starts ONLY NOW -> attempt #1 dropped -> Reactor wakes at
+    //    `~timeout/2 = 100 ms` and sends attempt #2 -> real `ep_cli` replies -> route recovers!
+    mock.drop_next_probes.store(1, .release);
+    rcli.test_tx_byte_budget.store(-1, .release);
+    st_srv.signalRelayWake();
+
+    const recover_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        const seen = mock.srv_probes_seen.load(.acquire);
+        l.mutex.lockUncancelable(io);
+        const back_idle = (l.ephemeral_routes.items.len == 1 and
+            l.ephemeral_routes.items[0].liveness.phase == .idle and
+            !l.ephemeral_routes.items[0].failed);
+        l.mutex.unlock(io);
+        if (seen >= 2 and back_idle) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= recover_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    // Verify existing QUIC stream stayed completely intact across partial-write stall + retry recovery!
+    try cli_st.writeAll("after-stall");
+    try readExactStream(&srv_st, rbuf[0.."after-stall".len]);
+    try std.testing.expectEqualStrings("after-stall", rbuf[0.."after-stall".len]);
+
+    // 4. Now simulate true silent dead peer AFTER local TCP flush (`drop_next_probes = 99`):
+    //    route MUST be reclaimed within bounded timeout (`~quiet 60ms + timeout 200ms`).
+    mock.drop_next_probes.store(99, .release);
+    const dead_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        l.mutex.lockUncancelable(io);
+        const reclaimed = (l.ephemeral_routes.items.len == 0);
+        l.mutex.unlock(io);
+        if (reclaimed) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dead_dl) return error.DeadlineExceeded;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(srv_conn.isClosed());
+    try std.testing.expectEqual(@as(usize, 0), ep_srv.budgetSnapshot().queued_bytes);
+    try std.testing.expectEqual(@as(u32, 0), ep_srv.budgetSnapshot().active_timers);
+}
