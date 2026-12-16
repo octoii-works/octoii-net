@@ -174,6 +174,7 @@ pub const RecoveryWorld = struct {
     post_revoke_deliveries: u64 = 0,
 
     pub fn init(
+        io: std.Io,
         seed: u64,
         policy: ?recovery.Policy,
         auto_cfg: ?adaptive.Config,
@@ -189,7 +190,7 @@ pub const RecoveryWorld = struct {
         prng.random().bytes(&probe_key);
 
         var world = RecoveryWorld{
-            .tracker = budget.BudgetTracker.init(limits, std.testing.io),
+            .tracker = budget.BudgetTracker.init(limits, io),
             .machine = recovery.Machine.init(policy),
             .adaptive_state = if (auto_cfg) |cfg| .{ .config = cfg } else null,
             .local_id = local_id,
@@ -664,10 +665,10 @@ pub const RecoveryWorld = struct {
 /// Run a deterministic 30-day virtual-time simulation with repeated outages, interface
 /// changes, OS suspend/resume cycles, probe handovers, worker/timer exhaustion storms,
 /// and multi-day idle windows. Executes in milliseconds with zero wall-clock sleeps.
-pub fn runThirtyDayScenario(seed: u64, days: u32) !WorldSummary {
+pub fn runThirtyDayScenario(io: std.Io, seed: u64, days: u32) !WorldSummary {
     const policy = recovery.Policy{ .initial_ms = 250, .max_ms = 8000, .max_attempts = 6 };
     const auto_cfg = adaptive.Config{ .interval_ms = 60_000, .timeout_ms = 750, .min_dwell_ms = 60_000, .promote_after = 2, .fail_after = 2 };
-    var w = try RecoveryWorld.init(seed, policy, auto_cfg, .{});
+    var w = try RecoveryWorld.init(io, seed, policy, auto_cfg, .{});
     var prng = std.Random.DefaultPrng.init(seed ^ 0xCAFE_BABE_1234_5678);
     const rng = prng.random();
 
@@ -727,7 +728,7 @@ test "S3 M1: equal-timestamp dual orderings (shutdown vs completion, network_cha
 
     // 1A: At exact T=50ms, shutdown BEFORE attempt_succeeded -> completion discarded, gen stays 0.
     {
-        var w = try RecoveryWorld.init(0x1001, policy, null, .{});
+        var w = try RecoveryWorld.init(std.testing.io, 0x1001, policy, null, .{});
         _ = try w.schedule(50 * ns_per_ms, .shutdown);
         _ = try w.scheduleInitialResult(50 * ns_per_ms, null);
         try w.runUntil(100 * ns_per_ms);
@@ -742,7 +743,7 @@ test "S3 M1: equal-timestamp dual orderings (shutdown vs completion, network_cha
 
     // 1B: At exact T=50ms, attempt_succeeded BEFORE shutdown -> installed as gen 1, then shut down cleanly.
     {
-        var w = try RecoveryWorld.init(0x1001, policy, null, .{});
+        var w = try RecoveryWorld.init(std.testing.io, 0x1001, policy, null, .{});
         _ = try w.scheduleInitialResult(50 * ns_per_ms, null);
         _ = try w.schedule(50 * ns_per_ms, .shutdown);
         try w.runUntil(100 * ns_per_ms);
@@ -758,7 +759,7 @@ test "S3 M1: equal-timestamp dual orderings (shutdown vs completion, network_cha
     // 2A & 2B: At exact backoff deadline T, both (network_changed, deadline) and (deadline, network_changed)
     // emit AT MOST ONE attempt and balance workers/timers strictly to zero on shutdown!
     for ([_]bool{ true, false }) |net_first| {
-        var w = try RecoveryWorld.init(0x2002, policy, null, .{});
+        var w = try RecoveryWorld.init(std.testing.io, 0x2002, policy, null, .{});
         _ = try w.scheduleInitialResult(10 * ns_per_ms, null);
         try w.runUntil(20 * ns_per_ms);
         _ = try w.schedule(30 * ns_per_ms, .{ .link_lost = error.RelayClosed });
@@ -786,7 +787,7 @@ test "S3 M1: equal-timestamp dual orderings (shutdown vs completion, network_cha
     // 3A & 3B: Probe reply vs probe timeout at exact expiration timestamp T.
     const auto_cfg = adaptive.Config{ .interval_ms = 500, .timeout_ms = 100, .min_dwell_ms = 1000, .promote_after = 2, .fail_after = 2 };
     for ([_]bool{ true, false }) |before_expiry| {
-        var w = try RecoveryWorld.init(0x3003, policy, auto_cfg, .{});
+        var w = try RecoveryWorld.init(std.testing.io, 0x3003, policy, auto_cfg, .{});
         // Blackhole automatic replies so we inject an exact-timestamp reply manually.
         _ = try w.schedule(0, .{ .set_direct_link = .{ .blackhole = true } });
         _ = try w.scheduleInitialResult(10 * ns_per_ms, null);
@@ -813,7 +814,7 @@ test "S3 M1: equal-timestamp dual orderings (shutdown vs completion, network_cha
 
 test "S3 M1: large time jump fires every intermediate backoff deadline in order and stops cleanly at offline" {
     const policy = recovery.Policy{ .initial_ms = 100, .max_ms = 400, .max_attempts = 4 };
-    var w = try RecoveryWorld.init(0x4004, policy, null, .{});
+    var w = try RecoveryWorld.init(std.testing.io, 0x4004, policy, null, .{});
     _ = try w.scheduleInitialResult(10 * ns_per_ms, null);
     try w.runUntil(20 * ns_per_ms);
 
@@ -837,7 +838,7 @@ test "S3 M1: large time jump fires every intermediate backoff deadline in order 
 test "S3 M1: suspend/resume differs from ordinary elapsed time, invalidates pre-sleep probes, and recovers cleanly" {
     const policy = recovery.Policy{ .initial_ms = 200, .max_ms = 2000, .max_attempts = 5 };
     const auto_cfg = adaptive.Config{ .interval_ms = 500, .timeout_ms = 100, .min_dwell_ms = 500, .promote_after = 2, .fail_after = 2 };
-    var w = try RecoveryWorld.init(0x5005, policy, auto_cfg, .{});
+    var w = try RecoveryWorld.init(std.testing.io, 0x5005, policy, auto_cfg, .{});
     _ = try w.scheduleInitialResult(10 * ns_per_ms, null);
     // Let probes promote to `.direct`.
     try w.runUntil(2 * ns_per_s);
@@ -866,7 +867,7 @@ test "S3 M1: suspend/resume differs from ordinary elapsed time, invalidates pre-
 test "S3 M1: loss/delay/reorder/duplication, forged probes, stale completions, revocation isolation, and zero app replay" {
     const policy = recovery.Policy{ .initial_ms = 150, .max_ms = 1000, .max_attempts = 6 };
     const auto_cfg = adaptive.Config{ .interval_ms = 300, .timeout_ms = 120, .min_dwell_ms = 500, .promote_after = 2, .fail_after = 2 };
-    var w = try RecoveryWorld.init(0x6006, policy, auto_cfg, .{});
+    var w = try RecoveryWorld.init(std.testing.io, 0x6006, policy, auto_cfg, .{});
     _ = try w.scheduleInitialResult(10 * ns_per_ms, null);
     try w.runUntil(50 * ns_per_ms);
 
@@ -924,8 +925,8 @@ test "S3 M1: loss/delay/reorder/duplication, forged probes, stale completions, r
 
 test "S3 M1: 30-day virtual-time simulation and bit-identical fixed-seed replay" {
     const seed: u64 = 0x0C70_1100_0003_0030;
-    const run1 = try runThirtyDayScenario(seed, 30);
-    const run2 = try runThirtyDayScenario(seed, 30);
+    const run1 = try runThirtyDayScenario(std.testing.io, seed, 30);
+    const run2 = try runThirtyDayScenario(std.testing.io, seed, 30);
 
     // Bit-for-bit replay determinism across 30 full virtual days!
     try std.testing.expectEqualSlices(u8, &run1.digest, &run2.digest);
@@ -936,7 +937,7 @@ test "S3 M1: 30-day virtual-time simulation and bit-identical fixed-seed replay"
     try std.testing.expectEqual(run1.fallbacks, run2.fallbacks);
 
     // Different seed produces a distinct trace digest while preserving all invariants.
-    const run_other = try runThirtyDayScenario(seed ^ 0x1, 30);
+    const run_other = try runThirtyDayScenario(std.testing.io, seed ^ 0x1, 30);
     try std.testing.expect(!std.mem.eql(u8, &run1.digest, &run_other.digest));
 
     // Verify 30-day virtual span, real recovery/handover activity, zero replay, and zero resource leaks.
