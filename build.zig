@@ -192,6 +192,22 @@ pub fn build(b: *std.Build) void {
         b.step(experiment.name, experiment.description).dependOn(&relay.step);
     }
 
+    const if_disappear_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/if_disappear.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const if_disappear_exe = b.addExecutable(.{
+        .name = "exp-if-disappear",
+        .root_module = if_disappear_mod,
+    });
+    b.step(
+        "exp-if-disappear",
+        "Build standalone OS interface disappearance & recreation probe binary",
+    ).dependOn(&b.addInstallArtifact(if_disappear_exe, .{}).step);
+
     const multi_proc_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/multi_process.zig"),
         .target = target,

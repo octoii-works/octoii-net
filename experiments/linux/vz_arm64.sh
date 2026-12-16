@@ -36,7 +36,7 @@ REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 # shellcheck source=../release/deps.env
 source "$REPO_ROOT/experiments/release/deps.env"
 
-MODE="full" # smoke | multi-process | full
+MODE="full" # smoke | multi-process | path-policy | full
 GIT_REF="HEAD"
 OVERLAY_WORKTREE="false"
 OVERLAY_FILES=()
@@ -119,9 +119,10 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: experiments/linux/vz_arm64.sh [options]
-  --mode smoke|multi-process|full
+  --mode smoke|multi-process|path-policy|full
                           Verification scope inside ARM64 Linux VM (default: full;
-                          multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race)
+                          multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race;
+                          path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -148,8 +149,8 @@ USAGE
     esac
 done
 
-if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "full" ]]; then
-    echo "ERROR: --mode must be 'smoke', 'multi-process', or 'full', got '$MODE'" >&2
+if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', or 'full', got '$MODE'" >&2
     exit 2
 fi
 
@@ -949,6 +950,95 @@ bash experiments/linux/run.sh --self-test
 
 if [[ "${MODE}" == "smoke" ]]; then
     echo "ALL_LINUX_ARM64_VM_SMOKE_CHECKS_PASSED"
+    exit 0
+fi
+
+if [[ "${MODE}" == "path-policy" ]]; then
+    echo "=== [B-E2] Native Linux ARM64 VM 0.4.0 E2 PathPolicy + SO_BINDTODEVICE + Real Interface Deletion ==="
+    OSSL_CACHE="/tmp/octoii-ossl-lib64"
+    bash experiments/linux/run.sh \
+        --mode fast \
+        --build-openssl \
+        --openssl-libdir lib64 \
+        --openssl-out "\$OSSL_CACHE" \
+        --skip-relay \
+        --source-cache /work/src-cache \
+        --jobs "${CPUS}"
+
+    echo "=== [B-E2.1] Native Linux ReleaseSafe zig build test (includes net_if SO_BINDTODEVICE IPv4/IPv6) ==="
+    zig build test -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE" --summary all
+
+    echo "=== [B-E2.2] Native Linux exp-relay-policy (standalone Go octoii-relay + SO_BINDTODEVICE(lo) + Relay-only) ==="
+    zig build exp-relay-policy -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
+    echo "=== [B-E2.3] Native Linux packaged minimal consumer (zero-ICE, PathPolicy + SO_BINDTODEVICE(lo)) ==="
+    ./experiments/consumer/run.sh --minimal --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE"
+
+    echo "=== [B-E2.4] Real Linux kernel interface creation, deletion (ip link del), and recreation (new ifindex) ==="
+    zig build exp-if-disappear -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+    IF_TMP="\$(mktemp -d /tmp/octoii-e2-if.XXXXXX)"
+    (cd relay && CGO_ENABLED=0 go build -o "\$IF_TMP/octoii-relay" ./cmd/octoii-relay)
+    # Generate self-signed server cert valid for localhost + 198.51.100.1 and allowlist for seeds 0x41 & 0x42
+    "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$IF_TMP/tls.key"
+    "\$OSSL_CACHE/bin/openssl" req -x509 -new -key "\$IF_TMP/tls.key" -out "\$IF_TMP/tls.crt" \
+        -days 1 -subj "/CN=localhost" \
+        -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:198.51.100.1" \
+        -addext "extendedKeyUsage=serverAuth"
+    python3 - "\$IF_TMP" <<'PYEOF'
+import os, subprocess, sys
+d = sys.argv[1]
+# Compute exact Ed25519 public keys for seeds 0x41*32 and 0x42*32 via OpenSSL
+with open(os.path.join(d, "peers"), "w") as out:
+    for b in (0x41, 0x42):
+        # PKCS8 DER prefix for raw 32-byte Ed25519 private key
+        pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + bytes([b] * 32)
+        p = os.path.join(d, f"id_{b:02x}.der")
+        open(p, "wb").write(pkcs8)
+        pub_der = subprocess.check_output(["/tmp/octoii-ossl-lib64/bin/openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])
+        pub_raw = pub_der[-32:]
+        out.write(pub_raw.hex() + "\n")
+PYEOF
+    create_if() {
+        if ip link add octoii0 type dummy 2>/dev/null; then
+            IF_KIND="dummy"
+        else
+            ip link add octoii0 type veth peer name octoii1
+            ip link set octoii1 up
+            IF_KIND="veth"
+        fi
+        ip addr add 198.51.100.1/24 dev octoii0
+        ip link set octoii0 up
+        echo "[guest] created octoii0 (kind=\$IF_KIND, ifindex=\$(cat /sys/class/net/octoii0/ifindex))"
+    }
+    delete_if() {
+        ip link del octoii0
+        echo "[guest] deleted octoii0 from Linux kernel"
+    }
+    create_if
+    "\$IF_TMP/octoii-relay" -listen 0.0.0.0:19443 -tls-cert "\$IF_TMP/tls.crt" -tls-key "\$IF_TMP/tls.key" -allow-file "\$IF_TMP/peers" -max-live-peers 4 &
+    RELAY_PID=\$!
+    sleep 0.3
+    mkfifo "\$IF_TMP/to_zig" "\$IF_TMP/from_zig"
+    ./zig-out/bin/exp-if-disappear octoii0 198.51.100.1 19443 "\$IF_TMP/tls.crt" <"\$IF_TMP/to_zig" >"\$IF_TMP/from_zig" &
+    ZIG_PID=\$!
+    exec 3>"\$IF_TMP/to_zig"
+    exec 4<"\$IF_TMP/from_zig"
+    IFS= read -r -n 1 -t 20 SIG_D <&4
+    [[ "\$SIG_D" == "D" ]] || { echo "FAIL: expected D signal, got '\$SIG_D'" >&2; kill \$RELAY_PID \$ZIG_PID 2>/dev/null || true; exit 1; }
+    delete_if
+    printf 'D' >&3
+    IFS= read -r -n 1 -t 20 SIG_R <&4
+    [[ "\$SIG_R" == "R" ]] || { echo "FAIL: expected R signal, got '\$SIG_R'" >&2; kill \$RELAY_PID \$ZIG_PID 2>/dev/null || true; exit 1; }
+    create_if
+    printf 'R' >&3
+    exec 3>&-
+    exec 4<&-
+    wait \$ZIG_PID
+    kill -INT \$RELAY_PID 2>/dev/null || true
+    wait \$RELAY_PID 2>/dev/null || true
+    ip link del octoii0 2>/dev/null || true
+    rm -rf "\$IF_TMP"
+    echo "ALL_LINUX_ARM64_VM_PATH_POLICY_CHECKS_PASSED"
     exit 0
 fi
 
