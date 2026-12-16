@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -198,7 +199,8 @@ static void helper_on_recv(juice_agent_t *agent, const char *data, size_t size, 
     (void)juice_send(agent, reply, size + 5);
 }
 
-static int run_peer_helper(int n_peers, int peer_is_controlling) {
+static int run_peer_helper(int n_peers, int peer_is_controlling, int fail_early) {
+    signal(SIGPIPE, SIG_IGN);
     juice_set_log_level(JUICE_LOG_LEVEL_NONE);
 
     helper_obs_t obs;
@@ -207,6 +209,18 @@ static int run_peer_helper(int n_peers, int peer_is_controlling) {
     obs.trap_fd = bind_loopback_udp(&obs.trap_port);
     if (obs.stun_fd < 0 || obs.trap_fd < 0) return 2;
     if (pthread_create(&obs.thr, NULL, helper_obs_thread, &obs) != 0) return 3;
+
+    if (fail_early) {
+        // Negative-control helper mode: announce PORTS then immediately fail with non-zero exit
+        // so parent MUST detect missing STATS and/or child failure (never silent 0!).
+        printf("PORTS %u %u\n", obs.stun_port, obs.trap_port);
+        fflush(stdout);
+        obs.stop = 1;
+        pthread_join(obs.thr, NULL);
+        close(obs.stun_fd);
+        close(obs.trap_fd);
+        return 42;
+    }
 
     peer_slot_t slots[MAX_PEERS];
     memset(slots, 0, sizeof(slots));
@@ -413,16 +427,52 @@ static int audit_null_bind_disclosure(void) {
     return leaked;
 }
 
+static bool query_helper_stats(FILE *to_child, FILE *from_child, uint64_t *stun_rx, uint64_t *trap_rx) {
+    if (fprintf(to_child, "STATS\n") < 0 || fflush(to_child) != 0) return false;
+    struct pollfd pfd;
+    pfd.fd = fileno(from_child);
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 5000);
+    if (pr <= 0) return false;
+    char line[256];
+    if (!fgets(line, sizeof(line), from_child)) return false;
+    unsigned long long s = 0, t = 0;
+    if (sscanf(line, "STATS %llu %llu", &s, &t) != 2) return false;
+    *stun_rx = (uint64_t)s;
+    *trap_rx = (uint64_t)t;
+    return true;
+}
+
+static void cleanup_child(pid_t pid, FILE *to_child, FILE *from_child) {
+    if (to_child) {
+        (void)fprintf(to_child, "QUIT\n");
+        (void)fflush(to_child);
+        fclose(to_child);
+    }
+    if (from_child) fclose(from_child);
+    if (pid <= 0) return;
+    int st = 0;
+    uint64_t dl = e3_now_ms() + 1500;
+    while (e3_now_ms() < dl) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0) return;
+        msleep_ms(5);
+    }
+    (void)kill(pid, SIGTERM);
+    dl = e3_now_ms() + 500;
+    while (e3_now_ms() < dl) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0) return;
+        msleep_ms(5);
+    }
+    (void)kill(pid, SIGKILL);
+    (void)waitpid(pid, &st, 0);
+}
+
 static int audit_egress_trap(uint16_t trap_port, FILE *to_child, FILE *from_child) {
     uint64_t stun0 = 0, trap0 = 0, stun1 = 0, trap1 = 0;
-    // Query baseline trap count before probing.
-    fprintf(to_child, "STATS\n");
-    fflush(to_child);
-    char line[256];
-    if (fgets(line, sizeof(line), from_child)) {
-        unsigned long long s = 0, t = 0;
-        if (sscanf(line, "STATS %llu %llu", &s, &t) == 2) { stun0 = s; trap0 = t; }
-    }
+    if (!query_helper_stats(to_child, from_child, &stun0, &trap0)) return -1;
     (void)stun0;
 
     local_slot_t s;
@@ -437,9 +487,18 @@ static int audit_egress_trap(uint16_t trap_port, FILE *to_child, FILE *from_chil
     cfg.user_ptr = &s;
     s.agent = juice_create(&cfg);
     if (!s.agent) return -1;
-    (void)juice_gather_candidates(s.agent);
+    if (juice_gather_candidates(s.agent) != JUICE_ERR_SUCCESS) {
+        juice_destroy(s.agent);
+        pthread_mutex_destroy(&s.mu);
+        return -1;
+    }
     uint64_t dl = e3_now_ms() + 2000;
     while (!s.gather_done && e3_now_ms() < dl) msleep_ms(2);
+    if (!s.gather_done) {
+        juice_destroy(s.agent);
+        pthread_mutex_destroy(&s.mu);
+        return -1;
+    }
     const char *remote_sdp =
         "a=ice-ufrag:trpu\r\n"
         "a=ice-pwd:trappassword0123456789ab\r\n";
@@ -453,31 +512,15 @@ static int audit_egress_trap(uint16_t trap_port, FILE *to_child, FILE *from_chil
     juice_destroy(s.agent);
     pthread_mutex_destroy(&s.mu);
 
-    fprintf(to_child, "STATS\n");
-    fflush(to_child);
-    if (fgets(line, sizeof(line), from_child)) {
-        unsigned long long s2 = 0, t2 = 0;
-        if (sscanf(line, "STATS %llu %llu", &s2, &t2) == 2) { stun1 = s2; trap1 = t2; }
-    }
+    if (!query_helper_stats(to_child, from_child, &stun1, &trap1)) return -1;
     (void)stun1;
     return (int)(trap1 - trap0);
 }
 
-static void query_helper_stats(FILE *to_child, FILE *from_child, uint64_t *stun_rx, uint64_t *trap_rx) {
-    fprintf(to_child, "STATS\n");
-    fflush(to_child);
-    char line[256];
-    if (fgets(line, sizeof(line), from_child)) {
-        unsigned long long s = 0, t = 0;
-        if (sscanf(line, "STATS %llu %llu", &s, &t) == 2) {
-            *stun_rx = (uint64_t)s;
-            *trap_rx = (uint64_t)t;
-        }
-    }
-}
-
 int main(int argc, char **argv) {
     int peer_helper = 0;
+    int fail_early = 0;
+    int neg_child_fail = 0;
     int n_peers = 1;
     int idle_ms = 6500;
     int peer_is_controlling = 0;
@@ -488,6 +531,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--peer-helper") == 0) {
             peer_helper = 1;
+        } else if (strcmp(argv[i], "--fail-early") == 0) {
+            fail_early = 1;
+        } else if (strcmp(argv[i], "--neg-child-fail") == 0) {
+            neg_child_fail = 1;
         } else if (strcmp(argv[i], "--peers") == 0 && i + 1 < argc) {
             n_peers = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--idle-ms") == 0 && i + 1 < argc) {
@@ -505,9 +552,10 @@ int main(int argc, char **argv) {
     if (n_peers < 1 || n_peers > MAX_PEERS) return 1;
 
     if (peer_helper) {
-        return run_peer_helper(n_peers, peer_is_controlling);
+        return run_peer_helper(n_peers, peer_is_controlling, fail_early);
     }
 
+    signal(SIGPIPE, SIG_IGN);
     juice_set_log_level(JUICE_LOG_LEVEL_NONE);
 
     int leaked_null_bind = -1;
@@ -527,7 +575,11 @@ int main(int argc, char **argv) {
         close(c2p[0]); close(c2p[1]);
         char n_str[16];
         snprintf(n_str, sizeof(n_str), "%d", n_peers);
-        execl(argv[0], argv[0], "--peer-helper", "--peers", n_str, "--peer-controlling", "0", (char *)NULL);
+        if (neg_child_fail) {
+            execl(argv[0], argv[0], "--peer-helper", "--peers", n_str, "--peer-controlling", "0", "--fail-early", (char *)NULL);
+        } else {
+            execl(argv[0], argv[0], "--peer-helper", "--peers", n_str, "--peer-controlling", "0", (char *)NULL);
+        }
         _exit(127);
     }
     close(p2c[0]);
@@ -535,6 +587,7 @@ int main(int argc, char **argv) {
     FILE *to_child = fdopen(p2c[1], "w");
     FILE *from_child = fdopen(c2p[0], "r");
     if (!to_child || !from_child) return 12;
+    setvbuf(from_child, NULL, _IONBF, 0);
 
     uint16_t stun_port = 0, trap_port = 0;
     char line[MAX_LINE];
@@ -546,6 +599,11 @@ int main(int argc, char **argv) {
     int trap_probe_rx = -1;
     if (audit_null) {
         trap_probe_rx = audit_egress_trap(trap_port, to_child, from_child);
+        if (trap_probe_rx < 1) {
+            fprintf(stderr, "FAIL: unmodified libjuice egress trap audit failed (trap_probe_rx=%d)\n", trap_probe_rx);
+            cleanup_child(pid, to_child, from_child);
+            return 41;
+        }
     }
 
     e3_proc_sample_t s_pre;
@@ -587,11 +645,28 @@ int main(int argc, char **argv) {
         if (done == n_peers) break;
         msleep_ms(2);
     }
+    for (int i = 0; i < n_peers; ++i) {
+        if (!slots[i].gather_done) {
+            fprintf(stderr, "FAIL: peer %d did not complete gathering\n", i);
+            return 16;
+        }
+        if (slots[i].non_loopback_cands != 0) {
+            fprintf(stderr, "FAIL: peer %d leaked %d non-loopback host cands under 127.0.0.1 bind\n", i, slots[i].non_loopback_cands);
+            return 42;
+        }
+    }
+    if (slots[0].srflx_cands < 1) {
+        fprintf(stderr, "FAIL: peer 0 missing loopback STUN srflx candidate\n");
+        return 43;
+    }
     uint64_t gather_ms = e3_now_ms() - t_setup_start;
     e3_proc_sample_t s_gather;
     if (e3_sample_proc(&s_gather) != 0) return 16;
     uint64_t stun_rx_gather = 0, trap_rx_gather = 0;
-    query_helper_stats(to_child, from_child, &stun_rx_gather, &trap_rx_gather);
+    if (!query_helper_stats(to_child, from_child, &stun_rx_gather, &trap_rx_gather) || stun_rx_gather < 1) {
+        fprintf(stderr, "FAIL: helper STATS missing or stun_rx_gather=%llu\n", (unsigned long long)stun_rx_gather);
+        return 44;
+    }
 
     // Send local SDP & candidates to peer-helper, ask peer-helper to gather & answer.
     for (int i = 0; i < n_peers; ++i) {
@@ -611,10 +686,11 @@ int main(int argc, char **argv) {
     fflush(to_child);
 
     // Receive peer-helper's SDP & candidates.
+    int saw_answer_end = 0;
     while (fgets(line, sizeof(line), from_child)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (strcmp(line, "ANSWER_END") == 0) break;
+        if (strcmp(line, "ANSWER_END") == 0) { saw_answer_end = 1; break; }
         if (strncmp(line, "SDP ", 4) == 0) {
             int idx = atoi(line + 4);
             char *sp = strchr(line + 4, ' ');
@@ -644,6 +720,11 @@ int main(int argc, char **argv) {
                 (void)juice_set_remote_gathering_done(slots[idx].agent);
             }
         }
+    }
+    if (!saw_answer_end) {
+        fprintf(stderr, "FAIL: peer-helper closed before ANSWER_END\n");
+        cleanup_child(pid, to_child, from_child);
+        return 49;
     }
 
     // Wait for all N peers to reach CONNECTED/COMPLETED and verify bidirectional payload echo.
@@ -677,7 +758,10 @@ int main(int argc, char **argv) {
     // Wait briefly so initial checklist nomination bursts settle before steady-state idle measurement.
     msleep_ms(250);
     uint64_t stun_rx_pre = 0, trap_rx_pre = 0;
-    query_helper_stats(to_child, from_child, &stun_rx_pre, &trap_rx_pre);
+    if (!query_helper_stats(to_child, from_child, &stun_rx_pre, &trap_rx_pre)) {
+        fprintf(stderr, "FAIL: helper STATS missing before idle window\n");
+        return 45;
+    }
 
     e3_proc_sample_t s_idle0, s_idle1;
     if (e3_sample_proc(&s_idle0) != 0) return 19;
@@ -685,7 +769,12 @@ int main(int argc, char **argv) {
     if (e3_sample_proc(&s_idle1) != 0) return 20;
 
     uint64_t stun_rx_post = 0, trap_rx_post = 0;
-    query_helper_stats(to_child, from_child, &stun_rx_post, &trap_rx_post);
+    if (!query_helper_stats(to_child, from_child, &stun_rx_post, &trap_rx_post)) {
+        fprintf(stderr, "FAIL: helper STATS missing after idle window\n");
+        cleanup_child(pid, to_child, from_child);
+        return 46;
+    }
+    (void)trap_rx_post;
 
     // Tear down all local agents and verify OS threads & FDs return to pre-agent baseline.
     for (int i = 0; i < n_peers; ++i) {
@@ -701,7 +790,15 @@ int main(int argc, char **argv) {
     fclose(to_child);
     fclose(from_child);
     int st = 0;
-    waitpid(pid, &st, 0);
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr, "FAIL: peer-helper exited abnormally (status=%d)\n", st);
+        return 47;
+    }
+    if (s_post.thread_count != s_pre.thread_count || s_post.fd_count != s_pre.fd_count) {
+        fprintf(stderr, "FAIL: teardown leak threads=%d->%d fds=%d->%d\n",
+                s_pre.thread_count, s_post.thread_count, s_pre.fd_count, s_post.fd_count);
+        return 48;
+    }
 
     printf(
         "[UNMODIFIED libjuice-1.7.6] mode=%s peers=%d "

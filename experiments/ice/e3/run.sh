@@ -115,11 +115,37 @@ cc -O2 -Wall -Wextra -DJUICE_STATIC \
 
 echo ""
 echo "--- Part 3: External-I/O C Prototype vs UNMODIFIED libjuice 1.7.6 (Dual-Role Interop & 1/8/32 Scale) ---"
-"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 1 --idle-ms "$IDLE_MS" --audit-trap
-"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlled  --peers 1 --idle-ms "$IDLE_MS" --audit-trap
-"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 8 --idle-ms "$IDLE_MS"
+"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 1  --idle-ms "$IDLE_MS" --audit-trap
+"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlled  --peers 1  --idle-ms "$IDLE_MS" --audit-trap
+"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 8  --idle-ms "$IDLE_MS"
+"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlled  --peers 8  --idle-ms "$IDLE_MS"
 "$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 32 --idle-ms "$IDLE_MS"
-"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlled  --peers 8 --idle-ms "$IDLE_MS"
+"$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlled  --peers 32 --idle-ms "$IDLE_MS"
 
 echo ""
-echo "=== E3 REPRODUCIBLE SUITE COMPLETE (ALL INTEROP & POLICY CHECKS PASSED) ==="
+echo "--- Part 4: Negative Controls (assertions MUST fail non-zero on injected faults) ---"
+expect_fail() {
+    local label="$1"
+    shift
+    set +e
+    "$@" >/dev/null 2>&1
+    local rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]]; then
+        echo "FAIL: negative control '$label' unexpectedly exited 0!" >&2
+        exit 1
+    fi
+    echo "[NEG-CONTROL PASS] $label exited non-zero (rc=$rc)"
+}
+
+expect_fail "baseline_bench missing STATS / early child failure" \
+    "$WORK_DIR/bin/baseline_bench" --mode poll --peers 1 --idle-ms 200 --audit-null-bind --neg-child-fail
+expect_fail "ext_bench missing STATS / early child failure" \
+    "$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 1 --idle-ms 200 --audit-trap --neg-child-fail
+expect_fail "disabled pre-egress trap deny leaks packet" \
+    "$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 1 --idle-ms 200 --audit-trap --neg-allow-trap
+expect_fail "wire STUN role mismatch check" \
+    "$WORK_DIR/bin/ext_bench" --peer-helper-bin "$WORK_DIR/bin/baseline_bench" --role controlling --peers 1 --idle-ms 200 --neg-expect-wrong-role
+
+echo ""
+echo "=== E3 REPRODUCIBLE SUITE COMPLETE (ALL INTEROP, POLICY, AND NEGATIVE CONTROLS PASSED) ==="
