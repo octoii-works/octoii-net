@@ -3,6 +3,7 @@
 // verifies real dual-endpoint mutual-auth QUIC connection, bidirectional stream
 // send/recv, FIN/EOF handling, and zero-leak shutdown/reclamation.
 const std = @import("std");
+const builtin = @import("builtin");
 const net = @import("octoii_net");
 const build_options = @import("build_options");
 
@@ -253,7 +254,41 @@ pub fn main(init: std.process.Init) !void {
             return error.UnexpectedRelayOnlyDirectConnect;
         } else |e| if (e != error.NoRoute) return e;
         ro.shutdown();
+
+        // E2 Slice 2 public OS interface pinning smoke check on supported POSIX targets:
+        if (builtin.os.tag.isDarwin() or builtin.os.tag == .linux) {
+            const lo_name: []const u8 = if (builtin.os.tag.isDarwin()) "lo0" else "lo";
+            if (net.Endpoint.initWithRuntime(.{ .io = io, .allocator = gpa }, .{
+                .listen_address = .{ .ip4 = .loopback(0) },
+                .path_policy = .{ .required_interface = "no_such_if99" },
+            })) |u| {
+                var ep = u;
+                ep.deinit();
+                return error.ExpectedInterfaceNotFound;
+            } else |e| if (e != error.InterfaceNotFound) return e;
+
+            var pinned_srv = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = gpa }, .{
+                .listen_address = .{ .ip4 = .loopback(0) },
+                .path_policy = .{ .required_interface = lo_name },
+            });
+            defer pinned_srv.deinit();
+            var pinned_cli = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = gpa }, .{
+                .path_policy = .{ .required_interface = lo_name },
+            });
+            defer pinned_cli.deinit();
+            var pin_adm = AdmissionCtx{ .allowed_peer = pinned_cli.peerId() };
+            try pinned_srv.registerProtocol(alpn, .{ .admission_fn = admitPeer, .admission_ctx = &pin_adm });
+            const pinned_pa = try pinned_srv.address();
+            var pc = try pinned_cli.connectAddressWithOptions(pinned_pa, alpn, .{ .timeout_ms = 3000 });
+            defer pc.close();
+            var ps = try pinned_srv.acceptConnectionWithOptions(alpn, io_opts);
+            defer ps.close();
+            pc.close();
+            ps.close();
+            pinned_cli.shutdown();
+            pinned_srv.shutdown();
+        }
     }
 
-    std.debug.print("PASS: minimal external consumer verified public API, PeerAddress ticket + identity-only dials, PathPolicy, FIN/EOF, and zero-leak shutdown\n", .{});
+    std.debug.print("PASS: minimal external consumer verified public API, PeerAddress ticket + identity-only dials, PathPolicy (Relay-only + OS interface pin), FIN/EOF, and zero-leak shutdown\n", .{});
 }

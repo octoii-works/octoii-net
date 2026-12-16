@@ -9,7 +9,10 @@
 //   - real standalone Relay stop -> restart -> `networkChanged()` -> generation 1 -> 2 recovery
 //   - zero stale replay and zero leaked budgets on shutdown
 const std = @import("std");
+const builtin = @import("builtin");
 const net = @import("octoii_net");
+
+const lo_iface: []const u8 = if (builtin.os.tag.isDarwin()) "lo0" else "lo";
 
 const Address = std.Io.net.IpAddress;
 const alpn = "octoii.relay-policy/v1";
@@ -260,18 +263,43 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Seeds 0x41 and 0x42 are pre-registered in the standalone octoii-relay allow-file.
+    // Compose strict Relay-only (`allow_direct = false`) WITH OS interface pinning (`required_interface = lo0/lo`)
+    // so BOTH Relay TCP initial connect AND gen 1->2 reconnect are strictly OS-pinned while opening ZERO UDP sockets!
     const srv_id = try net.Identity.fromSeed(@splat(0x41));
     const cli_id = try net.Identity.fromSeed(@splat(0x42));
 
+    // Negative control: Relay-only endpoint pinned to a nonexistent interface MUST fail attachRelay
+    // against the live standalone octoii-relay with `error.InterfaceNotFound` (never falls back to default route!).
+    {
+        var bad_if = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = init.gpa }, .{
+            .identity = try net.Identity.fromSeed(@splat(0x43)),
+            .path_policy = .{ .allow_direct = false, .required_interface = "no_such_if99" },
+        });
+        defer bad_if.deinit();
+        const probe_cfg = net.RelayConfig{
+            .address = relay_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path,
+            .path = "/relay",
+            .timeout_ms = 1000,
+        };
+        if (bad_if.attachRelay(probe_cfg, .{
+            .remote = srv_id.peerId(),
+            .logical = Address{ .ip4 = .loopback(9) },
+            .role = .dialer,
+        })) |_| return error.ExpectedInterfaceNotFound else |e| if (e != error.InterfaceNotFound) return e;
+        bad_if.shutdown();
+    }
+
     var srv = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = init.gpa }, .{
         .identity = srv_id,
-        .path_policy = .{ .allow_direct = false },
+        .path_policy = .{ .allow_direct = false, .required_interface = lo_iface },
     });
     defer srv.deinit();
 
     var cli = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = init.gpa }, .{
         .identity = cli_id,
-        .path_policy = .{ .allow_direct = false },
+        .path_policy = .{ .allow_direct = false, .required_interface = lo_iface },
     });
     defer cli.deinit();
 
@@ -478,5 +506,5 @@ pub fn main(init: std.process.Init) !void {
     if (ss.active_connections != 0 or ss.active_streams != 0 or ss.queued_bytes != 0 or ss.active_workers != 0 or ss.active_timers != 0) {
         return error.ServerBudgetLeak;
     }
-    std.debug.print("PASS: E2 Relay-only PathPolicy verified against standalone octoii-relay (gen 1->2, sync+async, 0 trap UDP packets, 0 leaks)\n", .{});
+    std.debug.print("PASS: E2 Relay-only + OS interface-pinned ({s}) PathPolicy verified against standalone octoii-relay (gen 1->2, sync+async, 0 trap UDP packets, 0 leaks)\n", .{lo_iface});
 }
