@@ -2,17 +2,20 @@
 //! over Production `recovery.Machine`, `adaptive.State`, `probe`, `ws`, and `BudgetTracker`.
 //!
 //! ## Production vs. Simulated Boundary
-//! - **Production code executed directly (zero duplicate state machines)**:
+//! - **Production Logic Layer (executed directly, zero duplicate state machines)**:
 //!   - `routing/recovery.zig` (`Machine`, `Policy`, `Status`, `Action`, `Step`, `retryable`)
 //!   - `routing/adaptive.zig` (`State`, `Config`, `Action`, `Reason`)
 //!   - `routing/probe.zig` (`request`, `success`, `verify`, `isProbe`, 1,200 B HMAC-SHA256 probes)
 //!   - `transport/ws.zig` (`encodeSendMessage`, `decodeRelayMessage`, `octoii-relay.v1` framing)
 //!   - `runtime/budget.zig` (`BudgetTracker`, `Limits`, worker/timer/packet reservations)
 //!   - `identity.zig` (`Identity`, `PeerId`)
-//! - **Simulated environment only**:
+//! - **Simulated Harness & Audit Observer Layer (explicitly outside production logic)**:
 //!   - `VirtualClock`, bounded `(time_ns, seq)` `EventQueue`, `SimLink` (loss, variable delay,
 //!     reordering, duplication, blackholes), simulated off-Reactor registration completion
-//!     latency, simulated worker/timer saturation toggles, and simulated OS suspend/resume.
+//!     latency, simulated worker/timer saturation toggles, simulated OS suspend/resume,
+//!     structured `octoii-relay.v1` test-application payload envelope (`req_id`, `send_generation`,
+//!     `tx_seq`), and `RecoveryObserver` (an independent audit observer that inspects actual
+//!     emitted/accepted records against generation, revocation epoch, and approved identity).
 const std = @import("std");
 const engine = @import("engine.zig");
 const recovery = @import("../routing/recovery.zig");
@@ -57,6 +60,211 @@ pub const TraceTag = enum(u16) {
     app_request_failed_no_replay = 20,
     peer_revoked = 21,
     shutdown = 22,
+    peer_reenrolled = 23,
+    stale_relay_frame_dropped = 24,
+    revoked_frame_fenced = 25,
+    wrong_identity_rejected = 26,
+    link_duplicate_dropped = 27,
+    observer_violation = 28,
+};
+
+/// 25-byte test-application payload carried inside real `octoii-relay.v1` (`ws`) frames so
+/// receivers and the independent observer can verify exact `(req_id, send_generation, tx_seq)`
+/// and distinguish link-level wire duplicates (same `tx_seq`) from application replays (new `tx_seq`).
+const app_payload_len: usize = 25;
+const wire_frame_cap: usize = 96;
+
+const AppEnvelope = struct {
+    req_id: u64,
+    send_generation: u64,
+    tx_seq: u64,
+    payload_byte: u8,
+
+    fn encode(self: AppEnvelope) [app_payload_len]u8 {
+        var out: [app_payload_len]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], self.req_id, .little);
+        std.mem.writeInt(u64, out[8..16], self.send_generation, .little);
+        std.mem.writeInt(u64, out[16..24], self.tx_seq, .little);
+        out[24] = self.payload_byte;
+        return out;
+    }
+
+    fn decode(bytes: []const u8) !AppEnvelope {
+        if (bytes.len != app_payload_len) return error.InvalidAppPayload;
+        return .{
+            .req_id = std.mem.readInt(u64, bytes[0..8], .little),
+            .send_generation = std.mem.readInt(u64, bytes[8..16], .little),
+            .tx_seq = std.mem.readInt(u64, bytes[16..24], .little),
+            .payload_byte = bytes[24],
+        };
+    }
+};
+
+/// Explicit negative-control fault toggles (all `false` in normal simulation).
+/// Used ONLY by negative-control tests to prove `RecoveryObserver` actually fails
+/// when a receiver or sender violates an invariant.
+pub const FaultInjection = struct {
+    bypass_generation_fence: bool = false,
+    bypass_revocation_fence: bool = false,
+    bypass_identity_check: bool = false,
+};
+
+/// Independent Simulation-Layer Audit Observer.
+///
+/// Observes raw sender emissions, link losses, generation installs, peer revocation/re-enroll
+/// epochs, and ACTUAL receiver-accepted deliveries without sharing receiver gate logic.
+/// Proves that `app_requests_replayed`, `post_revoke_deliveries`, `wrong_identity_deliveries`,
+/// `cross_gen_misdeliveries`, and `duplicate_app_deliveries` are computed from real traffic
+/// rather than hardcoded zeros.
+pub const RecoveryObserver = struct {
+    pub const max_audited_reqs = 256;
+
+    const SentReqAudit = struct {
+        used: bool = false,
+        req_id: u64 = 0,
+        first_tx_seq: u64 = 0,
+        last_tx_seq: u64 = 0,
+        tx_count: u32 = 0,
+        send_generation: u64 = 0,
+        origin_revoke_epoch: u64 = 0,
+        delivered_count: u32 = 0,
+        failed_lost: bool = false,
+    };
+
+    approved_peer: identity.PeerId,
+    active_generation: u64 = 0,
+    peer_revoked: bool = false,
+    revoke_epoch: u64 = 0,
+    sent_reqs: [max_audited_reqs]SentReqAudit = @splat(.{}),
+    next_evict_idx: usize = 0,
+
+    // Real audited violation counters (MUST all be 0 on healthy runs; proven non-zero by negative controls).
+    app_requests_replayed: u64 = 0,
+    post_revoke_deliveries: u64 = 0,
+    wrong_identity_deliveries: u64 = 0,
+    cross_gen_misdeliveries: u64 = 0,
+    duplicate_app_deliveries: u64 = 0,
+    identity_preserved: bool = true,
+
+    // Audited activity counters (proving real coverage rather than vacuous pass).
+    audited_emits: u64 = 0,
+    audited_accepts: u64 = 0,
+
+    pub fn init(approved_peer: identity.PeerId) RecoveryObserver {
+        return .{ .approved_peer = approved_peer };
+    }
+
+    fn findReq(self: *RecoveryObserver, req_id: u64) ?*SentReqAudit {
+        for (&self.sent_reqs) |*r| {
+            if (r.used and r.req_id == req_id) return r;
+        }
+        return null;
+    }
+
+    /// Record an actual sender-level transmission of `req_id` with a fresh `tx_seq`.
+    /// Link-level wire duplicates copy the same `tx_seq` without calling `observeEmit`.
+    pub fn observeEmit(
+        self: *RecoveryObserver,
+        req_id: u64,
+        tx_seq: u64,
+        send_gen: u64,
+        origin_revoke_epoch: u64,
+    ) void {
+        self.audited_emits += 1;
+        if (self.findReq(req_id)) |existing| {
+            // Sender emitted the same logical `req_id` more than once -> real app replay!
+            if (existing.last_tx_seq != tx_seq or existing.failed_lost) {
+                self.app_requests_replayed += 1;
+            }
+            existing.last_tx_seq = tx_seq;
+            existing.tx_count += 1;
+            return;
+        }
+        var slot: ?*SentReqAudit = null;
+        for (&self.sent_reqs) |*r| {
+            if (!r.used) {
+                slot = r;
+                break;
+            }
+        }
+        const target = slot orelse blk: {
+            const idx = self.next_evict_idx % max_audited_reqs;
+            self.next_evict_idx += 1;
+            break :blk &self.sent_reqs[idx];
+        };
+        target.* = .{
+            .used = true,
+            .req_id = req_id,
+            .first_tx_seq = tx_seq,
+            .last_tx_seq = tx_seq,
+            .tx_count = 1,
+            .send_generation = send_gen,
+            .origin_revoke_epoch = origin_revoke_epoch,
+            .delivered_count = 0,
+            .failed_lost = false,
+        };
+    }
+
+    pub fn observeLinkLost(self: *RecoveryObserver, lost_gen: u64) void {
+        for (&self.sent_reqs) |*r| {
+            if (r.used and r.send_generation == lost_gen and r.delivered_count == 0) {
+                r.failed_lost = true;
+            }
+        }
+    }
+
+    pub fn observeGenerationInstalled(self: *RecoveryObserver, new_gen: u64) void {
+        self.active_generation = new_gen;
+    }
+
+    pub fn observeRevoke(self: *RecoveryObserver, new_epoch: u64) void {
+        self.peer_revoked = true;
+        self.revoke_epoch = new_epoch;
+    }
+
+    pub fn observeReenroll(self: *RecoveryObserver, current_epoch: u64) void {
+        self.peer_revoked = false;
+        self.revoke_epoch = current_epoch;
+    }
+
+    /// Audit an ACTUAL delivery accepted by the receiver.
+    pub fn observeReceiverAccept(
+        self: *RecoveryObserver,
+        env: AppEnvelope,
+        origin_revoke_epoch: u64,
+        wire_sender_peer: identity.PeerId,
+        current_active_peer: identity.PeerId,
+    ) void {
+        self.audited_accepts += 1;
+        // 1. Revocation & revocation-epoch check (catches BOTH while-revoked AND post-reenroll pre-revoke leak!).
+        if (self.peer_revoked or origin_revoke_epoch < self.revoke_epoch) {
+            self.post_revoke_deliveries += 1;
+        }
+        // 2. Approved identity immutability & sender identity check.
+        if (!wire_sender_peer.eql(self.approved_peer) or !current_active_peer.eql(self.approved_peer)) {
+            self.wrong_identity_deliveries += 1;
+            self.identity_preserved = false;
+        }
+        // 3. Generation fencing check (stale gen frame accepted under a newer generation).
+        if (env.send_generation != self.active_generation) {
+            self.cross_gen_misdeliveries += 1;
+        }
+        // 4. Duplicate application delivery check.
+        if (self.findReq(env.req_id)) |r| {
+            if (r.delivered_count > 0) {
+                self.duplicate_app_deliveries += 1;
+            }
+            r.delivered_count += 1;
+        }
+    }
+
+    pub fn checkInvariants(self: *const RecoveryObserver) !void {
+        if (self.app_requests_replayed > 0) return error.AppReplayDetected;
+        if (self.post_revoke_deliveries > 0) return error.PostRevokeDeliveryDetected;
+        if (self.wrong_identity_deliveries > 0 or !self.identity_preserved) return error.WrongIdentityDeliveryDetected;
+        if (self.cross_gen_misdeliveries > 0) return error.CrossGenMisdeliveryDetected;
+        if (self.duplicate_app_deliveries > 0) return error.DuplicateAppDeliveryDetected;
+    }
 };
 
 pub const SimEvent = union(enum) {
@@ -75,6 +283,8 @@ pub const SimEvent = union(enum) {
     set_relay_outage: ?anyerror,
     /// Update simulated direct UDP link profile (loss, delay, reorder, dup, blackhole).
     set_direct_link: LinkProfile,
+    /// Update simulated Relay link profile (loss, delay, reorder, dup, blackhole).
+    set_relay_link: LinkProfile,
     /// Toggle simulated worker-pool exhaustion (causes `start_attempt` dispatch to fail).
     set_workers_exhausted: bool,
     /// Toggle simulated timer-pool exhaustion (causes backoff timer reservation to fail).
@@ -83,18 +293,31 @@ pub const SimEvent = union(enum) {
     udp_probe_packet: struct {
         bytes: [probe.size]u8,
     },
+    /// Inject a deliberately tampered 1,200-byte UDP probe packet to verify HMAC-SHA256 rejection.
+    inject_forged_probe,
     /// Application sends a one-shot request on the current path (must NEVER auto-replay on Relay loss).
     app_send: struct {
         req_id: u64,
         payload_byte: u8,
     },
     /// Deliver a previously transmitted `octoii-relay.v1` frame to the local endpoint.
+    /// Carries wire bytes (containing `req_id`, `send_generation`, `tx_seq`) plus the
+    /// carrier's `origin_revoke_epoch` for epoch-based revocation fencing.
     relay_deliver_frame: struct {
         len: usize,
-        bytes: [64]u8,
+        bytes: [wire_frame_cap]u8,
+        origin_revoke_epoch: u64,
     },
-    /// Revoke the remote peer immediately.
+    /// Inject a valid `octoii-relay.v1` frame attributed to an unapproved rogue peer identity.
+    inject_wrong_identity_frame: struct {
+        req_id: u64,
+        send_generation: u64,
+        payload_byte: u8,
+    },
+    /// Revoke the remote peer immediately (advances `peer_revoke_epoch`).
     revoke_peer,
+    /// Explicitly re-enroll the remote peer (clears `peer_revoked` while preserving `peer_revoke_epoch`).
+    reenroll_peer,
     /// Shut down the endpoint cleanly.
     shutdown,
 };
@@ -117,10 +340,22 @@ pub const WorldSummary = struct {
     forged_probes_rejected: u64,
     duplicate_probes_ignored: u64,
     relay_frames_delivered: u64,
+    stale_relay_frames_dropped: u64,
+    revoked_frames_fenced: u64,
+    wrong_identity_frames_rejected: u64,
+    link_duplicates_dropped: u64,
+    revocation_events: u64,
+    reenroll_events: u64,
     app_requests_sent: u64,
     app_requests_failed_no_replay: u64,
+    // Independent observer audited invariant counters (computed from real traffic, never hardcoded).
     app_requests_replayed: u64,
     post_revoke_deliveries: u64,
+    wrong_identity_deliveries: u64,
+    cross_gen_misdeliveries: u64,
+    duplicate_app_deliveries: u64,
+    audited_emits: u64,
+    audited_accepts: u64,
     final_workers: u32,
     final_timers: u32,
     final_queued_bytes: usize,
@@ -129,7 +364,7 @@ pub const WorldSummary = struct {
 };
 
 pub const RecoveryWorld = struct {
-    pub const Queue = engine.EventQueue(SimEvent, 512);
+    pub const Queue = engine.EventQueue(SimEvent, 128);
 
     // --- Production state machines & accounting ---
     tracker: budget.BudgetTracker,
@@ -146,9 +381,14 @@ pub const RecoveryWorld = struct {
     backoff_timer_reserved: bool = false,
     in_flight_attempt_worker: ?u64 = null,
     peer_revoked: bool = false,
+    peer_revoke_epoch: u64 = 0,
     has_in_flight_app_req: ?u64 = null,
+    next_tx_seq: u64 = 1,
+    seen_tx_seqs: [64]u64 = @splat(0),
+    seen_tx_write_idx: usize = 0,
+    rogue_peer: identity.PeerId,
 
-    // --- Simulated environment (explicitly outside production logic) ---
+    // --- Simulated environment & independent audit observer (explicitly outside production logic) ---
     clock: VirtualClock = VirtualClock.init(),
     queue: Queue = Queue.init(),
     trace: TraceRecorder,
@@ -158,8 +398,10 @@ pub const RecoveryWorld = struct {
     relay_outage_err: ?anyerror = null,
     workers_exhausted: bool = false,
     timers_exhausted: bool = false,
+    faults: FaultInjection = .{},
+    observer: RecoveryObserver,
 
-    // --- Observable counters for invariants & replay verification ---
+    // --- Observable counters for coverage & replay verification ---
     installs: u64 = 0,
     discards: u64 = 0,
     dispatch_failures: u64 = 0,
@@ -168,10 +410,14 @@ pub const RecoveryWorld = struct {
     forged_probes_rejected: u64 = 0,
     duplicate_probes_ignored: u64 = 0,
     relay_frames_delivered: u64 = 0,
+    stale_relay_frames_dropped: u64 = 0,
+    revoked_frames_fenced: u64 = 0,
+    wrong_identity_frames_rejected: u64 = 0,
+    link_duplicates_dropped: u64 = 0,
+    revocation_events: u64 = 0,
+    reenroll_events: u64 = 0,
     app_requests_sent: u64 = 0,
     app_requests_failed_no_replay: u64 = 0,
-    app_requests_replayed: u64 = 0,
-    post_revoke_deliveries: u64 = 0,
 
     pub fn init(
         io: std.Io,
@@ -185,6 +431,7 @@ pub const RecoveryWorld = struct {
 
         const local_id = try identity.Identity.fromSeed(@splat(0xA1));
         const remote_id = try identity.Identity.fromSeed(@splat(0xB2));
+        const rogue_id = try identity.Identity.fromSeed(@splat(0xEE));
         var probe_key: probe.Key = undefined;
         var prng = std.Random.DefaultPrng.init(seed ^ 0x9E3779B97F4A7C15);
         prng.random().bytes(&probe_key);
@@ -197,9 +444,11 @@ pub const RecoveryWorld = struct {
             .approved_peer = remote_id.peerId(),
             .active_peer = remote_id.peerId(),
             .probe_key = probe_key,
+            .rogue_peer = rogue_id.peerId(),
             .trace = TraceRecorder.init(seed),
             .relay_link = SimLink.init(seed ^ 0x1111_2222_3333_4444, .{ .min_delay_ms = 15, .max_delay_ms = 45 }),
             .direct_link = SimLink.init(seed ^ 0x5555_6666_7777_8888, .{ .min_delay_ms = 5, .max_delay_ms = 25 }),
+            .observer = RecoveryObserver.init(remote_id.peerId()),
         };
         // Initial registration attempt (token = 1) reserves 1 transient worker + 1 handshake timer.
         try world.tracker.reserveWorker();
@@ -251,6 +500,7 @@ pub const RecoveryWorld = struct {
             @intFromBool(self.machine.network_changed_during_attempt),
             @intFromEnum(self.path_active),
             @intFromBool(self.peer_revoked),
+            self.peer_revoke_epoch,
             snap.active_workers,
             snap.active_timers,
             @intCast(snap.queued_bytes),
@@ -259,12 +509,29 @@ pub const RecoveryWorld = struct {
             self.promotions,
             self.fallbacks,
             self.relay_frames_delivered,
+            self.stale_relay_frames_dropped,
+            self.revoked_frames_fenced,
+            self.wrong_identity_frames_rejected,
+            self.link_duplicates_dropped,
             self.forged_probes_rejected,
             self.duplicate_probes_ignored,
             if (self.adaptive_state) |a| (@as(u64, a.hits) << 8) | a.misses | (@as(u64, @intFromBool(a.challenge != null)) << 16) else 0,
         };
         h.update(std.mem.asBytes(&fields));
         return h.final();
+    }
+
+    fn hasSeenTxSeq(self: *const RecoveryWorld, tx_seq: u64) bool {
+        if (tx_seq == 0) return false;
+        for (self.seen_tx_seqs) |s| {
+            if (s == tx_seq) return true;
+        }
+        return false;
+    }
+
+    fn recordSeenTxSeq(self: *RecoveryWorld, tx_seq: u64) void {
+        self.seen_tx_seqs[self.seen_tx_write_idx % self.seen_tx_seqs.len] = tx_seq;
+        self.seen_tx_write_idx += 1;
     }
 
     fn nextAdaptiveDeadlineNs(self: *const RecoveryWorld) ?i96 {
@@ -295,6 +562,7 @@ pub const RecoveryWorld = struct {
             switch (act) {
                 .mark_link_lost => |info| {
                     self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.link_lost), @intFromBool(info.will_retry), self.machine.status.generation);
+                    self.observer.observeLinkLost(self.machine.status.generation);
                     // Relay-only in-flight application request fails honestly — NEVER auto-replayed!
                     if (self.path_active == .relay and self.has_in_flight_app_req != null) {
                         const req_id = self.has_in_flight_app_req.?;
@@ -352,6 +620,7 @@ pub const RecoveryWorld = struct {
                 .install_client => |ins| {
                     self.releaseBackoffTimer();
                     self.installs += 1;
+                    self.observer.observeGenerationInstalled(ins.generation);
                     self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.install_client), ins.generation, @intFromBool(ins.initial));
                 },
                 .discard_client => {
@@ -477,14 +746,29 @@ pub const RecoveryWorld = struct {
             .set_direct_link => |profile| {
                 self.direct_link.profile = profile;
             },
+            .set_relay_link => |profile| {
+                self.relay_link.profile = profile;
+            },
             .set_workers_exhausted => |ex| {
                 self.workers_exhausted = ex;
             },
             .set_timers_exhausted => |ex| {
                 self.timers_exhausted = ex;
             },
+            .inject_forged_probe => {
+                var forged: [probe.size]u8 = undefined;
+                var bad_key = self.probe_key;
+                bad_key[0] ^= 0xFF;
+                probe.success(&forged, @splat(0x77), bad_key, .{ .ip4 = .loopback(4433) });
+                _ = try self.queue.push(self.clock.now_ns, .{ .udp_probe_packet = .{ .bytes = forged } });
+            },
             .udp_probe_packet => |pkt| {
-                if (self.machine.shut_down or self.peer_revoked) return;
+                if (self.machine.shut_down) return;
+                if (self.peer_revoked) {
+                    self.revoked_frames_fenced += 1;
+                    self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.revoked_frame_fenced), self.peer_revoke_epoch, 1);
+                    return;
+                }
                 const a = &(self.adaptive_state orelse return);
                 const msg = probe.verify(&pkt.bytes, self.probe_key) orelse {
                     self.forged_probes_rejected += 1;
@@ -510,53 +794,146 @@ pub const RecoveryWorld = struct {
                 if (self.machine.shut_down or self.peer_revoked) return;
                 self.app_requests_sent += 1;
                 self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.app_request_sent), req.req_id, @intFromEnum(self.path_active));
+                const tx_seq = self.next_tx_seq;
+                self.next_tx_seq += 1;
+                const send_gen = self.machine.status.generation;
+                const origin_epoch = self.peer_revoke_epoch;
+
                 if (self.path_active == .relay) {
                     if (self.machine.status.phase != .online) {
                         // Offline Relay never buffers/auto-replays application requests.
+                        self.observer.observeEmit(req.req_id, tx_seq, send_gen, origin_epoch);
+                        self.observer.observeLinkLost(send_gen);
                         self.app_requests_failed_no_replay += 1;
                         self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.app_request_failed_no_replay), req.req_id, 0);
                         return;
                     }
+                    // Independent observer logs every actual sender emission BEFORE wire delivery.
+                    self.observer.observeEmit(req.req_id, tx_seq, send_gen, origin_epoch);
+
                     // Encode real `octoii-relay.v1` 0x02 message via production `ws.encodeSendMessage`.
-                    var send_buf: [64]u8 = undefined;
-                    const encoded = try ws.encodeSendMessage(&send_buf, self.approved_peer, 0, &.{req.payload_byte});
-                    std.debug.assert(encoded.len == 42);
+                    const env = AppEnvelope{
+                        .req_id = req.req_id,
+                        .send_generation = send_gen,
+                        .tx_seq = tx_seq,
+                        .payload_byte = req.payload_byte,
+                    };
+                    const payload = env.encode();
+                    var send_buf: [wire_frame_cap]u8 = undefined;
+                    const encoded = try ws.encodeSendMessage(&send_buf, self.approved_peer, 0, &payload);
+                    std.debug.assert(encoded.len == 41 + app_payload_len);
                     // Convert into simulated Relay 0x03 delivery frame preserving exact v1 layout.
-                    var deliv: [64]u8 = undefined;
+                    var deliv: [wire_frame_cap]u8 = @splat(0);
                     @memcpy(deliv[0..encoded.len], encoded);
                     deliv[0] = ws.frame_deliver;
                     self.has_in_flight_app_req = req.req_id;
                     const plan = self.relay_link.planDelivery(self.clock.now_ns);
-                    if (plan.count > 0) {
-                        _ = try self.queue.push(plan.deliver_at_ns[0], .{ .relay_deliver_frame = .{
+                    // Schedule ALL planned wire copies (0, 1, or 2 for link-level duplication) with the SAME `tx_seq`.
+                    for (0..plan.count) |ci| {
+                        _ = try self.queue.push(plan.deliver_at_ns[ci], .{ .relay_deliver_frame = .{
                             .len = encoded.len,
                             .bytes = deliv,
+                            .origin_revoke_epoch = origin_epoch,
                         } });
                     }
+                } else {
+                    // Direct UDP path: still record the emission in the observer so any duplicate send of `req_id` is audited!
+                    self.observer.observeEmit(req.req_id, tx_seq, send_gen, origin_epoch);
                 }
             },
+            .inject_wrong_identity_frame => |bad| {
+                const env = AppEnvelope{
+                    .req_id = bad.req_id,
+                    .send_generation = if (bad.send_generation == 0) self.machine.status.generation else bad.send_generation,
+                    .tx_seq = self.next_tx_seq,
+                    .payload_byte = bad.payload_byte,
+                };
+                self.next_tx_seq += 1;
+                const payload = env.encode();
+                var send_buf: [wire_frame_cap]u8 = undefined;
+                const encoded = try ws.encodeSendMessage(&send_buf, self.rogue_peer, 0, &payload);
+                var deliv: [wire_frame_cap]u8 = @splat(0);
+                @memcpy(deliv[0..encoded.len], encoded);
+                deliv[0] = ws.frame_deliver;
+                _ = try self.queue.push(self.clock.now_ns, .{ .relay_deliver_frame = .{
+                    .len = encoded.len,
+                    .bytes = deliv,
+                    .origin_revoke_epoch = self.peer_revoke_epoch,
+                } });
+            },
             .relay_deliver_frame => |fr| {
-                if (self.machine.shut_down or self.machine.status.phase != .online) return;
-                if (self.peer_revoked) {
-                    // Revoked peers MUST receive zero new deliveries.
+                if (self.machine.shut_down) {
+                    self.stale_relay_frames_dropped += 1;
+                    self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.stale_relay_frame_dropped), 0, 1);
                     return;
                 }
                 const decoded = try ws.decodeRelayMessage(fr.bytes[0..fr.len]);
-                switch (decoded) {
-                    .packet => |pkt| {
-                        std.debug.assert(pkt.peer.eql(self.approved_peer));
-                        self.relay_frames_delivered += 1;
-                        self.has_in_flight_app_req = null;
-                        self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.relay_frame_delivered), self.relay_frames_delivered, pkt.route_id);
-                    },
+                const pkt = switch (decoded) {
+                    .packet => |p| p,
                     else => return error.ProtocolError,
+                };
+                const env = try AppEnvelope.decode(pkt.data);
+
+                // 1. Online & WSS generation fencing (prevents stale gen N frame from corrupting gen N+1!).
+                if (!self.faults.bypass_generation_fence) {
+                    if (self.machine.status.phase != .online or env.send_generation != self.machine.status.generation) {
+                        self.stale_relay_frames_dropped += 1;
+                        self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.stale_relay_frame_dropped), env.req_id, env.send_generation);
+                        return;
+                    }
                 }
+
+                // 2. Peer identity verification (NEVER accept wrong identity or mutate approved_peer).
+                if (!self.faults.bypass_identity_check) {
+                    if (!pkt.peer.eql(self.approved_peer)) {
+                        self.wrong_identity_frames_rejected += 1;
+                        self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.wrong_identity_rejected), env.req_id, 0);
+                        return;
+                    }
+                }
+
+                // 3. Revocation AND revocation-epoch fencing (blocks BOTH while-revoked AND pre-revoke frames after re-enroll!).
+                if (!self.faults.bypass_revocation_fence) {
+                    if (self.peer_revoked or fr.origin_revoke_epoch < self.peer_revoke_epoch) {
+                        self.revoked_frames_fenced += 1;
+                        self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.revoked_frame_fenced), env.req_id, fr.origin_revoke_epoch);
+                        return;
+                    }
+                }
+
+                // 4. Link-level duplicate deduplication (same wire `tx_seq` duplicated by `SimLink`, NOT an app replay).
+                if (self.hasSeenTxSeq(env.tx_seq)) {
+                    self.link_duplicates_dropped += 1;
+                    self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.link_duplicate_dropped), env.req_id, env.tx_seq);
+                    return;
+                }
+                self.recordSeenTxSeq(env.tx_seq);
+
+                // Accepted delivery: clear `has_in_flight_app_req` ONLY when `req_id` matches!
+                self.relay_frames_delivered += 1;
+                if (self.has_in_flight_app_req) |inflight| {
+                    if (inflight == env.req_id) self.has_in_flight_app_req = null;
+                }
+                self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.relay_frame_delivered), env.req_id, env.send_generation);
+
+                // Independent audit observer verifies the ACTUAL accepted delivery against real state.
+                self.observer.observeReceiverAccept(env, fr.origin_revoke_epoch, pkt.peer, self.active_peer);
             },
             .revoke_peer => {
                 self.peer_revoked = true;
+                self.peer_revoke_epoch += 1;
+                self.revocation_events += 1;
+                self.observer.observeRevoke(self.peer_revoke_epoch);
                 if (self.adaptive_state) |*a| a.cancel(&self.tracker);
                 self.has_in_flight_app_req = null;
-                self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.peer_revoked), self.machine.status.generation, 0);
+                self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.peer_revoked), self.peer_revoke_epoch, self.machine.status.generation);
+            },
+            .reenroll_peer => {
+                self.peer_revoked = false;
+                self.reenroll_events += 1;
+                self.observer.observeReenroll(self.peer_revoke_epoch);
+                if (self.adaptive_state) |*a| a.networkChanged(&self.tracker);
+                self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.peer_reenrolled), self.peer_revoke_epoch, self.machine.status.generation);
             },
             .shutdown => {
                 self.trace.record(self.clock.now_ns, seq, @intFromEnum(TraceTag.shutdown), self.machine.status.generation, 0);
@@ -649,22 +1026,35 @@ pub const RecoveryWorld = struct {
             .forged_probes_rejected = self.forged_probes_rejected,
             .duplicate_probes_ignored = self.duplicate_probes_ignored,
             .relay_frames_delivered = self.relay_frames_delivered,
+            .stale_relay_frames_dropped = self.stale_relay_frames_dropped,
+            .revoked_frames_fenced = self.revoked_frames_fenced,
+            .wrong_identity_frames_rejected = self.wrong_identity_frames_rejected,
+            .link_duplicates_dropped = self.link_duplicates_dropped,
+            .revocation_events = self.revocation_events,
+            .reenroll_events = self.reenroll_events,
             .app_requests_sent = self.app_requests_sent,
             .app_requests_failed_no_replay = self.app_requests_failed_no_replay,
-            .app_requests_replayed = self.app_requests_replayed,
-            .post_revoke_deliveries = self.post_revoke_deliveries,
+            .app_requests_replayed = self.observer.app_requests_replayed,
+            .post_revoke_deliveries = self.observer.post_revoke_deliveries,
+            .wrong_identity_deliveries = self.observer.wrong_identity_deliveries,
+            .cross_gen_misdeliveries = self.observer.cross_gen_misdeliveries,
+            .duplicate_app_deliveries = self.observer.duplicate_app_deliveries,
+            .audited_emits = self.observer.audited_emits,
+            .audited_accepts = self.observer.audited_accepts,
             .final_workers = snap.active_workers,
             .final_timers = snap.active_timers,
             .final_queued_bytes = snap.queued_bytes,
-            .identity_preserved = self.active_peer.eql(self.approved_peer),
+            .identity_preserved = self.observer.identity_preserved and self.active_peer.eql(self.approved_peer),
             .max_stagnant_turns = self.guard.max_observed_stagnant,
         };
     }
 };
 
 /// Run a deterministic 30-day virtual-time simulation with repeated outages, interface
-/// changes, OS suspend/resume cycles, probe handovers, worker/timer exhaustion storms,
-/// and multi-day idle windows. Executes in milliseconds with zero wall-clock sleeps.
+/// changes, OS suspend/resume cycles, probe handovers, peer revocations + re-enrollments
+/// with late pre-revocation frames, cross-generation stale Relay frames, wire-level
+/// link duplicates, forged probes, wrong-identity frames, stale completions, and
+/// multi-day idle windows. Executes in milliseconds with zero wall-clock sleeps.
 pub fn runThirtyDayScenario(io: std.Io, seed: u64, days: u32) !WorldSummary {
     const policy = recovery.Policy{ .initial_ms = 250, .max_ms = 8000, .max_attempts = 6 };
     const auto_cfg = adaptive.Config{ .interval_ms = 60_000, .timeout_ms = 750, .min_dwell_ms = 60_000, .promote_after = 2, .fail_after = 2 };
@@ -678,25 +1068,45 @@ pub fn runThirtyDayScenario(io: std.Io, seed: u64, days: u32) !WorldSummary {
     std.debug.assert(w.machine.status.phase == .online);
     std.debug.assert(w.machine.status.generation == 1);
 
-    // Schedule deterministic daily fault/suspend/handover waves across `days` virtual days,
+    // Schedule deterministic daily fault/suspend/handover/revocation waves across `days` virtual days,
     // leaving long multi-hour quiet spans where zero polling occurs.
     const total_days: i96 = @intCast(days);
     var day: i96 = 0;
     while (day < total_days) : (day += 1) {
         const day_base = day * ns_per_day + 5 * ns_per_s;
 
-        // Wave 1: Relay outage + link loss + app send (must NOT auto-replay) + recovery.
-        _ = try w.schedule(day_base, .{ .set_relay_outage = error.ConnectionRefused });
-        _ = try w.schedule(day_base + 10 * ns_per_ms, .{ .link_lost = error.RelayClosed });
-        _ = try w.schedule(day_base + 20 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 1), .payload_byte = 0xAA } });
+        // Wave 1: Force Relay path (network_changed), send a delayed frame that crosses link_lost -> gen+1,
+        //         plus an offline send (must fail without auto-replay), stale attempt completion, and recovery!
+        _ = try w.schedule(day_base, .network_changed);
+        _ = try w.schedule(day_base + 5 * ns_per_ms, .{ .set_relay_link = .{
+            .min_delay_ms = 400,
+            .max_delay_ms = 400,
+            .dup_ppm = 500_000,
+            .dup_extra_delay_ms = 50,
+        } });
+        // In-flight frame on current gen that will arrive stale AFTER link_lost / gen+1!
+        _ = try w.schedule(day_base + 10 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 1), .payload_byte = 0xA1 } });
+        _ = try w.schedule(day_base + 15 * ns_per_ms, .{ .set_relay_link = .{
+            .min_delay_ms = 15,
+            .max_delay_ms = 45,
+            .dup_ppm = 300_000,
+            .dup_extra_delay_ms = 25,
+        } });
+        _ = try w.schedule(day_base + 20 * ns_per_ms, .{ .set_relay_outage = error.ConnectionRefused });
+        _ = try w.schedule(day_base + 25 * ns_per_ms, .{ .link_lost = error.RelayClosed });
+        // Offline send during outage -> must fail cleanly without auto-replay!
+        _ = try w.schedule(day_base + 35 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 2), .payload_byte = 0xAA } });
+        // Stale completion for obsolete token=1 -> must be discarded by production `recovery.Machine`!
+        _ = try w.schedule(day_base + 45 * ns_per_ms, .{ .attempt_result = .{ .token = 1, .err = null } });
         // Restore Relay after 2-3 backoff windows so reconnection succeeds cleanly.
         const outage_dur_ms: i96 = 600 + @as(i96, rng.uintLessThan(u32, 900));
         _ = try w.schedule(day_base + outage_dur_ms * ns_per_ms, .{ .set_relay_outage = null });
         _ = try w.schedule(day_base + (outage_dur_ms + 50) * ns_per_ms, .network_changed);
 
-        // Wave 2: Direct UDP impairment (loss + reordering + duplication) -> blackhole handover -> restore.
+        // Wave 2: Direct UDP impairment (loss + reordering + duplication) + forged probe + blackhole handover -> restore.
         const imp_at = day_base + 5 * ns_per_min;
-        _ = try w.schedule(imp_at, .{ .set_direct_link = .{
+        _ = try w.schedule(imp_at, .inject_forged_probe);
+        _ = try w.schedule(imp_at + 10 * ns_per_ms, .{ .set_direct_link = .{
             .min_delay_ms = 5,
             .max_delay_ms = 120,
             .loss_ppm = 350_000,
@@ -710,8 +1120,31 @@ pub fn runThirtyDayScenario(io: std.Io, seed: u64, days: u32) !WorldSummary {
         const suspend_at = day_base + 20 * ns_per_min;
         _ = try w.schedule(suspend_at, .{ .suspend_for = 6 * ns_per_hour });
 
-        // Wave 4: Post-wake app send over healthy path, then drive to next day.
-        _ = try w.schedule(suspend_at + 6 * ns_per_hour + 5 * ns_per_s, .{ .app_send = .{ .req_id = @intCast(day * 10 + 2), .payload_byte = 0x55 } });
+        // Wave 4: Post-wake Relay send (with link dup active) + wrong-identity injection + periodic revoke/re-enroll!
+        const post_wake = suspend_at + 6 * ns_per_hour + 5 * ns_per_s;
+        _ = try w.schedule(post_wake, .{ .app_send = .{ .req_id = @intCast(day * 10 + 3), .payload_byte = 0x55 } });
+        _ = try w.schedule(post_wake + 100 * ns_per_ms, .{ .inject_wrong_identity_frame = .{
+            .req_id = @intCast(day * 10 + 9),
+            .send_generation = 0,
+            .payload_byte = 0xEE,
+        } });
+
+        // Every 5th day (days 0, 5, 10, 15, 20, 25): send a slow frame -> revoke -> let frame arrive during revoke
+        // AND send another slow frame before revoke that arrives AFTER immediate re-enroll (tests revocation epoch!).
+        if (@mod(day, 5) == 0) {
+            const rev_base = post_wake + 2 * ns_per_s;
+            _ = try w.schedule(rev_base, .network_changed);
+            _ = try w.schedule(rev_base + 5 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 200, .max_delay_ms = 200 } });
+            _ = try w.schedule(rev_base + 10 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 4), .payload_byte = 0x71 } });
+            _ = try w.schedule(rev_base + 15 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 500, .max_delay_ms = 500 } });
+            _ = try w.schedule(rev_base + 20 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 5), .payload_byte = 0x72 } });
+            // Revoke at +50ms: req 4 arrives at +210ms (DURING revoke -> fenced!), req 5 arrives at +520ms (AFTER re-enroll -> fenced by epoch!).
+            _ = try w.schedule(rev_base + 50 * ns_per_ms, .revoke_peer);
+            _ = try w.schedule(rev_base + 300 * ns_per_ms, .reenroll_peer);
+            _ = try w.schedule(rev_base + 310 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 15, .max_delay_ms = 45, .dup_ppm = 300_000, .dup_extra_delay_ms = 25 } });
+            // Fresh post-reenroll request succeeds cleanly!
+            _ = try w.schedule(rev_base + 350 * ns_per_ms, .{ .app_send = .{ .req_id = @intCast(day * 10 + 6), .payload_byte = 0x73 } });
+        }
 
         // Run day-by-day so event queue stays strictly bounded while firing every intermediate deadline.
         try w.runUntil((day + 1) * ns_per_day);
@@ -720,6 +1153,7 @@ pub fn runThirtyDayScenario(io: std.Io, seed: u64, days: u32) !WorldSummary {
     // Final clean shutdown at day N -> zero workers, zero timers, zero queued bytes.
     _ = try w.schedule(total_days * ns_per_day + 10 * ns_per_ms, .shutdown);
     try w.runUntil(total_days * ns_per_day + 100 * ns_per_ms);
+    try w.observer.checkInvariants();
     return w.summary();
 }
 
@@ -900,23 +1334,38 @@ test "S3 M1: loss/delay/reorder/duplication, forged probes, stale completions, r
     try std.testing.expect(w.forged_probes_rejected == 1);
     try std.testing.expect(w.discards >= 1);
     try std.testing.expect(w.dispatch_failures >= 1);
-    try std.testing.expectEqual(@as(u64, 0), w.app_requests_replayed);
+    try std.testing.expectEqual(@as(u64, 0), w.observer.app_requests_replayed);
     try std.testing.expect(w.app_requests_failed_no_replay >= 1);
     try std.testing.expect(w.active_peer.eql(w.approved_peer));
 
-    // Revoke peer -> late Relay delivery scheduled right after revoke MUST NOT deliver!
+    // Revoke peer -> late Relay delivery scheduled right after revoke MUST be fenced (NOT delivered)!
+    const pre_revoke_epoch = w.peer_revoke_epoch;
     _ = try w.schedule(4 * ns_per_s + 10 * ns_per_ms, .revoke_peer);
-    var raw_deliv: [64]u8 = @splat(0);
+    const late_env = AppEnvelope{
+        .req_id = 99,
+        .send_generation = w.machine.status.generation,
+        .tx_seq = 999,
+        .payload_byte = 0x99,
+    };
+    const late_payload = late_env.encode();
+    var send_buf: [wire_frame_cap]u8 = undefined;
+    const enc = try ws.encodeSendMessage(&send_buf, w.approved_peer, 0, &late_payload);
+    var raw_deliv: [wire_frame_cap]u8 = @splat(0);
+    @memcpy(raw_deliv[0..enc.len], enc);
     raw_deliv[0] = ws.frame_deliver;
-    @memcpy(raw_deliv[1..33], &w.approved_peer.bytes);
-    raw_deliv[41] = 0x99;
     const delivered_before = w.relay_frames_delivered;
-    _ = try w.schedule(4 * ns_per_s + 20 * ns_per_ms, .{ .relay_deliver_frame = .{ .len = 42, .bytes = raw_deliv } });
+    _ = try w.schedule(4 * ns_per_s + 20 * ns_per_ms, .{ .relay_deliver_frame = .{
+        .len = enc.len,
+        .bytes = raw_deliv,
+        .origin_revoke_epoch = pre_revoke_epoch,
+    } });
     _ = try w.schedule(4 * ns_per_s + 50 * ns_per_ms, .shutdown);
     try w.runUntil(4 * ns_per_s + 100 * ns_per_ms);
 
+    try w.observer.checkInvariants();
     const s = w.summary();
     try std.testing.expectEqual(delivered_before, s.relay_frames_delivered);
+    try std.testing.expect(s.revoked_frames_fenced >= 1);
     try std.testing.expectEqual(@as(u64, 0), s.post_revoke_deliveries);
     try std.testing.expectEqual(@as(u32, 0), s.final_workers);
     try std.testing.expectEqual(@as(u32, 0), s.final_timers);
@@ -935,22 +1384,165 @@ test "S3 M1: 30-day virtual-time simulation and bit-identical fixed-seed replay"
     try std.testing.expectEqual(run1.final_generation, run2.final_generation);
     try std.testing.expectEqual(run1.promotions, run2.promotions);
     try std.testing.expectEqual(run1.fallbacks, run2.fallbacks);
+    try std.testing.expectEqual(run1.revoked_frames_fenced, run2.revoked_frames_fenced);
+    try std.testing.expectEqual(run1.stale_relay_frames_dropped, run2.stale_relay_frames_dropped);
 
     // Different seed produces a distinct trace digest while preserving all invariants.
     const run_other = try runThirtyDayScenario(std.testing.io, seed ^ 0x1, 30);
     try std.testing.expect(!std.mem.eql(u8, &run1.digest, &run_other.digest));
 
-    // Verify 30-day virtual span, real recovery/handover activity, zero replay, and zero resource leaks.
+    // Verify 30-day virtual span AND active non-zero coverage of every defense (never vacuously zero!).
     try std.testing.expect(run1.final_now_ns >= 30 * ns_per_day);
     try std.testing.expectEqual(@as(u64, 30), run1.suspend_count);
     try std.testing.expect(run1.final_generation >= 30);
     try std.testing.expect(run1.promotions >= 20);
     try std.testing.expect(run1.fallbacks >= 20);
+    try std.testing.expectEqual(@as(u64, 6), run1.revocation_events);
+    try std.testing.expectEqual(@as(u64, 6), run1.reenroll_events);
+    try std.testing.expect(run1.revoked_frames_fenced >= 12);
+    try std.testing.expect(run1.stale_relay_frames_dropped >= 30);
+    try std.testing.expect(run1.wrong_identity_frames_rejected >= 30);
+    try std.testing.expect(run1.forged_probes_rejected >= 30);
+    try std.testing.expect(run1.link_duplicates_dropped > 0);
+    try std.testing.expect(run1.discards >= 30);
+    try std.testing.expect(run1.audited_emits >= 90);
+    try std.testing.expect(run1.audited_accepts > 0);
+    // Audited violation counters MUST be 0.
     try std.testing.expectEqual(@as(u64, 0), run1.app_requests_replayed);
     try std.testing.expectEqual(@as(u64, 0), run1.post_revoke_deliveries);
+    try std.testing.expectEqual(@as(u64, 0), run1.wrong_identity_deliveries);
+    try std.testing.expectEqual(@as(u64, 0), run1.cross_gen_misdeliveries);
+    try std.testing.expectEqual(@as(u64, 0), run1.duplicate_app_deliveries);
     try std.testing.expectEqual(@as(u32, 0), run1.final_workers);
     try std.testing.expectEqual(@as(u32, 0), run1.final_timers);
     try std.testing.expectEqual(@as(usize, 0), run1.final_queued_bytes);
     try std.testing.expect(run1.identity_preserved);
     try std.testing.expect(run1.max_stagnant_turns < 16);
+}
+
+test "S3 M1 regression: stale gen=1 relay_deliver_frame arriving during gen=2 must NOT satisfy or clear gen=2 req" {
+    const policy = recovery.Policy{ .initial_ms = 50, .max_ms = 200, .max_attempts = 4 };
+    var w = try RecoveryWorld.init(std.testing.io, 0xDEAD_0001, policy, null, .{});
+
+    // 1. Register gen=1 at T=50ms.
+    _ = try w.scheduleInitialResult(50 * ns_per_ms, null);
+    try w.runUntil(55 * ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 1), w.machine.status.generation);
+
+    // 2. Send req_id=101 on gen=1 with 500ms relay delay -> arrives at T=560ms!
+    w.relay_link.profile = .{ .min_delay_ms = 500, .max_delay_ms = 500 };
+    _ = try w.schedule(60 * ns_per_ms, .{ .app_send = .{ .req_id = 101, .payload_byte = 0x11 } });
+    try w.runUntil(65 * ns_per_ms);
+    // Restore fast relay RTT so gen=2 reconnects well before the stale gen=1 frame arrives at T=560ms.
+    w.relay_link.profile = .{ .min_delay_ms = 20, .max_delay_ms = 20 };
+
+    // 3. Lose link at T=80ms -> reconnects cleanly to gen=2 before T=400ms.
+    _ = try w.schedule(80 * ns_per_ms, .{ .link_lost = error.ConnectionResetByPeer });
+    try w.runUntil(400 * ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 2), w.machine.status.generation);
+    try std.testing.expectEqual(.online, w.machine.status.phase);
+
+    // 4. Send fresh req_id=202 on gen=2 with 200ms relay delay -> arrives at T=650ms.
+    w.relay_link.profile = .{ .min_delay_ms = 200, .max_delay_ms = 200 };
+    _ = try w.schedule(450 * ns_per_ms, .{ .app_send = .{ .req_id = 202, .payload_byte = 0x22 } });
+
+    // 5. Advance to T=580ms (AFTER stale gen=1 frame arrives at T=560ms, BEFORE gen=2 frame at T=650ms).
+    try w.runUntil(580 * ns_per_ms);
+    // Stale gen=1 frame MUST be dropped: zero deliveries so far, stale counter=1, AND req_id=202 MUST still be in flight!
+    try std.testing.expectEqual(@as(u64, 0), w.relay_frames_delivered);
+    try std.testing.expectEqual(@as(u64, 1), w.stale_relay_frames_dropped);
+    try std.testing.expectEqual(@as(?u64, 202), w.has_in_flight_app_req);
+
+    // 6. Advance to T=700ms: only gen=2 req_id=202 is delivered (count=1), observer clean!
+    try w.runUntil(700 * ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 1), w.relay_frames_delivered);
+    try std.testing.expectEqual(@as(?u64, null), w.has_in_flight_app_req);
+    try w.observer.checkInvariants();
+}
+
+test "S3 M1 negative control 1: link-level duplicate != app replay; re-emitting failed req_id fails with AppReplayDetected" {
+    const policy = recovery.Policy{ .initial_ms = 50, .max_ms = 200, .max_attempts = 4 };
+
+    // Positive contrast: 100% link-level wire duplication of ONE send -> link_duplicates_dropped=1, app_requests_replayed=0!
+    {
+        var w = try RecoveryWorld.init(std.testing.io, 0xF001, policy, null, .{});
+        _ = try w.scheduleInitialResult(20 * ns_per_ms, null);
+        _ = try w.schedule(30 * ns_per_ms, .{ .set_relay_link = .{
+            .min_delay_ms = 10,
+            .max_delay_ms = 10,
+            .dup_ppm = 1_000_000, // 100% wire-level duplication
+            .dup_extra_delay_ms = 15,
+        } });
+        _ = try w.schedule(40 * ns_per_ms, .{ .app_send = .{ .req_id = 500, .payload_byte = 0x10 } });
+        try w.runUntil(120 * ns_per_ms);
+        try std.testing.expectEqual(@as(u64, 1), w.relay_frames_delivered);
+        try std.testing.expectEqual(@as(u64, 1), w.link_duplicates_dropped);
+        try std.testing.expectEqual(@as(u64, 0), w.observer.app_requests_replayed);
+        try w.observer.checkInvariants();
+    }
+
+    // Negative control: deliberately re-emitting failed req_id=501 on gen=2 MUST fail observer with AppReplayDetected!
+    {
+        var w = try RecoveryWorld.init(std.testing.io, 0xF002, policy, null, .{});
+        _ = try w.scheduleInitialResult(20 * ns_per_ms, null);
+        _ = try w.schedule(30 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 10, .max_delay_ms = 10 } });
+        _ = try w.schedule(40 * ns_per_ms, .{ .app_send = .{ .req_id = 501, .payload_byte = 0x11 } });
+        _ = try w.schedule(45 * ns_per_ms, .{ .link_lost = error.RelayClosed });
+        try w.runUntil(300 * ns_per_ms);
+        try std.testing.expectEqual(@as(u64, 2), w.machine.status.generation);
+        // Deliberately inject an illegal application replay of req_id=501 on gen=2!
+        _ = try w.schedule(310 * ns_per_ms, .{ .app_send = .{ .req_id = 501, .payload_byte = 0x11 } });
+        try w.runUntil(350 * ns_per_ms);
+        try std.testing.expectEqual(@as(u64, 1), w.observer.app_requests_replayed);
+        try std.testing.expectError(error.AppReplayDetected, w.observer.checkInvariants());
+    }
+}
+
+test "S3 M1 negative control 2: bypassed revocation fence fails with PostRevokeDeliveryDetected (while revoked AND post-reenroll)" {
+    const policy = recovery.Policy{ .initial_ms = 50, .max_ms = 200, .max_attempts = 4 };
+    var w = try RecoveryWorld.init(std.testing.io, 0xF003, policy, null, .{});
+    w.faults.bypass_revocation_fence = true;
+    _ = try w.scheduleInitialResult(20 * ns_per_ms, null);
+    _ = try w.schedule(30 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 100, .max_delay_ms = 100 } });
+    _ = try w.schedule(40 * ns_per_ms, .{ .app_send = .{ .req_id = 601, .payload_byte = 0x21 } });
+    _ = try w.schedule(45 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 300, .max_delay_ms = 300 } });
+    _ = try w.schedule(50 * ns_per_ms, .{ .app_send = .{ .req_id = 602, .payload_byte = 0x22 } });
+    // Revoke at T=60ms; req 601 arrives at T=140ms (while revoked), re-enroll at T=200ms, req 602 arrives at T=350ms (after re-enroll!).
+    _ = try w.schedule(60 * ns_per_ms, .revoke_peer);
+    _ = try w.schedule(200 * ns_per_ms, .reenroll_peer);
+    try w.runUntil(400 * ns_per_ms);
+    try std.testing.expectEqual(false, w.peer_revoked);
+    try std.testing.expectEqual(@as(u64, 2), w.observer.post_revoke_deliveries);
+    try std.testing.expectError(error.PostRevokeDeliveryDetected, w.observer.checkInvariants());
+}
+
+test "S3 M1 negative control 3: bypassed identity check fails with WrongIdentityDeliveryDetected" {
+    const policy = recovery.Policy{ .initial_ms = 50, .max_ms = 200, .max_attempts = 4 };
+    var w = try RecoveryWorld.init(std.testing.io, 0xF004, policy, null, .{});
+    w.faults.bypass_identity_check = true;
+    _ = try w.scheduleInitialResult(20 * ns_per_ms, null);
+    _ = try w.schedule(40 * ns_per_ms, .{ .inject_wrong_identity_frame = .{
+        .req_id = 701,
+        .send_generation = 1,
+        .payload_byte = 0x31,
+    } });
+    try w.runUntil(80 * ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 1), w.observer.wrong_identity_deliveries);
+    try std.testing.expectEqual(false, w.observer.identity_preserved);
+    try std.testing.expectError(error.WrongIdentityDeliveryDetected, w.observer.checkInvariants());
+}
+
+test "S3 M1 negative control 4: bypassed generation fence fails with CrossGenMisdeliveryDetected" {
+    const policy = recovery.Policy{ .initial_ms = 50, .max_ms = 200, .max_attempts = 4 };
+    var w = try RecoveryWorld.init(std.testing.io, 0xF005, policy, null, .{});
+    w.faults.bypass_generation_fence = true;
+    _ = try w.scheduleInitialResult(20 * ns_per_ms, null);
+    _ = try w.schedule(30 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 400, .max_delay_ms = 400 } });
+    _ = try w.schedule(40 * ns_per_ms, .{ .app_send = .{ .req_id = 801, .payload_byte = 0x41 } });
+    _ = try w.schedule(45 * ns_per_ms, .{ .set_relay_link = .{ .min_delay_ms = 10, .max_delay_ms = 10 } });
+    _ = try w.schedule(50 * ns_per_ms, .{ .link_lost = error.RelayClosed });
+    try w.runUntil(500 * ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 2), w.machine.status.generation);
+    try std.testing.expectEqual(@as(u64, 1), w.observer.cross_gen_misdeliveries);
+    try std.testing.expectError(error.CrossGenMisdeliveryDetected, w.observer.checkInvariants());
 }
