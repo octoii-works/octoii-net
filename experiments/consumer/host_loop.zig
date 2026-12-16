@@ -344,12 +344,12 @@ pub fn main() !void {
     //    exact-once delivery of both connections (zero lost/duplicated) and 1 canceled waiter.
     const srv_addr = try srv.address();
     const acc_ops = [3]net.OpId{
-        try srv.submitAcceptConnection(alpn),
-        try srv.submitAcceptConnection(alpn),
-        try srv.submitAcceptConnection(alpn),
+        try host.submitRetry(net.Endpoint.submitAcceptConnection, .{ &srv, alpn }),
+        try host.submitRetry(net.Endpoint.submitAcceptConnection, .{ &srv, alpn }),
+        try host.submitRetry(net.Endpoint.submitAcceptConnection, .{ &srv, alpn }),
     };
-    const op_dial_a = try cli_a.submitConnect(srv.peerId(), alpn, .{ .timeout_ms = 3000 });
-    const op_dial_b = try cli_b.submitConnectAddress(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    const op_dial_a = try host.submitRetry(net.Endpoint.submitConnect, .{ &cli_a, srv.peerId(), alpn, net.AsyncConnectOptions{ .timeout_ms = 3000 } });
+    const op_dial_b = try host.submitRetry(net.Endpoint.submitConnectAddress, .{ &cli_b, srv_addr, alpn, net.AsyncConnectAddressOptions{ .timeout_ms = 3000 } });
     srv.cancelOp(acc_ops[2]);
 
     var conn_a = switch (try host.awaitOp(ep_a, op_dial_a, 2)) {
@@ -410,9 +410,9 @@ pub fn main() !void {
     std.debug.print("[ok] 1. concurrent 3-waiter submitAcceptConnection + cancelOp race: exact-once 2/2 delivered, 1 canceled\n", .{});
 
     // 2. Local active stream-open quota (`max_streams_per_connection = 2`) + non-blocking `submitCloseStream` recovery!
-    const op_s1 = try cli_a.submitOpenStream(&conn_a, .{ .class = .control });
-    const op_s2 = try cli_a.submitOpenStream(&conn_a, .{ .class = .interactive });
-    const op_s3 = try cli_a.submitOpenStream(&conn_a, .{ .class = .bulk });
+    const op_s1 = try host.submitRetry(net.Endpoint.submitOpenStream, .{ &cli_a, &conn_a, net.StreamOptions{ .class = .control } });
+    const op_s2 = try host.submitRetry(net.Endpoint.submitOpenStream, .{ &cli_a, &conn_a, net.StreamOptions{ .class = .interactive } });
+    const op_s3 = try host.submitRetry(net.Endpoint.submitOpenStream, .{ &cli_a, &conn_a, net.StreamOptions{ .class = .bulk } });
 
     var s1 = switch (try host.awaitOp(ep_a, op_s1, 2)) {
         .stream_opened => |s| s,
@@ -426,12 +426,12 @@ pub fn main() !void {
         .err => |e| if (e != error.ResourceExhausted) return error.ExpectedResourceExhausted,
         else => return error.ExpectedQuotaError,
     }
-    const op_close_s2 = try cli_a.submitCloseStream(&s2);
+    const op_close_s2 = try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_a, &s2 });
     switch (try host.awaitOp(ep_a, op_close_s2, 2)) {
         .stream_closed => {},
         else => return error.ExpectedCloseS2,
     }
-    const op_s4 = try cli_a.submitOpenStream(&conn_a, .{ .class = .interactive });
+    const op_s4 = try host.submitRetry(net.Endpoint.submitOpenStream, .{ &cli_a, &conn_a, net.StreamOptions{ .class = .interactive } });
     var s4 = switch (try host.awaitOp(ep_a, op_s4, 2)) {
         .stream_opened => |s| s,
         else => return error.ExpectedStream4AfterClose,
@@ -481,23 +481,23 @@ pub fn main() !void {
         else => return error.ExpectedCredit101Recovery,
     };
     // Exercise 101st stream end-to-end and close all 101 streams cleanly on both sides!
-    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&credit_101, "R"), 4);
-    var credit_srv_101 = switch (try host.awaitOp(ep_srv, try srv.submitAcceptStream(&srv_b), 4)) {
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_b, &credit_101, "R" }), 4);
+    var credit_srv_101 = switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitAcceptStream, .{ &srv, &srv_b }), 4)) {
         .stream_accepted => |s| s,
         else => return error.ExpectedCredit101Accept,
     };
-    switch (try host.awaitOp(ep_srv, try srv.submitRead(&credit_srv_101, 16), 4)) {
+    switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &credit_srv_101, 16 }), 4)) {
         .stream_read => |rd| {
             defer srv.releaseEventBuffer(rd.buf);
             if (!std.mem.eql(u8, "R", rd.buf.slice())) return error.Credit101PayloadMismatch;
         },
         else => return error.ExpectedCredit101Read,
     }
-    _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&credit_101), 4);
-    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&credit_srv_101), 4);
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_b, &credit_101 }), 4);
+    _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &srv, &credit_srv_101 }), 4);
     for (4..credit_count) |i| {
-        _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&credit_cli_streams[i]), 8);
-        _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&credit_srv_streams[i]), 8);
+        _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_b, &credit_cli_streams[i] }), 8);
+        _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &srv, &credit_srv_streams[i] }), 8);
     }
     std.debug.print("[ok] 3. remote QUIC MAX_STREAMS credit exhaustion (100/100) + recovery (101st stream opened) verified on single mux\n", .{});
 
@@ -507,7 +507,7 @@ pub fn main() !void {
     for (&payload, 0..) |*b, idx| {
         b.* = @truncate((idx *% 37 +% 19) ^ 0x5A);
     }
-    const op_acc_s1 = try srv.submitAcceptStream(&srv_a);
+    const op_acc_s1 = try host.submitRetry(net.Endpoint.submitAcceptStream, .{ &srv, &srv_a });
     var srv_s1_opt: ?net.Stream = null;
     var received: std.ArrayListUnmanaged(u8) = .empty;
     defer received.deinit(alloc);
@@ -599,7 +599,7 @@ pub fn main() !void {
     std.debug.print("[ok] 4. pooled non-blocking B1 submitWrite ({d} chunks, bytes={d})/acceptStream/read + half-close FIN -> peer EOF\n", .{ write_chunks, received.items.len });
 
     // 5. O(1) lock-free `cancelOp` on a parked `submitRead` -> `error.Canceled`.
-    const op_parked_read = try cli_a.submitRead(&s1, 1024);
+    const op_parked_read = try host.submitRetry(net.Endpoint.submitRead, .{ &cli_a, &s1, 1024 });
     const c0 = std.Io.Clock.awake.now(io).nanoseconds;
     cli_a.cancelOp(op_parked_read);
     const cancel_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - c0, std.time.ns_per_us);
@@ -632,16 +632,16 @@ pub fn main() !void {
 
     // 7. Non-blocking `submitRevokePeer` -> reliable terminal `.peer_revoked`, while sibling `cli_b`
     //    keeps exchanging messages non-blockingly on the SAME single host loop!
-    var sb_cli = switch (try host.awaitOp(ep_b, try cli_b.submitOpenStream(&conn_b, .{}), 2)) {
+    var sb_cli = switch (try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitOpenStream, .{ &cli_b, &conn_b, net.StreamOptions{} }), 2)) {
         .stream_opened => |s| s,
         else => return error.ExpectedSiblingOpen,
     };
-    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&sb_cli, "sibling-alive-1"), 2);
-    var sb_srv = switch (try host.awaitOp(ep_srv, try srv.submitAcceptStream(&srv_b), 2)) {
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_b, &sb_cli, "sibling-alive-1" }), 2);
+    var sb_srv = switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitAcceptStream, .{ &srv, &srv_b }), 2)) {
         .stream_accepted => |s| s,
         else => return error.ExpectedSiblingAccept,
     };
-    switch (try host.awaitOp(ep_srv, try srv.submitRead(&sb_srv, 64), 2)) {
+    switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &sb_srv, 64 }), 2)) {
         .stream_read => |rd| {
             defer srv.releaseEventBuffer(rd.buf);
             if (!std.mem.eql(u8, "sibling-alive-1", rd.buf.slice())) return error.SiblingMismatch1;
@@ -656,8 +656,8 @@ pub fn main() !void {
     }
     if (!srv_a.isClosed()) return error.RevokedConnStillOpen;
 
-    _ = try host.awaitOp(ep_b, try cli_b.submitWrite(&sb_cli, "sibling-alive-2"), 2);
-    switch (try host.awaitOp(ep_srv, try srv.submitRead(&sb_srv, 64), 2)) {
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_b, &sb_cli, "sibling-alive-2" }), 2);
+    switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &sb_srv, 64 }), 2)) {
         .stream_read => |rd| {
             defer srv.releaseEventBuffer(rd.buf);
             if (!std.mem.eql(u8, "sibling-alive-2", rd.buf.slice())) return error.SiblingMismatch2;
@@ -667,16 +667,16 @@ pub fn main() !void {
     std.debug.print("[ok] 7. non-blocking submitRevokePeer verified; sibling peer continuous on single mux\n", .{});
 
     // 8. Non-blocking close of ALL remaining streams/connections + `submitShutdown` on ALL 3 endpoints!
-    _ = try host.awaitOp(ep_a, try cli_a.submitCloseStream(&s1), 2);
-    _ = try host.awaitOp(ep_a, try cli_a.submitCloseStream(&s4), 2);
-    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&srv_s1), 2);
-    _ = try host.awaitOp(ep_b, try cli_b.submitCloseStream(&sb_cli), 2);
-    _ = try host.awaitOp(ep_srv, try srv.submitCloseStream(&sb_srv), 2);
+    _ = try host.awaitOp(ep_a, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_a, &s1 }), 2);
+    _ = try host.awaitOp(ep_a, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_a, &s4 }), 2);
+    _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &srv, &srv_s1 }), 2);
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &cli_b, &sb_cli }), 2);
+    _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseStream, .{ &srv, &sb_srv }), 2);
 
-    _ = try host.awaitOp(ep_a, try cli_a.submitCloseConnection(&conn_a), 2);
-    _ = try host.awaitOp(ep_srv, try srv.submitCloseConnection(&srv_a), 2);
-    _ = try host.awaitOp(ep_b, try cli_b.submitCloseConnection(&conn_b), 2);
-    _ = try host.awaitOp(ep_srv, try srv.submitCloseConnection(&srv_b), 2);
+    _ = try host.awaitOp(ep_a, try host.submitRetry(net.Endpoint.submitCloseConnection, .{ &cli_a, &conn_a }), 2);
+    _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseConnection, .{ &srv, &srv_a }), 2);
+    _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitCloseConnection, .{ &cli_b, &conn_b }), 2);
+    _ = try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitCloseConnection, .{ &srv, &srv_b }), 2);
 
     const op_sd_srv = try host.submitRetry(net.Endpoint.submitShutdown, .{&srv});
     const op_sd_a = try host.submitRetry(net.Endpoint.submitShutdown, .{&cli_a});
