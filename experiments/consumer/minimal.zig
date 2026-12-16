@@ -227,5 +227,33 @@ pub fn main(init: std.process.Init) !void {
 
     client.shutdown();
     server.shutdown();
-    std.debug.print("PASS: minimal external consumer verified public API, PeerAddress ticket + identity-only dials, FIN/EOF, and zero-leak shutdown\n", .{});
+
+    // Public PathPolicy surface smoke check (E2 Slice 1):
+    // - Disabling both direct and relay fails closed (`InvalidPathPolicy`).
+    // - Relay-only (`allow_direct = false`) rejects direct `listen_address`, exports identity-only
+    //   `address()`, refuses `prepareOutbound`, and rejects direct-only `PeerAddress` tickets with `NoRoute`.
+    {
+        const bad_pol: net.PathPolicy = .{ .allow_direct = false, .allow_relay = false };
+        if (net.Endpoint.initWithRuntime(.{ .io = io, .allocator = gpa }, .{ .path_policy = bad_pol })) |u| {
+            var ep = u;
+            ep.deinit();
+            return error.ExpectedInvalidPathPolicy;
+        } else |e| if (e != error.InvalidPathPolicy) return e;
+
+        var ro = try net.Endpoint.initWithRuntime(.{ .io = io, .allocator = gpa }, .{
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer ro.deinit();
+        if (ro.listenAddress() != null) return error.UnexpectedRelayOnlyListenAddress;
+        if (!(try ro.address()).isIdentityOnly()) return error.ExpectedIdentityOnlyAddress;
+        if (ro.prepareOutbound(.ip4)) |_| return error.UnexpectedRelayOnlyOutbound else |e| if (e != error.NoRoute) return e;
+        if (ro.connectAddressWithOptions(decoded_peer, alpn, .{ .timeout_ms = 200 })) |u| {
+            var c = u;
+            c.close();
+            return error.UnexpectedRelayOnlyDirectConnect;
+        } else |e| if (e != error.NoRoute) return e;
+        ro.shutdown();
+    }
+
+    std.debug.print("PASS: minimal external consumer verified public API, PeerAddress ticket + identity-only dials, PathPolicy, FIN/EOF, and zero-leak shutdown\n", .{});
 }

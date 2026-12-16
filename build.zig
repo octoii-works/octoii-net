@@ -174,6 +174,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "exp-auto-path", .source = "experiments/relay/automatic.zig", .description = "Verify authenticated UDP promotion, fallback, and recovery over a live QUIC stream" },
         .{ .name = "exp-relay-mesh", .source = "experiments/relay/mesh.zig", .description = "Exercise three simultaneous relay peers, mixed routes, and revocation" },
         .{ .name = "exp-relay-topology", .source = "experiments/relay/topology.zig", .description = "Verify same-peer same-ALPN primary and bulk connections across relay, path switch, and revocation" },
+        .{ .name = "exp-relay-policy", .source = "experiments/relay/relay_policy.zig", .description = "Verify strict Relay-only PathPolicy against standalone octoii-relay with live UDP trap, reconnect, and async dials" },
     }) |experiment| {
         const endpoints = b.createModule(.{
             .root_source_file = b.path(experiment.source),
@@ -186,7 +187,7 @@ pub fn build(b: *std.Build) void {
         const relay = b.addSystemCommand(&.{ "go", "test", "-count=1", "-v", "-run", "^TestStandalone$", ".", "-args", "-endpoints" });
         relay.setCwd(b.path("experiments/relay"));
         relay.addArtifactArg(probe);
-        if (std.mem.eql(u8, experiment.name, "exp-relay-recovery")) relay.addArg("-restart-relay");
+        if (std.mem.eql(u8, experiment.name, "exp-relay-recovery") or std.mem.eql(u8, experiment.name, "exp-relay-policy")) relay.addArg("-restart-relay");
         if (std.mem.eql(u8, experiment.name, "exp-relay-mesh")) relay.addArg("-check-links");
         b.step(experiment.name, experiment.description).dependOn(&relay.step);
     }

@@ -161,6 +161,21 @@ Endpoints can switch between `.relay` and `.direct` paths manually (`selectPath`
 - **Zero-trust path checks**: Receiving an unauthenticated UDP packet or a candidate update never promotes a direct path or bypasses `PeerId` verification.
 - Current path state and switch counts are inspectable via `Connection.pathStatus()`.
 
+### 4.3 Local Endpoint Path Policy (`PathPolicy`)
+
+An endpoint configures local transport and egress permissions via `Config.path_policy: PathPolicy` using three composable fields (`allow_direct = true`, `allow_relay = true`, `required_interface = null`):
+
+- **Default preservation**: `PathPolicy{}` preserves ordinary direct UDP plus optional Relay operation (including reaching VPN-routed IP addresses as ordinary numeric IPs).
+- **Fail-closed initialization**: Disabling both `allow_direct` and `allow_relay`, supplying `Config.listen_address` while `allow_direct = false`, or passing an invalid interface name fails at `Endpoint.init` / `initWithRuntime` with `error.InvalidPathPolicy`. Requesting `required_interface` where strict OS socket pinning is not supported fails explicitly with `error.UnsupportedPathPolicy`.
+- **Strict Relay-only mode (`allow_direct = false`, `allow_relay = true`)**:
+  - Opens **zero** UDP sockets in the OS kernel for both listeners (`attachRelay` / `attachRelayPeers`) and dialers (`connect*` / `submitConnect*`).
+  - `Endpoint.listenAddress()` returns `null`, `Endpoint.address()` exports strictly an identity-only `PeerAddress` with zero direct endpoints, and `Endpoint.prepareOutbound` returns `error.NoRoute`.
+  - Rejects direct-path attachment options (`initial = .direct`, `automatic != null`, `ice != null`), `selectPath(.direct)`, `selectPeerPath(_, .direct)`, `updateDirectAddress`, and `Connection.negotiateIce` with `error.PathPolicyDenied`.
+  - Rejects direct-only `PeerAddress` tickets, direct candidate overrides, and wrong-Relay hints across both synchronous and asynchronous dialers with `error.NoRoute` while emitting zero UDP packets; mixed tickets carrying direct endpoints plus a matching attached Relay hint dial exclusively over the attached Relay route.
+  - Preserves Relay reconnect and `networkChanged()` recovery without touching UDP or ICE.
+- **Direct-only mode (`allow_direct = true`, `allow_relay = false`)**: Rejects `attachRelay` and `attachRelayPeers` with `error.PathPolicyDenied` and rejects Relay-only hints with `error.NoRoute`.
+- **Separation from contact authorization**: Local `PathPolicy` never weakens peer authentication or revocation, and incoming `PeerAddress` tickets or candidate updates never widen local `PathPolicy` or clear `PeerRevoked`.
+
 ---
 
 ## 5. Experimental Opt-In ICE (`libjuice`)
