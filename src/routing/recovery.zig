@@ -28,7 +28,7 @@ pub const Status = struct {
 
 pub fn retryable(err: anyerror) bool {
     return switch (err) {
-        error.ConnectionRefused, error.ConnectionResetByPeer, error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown, error.AddressUnavailable => true,
+        error.ConnectionRefused, error.ConnectionResetByPeer, error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown, error.AddressUnavailable, error.InterfaceNotFound => true,
         error.ConnectionLost, error.DeadlineExceeded, error.RelayClosed, error.RelayUnavailable, error.DuplicateRegistration, error.Timeout => true,
         error.ConcurrencyUnavailable, error.ResourceExhausted => true,
         else => false,

@@ -25,6 +25,8 @@ pub const DialError = error{
     EndpointClosed,
     PeerRevoked,
     NoRoute,
+    InterfaceNotFound,
+    InterfacePinDenied,
     IdentityMismatch,
     CertificateInvalid,
     ProtocolMismatch,

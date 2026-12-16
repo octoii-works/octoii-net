@@ -9,6 +9,7 @@ const path = @import("routing/path.zig");
 const path_policy = @import("routing/path_policy.zig");
 const recovery = @import("routing/recovery.zig");
 const relay = @import("transport/relay_client.zig");
+const net_if = @import("transport/net_if.zig");
 const openssl = @import("transport/openssl.zig");
 
 const types = @import("core/types.zig");
@@ -83,7 +84,7 @@ pub const Endpoint = struct {
     /// runtime it creates at a stable heap address.
     pub fn init(config: Config) InitError!Endpoint {
         try config.limits.validate();
-        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
         const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
         errdefer owned_rt.destroy();
         return try initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, .{});
@@ -92,7 +93,7 @@ pub const Endpoint = struct {
     /// Host-integration constructor borrowing caller `Allocator` and `std.Io`.
     pub fn initWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
         try config.limits.validate();
-        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
         return try initInternal(runtime, config, null, owned_policy, .{});
     }
 
@@ -394,14 +395,14 @@ pub const Endpoint = struct {
 /// without exposing OpenSSL certificate internals on public `Config`.
 pub fn initWithCertSpecForTest(runtime: Runtime, config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
     try config.limits.validate();
-    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
     return try Endpoint.initInternal(runtime, config, null, owned_policy, cert_spec);
 }
 
 /// Package-internal owned-runtime test constructor allowing synthetic certificate fault injection.
 pub fn initOwnedWithCertSpecForTest(config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
     try config.limits.validate();
-    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, false);
+    const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
     const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
     errdefer owned_rt.destroy();
     return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, cert_spec);

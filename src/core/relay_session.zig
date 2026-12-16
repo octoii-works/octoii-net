@@ -10,6 +10,7 @@ const liveness_mod = @import("../routing/liveness.zig");
 const recovery = @import("../routing/recovery.zig");
 const cmd = @import("../runtime/cmd.zig");
 const relay = @import("../transport/relay_client.zig");
+const net_if = @import("../transport/net_if.zig");
 const ice = @import("../ice/agent.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
@@ -468,6 +469,26 @@ pub fn networkChanged(st: *EndpointState) void {
     defer st.drainIce();
     st.client_init_mutex.lockUncancelable(st.io);
     defer st.client_init_mutex.unlock(st.io);
+    // Re-validate and re-pin every open direct UDP socket when `required_interface` is active,
+    // even on endpoints without an attached Relay session. Fails closed (`port.pin_failed = true`)
+    // if the required interface disappeared, and recovers cleanly once it reappears.
+    if (st.path_policy.requiredInterface()) |iface| {
+        if (st.listener) |l| {
+            l.mutex.lockUncancelable(st.io);
+            lifecycle.repinPortLocked(&l.port, iface) catch {};
+            l.cond.broadcast(st.io);
+            l.mutex.unlock(st.io);
+        }
+        inline for (.{ st.client_v4, st.client_v6 }) |maybe_cl| {
+            if (maybe_cl) |cl| {
+                cl.mutex.lockUncancelable(st.io);
+                lifecycle.repinPortLocked(&cl.port, iface) catch {};
+                cl.cond.broadcast(st.io);
+                cl.mutex.unlock(st.io);
+            }
+        }
+        st.reactor_wake.signal();
+    }
     const session = st.relay_session orelse return;
     _ = session.network_epoch.fetchAdd(1, .release);
     st.reactor_wake.signal();
@@ -959,7 +980,7 @@ pub fn openFirstRelay(ep: *EndpointState, config: relay.Config, saved: *?SavedRe
     defer ep.tracker.releaseTimer();
     defer ep.tracker.releaseWorker();
     if (config.reconnect != null) saved.* = try SavedRelay.init(ep.allocator(), config);
-    return relay.Client.openCancelable(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing);
+    return relay.Client.openCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, ep.path_policy.requiredInterface());
 }
 
 /// Wake any caller blocked in `attachRelay`/`attachRelayPeers` waiting for the Reactor to
@@ -1046,7 +1067,7 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
     defer ep.tracker.releaseWorker(); // TCP connect helper budget
     defer ep.tracker.releaseWorker(); // this worker task budget
 
-    const maybe_client = relay.Client.openCancelable(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing) catch |err| {
+    const maybe_client = relay.Client.openCancelablePinned(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing, ep.path_policy.requiredInterface()) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (!ep.isClosing()) {
             switch (session.pending_result) {
@@ -1644,6 +1665,17 @@ pub fn stepRelayIngressOnReactor(
             out.did_work = true;
             out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.DeadlineExceeded, now_ns);
             return out;
+        }
+    }
+    if (latest != session.reactor_epoch) {
+        if (ep.path_policy.requiredInterface()) |iface| {
+            const cur_idx = net_if.resolveInterfaceIndex(iface) catch 0;
+            if (cur_idx == 0 or (client.bound_ifindex != 0 and cur_idx != client.bound_ifindex)) {
+                session.reactor_epoch = latest;
+                out.did_work = true;
+                out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.InterfaceNotFound, now_ns);
+                return out;
+            }
         }
     }
     if (latest != session.reactor_epoch and session.ping_deadline_ns == 0 and !client.wantsWrite()) {

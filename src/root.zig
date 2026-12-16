@@ -84,6 +84,7 @@ test {
     _ = @import("runtime/budget.zig");
     _ = @import("runtime/reactor.zig");
     _ = @import("transport/openssl.zig");
+    _ = @import("transport/net_if.zig");
     _ = @import("transport/ws.zig");
     _ = @import("transport/relay_client.zig");
     _ = @import("routing/path.zig");

@@ -9369,10 +9369,19 @@ test "E2 Slice 1: PathPolicy init validation, zero-UDP Relay-only socket invaria
         .identity = id_a,
         .path_policy = .{ .required_interface = "lo0\x00bad" },
     }));
-    try std.testing.expectError(error.UnsupportedPathPolicy, Endpoint.initWithRuntime(rt, .{
-        .identity = id_a,
-        .path_policy = .{ .required_interface = "lo0" },
-    }));
+    const net_if = @import("../transport/net_if.zig");
+    if (net_if.supports_interface_pinning) {
+        try std.testing.expectError(error.InterfaceNotFound, Endpoint.initWithRuntime(rt, .{
+            .identity = id_a,
+            .listen_address = .{ .ip4 = .loopback(0) },
+            .path_policy = .{ .required_interface = "no_such_if99" },
+        }));
+    } else {
+        try std.testing.expectError(error.UnsupportedPathPolicy, Endpoint.initWithRuntime(rt, .{
+            .identity = id_a,
+            .path_policy = .{ .required_interface = "lo0" },
+        }));
+    }
 
     // 2. Relay-only Endpoint invariants: zero UDP sockets, identity-only export, direct control rejected.
     {
@@ -9789,4 +9798,206 @@ test "E2 Slice 1: Relay-only live QUIC route transfers zero-UDP-socket traffic a
     ss.close();
     c_conn.close();
     s_conn.close();
+}
+
+test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel getsockopt check, missing/disappeared interface refusal, networkChanged recovery, and ICE rejection" {
+    const net_if = @import("../transport/net_if.zig");
+    if (!net_if.supports_interface_pinning) return;
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rt = endpoint.Runtime{ .io = io, .allocator = alloc };
+    const lo_name: []const u8 = if (net_if.is_darwin) "lo0" else "lo";
+    const lo_idx = try net_if.resolveInterfaceIndex(lo_name);
+    const alpn = "e2.pin/v1";
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    // 1. Direct UDP IPv4 & IPv6 strictly pinned to loopback interface:
+    //    verify kernel getsockopt index + real QUIC handshake + stream data + ICE rejected.
+    for ([_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |bind_addr| {
+        const fam = std.meta.activeTag(bind_addr);
+        var srv = try Endpoint.initWithRuntime(rt, .{
+            .identity = try Identity.fromSeed(@splat(if (fam == .ip4) @as(u8, 0xf1) else @as(u8, 0xf3))),
+            .listen_address = bind_addr,
+            .path_policy = .{ .required_interface = lo_name },
+        });
+        defer srv.deinit();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.initWithRuntime(rt, .{
+            .identity = try Identity.fromSeed(@splat(if (fam == .ip4) @as(u8, 0xf2) else @as(u8, 0xf4))),
+            .path_policy = .{ .required_interface = lo_name },
+        });
+        defer cli.deinit();
+
+        const l_eng = srv.state.?.listener.?;
+        try std.testing.expectEqual(lo_idx, l_eng.port.bound_ifindex);
+        if (net_if.is_darwin) {
+            try std.testing.expectEqual(@as(?u32, lo_idx), net_if.queryBoundIfIndex(l_eng.port.socket.?.handle, fam));
+        }
+
+        const srv_pa = try srv.address();
+        var c_conn = try cli.connectAddressWithOptions(srv_pa, alpn, .{ .timeout_ms = 4000 });
+        defer c_conn.close();
+        var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+        defer s_conn.close();
+
+        const c_eng = if (fam == .ip4) cli.state.?.client_v4.? else cli.state.?.client_v6.?;
+        try std.testing.expectEqual(lo_idx, c_eng.port.bound_ifindex);
+        if (net_if.is_darwin) {
+            try std.testing.expectEqual(@as(?u32, lo_idx), net_if.queryBoundIfIndex(c_eng.port.socket.?.handle, fam));
+        }
+
+        // Unmodified libjuice cannot be interface-pinned -> negotiateIce MUST return PathPolicyDenied!
+        var cs = try c_conn.openStream();
+        defer cs.close();
+        try std.testing.expectError(error.PathPolicyDenied, c_conn.negotiateIce(&cs, .{ .timeout_ms = 100 }));
+        try cs.writeAllWithOptions("pinned-quic-ok", .{ .timeout_ms = 3000 });
+        try cs.finishWrite();
+        var ss = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer ss.close();
+        var rx: [32]u8 = undefined;
+        const n = try ss.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        try std.testing.expectEqualStrings("pinned-quic-ok", rx[0..n]);
+
+        // Unmodified libjuice ICE attachment also rejected when required_interface != null!
+        const relay_client = @import("../transport/relay_client.zig");
+        const dummy_rc = relay_client.Config{
+            .address = .{ .ip4 = .loopback(19445) },
+            .server_name = "localhost",
+            .ca_file = "/nonexistent-ca.pem",
+        };
+        try std.testing.expectError(error.PathPolicyDenied, srv.attachRelay(dummy_rc, .{
+            .remote = cli.peerId(),
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .listener,
+            .ice = .{},
+        }));
+
+        cs.close();
+        ss.close();
+        c_conn.close();
+        s_conn.close();
+
+        // 2. Simulated interface disappearance + networkChanged() re-pin + recovery (IPv4 case):
+        if (fam == .ip4) {
+            // Bind a trap socket to prove zero UDP packets escape while the interface is absent.
+            const trap_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+            defer trap_sock.close(io);
+            var trap_pa = PeerAddress.fromPeerId(srv.peerId());
+            try trap_pa.addDirect(trap_sock.address, null);
+
+            // Simulate interface disappearing from OS (policy name now absent) -> networkChanged() sets pin_failed!
+            const absent = "no_such_if99";
+            @memcpy(cli.state.?.path_policy.iface_buf[0..absent.len], absent);
+            cli.state.?.path_policy.iface_len = absent.len;
+            cli.networkChanged();
+            try std.testing.expect(c_eng.port.pin_failed);
+
+            // Dialing while pinned interface is missing MUST fail with InterfaceNotFound and send 0 packets!
+            try std.testing.expectError(error.InterfaceNotFound, cli.connectAddressWithOptions(trap_pa, alpn, .{ .timeout_ms = 500 }));
+            var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 30));
+
+            // Simulate interface reappearing -> networkChanged() re-pins socket and clears pin_failed!
+            @memcpy(cli.state.?.path_policy.iface_buf[0..lo_name.len], lo_name);
+            cli.state.?.path_policy.iface_len = @intCast(lo_name.len);
+            cli.networkChanged();
+            try std.testing.expect(!c_eng.port.pin_failed);
+            try std.testing.expectEqual(lo_idx, c_eng.port.bound_ifindex);
+
+            var c2 = try cli.connectAddressWithOptions(srv_pa, alpn, .{ .timeout_ms = 4000 });
+            defer c2.close();
+            var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 4000 });
+            defer s2.close();
+            c2.close();
+            s2.close();
+        }
+    }
+
+    // 3. Nonexistent interface on dialer-only Endpoint (`listen_address == null`):
+    //    fails closed on prepareOutbound, sync connect, async submitConnectAddress, and attachRelay with 0 trap packets!
+    {
+        const trap_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+        defer trap_sock.close(io);
+        const target_id = (try Identity.fromSeed(@splat(0xf5))).peerId();
+        var trap_pa = PeerAddress.fromPeerId(target_id);
+        try trap_pa.addDirect(trap_sock.address, null);
+
+        var cli_missing = try Endpoint.initWithRuntime(rt, .{
+            .identity = try Identity.fromSeed(@splat(0xf6)),
+            .path_policy = .{ .required_interface = "no_such_if99" },
+        });
+        defer cli_missing.deinit();
+
+        try std.testing.expectError(error.InterfaceNotFound, cli_missing.prepareOutbound(.ip4));
+        try std.testing.expectError(error.InterfaceNotFound, cli_missing.prepareOutbound(.ip6));
+        try std.testing.expectError(error.InterfaceNotFound, cli_missing.connectAddressWithOptions(trap_pa, alpn, .{ .timeout_ms = 500 }));
+        const op = try cli_missing.submitConnectAddress(trap_pa, alpn, .{ .timeout_ms = 500 });
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        var got_err: ?anyerror = null;
+        while (got_err == null) {
+            const dr = cli_missing.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| switch (ev) {
+                .op_completed => |done| if (done.op_id.eql(op)) {
+                    got_err = done.result.err;
+                },
+            };
+            if (got_err != null) break;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+        try std.testing.expectEqual(@as(?anyerror, error.InterfaceNotFound), got_err);
+
+        // Relay TCP attach on nonexistent interface also fails with InterfaceNotFound!
+        var lo_tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+        defer lo_tcp_srv.deinit(io);
+        try std.testing.expectError(error.InterfaceNotFound, cli_missing.attachRelay(.{
+            .address = lo_tcp_srv.socket.address,
+            .server_name = "localhost",
+            .ca_file = "/nonexistent-ca.pem",
+            .timeout_ms = 500,
+        }, .{
+            .remote = target_id,
+            .logical = .{ .ip4 = .loopback(1) },
+            .role = .dialer,
+        }));
+
+        try std.testing.expectEqual(@as(?*ClientEngine, null), cli_missing.state.?.client_v4);
+        var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 30));
+    }
+
+    // 4. Cross-interface confinement negative control (Darwin `gif0` -> loopback UDP trap):
+    //    If `gif0` exists on host, pinning a client Endpoint to `gif0` and dialing a live `127.0.0.1`
+    //    UDP trap socket MUST deliver 0 packets to `127.0.0.1`!
+    if (net_if.is_darwin) {
+        if (net_if.resolveInterfaceIndex("gif0")) |_| {
+            const trap_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
+            defer trap_sock.close(io);
+            const target_id = (try Identity.fromSeed(@splat(0xf7))).peerId();
+            var trap_pa = PeerAddress.fromPeerId(target_id);
+            try trap_pa.addDirect(trap_sock.address, null);
+
+            var cli_gif = try Endpoint.initWithRuntime(rt, .{
+                .identity = try Identity.fromSeed(@splat(0xf8)),
+                .path_policy = .{ .required_interface = "gif0" },
+            });
+            defer cli_gif.deinit();
+
+            if (cli_gif.connectAddressWithOptions(trap_pa, alpn, .{ .timeout_ms = 300 })) |u| {
+                var c_u = u;
+                c_u.close();
+                return error.UnexpectedCrossInterfaceUdpConnect;
+            } else |_| {}
+
+            var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 40));
+        } else |_| {}
+    }
 }

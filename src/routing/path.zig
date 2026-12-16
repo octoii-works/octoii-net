@@ -330,6 +330,14 @@ pub const Port = struct {
     /// policy so zero direct UDP descriptors exist in the OS kernel.
     socket: ?std.Io.net.Socket = null,
     family: std.Io.net.IpAddress.Family = .ip4,
+    /// Non-zero OS interface index when `PathPolicy.required_interface` pinned `socket`.
+    bound_ifindex: u32 = 0,
+    /// True when pinned to a non-loopback interface (`!IFF_LOOPBACK`), closing Darwin XNU's
+    /// host-local loopback shortcut for unconnected UDP sockets targeting `127.0.0.0/8` or `::1`.
+    pinned_non_loopback: bool = false,
+    /// Set fail-closed if the pinned interface disappears on `networkChanged()` or re-check;
+    /// cleared only when `setsockopt` re-pinning succeeds on the required interface.
+    pin_failed: bool = false,
     direct_disabled: bool = false,
     closed: bool = false,
     routes: []*Route = &.{},
@@ -366,6 +374,16 @@ pub const Port = struct {
             if (route.peer.eql(peer)) return route;
         }
         return null;
+    }
+
+    fn isLoopbackAddr(addr: Address) bool {
+        return switch (addr) {
+            .ip4 => |v4| v4.bytes[0] == 127,
+            .ip6 => |v6| blk: {
+                for (v6.bytes[0..15]) |b| if (b != 0) break :blk false;
+                break :blk v6.bytes[15] == 1;
+            },
+        };
     }
 
     pub fn flush(self: *const Port, io: std.Io, pair: *openssl.DgramPair) usize {
@@ -423,15 +441,17 @@ pub const Port = struct {
                         relay_enqueued = true;
                         continue;
                     }
-                    if (self.direct_disabled) continue;
+                    if (self.direct_disabled or self.pin_failed) continue;
+                    if (self.pinned_non_loopback and isLoopbackAddr(route.direct())) continue;
                     const sock_ptr: ?*const std.Io.net.Socket = if (self.socket) |*s| s else null;
                     _ = route.sendDirect(sock_ptr, io, data);
                     continue;
-                } else if (self.strict_routes or self.direct_disabled or self.findDirect(dst) != null) {
+                } else if (self.strict_routes or self.direct_disabled or self.pin_failed or self.findDirect(dst) != null) {
                     continue;
                 }
             }
-            if (self.direct_disabled) continue;
+            if (self.direct_disabled or self.pin_failed) continue;
+            if (self.pinned_non_loopback and isLoopbackAddr(dst)) continue;
             if (self.socket) |s| {
                 s.send(io, &dst, data) catch {};
             }
@@ -443,7 +463,8 @@ pub const Port = struct {
     }
 
     pub fn inject(self: *const Port, pair: *openssl.DgramPair, msg: std.Io.net.IncomingMessage, source: ?*Route) void {
-        if (self.closed or self.direct_disabled) return;
+        if (self.closed or self.direct_disabled or self.pin_failed) return;
+        if (self.pinned_non_loopback and isLoopbackAddr(msg.from)) return;
         if (self.routes.len > 0) {
             if (source) |route| {
                 if (route.revoked or route.opening) return;

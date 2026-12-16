@@ -8,9 +8,11 @@ const sync = @import("../runtime/sync.zig");
 const cmd = @import("../runtime/cmd.zig");
 const reactor = @import("../runtime/reactor.zig");
 const openssl = @import("../transport/openssl.zig");
+const net_if = @import("../transport/net_if.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
 const endpoint_state = @import("endpoint_state.zig");
+const lifecycle = @import("lifecycle.zig");
 const connection_mod = @import("connection.zig");
 const c = openssl.c;
 const PeerId = identity.PeerId;
@@ -608,22 +610,57 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
             }
         }
     }
-    if (slot.*) |existing| return existing;
+    if (slot.*) |existing| {
+        if (st.path_policy.requiredInterface()) |iface| {
+            if (existing.port.socket != null) {
+                existing.mutex.lockUncancelable(st.io);
+                defer existing.mutex.unlock(st.io);
+                const cur_idx = net_if.resolveInterfaceIndex(iface) catch |err| {
+                    existing.port.pin_failed = true;
+                    return switch (err) {
+                        error.InterfaceNotFound => error.InterfaceNotFound,
+                        error.InterfacePinDenied => error.InterfacePinDenied,
+                        else => error.NoRoute,
+                    };
+                };
+                if (existing.port.pin_failed or cur_idx != existing.port.bound_ifindex) {
+                    lifecycle.repinPortLocked(&existing.port, iface) catch |err| {
+                        return switch (err) {
+                            error.InterfaceNotFound => error.InterfaceNotFound,
+                            error.InterfacePinDenied => error.InterfacePinDenied,
+                            else => error.NoRoute,
+                        };
+                    };
+                }
+            }
+        }
+        return existing;
+    }
 
     const alloc = st.allocator();
     const eng = alloc.create(ClientEngine) catch return error.OutOfMemory;
     errdefer alloc.destroy(eng);
 
+    var bound_ifindex: u32 = 0;
+    var pinned_non_loopback: bool = false;
     const maybe_sock: ?std.Io.net.Socket = if (st.path_policy.allowUdpSocket()) blk: {
         const bind_addr: std.Io.net.IpAddress = switch (family) {
             .ip4 => .{ .ip4 = .unspecified(0) },
             .ip6 => .{ .ip6 = .unspecified(0) },
         };
-        break :blk bind_addr.bind(st.io, .{
-            .mode = .dgram,
-            .protocol = .udp,
-            .ip6_only = if (family == .ip6) true else null,
-        }) catch return error.NoRoute;
+        const pinned = net_if.bindUdpPinned(
+            st.io,
+            bind_addr,
+            family == .ip6,
+            st.path_policy.requiredInterface(),
+        ) catch |err| return switch (err) {
+            error.InterfaceNotFound => error.InterfaceNotFound,
+            error.InterfacePinDenied => error.InterfacePinDenied,
+            else => error.NoRoute,
+        };
+        bound_ifindex = pinned.bound_ifindex;
+        pinned_non_loopback = pinned.bound_ifindex != 0 and !pinned.is_loopback;
+        break :blk pinned.socket;
     } else null;
     errdefer if (maybe_sock) |s| s.close(st.io);
 
@@ -647,6 +684,8 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
         .port = .{
             .socket = maybe_sock,
             .family = family,
+            .bound_ifindex = bound_ifindex,
+            .pinned_non_loopback = pinned_non_loopback,
             .direct_disabled = !st.path_policy.allow_direct,
             .strict_routes = !st.path_policy.allow_direct,
         },

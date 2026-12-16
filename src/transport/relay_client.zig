@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const openssl = @import("openssl.zig");
+const net_if = @import("net_if.zig");
 const ws = @import("ws.zig");
 const wake = @import("../runtime/wake.zig");
 const c = openssl.c;
@@ -55,7 +56,7 @@ pub const StepRecvOutcome = union(enum) {
     need_more,
 };
 
-pub const OpenError = ws.WsError || error{
+pub const OpenError = ws.WsError || net_if.PinError || error{
     OutOfMemory,
     OpenSslError,
     TlsHandshakeFailed,
@@ -137,6 +138,8 @@ pub const Client = struct {
     /// is at `max_tx_pending_bytes` backpressure (prevents unbounded `wbio` growth).
     pending_pong_buf: [125]u8 = undefined,
     pending_pong_len: ?u8 = null,
+    /// Non-zero OS interface index when `PathPolicy.required_interface` pinned `tcp`.
+    bound_ifindex: u32 = 0,
 
     /// Synchronously connect TCP, perform TLS 1.3 mTLS with server cert chain &
     /// `server_name` verification, upgrade WebSocket (`octoii-relay.v1`, no compression),
@@ -148,7 +151,7 @@ pub const Client = struct {
         config: Config,
         bundle: *const @import("openssl.zig").CertBundle,
     ) !*Client {
-        return openCancelable(allocator, io, config, bundle, null);
+        return openCancelablePinned(allocator, io, config, bundle, null, null);
     }
 
     /// The optional stop flag belongs to the endpoint until the worker joins.
@@ -158,6 +161,20 @@ pub const Client = struct {
         config: Config,
         bundle: *const CertBundle,
         closing: ?*const std.atomic.Value(bool),
+    ) !*Client {
+        return openCancelablePinned(allocator, io, config, bundle, closing, null);
+    }
+
+    /// Open a Relay WSS client with optional strict OS interface pinning (`required_interface`).
+    /// When `required_interface != null`, pins the TCP socket BEFORE `connect()` so no initial
+    /// TCP SYN can escape onto another OS interface.
+    pub fn openCancelablePinned(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        config: Config,
+        bundle: *const CertBundle,
+        closing: ?*const std.atomic.Value(bool),
+        required_interface: ?[]const u8,
     ) !*Client {
         if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
@@ -169,7 +186,12 @@ pub const Client = struct {
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
 
-        const tcp = try connectTcpWithDeadline(io, config.address, deadline_ns, closing);
+        var bound_ifindex: u32 = 0;
+        const tcp = if (required_interface) |iface| blk: {
+            const pinned = try net_if.connectTcpPinnedWithDeadline(io, config.address, iface, deadline_ns, closing);
+            bound_ifindex = pinned.bound_ifindex;
+            break :blk pinned.stream;
+        } else try connectTcpWithDeadline(io, config.address, deadline_ns, closing);
         errdefer tcp.close(io);
         configureTcpSocket(tcp.socket.handle);
 
@@ -208,6 +230,7 @@ pub const Client = struct {
             .allocator = allocator,
             .io = io,
             .io_timeout_ms = config.timeout_ms,
+            .bound_ifindex = bound_ifindex,
             .role = role,
             .closing = closing,
             .tcp = tcp,

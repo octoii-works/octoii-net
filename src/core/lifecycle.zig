@@ -1,7 +1,9 @@
 // Top-level Endpoint lifecycle orchestration: listener bind, coordinated shutdown, and resource reclamation.
 const std = @import("std");
 const reactor = @import("../runtime/reactor.zig");
+const path = @import("../routing/path.zig");
 const openssl = @import("../transport/openssl.zig");
+const net_if = @import("../transport/net_if.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
@@ -28,6 +30,21 @@ pub fn startRelayOnlyListener(state: *EndpointState, family: std.Io.net.IpAddres
     return startListenerInternal(state, null, family);
 }
 
+/// Re-validate and re-pin an already-open UDP port to `required_interface` (e.g. on
+/// `networkChanged()` or before a new dial). Fails closed (`port.pin_failed = true`) when
+/// the required interface disappears; clears `pin_failed` only once re-pinning succeeds.
+pub fn repinPortLocked(port: *path.Port, required_interface: []const u8) net_if.PinError!void {
+    const sock = port.socket orelse return;
+    if (port.closed) return;
+    const pin_res = net_if.pinSocketHandle(sock.handle, port.family, required_interface) catch |err| {
+        port.pin_failed = true;
+        return err;
+    };
+    port.bound_ifindex = pin_res.bound_ifindex;
+    port.pinned_non_loopback = !pin_res.is_loopback;
+    port.pin_failed = false;
+}
+
 fn startListenerInternal(
     state: *EndpointState,
     listen_addr: ?std.Io.net.IpAddress,
@@ -42,19 +59,27 @@ fn startListenerInternal(
     errdefer alloc.free(admission_slots);
     @memset(admission_slots, .{});
 
-    const maybe_sock: ?std.Io.net.Socket = if (listen_addr) |addr|
-        try addr.bind(state.io, .{
-            .mode = .dgram,
-            .protocol = .udp,
-        })
-    else
-        null;
+    var bound_ifindex: u32 = 0;
+    var pinned_non_loopback: bool = false;
+    const maybe_sock: ?std.Io.net.Socket = if (listen_addr) |addr| blk: {
+        const pinned = try net_if.bindUdpPinned(
+            state.io,
+            addr,
+            std.meta.activeTag(addr) == .ip6,
+            state.path_policy.requiredInterface(),
+        );
+        bound_ifindex = pinned.bound_ifindex;
+        pinned_non_loopback = pinned.bound_ifindex != 0 and !pinned.is_loopback;
+        break :blk pinned.socket;
+    } else null;
     errdefer if (maybe_sock) |s| s.close(state.io);
 
     eng.* = .{
         .port = .{
             .socket = maybe_sock,
             .family = family,
+            .bound_ifindex = bound_ifindex,
+            .pinned_non_loopback = pinned_non_loopback,
             .direct_disabled = !state.path_policy.allow_direct,
             .strict_routes = !state.path_policy.allow_direct,
         },
