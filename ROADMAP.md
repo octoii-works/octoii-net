@@ -43,6 +43,10 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 | 0.9.0 | Stabilize compatibility | Rehearse upgrades, publish compatibility guarantees and resolve performance regressions. |
 | J · Future | Add optional Control Plane integration | Resolve a service name to an expected identity and permitted routes. Reject stale authorization and silent identity replacement. Show that an independently configured local deployment still works without a hosted account. |
 
+### 0.3.0 priority after the initial recovery slice
+
+Verify [endpoint progress under ordinary load](rfcs/0009-deterministic-protocol-core.md#s2-follow-up-endpoint-progress-under-ordinary-load-p0). Saturate ordinary operations on a bulk connection. A separate connection on the same endpoint must still accept a stream, classify its first request and return a short reply. Cancellation and close must progress. Returning capacity must restore eligible work without polling or unrelated traffic. Test each resource separately before combining them.
+
 ## Long-term transport work
 
 The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig networking core and a separately deployable Zig Relay. Go remains the supported Relay and interoperability reference. These tracks have independent acceptance criteria and do not block 0.2.0.

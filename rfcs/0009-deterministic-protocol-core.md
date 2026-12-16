@@ -28,6 +28,34 @@ Start with Relay registration recovery. Drive the same transition functions from
 
 A retry concerns registration only. Never replay an application request. Next apply the boundary to candidate expiry, dialing, admission decisions, probes, path selection and Relay framing. A network change invalidates outstanding path evidence. Start a probe response timer on successful transmission, not when an action is queued.
 
+## S2 follow-up. Endpoint progress under ordinary load (P0)
+
+**Proposed for 0.3.0.** Complete the first recovery slice before this work. Reproduce contention on the 0.2.0 baseline, implement the smallest sufficient admission and wake contract, then carry the scenarios into S3 replay.
+
+### Scope of the guarantee
+
+Assume that the host drains completions fairly and releases buffers, the runtime runs, and the peer and network can make progress on the protected connection. Ordinary operations on one connection must not monopolize the endpoint resources needed to accept an incoming stream on another connection, read enough to classify it, exchange a short control message, or finish cancellation and close. Continue serving existing interactive work. Bound protected work too. No guarantees apply beyond configured hard limits or when the protected traffic itself exceeds available capacity.
+
+QUIC flow control still applies. A stalled reader can exhaust connection-wide credit in one direction. Applications choose a separate connection for heavy transfers and decide whether to discard obsolete views and request fresh snapshots. Net owns endpoint accounting. Callers must never have to duplicate private pool counters.
+
+### Baseline and risks to reproduce
+
+A macOS loopback integration with two connections sharing one endpoint, peer and protocol observed a pending response header after 120 ms on the stalled connection in three runs. In each run, a request on the second connection completed in under 1 ms. The first recovered after draining. This experiment demonstrates connection isolation at that load. It did not exhaust the endpoint's operation table or buffer pool.
+
+In 0.2.0, pending writes can retain buffers from the pool that reads also need. Accept and close requests compete with ordinary operations for slots. Revocation and shutdown have separate capacity. A host wake after lock contention does not guarantee a wake after pool exhaustion. Test these risks independently before changing the API.
+
+### Minimum contract to evaluate
+
+- Reserve bounded operation, completion and buffer capacity for admission, initial reads and short control traffic. Ensure that ordinary streams cannot claim all such capacity by staying unclassified. Limit the initial allowance and schedule fairly across connections. Charge reservations to existing endpoint limits.
+- Preserve independent progress for closing handles, canceling accepted work, revocation and shutdown. Rejecting a submission leaves handles with the caller. Every accepted operation settles exactly once, including under pressure.
+- Distinguish lock contention, temporary lack of capacity and hard refusal. For temporary pressure, retain accepted work internally or register retry interest before returning. Recheck availability atomically with registration. A capacity return must wake the reactor for parked work and notify the host when a rejected submission becomes retryable, even without another packet. Coalesce notifications and recheck after each wake. Hard refusal requires a change in demand or configuration.
+- Keep stream class local. Allow a bounded initial read before classification. Provide a nonblocking way to change class for subsequent work without changing an in-flight retry. Prefer terminal operation results for reset, loss and revocation. Define how an idle handle can report termination without a blocking query or a permanent polling loop.
+- Prefer existing submissions and the host waker. Add a distinct retry outcome only if needed to avoid ambiguous retries. Keep method names, service-specific priority rules and snapshot recovery in the application. No wire changes.
+
+### Evidence required
+
+Use deterministic small limits and real loopback connections. Saturate buffers alone, ordinary slots alone, then both. Verify that pressure actually occurred. Before draining bulk traffic, require progress on a separate connection for an incoming stream, first read, request and reply. Exercise cancellation, close and revocation independently. Return capacity with no unrelated traffic and verify automatic progress without a retry timer. Cover returns before, during and after registration, stale generations, held read buffers, hard limits and shutdown. Repeat with separate processes sharing a peer identity. Record terminal counts, maximum wait, wake causes, byte offsets and final resource balances.
+
 ## S3. Replay failures without sleeping
 
 Start the virtual clock at zero. Order inputs by timestamp and a recorded sequence number. At equal times, run both relevant orderings of cancellation, revocation, completion and expiry. Drive deadlines in order, including intermediate deadlines during large time jumps. Model suspend and resume separately from ordinary elapsed time.
