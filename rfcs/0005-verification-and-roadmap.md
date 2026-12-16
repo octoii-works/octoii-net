@@ -50,6 +50,8 @@ All core and scenario suites are exposed as path-free build targets:
 | `zig build exp-pairing-isolation` | Dual-ALPN first-pairing, invitation closure, and target-bound same-identity re-pairing isolation suite. |
 | `zig build exp-host-loop` | Independent `kqueue`/`epoll` external consumer proving `HostWaker`, budgeted `drainEvents`, reliable rearm, and S2.1 capacity isolation. |
 | `zig build exp-sim` | Deterministic virtual-clock simulation and bit-identical SHA-256 replay of production recovery, probing, framing, and S2.1 capacity/cancel/revoke logic across 30 virtual days with independent audit observers, non-zero defense coverage checks, and zero sockets or wall-clock sleeps (supports `-Dsim-seed`, `-Dsim-days`, `-Dsim-scenario`). |
+| `zig build exp-relay-policy` | Live `PathPolicy` verification against standalone `octoii-relay`: Relay-only zero-UDP enforcement, OS-level `required_interface` pinning, and negative controls. |
+| `zig build exp-e4-accept` | Standalone public-API Host/Client cross-device acceptance CLI (`gen-id`, `host`, `client`) measuring actual path, cold start, interactive tail latency under active and stalled bulk transfer, cancellation, `networkChanged()`, outage recovery, revocation, forbidden-egress rejection, and resource reclamation. |
 | `go test -race` | Standalone Go Relay protocol, quota, return-route authorization, and race-detector suite (run from the Relay Go module directory). |
 
 ### Release Packaging and Hygiene Invariants
@@ -79,12 +81,56 @@ The following criteria cover the implemented event loop and proposed networking 
   - Bounded pooled buffering (no large per-watch fixed allocations) properly accounted inside `Limits`.
   - Reliable terminal results for asynchronous revocation requests without weakening existing `revokePeer` guarantees.
 
-### 4.2 Strict Interface / VPN-Aware Binding and UDP-Blocked First Contact (**Planned**)
+### 4.2 Strict Local Path Policy and Cross-Device Acceptance (**0.4.0 E2 & E4**)
 
-- **Goal**: Give applications deterministic control over interface selection on multi-homed/VPN hosts and allow initial peer contact when direct UDP is completely blocked from the first packet.
-- **Acceptance Gates**:
-  - Explicit OS-level interface/bind validation without silent fallback to unintended interfaces.
-  - End-to-end verification under simulated UDP-blackhole conditions from cold start through Relay establishment and optional later direct promotion.
+- **Goal**: Give applications deterministic, fail-closed control over local path selection (`PathPolicy`: `allow_direct`, `allow_relay`, `required_interface`) across direct UDP and Relay TCP/WSS without silent fallback to unintended interfaces, and provide a reproducible standalone Host/Client acceptance procedure across loopback, isolated multi-interface Linux virtual networks, and physical two-device deployments.
+- **Implementation & Runtime Boundaries**:
+  - **Relay-only zero-UDP mode** (`allow_direct = false, allow_relay = true`) creates no UDP listener or dialer sockets and sends zero UDP/STUN/ICE packets.
+  - **OS-level `required_interface` pinning** binds UDP and Relay TCP sockets before packet transmission (`IP_BOUND_IF` / `IPV6_BOUND_IF` plus a non-loopback UDP loopback-shortcut fence on Darwin; `SO_BINDTODEVICE` on Linux, verifying the live bound device and interface index before re-issuing `setsockopt` so unprivileged Linux processes without `CAP_NET_RAW` preserve active pins across `networkChanged()` while still failing closed on disappearance or index change). Unsupported platforms (such as Windows) and incompatible optional ICE configurations fail explicitly with `UnsupportedPathPolicy`.
+  - **Worker teardown risk mitigation**: Worker threads that invoke OpenSSL now perform thread-local cleanup on exit as a risk mitigation against an intermittent Linux process-exit teardown fault observed during repeated transient-interface trials; because the underlying race was intermittent, this change is tracked as a mitigation (backed by separated-log exit/crash gates across repeated Linux VM runs) rather than a proven sole root cause.
+- **Reproducible Public-API Acceptance Procedure (`zig build exp-e4-accept`)**:
+  - Uses only public `octoii_net` symbols (`Identity`, `PeerAddress`, `Endpoint`, `Connection`, `Stream`, `CancelToken`, `PathPolicy`, `BudgetSnapshot`).
+  - Generates ephemeral `0600` test identities (`gen-id`), runs `host` with mandatory fail-closed `--allow-peer <64-hex>` admission, and runs `client` in a separate OS process (or on a separate authorized machine) against explicit target addresses/tickets and optional `--iface`, `--relay-only`, `--relay-addr`, `--forbidden-trap`, and `--expect-outage-ms` flags.
+  - Measures cold start to first verified reply, active-overlap interactive echo `p50`/`p95`/`p99` (requiring Host-confirmed bulk progress overlap), stalled-bulk-reader echo `p50`/`p95`/`p99`, byte-for-byte bulk integrity and effective throughput, `CancelToken` wake latency, dual-side `networkChanged()` latency, real outage interruption duration (Relay stop/restart or Linux kernel interface deletion/recreation), post-revocation rejection (zero verified replies on existing and fresh dials, Host `post_revoke_admitted = 0`), forbidden-egress live UDP trap count (zero packets after positive self-check drain), and clean teardown (`BudgetSnapshot` counters all zero, file-descriptor delta, peak RSS).
+
+#### Evidence Tier 1: Same-Host Separate Processes (macOS Darwin arm64, Loopback)
+
+Measured with separate Host, Client, and standalone `octoii-relay` processes on macOS arm64 (`ReleaseSafe` and `Debug` both passed all cases with `BudgetSnapshot = 0/0/0/0/0` and `fd_delta = 0`; `ReleaseSafe` figures below; **loopback same-host evidence only, NOT LAN or VPN**):
+
+| Scenario | Path | Cold Start | Active Echo `p50`/`p95`/`p99` (Overlap) | Stalled-Bulk Echo `p50`/`p95`/`p99` | Bulk Verified (Eff. Rate) | Cancel / `networkChanged` | Outage / Revoke / Trap |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Ordinary IPv4 Direct | `direct` | 4.80 ms | 519 / 727 / 790 us (30/30, 1,360 KiB) | 214 / 272 / 272 us | 2.28 MiB (23.04 MiB/s) | 48 us / 218 us | N/A / ok / N/A |
+| Ordinary IPv6 Direct | `direct` | 4.26 ms | 396 / 466 / 489 us (30/30, 1,392 KiB) | 180 / 224 / 224 us | 2.66 MiB (25.79 MiB/s) | 17 us / 197 us | N/A / ok / N/A |
+| Pinned `lo0` IPv4 Direct | `direct` | 4.87 ms | 478 / 652 / 691 us (30/30, 1,360 KiB) | 183 / 217 / 217 us | 2.30 MiB (24.70 MiB/s) | 12 us / 386 us | N/A / ok / N/A |
+| Pinned `lo0` IPv6 Direct | `direct` | 4.16 ms | 704 / 1,071 / 1,215 us (30/30, 1,825 KiB) | 252 / 335 / 335 us | 3.19 MiB (28.74 MiB/s) | 15 us / 304 us | N/A / ok / N/A |
+| Relay-only + `lo0` + Relay Restart | `relay` | 5.24 ms | 808 / 1,260 / 1,580 us (25/25, 1,293 KiB) | 377 / 453 / 453 us | 1.93 MiB (19.31 MiB/s) | 32 us / 2,453 us | 342 ms (incl. 200 ms stop) / ok / 0 UDP trap pkts |
+| Negative Controls (Darwin) | — | — | Missing iface -> `InterfaceNotFound`; `gif0` vs `lo0` -> blocked, 0 UDP trap pkts; unapproved 3rd peer -> `ConnectionLost` (`admitted=0, denied=1`) | — | — | — | Clean teardown (`fd_delta = 0`, RSS ~7.8–9.9 MiB) |
+
+#### Evidence Tier 2: Isolated Virtual Network (Airgapped ARM64 Linux 6.8 VM, Multi-Interface)
+
+Measured inside an airgapped macOS Virtualization ARM64 Ubuntu 24.04 (Linux 6.8) guest from a pure committed snapshot (`overlay_files = 0`, `ReleaseSafe`, OpenSSL 3.6.3, **NOT bare-metal, NOT x86_64, NOT physical LAN/VPN**). All Host, Client, and `octoii-relay` processes exited cleanly with `BudgetSnapshot = 0/0/0/0/0` and `fd_delta = 0`, alongside packaged `minimal` external consumer PASS and `212/216` (4 skipped) native Linux unit tests PASS:
+
+| Scenario | Path | Cold Start | Active Echo `p50`/`p95`/`p99` (Overlap) | Stalled-Bulk Echo `p50`/`p95`/`p99` | Bulk Verified (Eff. Rate) | Cancel / `networkChanged` | Outage / Revoke / Traps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Ordinary IPv4 Direct (`lo`) | `direct` | 3.73 ms | 277 / 355 / 360 us (30/30, 1,872 KiB) | 204 / 225 / 225 us | 3.42 MiB (38.45 MiB/s) | 18 us / 205 us | N/A / ok / N/A |
+| Ordinary IPv6 Direct (`lo`) | `direct` | 5.99 ms | 454 / 753 / 761 us (30/30, 1,974 KiB) | 302 / 352 / 352 us | 2.53 MiB (26.37 MiB/s) | 196 us / 332 us | N/A / ok / N/A |
+| Pinned `lo` IPv4 Direct | `direct` | 5.86 ms | 379 / 522 / 630 us (30/30, 1,840 KiB) | 308 / 347 / 347 us | 3.03 MiB (32.59 MiB/s) | 31 us / 401 us | N/A / ok / N/A |
+| Pinned `lo` IPv6 Direct | `direct` | 5.62 ms | 425 / 638 / 851 us (30/30, 1,932 KiB) | 284 / 346 / 346 us | 3.05 MiB (31.09 MiB/s) | 226 us / 395 us | N/A / ok / N/A |
+| Relay-only + `lo` + Relay Restart | `relay` | 4.03 ms | 502 / 672 / 749 us (25/25, 1,151 KiB) | 319 / 377 / 377 us | 1.93 MiB (20.52 MiB/s) | 2 us / 516 us | 261 ms (incl. 200 ms stop) / ok / 0 UDP trap pkts |
+| Multi-If `octoii0` (`ifindex=2`) IPv4 Direct | `direct` | 3.33 ms | 291 / 468 / 511 us (30/30, 1,812 KiB) | 274 / 549 / 549 us | 2.27 MiB (27.30 MiB/s) | 151 us / 379 us | N/A / ok / `lo` & `octoii1` traps = 0 |
+| Multi-If `octoii0` (`ifindex=2`) IPv6 Direct | `direct` | 6.28 ms | 372 / 660 / 707 us (30/30, 1,661 KiB) | 324 / 469 / 469 us | 2.19 MiB (23.78 MiB/s) | 352 us / 352 us | N/A / ok / `lo` & `octoii1` traps = 0 |
+| Relay-only + `octoii0` Real Link Deletion (`ifindex 2 -> 4`) | `relay` | 4.16 ms | 450 / 668 / 807 us (25/25, 776 KiB) | 509 / 589 / 589 us | 1.29 MiB (14.70 MiB/s) | 40 us / 624 us | 946 ms (incl. 350 ms link absent) / ok / `lo` & `octoii1` traps = 0 |
+| Negative Controls (Linux Multi-If) | — | — | Missing iface -> `InterfaceNotFound`; unapproved 3rd peer -> `ConnectionLost` (`admitted=0, denied=1`); `octoii0` targeting `octoii1` (`203.0.113.1`) + `lo` trap -> blocked, 0 trap pkts | — | — | — | Clean teardown (`fd_delta = 0`, RSS ~9.7–11.8 MiB) |
+
+#### Evidence Tier 3: Physical LAN, Existing VPN, and Two-Device Trials (**Not Yet Executed**)
+
+No second authorized physical host or live VPN tunnel was provisioned in this workspace. Consequently, physical Wi-Fi/Ethernet LAN jitter, real OS sleep/wake suspension, real VPN daemon teardown (e.g. WireGuard / Tailscale / corporate VPN), Windows runtime execution, and bare-metal Linux x86_64 execution remain **unverified** by the tables above.
+
+**Minimal Prerequisites to Execute Physical Two-Device Trials**:
+1. **Two authorized machines** (e.g., macOS + Linux or two laptops) on an explicit LAN subnet or existing user-managed VPN, with known static or explicitly inspected interface names and IPv4/IPv6 addresses (no network scanning or broadcast discovery).
+2. **Built standalone binaries** on both machines: `zig build exp-e4-accept -Doptimize=ReleaseSafe` (plus standalone `octoii-relay` with a test TLS certificate if testing Relay-only or UDP-blocked paths).
+3. **Ephemeral `0600` test identities** generated via `exp-e4-accept gen-id` on each machine, exchanging only the two 64-hex `PeerId` strings and explicit `PeerAddress` ticket out-of-band.
+4. **Controlled negative & recovery checks**: run `exp-e4-accept host` with `--allow-peer <client_peer_id>` and optional `--iface <ifname>`, run `exp-e4-accept client` from the second machine (first ordinary reachability, then `--iface <vpn_if>`, then a mismatched `--iface` and `--forbidden-trap` listener on the non-VPN interface), toggle the VPN/link or suspend/resume one device while `--expect-outage-ms` is active, and verify clean zero-leak `HOST_SUMMARY` and `E4_PASS` outputs on both machines.
 
 ### 4.3 Octoii Net Daemon (**Planned**)
 
