@@ -9,11 +9,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const recovery_sim = @import("sim/recovery_sim.zig");
 const capacity_sim = @import("sim/capacity_sim.zig");
+const dial_sim = @import("sim/dial_sim.zig");
 
 const Scenario = enum {
     all,
     thirty_day,
     capacity,
+    dial,
 };
 
 fn formatDigestHex(digest: [32]u8, out: *[64]u8) []const u8 {
@@ -53,6 +55,8 @@ pub fn main(init: std.process.Init) !void {
                 scenario = .thirty_day;
             } else if (std.mem.eql(u8, args[i], "capacity")) {
                 scenario = .capacity;
+            } else if (std.mem.eql(u8, args[i], "dial")) {
+                scenario = .dial;
             } else {
                 return error.InvalidScenario;
             }
@@ -68,8 +72,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, adaptive.State, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
-        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver
+        \\production_layer: recovery.Machine, adaptive.State, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
     , .{
@@ -227,6 +231,63 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    if (scenario == .all or scenario == .dial) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const d1 = try dial_sim.runCombinedDialReplay(alloc, io, seed);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (d1.double_settlements != 0 or d1.leaked_connections != 0 or d1.enrollment_mutations != 0 or d1.post_revoke_winners != 0) {
+            return error.SecurityInvariantViolation;
+        }
+        if (d1.final_active_handshakes != 0) return error.ResourceImbalance;
+        if (d1.scenarios_run == 0 or d1.aborted_attempts == 0 or d1.discarded_late_successes == 0 or
+            d1.dispatch_cap_failures == 0 or d1.revocations_enforced == 0 or d1.cancels_enforced == 0 or
+            d1.expiries_enforced == 0 or d1.route_rejections == 0)
+        {
+            return error.InsufficientCoverage;
+        }
+        if (d1.max_stagnant_turns >= 16) return error.ExcessiveStagnation;
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(d1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const d2 = try dial_sim.runCombinedDialReplay(alloc, io, seed);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &d1.digest, &d2.digest)) return error.ReplayDigestMismatch;
+            if (d1.wins != d2.wins or d1.failures != d2.failures or d1.attempts_started != d2.attempts_started) {
+                return error.ReplayCounterMismatch;
+            }
+        }
+
+        std.debug.print(
+            "[DIAL] PASS wall_ms={d} replay_wall_ms={d} scenarios={d} wins/fails={d}/{d} started={d} aborted={d} late_disc={d} cap_rej={d} rev/cancel/exp/route={d}/{d}/{d}/{d} viol_dbl/leak/enroll/rev={d}/{d}/{d}/{d} final_hs={d} sha256={s}\n",
+            .{
+                wall1_ms,
+                replay_wall_ms,
+                d1.scenarios_run,
+                d1.wins,
+                d1.failures,
+                d1.attempts_started,
+                d1.aborted_attempts,
+                d1.discarded_late_successes,
+                d1.dispatch_cap_failures,
+                d1.revocations_enforced,
+                d1.cancels_enforced,
+                d1.expiries_enforced,
+                d1.route_rejections,
+                d1.double_settlements,
+                d1.leaked_connections,
+                d1.enrollment_mutations,
+                d1.post_revoke_winners,
+                d1.final_active_handshakes,
+                hex,
+            },
+        );
+    }
+
     std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
 }
 
@@ -234,4 +295,5 @@ test {
     _ = @import("sim/engine.zig");
     _ = recovery_sim;
     _ = capacity_sim;
+    _ = dial_sim;
 }

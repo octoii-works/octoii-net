@@ -99,5 +99,6 @@ test {
     _ = @import("sim/engine.zig");
     _ = @import("sim/recovery_sim.zig");
     _ = @import("sim/capacity_sim.zig");
+    _ = @import("sim/dial_sim.zig");
     @import("std").testing.refAllDecls(@This());
 }
