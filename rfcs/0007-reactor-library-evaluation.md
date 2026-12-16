@@ -66,9 +66,39 @@ Other options received a source and documentation review only. [quiche](https://
 
 [libjuice](https://github.com/paullouisageneau/libjuice) 1.7.6 (MPL-2.0) manages its own sockets. Its poll mode starts a worker for a connection registry. A single Net reactor therefore does not imply one OS thread. Measure incremental cost across peers before blaming ICE for aggregate process CPU.
 
-The Rust [is 0.12.1 ICE agent](https://docs.rs/is/0.12.1/is/) (MIT OR Apache-2.0) exposes packet input, outbound STUN, timeout and nomination events. That could let Net check every outbound candidate pair and own the UDP socket. **Address discovery is external.** The application must still gather local and mapped addresses and supply any required STUN or TURN integration. The crate manifest requires Rust 1.89 or newer. This host had no Rust toolchain, so this assessment covers source and API only.
+#### E3 measurement: unmodified libjuice 1.7.6 vs. minimal external-I/O C boundary
 
-Test a small adapter against an unchanged libjuice peer in both roles. Check IPv4 and IPv6, disallowed candidates, selected-pair changes, failed authentication, cancellation and re-negotiation after a network change. Measure wake causes, threads, descriptors and retained bytes at 1, 8 and 32 peers. Require a measurable policy or resource benefit before adding a Rust toolchain and maintaining a C boundary.
+**Environment and method.** Measured on macOS 27.2 arm64 (Apple Clang 21.0.0) using the pinned libjuice 1.7.6 release archive (SHA-256 `eeff67ebd5c163e219d93dc1957ec0c60bf9d9e3df5fcf4e7560fdd71d4db062`) strictly over IPv4 loopback (`127.0.0.1`). Remote peers, a local RFC 5389 STUN responder, and a forbidden-egress UDP trap socket ran in a separate child process so every measured OS metric (resident memory, descriptors, OS threads, CPU microseconds, Mach task context switches, and interrupt wakeups) belongs solely to the measured local endpoint. Each run separated pre-agent baseline, candidate gathering (with numeric loopback STUN on peer 0), connectivity and bidirectional echo verification, a 6,500 ms steady-state idle window spanning RFC 7675 consent-freshness timers (4–6 s), and teardown cleanup. An isolated prototype added an external-I/O concurrency mode (~42 added lines across four upstream files and ~204 lines for the external backend, zero changes to ICE/STUN protocol logic) driven by a single host `poll` loop and interoperated cross-process against unmodified libjuice 1.7.6 in both controlling and controlled roles.
+
+| Variant & role | Peers | Active threads | Active FDs | Steady RSS / peer (KiB) | 6.5 s idle CPU u/s (µs) | 6.5 s idle csw / irq wakes | Idle consent tx/rx | Forbidden trap rx | Non-loopback host cands |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unmodified (`poll`) | 1 | +1 | +3 (1 UDP + 2 pipe) | 272.0 | 103 / 374 | 4 / 2 | n/a (internal) | **1** (escaped) | **3** (wildcard bind) |
+| Unmodified (`poll`) | 8 | +1 | +10 (8 UDP + 2 pipe) | 136.0 | 686 / 2,415 | 25 / 9 | n/a (internal) | — | — |
+| Unmodified (`poll`) | 32 | +1 | +34 (32 UDP + 2 pipe) | 87.5 | 2,771 / 10,836 | 113 / 44 | n/a (internal) | — | — |
+| Unmodified (`thread`) | 1 | +1 | +1 (1 UDP) | 512.0 | 72 / 239 | 4 / 2 | n/a (internal) | — | — |
+| Unmodified (`thread`) | 8 | +8 | +8 (8 UDP) | 158.0 | 665 / 2,365 | 31 / 15 | n/a (internal) | — | — |
+| Unmodified (`thread`) | 32 | +32 | +32 (32 UDP) | 115.5 | 1,916 / 6,452 | 113 / 44 | n/a (internal) | — | — |
+| External-I/O C proto (controlling) | 1 | **+0** | +1 (host UDP) | 288.0 | 103 / 336 | 6 / 2 | 2 / 2 (4 poll turns) | **0** (1 blocked) | **0** (host-supplied) |
+| External-I/O C proto (controlled) | 1 | **+0** | +1 (host UDP) | 288.0 | 105 / 377 | 4 / 2 | 2 / 2 (4 poll turns) | **0** (1 blocked) | **0** (host-supplied) |
+| External-I/O C proto (controlling) | 8 | **+0** | +8 (host UDP) | 122.0 | 528 / 1,477 | 24 / 9 | 16 / 16 (25 turns) | — | **0** |
+| External-I/O C proto (controlled) | 8 | **+0** | +8 (host UDP) | 122.0 | 624 / 1,992 | 25 / 9 | 16 / 16 (25 turns) | — | **0** |
+| External-I/O C proto (controlling) | 32 | **+0** | +32 (host UDP) | 81.5 | 4,048 / 9,675 | 96 / 30 | 64 / 64 (94 turns) | — | **0** |
+
+All configurations returned threads and descriptors cleanly to baseline after teardown (`post_delta = 0`), gathered a server-reflexive candidate (`srflx = 1`) through the loopback STUN responder, and passed byte-for-byte bidirectional echo across every peer.
+
+**Controllable vs. uncontrollable boundary and gap to true Sans-I/O.** The external-I/O boundary eliminates all libjuice background threads, internal interrupt pipes, internal UDP sockets, and implicit host interface enumeration, and places a host policy gate directly in front of every outbound STUN and data datagram (`trap_rx = 0`). It is **not** yet full Sans-I/O: libjuice still reads the OS monotonic clock internally, allocates per-agent state (~81–88 KiB/peer at 32 peers) directly from the C heap outside Net's `BudgetTracker`, draws transaction randomness from its own PRNG, and would spawn a resolver thread if ever given a non-numeric STUN/TURN hostname (so Net must continue rejecting non-numeric server hostnames). ICE-TCP remains disabled.
+
+**Uncovered scope.** These measurements cover macOS arm64 IPv4 loopback only; they do not validate Linux, Windows, iOS, Android, IPv6 dual-stack ICE, OS-level interface pinning under disappearing interfaces, VPN tunnels, cellular handovers, or CGNAT traversal.
+
+**Comparison and recommendation.**
+
+| Option | Benefit | Cost and risk | Recommendation |
+| --- | --- | --- | --- |
+| **Keep unmodified libjuice 1.7.6** | Zero patch burden, proven RFC 8445/7675 interop, low idle overhead (+1 thread, ~88 KiB/peer at 32 peers). | Cannot prevent pre-selection STUN egress (`trap_rx = 1`) or internal socket ownership; wildcard bind discloses host interfaces. | **Retain as the current opt-in default** for supported configurations; reject strict egress / strict interface policy claims when unmodified libjuice is active. |
+| **Minimal external-I/O C adapter** | Eliminates libjuice threads/pipes/sockets, enforces pre-egress policy (`trap_rx = 0`) and host candidate control (`nonloop = 0`) with ~42 upstream lines and zero protocol changes; proven dual-role interop with unmodified libjuice. | Small upstream patch to maintain unless accepted upstream; internal clock/heap/PRNG remain outside Net's virtual-clock replay. | **Preferred path when E2 strict ICE egress/interface enforcement is required.** Explore upstreaming the external-I/O mode before committing to a permanent fork; do not switch the default backend yet. |
+| **Narrow-scope Zig ICE rewrite** | Full Sans-I/O (explicit clock, PRNG, `BudgetTracker` accounting) and zero C ICE dependency. | High implementation and interop surface (~4,000+ lines of STUN/ICE state, nomination, role conflicts, consent freshness, restart). | **Defer.** Revisit only if upstream rejects external-I/O and patch maintenance becomes untenable, or if virtual-clock ICE replay becomes a hard requirement. |
+
+The Rust [is 0.12.1 ICE agent](https://docs.rs/is/0.12.1/is/) (MIT OR Apache-2.0) exposes packet input, outbound STUN, timeout and nomination events. That could let Net check every outbound candidate pair and own the UDP socket. **Address discovery is external.** The application must still gather local and mapped addresses and supply any required STUN or TURN integration. The crate manifest requires Rust 1.89 or newer. This host had no Rust toolchain, so this assessment covers source and API only.
 
 ### WebSocket
 
