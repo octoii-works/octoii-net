@@ -615,23 +615,13 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
             if (existing.port.socket != null) {
                 existing.mutex.lockUncancelable(st.io);
                 defer existing.mutex.unlock(st.io);
-                const cur_idx = net_if.resolveInterfaceIndex(iface) catch |err| {
-                    existing.port.pin_failed = true;
+                lifecycle.repinPortLocked(&existing.port, iface) catch |err| {
                     return switch (err) {
                         error.InterfaceNotFound => error.InterfaceNotFound,
                         error.InterfacePinDenied => error.InterfacePinDenied,
                         else => error.NoRoute,
                     };
                 };
-                if (existing.port.pin_failed or cur_idx != existing.port.bound_ifindex) {
-                    lifecycle.repinPortLocked(&existing.port, iface) catch |err| {
-                        return switch (err) {
-                            error.InterfaceNotFound => error.InterfaceNotFound,
-                            error.InterfacePinDenied => error.InterfacePinDenied,
-                            else => error.NoRoute,
-                        };
-                    };
-                }
             }
         }
         return existing;

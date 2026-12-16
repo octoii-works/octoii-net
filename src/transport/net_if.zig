@@ -168,6 +168,57 @@ pub fn queryBoundIfIndex(fd: std.Io.net.Socket.Handle, family: std.Io.net.IpAddr
     return null;
 }
 
+/// Query the kernel-bound interface name on Linux via `getsockopt(SO_BINDTODEVICE)`.
+/// Requires zero elevated capabilities. Returns the live interface name slice inside `buf`,
+/// or `null` if the socket is unbound, its previously bound interface was deleted, or unsupported.
+pub fn queryBoundIfName(fd: std.Io.net.Socket.Handle, buf: *[64]u8) ?[]const u8 {
+    if (is_linux) {
+        var len: std.posix.socklen_t = @intCast(buf.len);
+        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.BINDTODEVICE, @ptrCast(buf.ptr), &len) != 0) {
+            return null;
+        }
+        var n: usize = @min(@as(usize, @intCast(len)), buf.len);
+        while (n > 0 and buf[n - 1] == 0) n -= 1;
+        if (n == 0) return null;
+        return buf[0..n];
+    }
+    return null;
+}
+
+/// Verify against the live OS kernel whether an already-pinned socket `fd` is STILL bound to
+/// `iface` at the exact `expected_ifindex`.
+///
+/// - If `iface` no longer exists in the kernel -> fails closed with `error.InterfaceNotFound`.
+/// - If `expected_ifindex == 0` or `cur_idx != expected_ifindex` (real interface generation change)
+///   or the kernel's `getsockopt` binding disagrees -> returns `false` (caller MUST re-pin via
+///   `pinSocketHandle`, failing closed if the OS refuses re-pinning).
+/// - Returns `true` ONLY when `cur_idx == expected_ifindex` AND the kernel confirms `fd` is still
+///   bound to that exact live interface (avoiding redundant `SO_BINDTODEVICE` `setsockopt` calls
+///   that Linux 5.7+ rejects with `EPERM` for unprivileged processes when `sk_bound_dev_if != 0`).
+pub fn verifyExistingPin(
+    fd: std.Io.net.Socket.Handle,
+    family: std.Io.net.IpAddress.Family,
+    iface: []const u8,
+    expected_ifindex: u32,
+) PinError!bool {
+    if (!supports_interface_pinning) return error.UnsupportedPathPolicy;
+    const cur_idx = try resolveInterfaceIndex(iface);
+    if (expected_ifindex == 0 or cur_idx != expected_ifindex) return false;
+    if (is_darwin) {
+        const bound_idx = queryBoundIfIndex(fd, family) orelse return false;
+        return bound_idx == cur_idx;
+    } else if (is_linux) {
+        var name_buf: [64]u8 = undefined;
+        const bound_name = queryBoundIfName(fd, &name_buf) orelse return false;
+        if (!std.mem.eql(u8, bound_name, iface)) return false;
+        // Re-check index after getsockopt to guard against concurrent delete+recreate swap.
+        const post_idx = try resolveInterfaceIndex(iface);
+        return post_idx == cur_idx;
+    } else {
+        return error.UnsupportedPathPolicy;
+    }
+}
+
 fn addressToPosix(addr: std.Io.net.IpAddress, storage: *PosixAddress) std.posix.socklen_t {
     return switch (addr) {
         .ip4 => |ip4| blk: {
@@ -428,9 +479,15 @@ test "net_if: real OS UDP IPv4/IPv6 + TCP pinning on loopback and nonexistent in
         const s2 = try bindUdpPinned(io, .{ .ip4 = .loopback(0) }, false, lo_name);
         defer s2.socket.close(io);
         try std.testing.expectEqual(lo_idx, s1.bound_ifindex);
+        try std.testing.expect(try verifyExistingPin(s1.socket.handle, .ip4, lo_name, lo_idx));
+        try std.testing.expect(!(try verifyExistingPin(s1.socket.handle, .ip4, lo_name, lo_idx + 999)));
+        try std.testing.expectError(error.InterfaceNotFound, verifyExistingPin(s1.socket.handle, .ip4, "no_such_if99", lo_idx));
         if (is_darwin) {
             try std.testing.expectEqual(@as(?u32, lo_idx), queryBoundIfIndex(s1.socket.handle, .ip4));
             try std.testing.expectEqual(@as(?u32, lo_idx), queryBoundIfIndex(s2.socket.handle, .ip4));
+        } else if (is_linux) {
+            var nbuf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings(lo_name, queryBoundIfName(s1.socket.handle, &nbuf).?);
         }
         try s1.socket.send(io, &s2.socket.address, "pin-v4-ok");
         var buf: [32]u8 = undefined;

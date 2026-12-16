@@ -31,11 +31,24 @@ pub fn startRelayOnlyListener(state: *EndpointState, family: std.Io.net.IpAddres
 }
 
 /// Re-validate and re-pin an already-open UDP port to `required_interface` (e.g. on
-/// `networkChanged()` or before a new dial). Fails closed (`port.pin_failed = true`) when
-/// the required interface disappears; clears `pin_failed` only once re-pinning succeeds.
+/// `networkChanged()` or before a new dial).
+///
+/// First verifies against the live kernel whether `port.socket` is still bound to the exact
+/// `required_interface` and `port.bound_ifindex` (avoiding redundant `SO_BINDTODEVICE` calls
+/// that unprivileged Linux rejects with `EPERM` when `sk_bound_dev_if != 0`). If the interface
+/// disappeared or its index changed, re-pins via `setsockopt` and fails closed (`port.pin_failed = true`)
+/// if the interface is absent or the OS refuses re-pinning.
 pub fn repinPortLocked(port: *path.Port, required_interface: []const u8) net_if.PinError!void {
     const sock = port.socket orelse return;
     if (port.closed) return;
+    const still_valid = net_if.verifyExistingPin(sock.handle, port.family, required_interface, port.bound_ifindex) catch |err| {
+        port.pin_failed = true;
+        return err;
+    };
+    if (still_valid) {
+        port.pin_failed = false;
+        return;
+    }
     const pin_res = net_if.pinSocketHandle(sock.handle, port.family, required_interface) catch |err| {
         port.pin_failed = true;
         return err;

@@ -971,6 +971,39 @@ if [[ "${MODE}" == "path-policy" ]]; then
     echo "=== [B-E2.1] Native Linux ReleaseSafe zig build test -j2 (includes net_if SO_BINDTODEVICE IPv4/IPv6) ==="
     zig build test -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE" --summary all
 
+    echo "=== [B-E2.1b] Unprivileged Linux (UID nobody, zero CAP_NET_RAW) SO_BINDTODEVICE EPERM proof + full src unit tests ==="
+    UNPRIV_HOME="/tmp/octoii-unpriv-home"
+    mkdir -p "\$UNPRIV_HOME"
+    chmod 0777 "\$UNPRIV_HOME"
+    cat > "\$UNPRIV_HOME/probe_unpriv.py" <<'PYUNPRIV'
+import socket, errno, os
+assert os.geteuid() != 0, "expected unprivileged uid"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo\0")
+got = s.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 32).rstrip(b"\0")
+assert got == b"lo", f"expected lo, got {got!r}"
+try:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo\0")
+    raise AssertionError("expected EPERM on second SO_BINDTODEVICE without CAP_NET_RAW")
+except OSError as e:
+    assert e.errno == errno.EPERM, f"expected EPERM, got {e}"
+    print(f"[ok] Confirmed Linux unprivileged uid={os.geteuid()}: 1st SO_BINDTODEVICE=ok, getsockopt={got.decode()}, 2nd SO_BINDTODEVICE=EPERM({e.errno})")
+s.close()
+PYUNPRIV
+    chmod 0644 "\$UNPRIV_HOME/probe_unpriv.py"
+    su -s /bin/sh nobody -c "python3 \$UNPRIV_HOME/probe_unpriv.py"
+    # Build standalone src test binary and execute it directly as unprivileged nobody (no CAP_NET_RAW).
+    mkdir -p "\$UNPRIV_HOME/cache"
+    chmod 0777 "\$UNPRIV_HOME/cache"
+    zig test -lssl -lcrypto -Osafe -I "\$OSSL_CACHE/include" -L "\$OSSL_CACHE/lib64" -rpath "\$OSSL_CACHE/lib64" \
+        -lc -femit-bin="\$UNPRIV_HOME/octoii-src-test" \
+        --dep c_openssl -Mroot=src/root.zig \
+        -Mc_openssl="\$(find .zig-cache/o -name c_openssl.zig | head -n 1)"
+    chmod 0755 "\$UNPRIV_HOME/octoii-src-test"
+    su -s /bin/sh nobody -c "cd \$UNPRIV_HOME && HOME=\$UNPRIV_HOME TMPDIR=\$UNPRIV_HOME \$UNPRIV_HOME/octoii-src-test --cache-dir=\$UNPRIV_HOME/cache"
+    echo "[ok] Full src unit test suite (including E2 Slice 2 repeated networkChanged + EPERM index-mismatch fail-closed) PASSED as unprivileged nobody"
+    rm -rf "\$UNPRIV_HOME"
+
     echo "=== [B-E2.2] Native Linux exp-relay-policy (standalone Go octoii-relay + SO_BINDTODEVICE(lo) + Relay-only) ==="
     zig build exp-relay-policy -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
 

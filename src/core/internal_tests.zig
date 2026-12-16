@@ -9891,6 +9891,18 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
             var trap_pa = PeerAddress.fromPeerId(srv.peerId());
             try trap_pa.addDirect(trap_sock.address, null);
 
+            // Repeated `networkChanged()` on BOTH listener and dialer while the pinned interface
+            // remains unchanged MUST preserve valid kernel binding without spurious `EPERM` / `pin_failed`
+            // (critical for unprivileged Linux 5.7+ where redundant `SO_BINDTODEVICE` returns `EPERM`).
+            for (0..3) |_| {
+                srv.networkChanged();
+                cli.networkChanged();
+                try std.testing.expect(!l_eng.port.pin_failed);
+                try std.testing.expect(!c_eng.port.pin_failed);
+                try std.testing.expectEqual(lo_idx, l_eng.port.bound_ifindex);
+                try std.testing.expectEqual(lo_idx, c_eng.port.bound_ifindex);
+            }
+
             // Simulate interface disappearing from OS (policy name now absent) -> networkChanged() sets pin_failed!
             const absent = "no_such_if99";
             @memcpy(cli.state.?.path_policy.iface_buf[0..absent.len], absent);
@@ -9903,7 +9915,7 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
             var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
             try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 30));
 
-            // Simulate interface reappearing -> networkChanged() re-pins socket and clears pin_failed!
+            // Restore policy to live `lo` -> kernel still confirms socket is bound to `lo` at `lo_idx`!
             @memcpy(cli.state.?.path_policy.iface_buf[0..lo_name.len], lo_name);
             cli.state.?.path_policy.iface_len = @intCast(lo_name.len);
             cli.networkChanged();
@@ -9916,6 +9928,30 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
             defer s2.close();
             c2.close();
             s2.close();
+
+            // Simulate a REAL interface generation/index change (`bound_ifindex` stale != `lo_idx`):
+            // - On Darwin or privileged Linux (`CAP_NET_RAW`): `setsockopt` genuinely re-pins to `lo_idx`.
+            // - On unprivileged Linux (`EPERM` when re-binding an already-bound socket): MUST fail closed
+            //   (`pin_failed == true`, `error.InterfacePinDenied`) and send ZERO trap packets!
+            c_eng.mutex.lockUncancelable(io);
+            const saved_idx = c_eng.port.bound_ifindex;
+            c_eng.port.bound_ifindex = lo_idx + 9999;
+            const repin_res = @import("lifecycle.zig").repinPortLocked(&c_eng.port, lo_name);
+            c_eng.mutex.unlock(io);
+            if (repin_res) |_| {
+                try std.testing.expect(!c_eng.port.pin_failed);
+                try std.testing.expectEqual(lo_idx, c_eng.port.bound_ifindex);
+            } else |err| {
+                // Unprivileged Linux refuses second `SO_BINDTODEVICE` with `EPERM` -> must stay fail-closed!
+                try std.testing.expectEqual(error.InterfacePinDenied, err);
+                try std.testing.expect(c_eng.port.pin_failed);
+                try std.testing.expectError(error.InterfacePinDenied, cli.connectAddressWithOptions(trap_pa, alpn, .{ .timeout_ms = 500 }));
+                var pfd2 = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd2, 30));
+                c_eng.mutex.lockUncancelable(io);
+                c_eng.port.bound_ifindex = saved_idx;
+                c_eng.mutex.unlock(io);
+            }
         }
     }
 
