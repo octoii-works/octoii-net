@@ -49,7 +49,7 @@ pub const ListenerEngine = struct {
     cond: NotifyCond = .{},
     pending: std.ArrayListUnmanaged(PendingInbound) = .empty,
     connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
-    /// Dynamic per-instance `draft2` ephemeral routes `(peer, route_id != 0)`,
+    /// Dynamic per-instance `octoii-relay.v1` ephemeral routes `(peer, route_id != 0)`,
     /// protected by `mutex` and cleared on WSS generation change / teardown.
     ephemeral_routes: std.ArrayListUnmanaged(*EphemeralRelayRoute) = .empty,
     active_relay_gen: u64 = 0,

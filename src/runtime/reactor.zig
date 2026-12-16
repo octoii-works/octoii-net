@@ -363,7 +363,7 @@ pub fn stepListenerLocked(
     }
     openssl.drainOpenSslErrors();
 
-    // Drive each isolated `draft2` ephemeral route listener and bind accepted
+    // Drive each isolated `octoii-relay.v1` ephemeral route listener and bind accepted
     // QUIC handshakes directly to their owning `EphemeralRelayRoute`.
     for (l.ephemeral_routes.items) |r| {
         if (!r.isAliveForGen(l.active_relay_gen)) continue;

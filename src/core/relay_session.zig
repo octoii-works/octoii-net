@@ -1,4 +1,4 @@
-// Standalone Relay session attachment, reconnect loop, draft1/draft2 frame routing, and path control.
+// Standalone Relay session attachment, reconnect loop, octoii-relay.v1 frame routing, and path control.
 const std = @import("std");
 const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
@@ -33,26 +33,14 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
     if (!st.beginOp()) return error.EndpointClosed;
     defer st.endOp();
     var relay_cfg = config;
-    switch (relay_cfg.protocol) {
-        .draft1 => {
-            if (relay_cfg.role != null) return error.InvalidConfig;
-        },
-        .draft2 => {
-            const expected_role: relay.Role = switch (binding.role) {
-                .listener => .listener,
-                .dialer => .dialer,
-            };
-            if (relay_cfg.role) |r| {
-                if (r != expected_role) return error.InvalidConfig;
-            }
-            relay_cfg.role = expected_role;
-            // Ephemeral draft2 dialers have no static direct UDP tuple; direct upgrades
-            // must opt into ICE (`binding.ice`) rather than static `binding.automatic`.
-            if (expected_role == .dialer and binding.automatic != null) {
-                return error.InvalidRoute;
-            }
-        },
+    const expected_role: relay.Role = switch (binding.role) {
+        .listener => .listener,
+        .dialer => .dialer,
+    };
+    if (relay_cfg.role) |r| {
+        if (r != expected_role) return error.InvalidConfig;
     }
+    relay_cfg.role = expected_role;
     var resolved_ice_policy = path.IcePolicy.loopback(.ip4);
     if (binding.ice) |cfg| {
         if (!ice.enabled) return error.IceUnavailable;
@@ -69,6 +57,12 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
     if (binding.automatic) |config_auto| {
         try config_auto.validate();
         if (binding.initial != .relay) return error.InvalidRoute;
+    }
+    // Ephemeral v1 dialers (`route_id >= 1`) have no static direct UDP tuple;
+    // direct upgrades must opt into ICE (`binding.ice`) rather than static
+    // `binding.automatic` or `binding.initial == .direct`.
+    if (expected_role == .dialer and (binding.automatic != null or binding.initial != .relay)) {
+        return error.InvalidRoute;
     }
     if (st.isPeerRevoked(binding.remote)) return error.PeerRevoked;
     if (binding.remote.eql(st.id.peerId()) or binding.logical.getPort() == 0) return error.InvalidRoute;
@@ -111,10 +105,10 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
             .failed = true,
             .tracker = &st.tracker,
         };
-        // Pre-reserve bounded liveness-reply control budget for draft2 ephemeral dialers
+        // Pre-reserve bounded liveness-reply control budget for v1 ephemeral dialers
         // inside BudgetTracker so normal data saturation cannot starve server liveness checks.
-        // Leaves draft1 completely unchanged and fails with ResourceExhausted if budget is too small.
-        if (relay_cfg.protocol == .draft2 and binding.role == .dialer) {
+        // Fails with ResourceExhausted if budget is too small.
+        if (binding.role == .dialer) {
             if (!route_storage[0].reserveControlBudget(probe.size)) return error.ResourceExhausted;
         }
         errdefer route_storage[0].releaseControlBudget();
@@ -135,8 +129,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
 
         session.* = .{
             .service_address = relay_cfg.address,
-            .protocol = relay_cfg.protocol,
-            .role = relay_cfg.role,
+            .role = expected_role,
             .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
             .listener = if (owner == .listener) owner.listener else null,
             .client = if (owner == .client) owner.client else null,
@@ -185,17 +178,10 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
     defer st.endOp();
 
     var relay_cfg = config;
-    switch (relay_cfg.protocol) {
-        .draft1 => {
-            if (relay_cfg.role != null) return error.InvalidConfig;
-        },
-        .draft2 => {
-            if (relay_cfg.role) |r| {
-                if (r != .listener) return error.InvalidConfig;
-            }
-            relay_cfg.role = .listener;
-        },
+    if (relay_cfg.role) |r| {
+        if (r != .listener) return error.InvalidConfig;
     }
+    relay_cfg.role = .listener;
     if (peers.len == 0) return error.InvalidRoute;
     const listener_eng = st.listener orelse return error.NotListening;
     const listener_family = std.meta.activeTag(listener_eng.port.socket.address);
@@ -300,8 +286,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
 
         session.* = .{
             .service_address = relay_cfg.address,
-            .protocol = relay_cfg.protocol,
-            .role = relay_cfg.role,
+            .role = .listener,
             .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
             .listener = listener_eng,
             .client = client_eng,
@@ -381,6 +366,7 @@ pub fn selectPeerPath(st: *EndpointState, peer: PeerId, kind: path.Kind) !void {
 
     if (slot.listener_route) |r| if (r.ice_checks != null) return error.InvalidRoute;
     if (slot.client_route) |r| if (r.ice_checks != null) return error.InvalidRoute;
+    if (session.role == .dialer and kind == .direct) return error.InvalidRoute;
     // Validate registration/health state before mutating either direction.
     if (slot.listener_route) |lr| {
         const l = session.listener.?;
@@ -546,8 +532,7 @@ pub const RelaySession = struct {
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     status: recovery.Status = .{},
     network_epoch: std.atomic.Value(u64) = .init(0),
-    protocol: relay.Protocol = .draft1,
-    role: ?relay.Role = null,
+    role: relay.Role = .listener,
     listener: ?*ListenerEngine = null,
     client: ?*ClientEngine = null,
     strict_routes: bool = false,
@@ -694,7 +679,7 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
     }
 }
 
-/// Bounded reclamation of dynamic `draft2` ephemeral routes without relying on `0x04`:
+/// Bounded reclamation of dynamic `octoii-relay.v1` ephemeral routes without relying on `0x04`:
 /// - immediately retires revoked/failed/detached/stale-generation routes,
 /// - reclaims idle routes (`active_refs == 0`) after `ephemeral_idle_ttl_ms`,
 /// - reclaims routes that never established a connection after `Limits.dial_timeout_ms`,
@@ -818,7 +803,7 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
         // they can never pollute a newly established lease.
         if (wss_gen == 0 or cr.wss_gen == wss_gen) {
             if (cr.active == .relay) {
-                if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
+                if (session.role == .dialer and cr.ice_agent != null) {
                     cr.ice_epoch +%= 1;
                     ep.detachRouteIceLocked(cr, .address_changed);
                 }
@@ -833,8 +818,8 @@ fn handlePeerUnavailableOnWriter(ep: *EndpointState, session: *RelaySession, pee
                     }
                 }
                 cl.cond.broadcast(io);
-            } else if (session.protocol == .draft2 and session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
-                // Validated direct ICE on a draft2 ephemeral dialer survives 0x04(target, 0);
+            } else if (session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
+                // Validated direct ICE on a v1 ephemeral dialer survives 0x04(target, 0);
                 // fence its Relay leg so any subsequent direct failure terminates with
                 // `ConnectionLost` instead of falling back onto a missing/replaced listener lease.
                 cr.direct_relay_lost = true;
@@ -1173,12 +1158,12 @@ fn markRelayLostOnWriter(ep: *EndpointState, session: *RelaySession, failure: an
                 cr.failed = true;
                 cr.wss_gen = 0;
                 cr.clear();
-                if (session.protocol == .draft2 and session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
+                if (session.role == .dialer and !ep.isClosing() and cr.active == .direct and cr.carrier != null) {
                     // Validated direct ICE route survives Relay WSS outage; fence it from
-                    // silently re-attaching to a future draft2 WSS generation on fallback.
+                    // silently re-attaching to a future v1 WSS generation on fallback.
                     cr.direct_relay_lost = true;
                 } else if (!ep.isClosing() and cr.active == .relay) {
-                    if (session.protocol == .draft2 and session.role == .dialer and cr.ice_agent != null) {
+                    if (session.role == .dialer and cr.ice_agent != null) {
                         cr.ice_epoch +%= 1;
                         ep.detachRouteIceLocked(cr, .address_changed);
                     }
@@ -1667,11 +1652,11 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
         }
     }
 
-    // Fair round-robin outbound drain across dynamic draft2 ephemeral routes (up to 8 packets/turn).
+    // Fair round-robin outbound drain across dynamic v1 ephemeral routes (up to 8 packets/turn).
     // Dedicated control packets drain ahead of data packets and backfill `.sent` ONLY after
     // `queueSendToRouteNonBlock` succeeds outside `l.mutex`.
     var eph_sent: usize = 0;
-    if (session.protocol == .draft2 and session.role == .listener and !client.wantsWrite()) {
+    if (session.role == .listener and !client.wantsWrite()) {
         if (session.listener) |l| {
             while (eph_sent < 8 and !client.wantsWrite()) {
                 const Popped = struct {
@@ -1786,10 +1771,10 @@ fn dispatchRelayEventOnReactor(
             if (pkt.data.len > 2048) return;
             const slot = session.findPeerSlot(pkt.peer) orelse return;
 
-            // Dynamic draft2 ephemeral dialer route (`src_route_id != 0`):
+            // Dynamic v1 ephemeral dialer route (`src_route_id != 0`):
             // isolated per-instance ListenerEngine receive context; never allowed on dialer sessions.
             if (pkt.route_id != 0) {
-                if (session.protocol != .draft2 or session.role != .listener) return;
+                if (session.role != .listener) return;
                 const lr = slot.listener_route orelse return;
                 const l = session.listener orelse return;
                 l.mutex.lockUncancelable(io);
@@ -1831,7 +1816,7 @@ fn dispatchRelayEventOnReactor(
                 const cl = session.client.?;
                 cl.mutex.lockUncancelable(io);
                 if (cr.receiveRelay() and !ep.isClosing()) {
-                    if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
+                    if (probe.isProbe(pkt.data)) {
                         handleClientRelayProbeLocked(cl, cr, slot.peer, pkt.data, io);
                     } else {
                         _ = cl.dgram_pair.injectDatagram(pkt.data, cr.logical) catch {};
@@ -1841,10 +1826,10 @@ fn dispatchRelayEventOnReactor(
                 return;
             }
 
-            // Dual-role multi-peer demux: handle draft2 authenticated liveness probes first,
+            // Dual-role multi-peer demux: handle v1 authenticated liveness probes first,
             // then route QUIC packets via active outbound client CIDs (zero wire fields,
             // zero blind packet duplication).
-            if (session.protocol == .draft2 and probe.isProbe(pkt.data)) {
+            if (probe.isProbe(pkt.data)) {
                 const cr = slot.client_route.?;
                 const cl = session.client.?;
                 cl.mutex.lockUncancelable(io);

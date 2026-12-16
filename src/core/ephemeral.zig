@@ -1,4 +1,4 @@
-// Per-instance `octoii-relay.draft2` ephemeral route state, liveness probing, and ICE isolation.
+// Per-instance `octoii-relay.v1` ephemeral route state, liveness probing, and ICE isolation.
 const std = @import("std");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
@@ -35,7 +35,7 @@ pub const LivenessState = enum {
     sent,
 };
 
-/// Isolated per-instance server-side QUIC receive/send context for one `octoii-relay.draft2`
+/// Isolated per-instance server-side QUIC receive/send context for one `octoii-relay.v1`
 /// ephemeral dialer `(peer, route_id != 0)` bound to a specific WSS session generation.
 /// Each ephemeral route owns its own `DgramPair` and `SSL_new_listener` (sharing `l.server_ctx`),
 /// giving provably exact QUIC attribution without heuristics and zero UDP socket leakage.

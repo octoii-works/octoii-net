@@ -9,7 +9,6 @@ const c = openssl.c;
 const PeerId = identity.PeerId;
 const CertBundle = openssl.CertBundle;
 
-pub const Protocol = ws.Protocol;
 pub const Role = ws.Role;
 
 pub const Config = struct {
@@ -20,13 +19,10 @@ pub const Config = struct {
     timeout_ms: u32 = 5000,
     /// Endpoint registration only. A bare Client always owns a single WSS link.
     reconnect: ?@import("../routing/recovery.zig").Policy = null,
-    /// Relay wire protocol. Defaults to `.draft1` for backward compatibility.
-    /// Set `.draft2` explicitly for multi-instance shared-identity routing.
-    protocol: Protocol = .draft1,
-    /// Explicit session role for `.draft2` (`X-Octoii-Relay-Role`).
-    /// Must be `null` for `.draft1`. Required on bare `Client.open` for `.draft2`;
-    /// `Endpoint.attachRelay` infers it from `RelayBinding.role` when omitted, and
-    /// `Endpoint.attachRelayPeers` defaults it to `.listener`.
+    /// Explicit session role for `octoii-relay.v1` (`X-Octoii-Relay-Role`).
+    /// Required on bare `Client.open`; `Endpoint.attachRelay` infers it from
+    /// `RelayBinding.role` when omitted, and `Endpoint.attachRelayPeers` defaults
+    /// it to `.listener`.
     role: ?Role = null,
 };
 
@@ -81,12 +77,12 @@ pub const PollError = ws.WsError || error{
     OpenSslError,
 };
 
-/// Single-worker, cancelable RFC 0002 (`octoii-relay.draft1`) WSS mTLS client.
+/// Single-worker, cancelable RFC-0004 (`octoii-relay.v1`) WSS mTLS client.
 /// Uses `std.Io` TCP + OpenSSL TLS 1.3 memory BIOs so all waits honor finite
 /// deadlines and cooperative `std.Io` task cancellation without holding endpoint locks.
 pub const Client = struct {
     /// Hard upper bound on staged + OpenSSL `wbio` pending outbound ciphertext bytes.
-    /// Sized to always admit one max-size RFC 0002 frame (65,503 B + WS/TLS overhead)
+    /// Sized to always admit one max-size `octoii-relay.v1` frame (65,536 B + WS/TLS overhead)
     /// while preventing TCP backpressure (including server Ping bursts) from growing `wbio`
     /// unboundedly.
     pub const max_tx_pending_bytes: usize = 64 * 1024 + 4096;
@@ -106,8 +102,7 @@ pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     io_timeout_ms: u32,
-    protocol: Protocol,
-    role: ?Role,
+    role: Role,
     assigned_route_id: u64 = 0,
     closing: ?*const std.atomic.Value(bool),
     wake_sig: ?*wake.WakeSignal = null,
@@ -136,8 +131,8 @@ pub const Client = struct {
     pending_pong_len: ?u8 = null,
 
     /// Synchronously connect TCP, perform TLS 1.3 mTLS with server cert chain &
-    /// `server_name` verification, upgrade WebSocket (`octoii-relay.draft1`, no compression),
-    /// and wait for RFC 0002 `0x01` registration within `config.timeout_ms`.
+    /// `server_name` verification, upgrade WebSocket (`octoii-relay.v1`, no compression),
+    /// and wait for `0x01` registration within `config.timeout_ms`.
     /// Slices in `config` are borrowed only for the duration of `open`.
     pub fn open(
         allocator: std.mem.Allocator,
@@ -158,10 +153,7 @@ pub const Client = struct {
     ) !*Client {
         if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
-        switch (config.protocol) {
-            .draft1 => if (config.role != null) return error.InvalidConfig,
-            .draft2 => if (config.role == null) return error.InvalidConfig,
-        }
+        const role = config.role orelse return error.InvalidConfig;
         try ws.validateHost(config.server_name);
         try ws.validatePath(config.path);
         io.checkCancel() catch return error.Canceled;
@@ -208,8 +200,7 @@ pub const Client = struct {
             .allocator = allocator,
             .io = io,
             .io_timeout_ms = config.timeout_ms,
-            .protocol = config.protocol,
-            .role = config.role,
+            .role = role,
             .closing = closing,
             .tcp = tcp,
             .ssl_ctx = ssl_ctx,
@@ -255,19 +246,12 @@ pub const Client = struct {
         return self.sendToRoute(dst, 0, data);
     }
 
-    /// Encode and send one RFC 0002 `0x02` payload to `(dst, dst_route_id)` within a bounded timeout.
-    /// Non-zero `dst_route_id` is only valid on `.draft2` sessions.
+    /// Encode and send one `octoii-relay.v1` `0x02` payload to `(dst, dst_route_id)` within a bounded timeout.
     pub fn sendToRoute(self: *Client, dst: PeerId, dst_route_id: u64, data: []const u8) !void {
         try self.checkCanceled();
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
-        const frame = switch (self.protocol) {
-            .draft1 => blk: {
-                if (dst_route_id != 0) return error.InvalidConfig;
-                break :blk try ws.encodeSendFrame(&self.tx_buf, dst, data, mask);
-            },
-            .draft2 => try ws.encodeSendFrameV2(&self.tx_buf, dst, dst_route_id, data, mask),
-        };
+        const frame = try ws.encodeSendFrame(&self.tx_buf, dst, dst_route_id, data, mask);
         const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
             @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
         try self.tlsWriteAll(frame, deadline_ns);
@@ -390,13 +374,7 @@ pub const Client = struct {
         if (self.wantsWrite()) return error.WouldBlock;
         var mask: [4]u8 = undefined;
         self.io.random(&mask);
-        const frame = switch (self.protocol) {
-            .draft1 => blk: {
-                if (dst_route_id != 0) return error.InvalidConfig;
-                break :blk try ws.encodeSendFrame(&self.tx_buf, dst, data, mask);
-            },
-            .draft2 => try ws.encodeSendFrameV2(&self.tx_buf, dst, dst_route_id, data, mask),
-        };
+        const frame = try ws.encodeSendFrame(&self.tx_buf, dst, dst_route_id, data, mask);
         try self.tlsWriteNonBlock(frame);
         _ = try self.flushTxNonBlock();
     }
@@ -441,7 +419,7 @@ pub const Client = struct {
         while (true) {
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
-                    const rf = try ws.decodeRelayMessageForProtocol(self.protocol, msg);
+                    const rf = try ws.decodeRelayMessage(msg);
                     return .{ .event = switch (rf) {
                         .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
                         .unavailable => |u| if (u.route_id == 0)
@@ -557,14 +535,14 @@ pub const Client = struct {
         while (true) {
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
-                    const rf = try ws.decodeRelayMessageForProtocol(self.protocol, msg);
+                    const rf = try ws.decodeRelayMessage(msg);
                     return .{ .event = switch (rf) {
                         .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
                         .unavailable => |u| if (u.route_id == 0)
                             .{ .unavailable = u.peer }
                         else
                             .{ .unavailable_route = .{ .peer = u.peer, .route_id = u.route_id } },
-                        // Duplicate 0x01 after registration violates RFC 0002 §4.
+                        // Duplicate 0x01 after registration violates RFC-0004.
                         .registered => return error.ProtocolError,
                     } };
                 },
@@ -828,7 +806,7 @@ pub const Client = struct {
         const expected_accept = ws.computeAcceptKey(&ws_key);
 
         var req_buf: [4096]u8 = undefined;
-        const req_bytes = try ws.formatUpgradeRequestWithProtocol(&req_buf, path, host, port, &ws_key, self.protocol, self.role);
+        const req_bytes = try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key, self.role);
         try self.tlsWriteAll(req_bytes, deadline_ns);
 
         var resp_buf: [8192]u8 = undefined;
@@ -843,7 +821,7 @@ pub const Client = struct {
             resp_len += n;
         };
 
-        try ws.validateUpgradeResponseForProtocol(resp_buf[0..header_end], &expected_accept, self.protocol);
+        try ws.validateUpgradeResponse(resp_buf[0..header_end], &expected_accept);
 
         // Preserve any WebSocket bytes (such as 0x01) coalesced into the same TLS record.
         const trailing = resp_buf[header_end + 4 .. resp_len];
@@ -860,14 +838,12 @@ pub const Client = struct {
 
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
-                    const rf = try ws.decodeRelayMessageForProtocol(self.protocol, msg);
+                    const rf = try ws.decodeRelayMessage(msg);
                     switch (rf) {
                         .registered => |rid| {
-                            if (self.protocol == .draft2) {
-                                switch (self.role.?) {
-                                    .listener => if (rid != 0) return error.ProtocolError,
-                                    .dialer => if (rid == 0) return error.ProtocolError,
-                                }
+                            switch (self.role) {
+                                .listener => if (rid != 0) return error.ProtocolError,
+                                .dialer => if (rid == 0) return error.ProtocolError,
                             }
                             self.assigned_route_id = rid;
                             return;
@@ -1358,15 +1334,17 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 key_out.* = res.client_key;
 
                 var fbuf: [256]u8 = undefined;
-                // Send 0x01 registration
-                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &.{ws.frame_registered})) catch return;
+                // Send v1 0x01 listener registration (route_id = 0)
+                var reg: [9]u8 = @splat(0);
+                reg[0] = ws.frame_registered;
+                mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
 
-                // Read client's 0x02 send frame
+                // Read client's v1 0x02 send frame (1 + 32 + 8 + payload)
                 var rx: [256]u8 = undefined;
                 const fr = readMaskedClientWsFrame(res.ssl, &rx) catch return;
-                if (fr.opcode == ws.opcode_binary and fr.len > 33 and rx[0] == ws.frame_send) {
-                    const plen = fr.len - 33;
-                    @memcpy(pl_out[0..plen], rx[33..fr.len]);
+                if (fr.opcode == ws.opcode_binary and fr.len >= ws.min_send_frame_bytes and rx[0] == ws.frame_send) {
+                    const plen = fr.len - 41;
+                    @memcpy(pl_out[0..plen], rx[41..fr.len]);
                     len_out.* = plen;
                 }
 
@@ -1378,20 +1356,22 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 const pong = readMaskedClientWsFrame(res.ssl, &rx) catch return;
                 if (pong.opcode == ws.opcode_pong and pong.len == 1 and rx[0] == 'k') pong_out.* = true;
 
-                // Send a split 0x03 deliver frame in two separate TCP/TLS chunks to verify partial preservation!
-                var deliv: [33 + 6]u8 = undefined;
+                // Send a split v1 0x03 deliver frame in two separate TCP/TLS chunks to verify partial preservation!
+                var deliv: [41 + 6]u8 = undefined;
                 deliv[0] = ws.frame_deliver;
                 @memcpy(deliv[1..33], &peer.bytes);
-                @memcpy(deliv[33..], "opaque");
+                std.mem.writeInt(u64, deliv[33..41], 0, .big);
+                @memcpy(deliv[41..], "opaque");
                 const full_ws = buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &deliv);
                 mockTlsWrite(res.ssl, full_ws[0..10]) catch return;
                 my_io.sleep(.fromMilliseconds(15), .awake) catch {};
                 mockTlsWrite(res.ssl, full_ws[10..]) catch return;
 
-                // Send 0x04 unavailable
-                var unav: [33]u8 = undefined;
+                // Send v1 0x04 unavailable (route_id = 0)
+                var unav: [41]u8 = undefined;
                 unav[0] = ws.frame_unavailable;
                 @memcpy(unav[1..33], &peer.bytes);
+                std.mem.writeInt(u64, unav[33..41], 0, .big);
                 mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &unav)) catch return;
 
                 // Keep socket open briefly until client closes
@@ -1404,6 +1384,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .server_name = "localhost",
             .ca_file = ca_path_z,
             .path = "/relay",
+            .role = .listener,
             .timeout_ms = 3000,
         }, &cli_bundle);
         defer cli.close();
@@ -1469,6 +1450,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "wrong.example.invalid",
             .ca_file = ca_path_z,
+            .role = .listener,
             .timeout_ms = 2000,
         }, &cli_bundle));
         try g.await(io);
@@ -1489,6 +1471,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "127.0.0.1",
             .ca_file = ca_path_z,
+            .role = .listener,
             .timeout_ms = 2000,
         }, &cli_bundle));
         try g.await(io);
@@ -1503,7 +1486,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 defer res.stream.close(my_io);
                 defer c.SSL_free(res.ssl);
                 var fbuf: [128]u8 = undefined;
-                var bad: [34]u8 = @splat(0x11);
+                var bad: [42]u8 = @splat(0x11);
                 bad[0] = ws.frame_deliver;
                 mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &bad)) catch return;
             }
@@ -1513,6 +1496,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
+            .role = .listener,
             .timeout_ms = 2000,
         }, &cli_bundle));
         try g.await(io);
@@ -1533,6 +1517,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
+            .role = .listener,
             .timeout_ms = 50,
         }, &cli_bundle));
         try g.await(io);
@@ -1545,28 +1530,106 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
+            .role = .listener,
             .timeout_ms = 50,
         }, &cli_bundle));
     }
 
-    // --- 7. draft2: explicit role negotiation, assigned route_id, sendToRoute, and route-scoped 0x04 ---
+    // --- 7. octoii-relay.v1: explicit role negotiation, assigned route_id, sendToRoute, and route-scoped 0x04 ---
     {
         try std.testing.expectError(error.InvalidConfig, Client.open(alloc, io, .{
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
-            .protocol = .draft2,
             .role = null,
             .timeout_ms = 2000,
         }, &cli_bundle));
-        try std.testing.expectError(error.InvalidConfig, Client.open(alloc, io, .{
-            .address = srv_addr,
-            .server_name = "localhost",
-            .ca_file = ca_path_z,
-            .protocol = .draft1,
-            .role = .dialer,
-            .timeout_ms = 2000,
-        }, &cli_bundle));
+
+        // Server answering with draft1, draft2, unknown, mixed, or missing subprotocol MUST fail UpgradeRejected.
+        for ([_]?[]const u8{
+            "octoii-relay.draft1",
+            "octoii-relay.draft2",
+            "octoii-relay.v2",
+            "octoii-relay.v1, octoii-relay.draft2",
+            null,
+        }) |bad_subproto| {
+            var g: std.Io.Group = .init;
+            try g.concurrent(io, struct {
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, subproto: ?[]const u8) void {
+                    const conn = ts.accept(my_io) catch return;
+                    defer conn.close(my_io);
+                    const ssl = c.SSL_new(ctx) orelse return;
+                    defer c.SSL_free(ssl);
+                    const sock_fd: c_int = if (builtin.os.tag == .windows)
+                        @intCast(@intFromPtr(conn.socket.handle))
+                    else
+                        conn.socket.handle;
+                    if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
+                    if (c.SSL_accept(ssl) != 1) return;
+                    var req: [4096]u8 = undefined;
+                    var req_len: usize = 0;
+                    while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                        var r: usize = 0;
+                        if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
+                        req_len += r;
+                    }
+                    var ws_key: []const u8 = "";
+                    var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+                    while (lines.next()) |line| {
+                        if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                            ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                            break;
+                        }
+                    }
+                    const accept = ws.computeAcceptKey(ws_key);
+                    var resp_buf: [512]u8 = undefined;
+                    var w: std.Io.Writer = .fixed(&resp_buf);
+                    if (subproto) |sp| {
+                        w.print(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
+                            .{ accept, sp },
+                        ) catch return;
+                    } else {
+                        w.print(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                            .{accept},
+                        ) catch return;
+                    }
+                    mockTlsWrite(ssl, w.buffered()) catch return;
+                }
+            }.run, .{ &tcp_srv, io, sctx, bad_subproto });
+
+            try std.testing.expectError(error.UpgradeRejected, Client.open(alloc, io, .{
+                .address = srv_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                .role = .dialer,
+                .timeout_ms = 2000,
+            }, &cli_bundle));
+            try g.await(io);
+        }
+
+        // Legacy 1-byte draft1 0x01 after v1 upgrade MUST fail ProtocolError.
+        {
+            var g: std.Io.Group = .init;
+            try g.concurrent(io, struct {
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX) void {
+                    const res = acceptAndUpgradeMock(ts, my_io, ctx, null) catch return;
+                    defer res.stream.close(my_io);
+                    defer c.SSL_free(res.ssl);
+                    var fbuf: [64]u8 = undefined;
+                    mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &.{ws.frame_registered})) catch return;
+                }
+            }.run, .{ &tcp_srv, io, sctx });
+            try std.testing.expectError(error.ProtocolError, Client.open(alloc, io, .{
+                .address = srv_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                .role = .listener,
+                .timeout_ms = 2000,
+            }, &cli_bundle));
+            try g.await(io);
+        }
 
         var g: std.Io.Group = .init;
         var seen_dst_rid: u64 = 0;
@@ -1600,7 +1663,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                     req_len += r;
                 }
                 const req_str = req[0..req_len];
-                if (std.mem.indexOf(u8, req_str, "Sec-WebSocket-Protocol: octoii-relay.draft2\r\n") != null and
+                if (std.mem.indexOf(u8, req_str, "Sec-WebSocket-Protocol: octoii-relay.v1\r\n") != null and
                     std.mem.indexOf(u8, req_str, "X-Octoii-Relay-Role: dialer\r\n") != null)
                 {
                     role_ok_out.* = true;
@@ -1622,7 +1685,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                         "Upgrade: websocket\r\n" ++
                         "Connection: Upgrade\r\n" ++
                         "Sec-WebSocket-Accept: {s}\r\n" ++
-                        "Sec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                        "Sec-WebSocket-Protocol: " ++ ws.subprotocol ++ "\r\n\r\n",
                     .{accept},
                 ) catch return;
                 mockTlsWrite(ssl, w.buffered()) catch return;
@@ -1635,7 +1698,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
 
                 var rx: [256]u8 = undefined;
                 const fr = readMaskedClientWsFrame(ssl, &rx) catch return;
-                if (fr.opcode == ws.opcode_binary and fr.len >= ws.min_send_frame_bytes_v2 and rx[0] == ws.frame_send) {
+                if (fr.opcode == ws.opcode_binary and fr.len >= ws.min_send_frame_bytes and rx[0] == ws.frame_send) {
                     rid_out.* = std.mem.readInt(u64, rx[33..41], .big);
                 }
 
@@ -1644,7 +1707,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 deliv[0] = ws.frame_deliver;
                 @memcpy(deliv[1..33], &peer.bytes);
                 std.mem.writeInt(u64, deliv[33..41], 99, .big);
-                @memcpy(deliv[41..45], "v2ok");
+                @memcpy(deliv[41..45], "v1ok");
                 mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &deliv)) catch return;
 
                 var unav: [41]u8 = undefined;
@@ -1661,14 +1724,13 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
-            .protocol = .draft2,
             .role = .dialer,
             .timeout_ms = 3000,
         }, &cli_bundle);
         defer cli.close();
 
         try std.testing.expectEqual(@as(u64, 55), cli.routeId());
-        try cli.sendToRoute(peer_b, 123, "hello-v2");
+        try cli.sendToRoute(peer_b, 123, "hello-v1");
 
         var got_pkt = false;
         var tries: usize = 0;
@@ -1678,7 +1740,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                     .packet => |pkt| {
                         try std.testing.expect(pkt.peer.eql(peer_b));
                         try std.testing.expectEqual(@as(u64, 99), pkt.route_id);
-                        try std.testing.expectEqualStrings("v2ok", pkt.data);
+                        try std.testing.expectEqualStrings("v1ok", pkt.data);
                         got_pkt = true;
                     },
                     else => return error.TestUnexpectedResult,
@@ -1708,60 +1770,35 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         try std.testing.expectEqual(@as(u64, 123), seen_dst_rid);
     }
 
-    // --- 8. Negative draft2: dialer receiving 0x01 with route_id=0 fails closed ---
+    // --- 8. Negative v1: dialer receiving 0x01 with route_id=0 (and listener with route_id!=0) fails closed ---
     {
-        var g: std.Io.Group = .init;
-        try g.concurrent(io, struct {
-            fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX) void {
-                const conn = ts.accept(my_io) catch return;
-                defer conn.close(my_io);
-                const ssl = c.SSL_new(ctx) orelse return;
-                defer c.SSL_free(ssl);
-                const sock_fd: c_int = if (@import("builtin").os.tag == .windows)
-                    @intCast(@intFromPtr(conn.socket.handle))
-                else
-                    conn.socket.handle;
-                if (c.SSL_set_fd(ssl, sock_fd) != 1) return;
-                if (c.SSL_accept(ssl) != 1) return;
-                var req: [4096]u8 = undefined;
-                var req_len: usize = 0;
-                while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
-                    var r: usize = 0;
-                    if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return;
-                    req_len += r;
+        for ([_]struct { role: Role, rid: u64 }{
+            .{ .role = .dialer, .rid = 0 },
+            .{ .role = .listener, .rid = 42 },
+        }) |tc| {
+            var g: std.Io.Group = .init;
+            try g.concurrent(io, struct {
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, bad_rid: u64) void {
+                    const res = acceptAndUpgradeMock(ts, my_io, ctx, null) catch return;
+                    defer res.stream.close(my_io);
+                    defer c.SSL_free(res.ssl);
+                    var fbuf: [64]u8 = undefined;
+                    var reg: [9]u8 = undefined;
+                    reg[0] = ws.frame_registered;
+                    std.mem.writeInt(u64, reg[1..9], bad_rid, .big);
+                    mockTlsWrite(res.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
                 }
-                var ws_key: []const u8 = "";
-                var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
-                while (lines.next()) |line| {
-                    if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
-                        ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
-                        break;
-                    }
-                }
-                const accept = ws.computeAcceptKey(ws_key);
-                var resp_buf: [512]u8 = undefined;
-                var w: std.Io.Writer = .fixed(&resp_buf);
-                w.print(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
-                    .{accept},
-                ) catch return;
-                mockTlsWrite(ssl, w.buffered()) catch return;
-                var fbuf: [64]u8 = undefined;
-                var reg: [9]u8 = @splat(0);
-                reg[0] = ws.frame_registered;
-                mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
-            }
-        }.run, .{ &tcp_srv, io, sctx });
+            }.run, .{ &tcp_srv, io, sctx, tc.rid });
 
-        try std.testing.expectError(error.ProtocolError, Client.open(alloc, io, .{
-            .address = srv_addr,
-            .server_name = "localhost",
-            .ca_file = ca_path_z,
-            .protocol = .draft2,
-            .role = .dialer,
-            .timeout_ms = 2000,
-        }, &cli_bundle));
-        try g.await(io);
+            try std.testing.expectError(error.ProtocolError, Client.open(alloc, io, .{
+                .address = srv_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                .role = tc.role,
+                .timeout_ms = 2000,
+            }, &cli_bundle));
+            try g.await(io);
+        }
     }
 
     // --- 9. Phase C: non-blocking Reactor TX/RX, coalesced multi-frame TLS record, ping/pong, close ---
@@ -1801,7 +1838,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 var resp_buf: [512]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&resp_buf);
                 w.print(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol ++ "\r\n\r\n",
                     .{accept},
                 ) catch return;
                 mockTlsWrite(ssl, w.buffered()) catch return;
@@ -1812,7 +1849,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 std.mem.writeInt(u64, reg[1..9], 77, .big);
                 mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg)) catch return;
 
-                // Read client's non-blocking draft2 packet + client's Ping frame.
+                // Read client's non-blocking v1 packet + client's Ping frame.
                 var got_ping_payload: [125]u8 = undefined;
                 var got_ping_len: usize = 0;
                 var rx_frames: usize = 0;
@@ -1895,7 +1932,6 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
-            .protocol = .draft2,
             .role = .dialer,
             .timeout_ms = 3000,
         }, &cli_bundle);
@@ -2010,7 +2046,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 var resp_buf: [512]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&resp_buf);
                 w.print(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol ++ "\r\n\r\n",
                     .{accept},
                 ) catch return;
                 mockTlsWrite(ssl, w.buffered()) catch return;
@@ -2050,7 +2086,6 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
-            .protocol = .draft2,
             .role = .dialer,
             .timeout_ms = 3000,
         }, &cli_bundle);
@@ -2148,7 +2183,7 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
                 var resp_buf: [512]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&resp_buf);
                 w.print(
-                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol_v2 ++ "\r\n\r\n",
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ ws.subprotocol ++ "\r\n\r\n",
                     .{accept},
                 ) catch return;
                 mockTlsWrite(ssl, w.buffered()) catch return;
@@ -2223,7 +2258,6 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
             .address = srv_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
-            .protocol = .draft2,
             .role = .dialer,
             .timeout_ms = 3000,
         }, &cli_bundle);

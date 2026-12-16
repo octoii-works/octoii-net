@@ -173,7 +173,7 @@ pub const Route = struct {
     /// Active WSS session generation (0 when offline). Guards against stale/delayed
     /// `0x04` notifications from a superseded WSS generation polluting a new lease.
     wss_gen: u64 = 0,
-    /// Set ONLY on `draft2` dialer routes when Relay WSS or `0x04(target, 0)` drops
+    /// Set ONLY on `octoii-relay.v1` dialer routes when Relay WSS or `0x04(target, 0)` drops
     /// while a validated `.direct` ICE carrier is active. Keeps the live direct
     /// connection running while preventing Relay send/receive or silent re-attachment
     /// to a new WSS generation; fallback while set terminates with `error.ConnectionLost`.
@@ -183,10 +183,10 @@ pub const Route = struct {
     auto: ?adaptive.State = null,
     reason: adaptive.Reason = .initial,
     switches: u64 = 0,
-    /// Dedicated bounded 1-slot control packet (e.g. `draft2` liveness reply),
+    /// Dedicated bounded 1-slot control packet (e.g. `octoii-relay.v1` liveness reply),
     /// strictly accounted in `tracker` and drained ahead of `packets` so full
     /// data queues never starve control responses. When `control_reserved_bytes > 0`
-    /// (pre-reserved at `draft2` dialer attach), normal data traffic cannot exhaust
+    /// (pre-reserved at `octoii-relay.v1` dialer attach), normal data traffic cannot exhaust
     /// this slot; released on route teardown via `releaseControlBudget()`.
     control_reserved_bytes: usize = 0,
     control_packet: ?Packet = null,

@@ -55,7 +55,7 @@ pub const ConnectionState = struct {
     /// Client-side QUIC local SCID captured on the Initial packet for direction
     /// demultiplexing over a shared dual-role WSS relay.
     local_cid: path.Cid = .{},
-    /// Bound `draft2` ephemeral relay route on `ListenerEngine` (`null` for direct/static/client).
+    /// Bound `octoii-relay.v1` ephemeral relay route on `ListenerEngine` (`null` for direct/static/client).
     ephemeral_route: ?*EphemeralRelayRoute = null,
     ephemeral_active_counted: bool = false,
 
@@ -557,7 +557,7 @@ pub const Connection = struct {
     };
 
     /// Exchange experimental ICE on an explicitly designated stream.
-    /// Works on both dedicated/static relay routes and per-instance `draft2` ephemeral routes.
+    /// Works on both dedicated/static relay routes and per-instance `octoii-relay.v1` ephemeral routes.
     /// The caller owns both handles and closes the stream after this returns.
     /// Successful negotiation still requires authenticated path validation before promotion.
     pub fn negotiateIce(self: *Connection, stream: *Stream, opts: IoOptions) !void {

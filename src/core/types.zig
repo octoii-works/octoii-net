@@ -64,7 +64,7 @@ pub const RelayPeer = struct {
     /// Opt-in, relay-first direct checks. Both endpoints must enable this.
     automatic: ?adaptive.Config = null,
     /// Requires the optional ICE backend. Inherited by both the peer's stable routes
-    /// and every dynamic `draft2` ephemeral route created for `remote`.
+    /// and every dynamic `octoii-relay.v1` ephemeral route created for `remote`.
     ice: ?IceConfig = null,
 };
 

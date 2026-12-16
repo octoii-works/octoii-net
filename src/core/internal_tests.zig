@@ -1,4 +1,4 @@
-// White-box unit tests covering revocation OOM rings, ephemeral draft2 routes, liveness, ICE, and cancellation.
+// White-box unit tests covering revocation OOM rings, ephemeral octoii-relay.v1 routes, liveness, ICE, and cancellation.
 const std = @import("std");
 const endpoint = @import("../endpoint.zig");
 const identity = @import("../identity.zig");
@@ -533,7 +533,7 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
     }
 }
 
-test "draft2 config rejects incompatible role and static automatic path probing on ephemeral dialers" {
+test "octoii-relay.v1 config rejects incompatible role and static direct/automatic probing on ephemeral dialers" {
     const id_a = try Identity.fromSeed(@splat(0xD1));
     const id_b = (try Identity.fromSeed(@splat(0xD2))).peerId();
     var ep = try Endpoint.init(.{
@@ -544,58 +544,60 @@ test "draft2 config rejects incompatible role and static automatic path probing 
 
     const ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
 
-    // draft1 must reject explicit role.
+    // RelayConfig must NOT expose a protocol selector (sole octoii-relay.v1).
+    try std.testing.expect(!@hasField(@import("../transport/relay_client.zig").Config, "protocol"));
+
+    // Mismatched role must fail closed.
     try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft1, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .listener },
         .{ .remote = id_b, .logical = ip, .role = .dialer },
     ));
-    // draft2 with mismatched role must fail closed.
     try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
-        .{ .remote = id_b, .logical = ip, .role = .dialer },
-    ));
-    try std.testing.expectError(error.InvalidConfig, ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .listener },
     ));
-    // draft2 ephemeral dialer rejects static automatic path probing (no static direct UDP tuple).
+    // Ephemeral dialer rejects static automatic path probing and initial=.direct (no static direct UDP tuple).
     try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .dialer, .automatic = .{} },
     ));
-    // draft2 ephemeral dialer ICE opt-in: IceUnavailable without ICE backend, and rejects
+    try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
+        .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct },
+    ));
+    // Ephemeral dialer ICE opt-in: IceUnavailable without ICE backend, and rejects
     // initial=.direct or automatic!=null when ICE backend is enabled.
     if (!ice.enabled) {
         try std.testing.expectError(error.IceUnavailable, ep.attachRelay(
-            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = null },
+            .{ .address = ip, .server_name = "localhost", .role = null },
             .{ .remote = id_b, .logical = ip, .role = .dialer, .ice = .{} },
         ));
         try std.testing.expectError(error.IceUnavailable, ep.attachRelayPeers(
-            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            .{ .address = ip, .server_name = "localhost", .role = .listener },
             &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .ice = .{} }},
         ));
     } else {
         try std.testing.expectError(error.InvalidRoute, ep.attachRelay(
-            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+            .{ .address = ip, .server_name = "localhost", .role = .dialer },
             .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct, .ice = .{} },
         ));
         try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
-            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            .{ .address = ip, .server_name = "localhost", .role = .listener },
             &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .initial = .direct, .ice = .{} }},
         ));
         try std.testing.expectError(error.InvalidRoute, ep.attachRelayPeers(
-            .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .listener },
+            .{ .address = ip, .server_name = "localhost", .role = .listener },
             &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip, .automatic = .{}, .ice = .{} }},
         ));
     }
     // attachRelayPeers binds a stable listener; explicit dialer role is rejected.
     try std.testing.expectError(error.InvalidConfig, ep.attachRelayPeers(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         &.{.{ .remote = id_b, .listen_address = ip, .dial_address = ip }},
     ));
     try std.testing.expect(ep.relayStatus() == null);
 
-    // Truly insufficient max_queued_bytes (< probe.size = 1200) fails draft2 dialer attach
+    // Truly insufficient max_queued_bytes (< probe.size = 1200) fails dialer attach
     // with ResourceExhausted and zero leaked budget (without bypassing Limits.max_queued_bytes).
     var tiny_ep = try Endpoint.init(.{
         .identity = id_a,
@@ -604,7 +606,7 @@ test "draft2 config rejects incompatible role and static automatic path probing 
     });
     defer tiny_ep.deinit();
     try std.testing.expectError(error.ResourceExhausted, tiny_ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .dialer },
     ));
     try std.testing.expectEqual(@as(usize, 0), tiny_ep.budgetSnapshot().queued_bytes);
@@ -830,7 +832,6 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
     // Trigger WSS generation loss (`markRelayLost`): MUST detach all ephemeral routes,
     // close `conn_a` and `conn_b` with `ConnectionLost`, and emit ZERO UDP packets to `canary_sock`.
     var dummy_session = RelaySession{
-        .protocol = .draft2,
         .role = .listener,
         .listener = l,
     };
@@ -1546,7 +1547,6 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     var dummy_session = RelaySession{
-        .protocol = .draft2,
         .role = .listener,
         .listener = l,
     };
@@ -1880,7 +1880,6 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     //    - `r_a` (validated `.direct`) MUST SURVIVE with `relay_failed = true`, `wss_gen = 0`,
     //      `control_reserved_bytes = 0`, and continue exchanging QUIC stream data over `pipe_a`!
     var dummy_session = RelaySession{
-        .protocol = .draft2,
         .role = .listener,
         .listener = l,
     };
@@ -2063,10 +2062,10 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     var ptrs_b = [_]*path.Route{&route_b};
     var ptrs_u = [_]*path.Route{&route_u};
 
-    var sess_a = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_a, .client_routes = &ptrs_a };
-    var sess_b = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_b, .client_routes = &ptrs_b };
-    var sess_u = RelaySession{ .protocol = .draft2, .role = .dialer, .client = cl_u, .client_routes = &ptrs_u };
-    var sess_srv = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+    var sess_a = RelaySession{ .role = .dialer, .client = cl_a, .client_routes = &ptrs_a };
+    var sess_b = RelaySession{ .role = .dialer, .client = cl_b, .client_routes = &ptrs_b };
+    var sess_u = RelaySession{ .role = .dialer, .client = cl_u, .client_routes = &ptrs_u };
+    var sess_srv = RelaySession{ .role = .listener, .listener = l };
 
     cl_a.mutex.lockUncancelable(io);
     cl_a.port.routes = &ptrs_a;
@@ -2343,7 +2342,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     try std.testing.expectEqual(@as(usize, 0), st_srv.tracker.snapshot().queued_bytes);
 }
 
-test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, terminates with ConnectionLost on direct failure without gen-2 replay, and ignores stale-gen 0x04" {
+test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active direct, terminates with ConnectionLost on direct failure without gen-2 replay, and ignores stale-gen 0x04" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     const srv_id = try Identity.fromSeed(@splat(0xB1));
@@ -2455,7 +2454,6 @@ test "draft2 dialer 0x04(target, 0) fences direct_relay_lost on active direct, t
         .client_route = &cr,
     }};
     var cli_sess = RelaySession{
-        .protocol = .draft2,
         .role = .dialer,
         .client = cl,
         .client_routes = &cr_ptrs,
@@ -2886,7 +2884,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     gate.entered_delayed.waitUncancelable(io);
 
     // 4. Trigger `markRelayLost` while `r.active == .direct`, then advance Server S to gen 2!
-    var srv_sess = RelaySession{ .protocol = .draft2, .role = .listener, .listener = l };
+    var srv_sess = RelaySession{ .role = .listener, .listener = l };
     markRelayLost(st_srv, &srv_sess, error.ConnectionLost, true);
 
     l.mutex.lockUncancelable(io);
@@ -3098,7 +3096,7 @@ test "Stage 6A: synthetic relay listener privacy, service-swap rejection, and de
     }};
     var sess = RelaySession{
         .service_address = svc_a,
-        .protocol = .draft1,
+        .role = .dialer,
         .client = cl,
         .strict_routes = true,
         .client_routes = &ptrs,
@@ -5939,7 +5937,7 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             var resp_buf: [512]u8 = undefined;
             var w: std.Io.Writer = .fixed(&resp_buf);
             w.print(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol ++ "\r\n\r\n",
                 .{accept_key},
             ) catch return;
             buildWsFrame.tlsWrite(ssl, w.buffered()) catch return;
@@ -6032,7 +6030,6 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
         .address = srv_addr,
         .server_name = "localhost",
         .ca_file = ca_path_z,
-        .protocol = .draft2,
         .role = .listener,
         .timeout_ms = 5000,
     }, &relay_peers);
@@ -7120,7 +7117,7 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
             var resp_buf: [512]u8 = undefined;
             var w: std.Io.Writer = .fixed(&resp_buf);
             try w.print(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol ++ "\r\n\r\n",
                 .{accept_key},
             );
             const hdr = w.buffered();
@@ -7202,7 +7199,6 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
         .address = srv_addr,
         .server_name = "localhost",
         .ca_file = ca_path_z,
-        .protocol = .draft2,
         .role = .listener,
         .timeout_ms = 5000,
         .reconnect = .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 6 },
@@ -7321,8 +7317,7 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
         const init_res = ep_init.attachRelayPeers(.{
             .address = dead_addr,
             .server_name = "localhost",
-            .protocol = .draft2,
-            .role = .listener,
+                .role = .listener,
             .timeout_ms = 1000,
             .reconnect = .{ .initial_ms = 20, .max_ms = 100, .max_attempts = 4 },
         }, &peers_init);
@@ -7413,7 +7408,7 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
             var resp_buf: [512]u8 = undefined;
             var w: std.Io.Writer = .fixed(&resp_buf);
             w.print(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol_v2 ++ "\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol ++ "\r\n\r\n",
                 .{accept_key},
             ) catch return;
             const hdr = w.buffered();
@@ -7460,7 +7455,6 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
         .address = srv_addr,
         .server_name = "localhost",
         .ca_file = ca_path_z,
-        .protocol = .draft2,
         .role = .listener,
         .timeout_ms = 5000,
         .reconnect = .{ .initial_ms = 30, .max_ms = 120, .max_attempts = 4 },

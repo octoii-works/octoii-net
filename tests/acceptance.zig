@@ -1458,34 +1458,62 @@ test "multi-peer registration rolls back both port bindings when worker budget i
 }
 
 test "automatic path policy validates before allocating a port or attempting relay registration" {
-    var ep = try initEndpoint(.borrowed, .{});
-    defer ep.deinit();
-    const relay = net.RelayConfig{ .address = .{ .ip4 = .loopback(1) }, .server_name = "localhost" };
-    var binding = net.RelayBinding{
-        .remote = (try net.Identity.fromSeed(@splat(0x51))).peerId(),
-        .logical = .{ .ip4 = .loopback(1234) },
-        .role = .dialer,
-        .automatic = .{},
-        .initial = .direct,
-    };
-    const before = ep.budgetSnapshot();
-    try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, binding));
-    binding.initial = .relay;
-    for ([_]net.AutoPathConfig{
-        .{ .interval_ms = 0 },
-        .{ .timeout_ms = 0 },
-        .{ .timeout_ms = 2001 },
-        .{ .promote_after = 1 },
-        .{ .fail_after = 0 },
-        .{ .min_dwell_ms = 0 },
-    }) |policy| {
-        binding.automatic = policy;
+    // 1. Listener role validates initial=.relay and every AutoPathConfig bound without budget/worker drift.
+    {
+        var ep = try initEndpoint(.borrowed, .{ .listen_address = .{ .ip4 = .loopback(0) } });
+        defer ep.deinit();
+        const relay = net.RelayConfig{ .address = .{ .ip4 = .loopback(1) }, .server_name = "localhost" };
+        var binding = net.RelayBinding{
+            .remote = (try net.Identity.fromSeed(@splat(0x51))).peerId(),
+            .logical = .{ .ip4 = .loopback(1234) },
+            .role = .listener,
+            .automatic = .{},
+            .initial = .direct,
+        };
+        const before = ep.budgetSnapshot();
         try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, binding));
+        binding.initial = .relay;
+        for ([_]net.AutoPathConfig{
+            .{ .interval_ms = 0 },
+            .{ .timeout_ms = 0 },
+            .{ .timeout_ms = 2001 },
+            .{ .promote_after = 1 },
+            .{ .fail_after = 0 },
+            .{ .min_dwell_ms = 0 },
+        }) |policy| {
+            binding.automatic = policy;
+            try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, binding));
+        }
+        const after = ep.budgetSnapshot();
+        try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
+        try std.testing.expectEqual(before.active_workers, after.active_workers);
+        try std.testing.expectEqual(before.active_timers, after.active_timers);
     }
-    const after = ep.budgetSnapshot();
-    try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
-    try std.testing.expectEqual(0, after.active_workers);
-    try std.testing.expectEqual(0, after.active_timers);
+
+    // 2. Non-listening ephemeral dialer rejects static automatic/initial=.direct before allocating any port or worker.
+    {
+        var ep = try initEndpoint(.borrowed, .{});
+        defer ep.deinit();
+        const relay = net.RelayConfig{ .address = .{ .ip4 = .loopback(1) }, .server_name = "localhost" };
+        const before = ep.budgetSnapshot();
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, .{
+            .remote = (try net.Identity.fromSeed(@splat(0x52))).peerId(),
+            .logical = .{ .ip4 = .loopback(1234) },
+            .role = .dialer,
+            .automatic = .{},
+            .initial = .relay,
+        }));
+        try std.testing.expectError(error.InvalidRoute, ep.attachRelay(relay, .{
+            .remote = (try net.Identity.fromSeed(@splat(0x52))).peerId(),
+            .logical = .{ .ip4 = .loopback(1234) },
+            .role = .dialer,
+            .initial = .direct,
+        }));
+        const after = ep.budgetSnapshot();
+        try std.testing.expectEqual(before.tracked_memory_bytes, after.tracked_memory_bytes);
+        try std.testing.expectEqual(@as(u32, 0), after.active_workers);
+        try std.testing.expectEqual(@as(u32, 0), after.active_timers);
+    }
 }
 
 fn patternByte(pos: usize) u8 {
