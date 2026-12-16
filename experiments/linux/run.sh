@@ -824,6 +824,9 @@ if [[ "$WITH_ICE" == "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Run the same replay as the macOS release check and log both digests.
+zig build exp-sim -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
+
 # 2. External Consumers (minimal + public API contract, default & optional ICE)
 # ---------------------------------------------------------------------------
 echo ">>> [2/5] External consumers (minimal + Stage 5C public API contract)"

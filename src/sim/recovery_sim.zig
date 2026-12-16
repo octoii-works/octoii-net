@@ -117,7 +117,8 @@ pub const FaultInjection = struct {
 /// `cross_gen_misdeliveries`, and `duplicate_app_deliveries` are computed from real traffic
 /// rather than hardcoded zeros.
 pub const RecoveryObserver = struct {
-    pub const max_audited_reqs = 256;
+    // The CLI accepts up to 365 days, with at most six application requests per day.
+    pub const max_audited_reqs = 365 * 6;
 
     const SentReqAudit = struct {
         used: bool = false,
@@ -136,7 +137,7 @@ pub const RecoveryObserver = struct {
     peer_revoked: bool = false,
     revoke_epoch: u64 = 0,
     sent_reqs: [max_audited_reqs]SentReqAudit = @splat(.{}),
-    next_evict_idx: usize = 0,
+    audit_overflow: bool = false,
 
     // Real audited violation counters (MUST all be 0 on healthy runs; proven non-zero by negative controls).
     app_requests_replayed: u64 = 0,
@@ -187,10 +188,9 @@ pub const RecoveryObserver = struct {
                 break;
             }
         }
-        const target = slot orelse blk: {
-            const idx = self.next_evict_idx % max_audited_reqs;
-            self.next_evict_idx += 1;
-            break :blk &self.sent_reqs[idx];
+        const target = slot orelse {
+            self.audit_overflow = true;
+            return;
         };
         target.* = .{
             .used = true,
@@ -259,6 +259,7 @@ pub const RecoveryObserver = struct {
     }
 
     pub fn checkInvariants(self: *const RecoveryObserver) !void {
+        if (self.audit_overflow) return error.AuditCapacityExceeded;
         if (self.app_requests_replayed > 0) return error.AppReplayDetected;
         if (self.post_revoke_deliveries > 0) return error.PostRevokeDeliveryDetected;
         if (self.wrong_identity_deliveries > 0 or !self.identity_preserved) return error.WrongIdentityDeliveryDetected;
@@ -1545,4 +1546,19 @@ test "S3 M1 negative control 4: bypassed generation fence fails with CrossGenMis
     try std.testing.expectEqual(@as(u64, 2), w.machine.status.generation);
     try std.testing.expectEqual(@as(u64, 1), w.observer.cross_gen_misdeliveries);
     try std.testing.expectError(error.CrossGenMisdeliveryDetected, w.observer.checkInvariants());
+}
+
+test "full audit history catches a late duplicate and fails closed on overflow" {
+    const peer = (try identity.Identity.fromSeed(@splat(0xB2))).peerId();
+    var audit = RecoveryObserver.init(peer);
+    audit.observeGenerationInstalled(1);
+    const first = AppEnvelope{ .req_id = 1, .send_generation = 1, .tx_seq = 1, .payload_byte = 42 };
+    audit.observeEmit(1, 1, 1, 0);
+    audit.observeReceiverAccept(first, 0, peer, peer);
+    for (2..RecoveryObserver.max_audited_reqs + 1) |id| audit.observeEmit(id, id, 1, 0);
+    try audit.checkInvariants();
+    audit.observeReceiverAccept(first, 0, peer, peer);
+    try std.testing.expectError(error.DuplicateAppDeliveryDetected, audit.checkInvariants());
+    audit.observeEmit(99999, 99999, 1, 0);
+    try std.testing.expectError(error.AuditCapacityExceeded, audit.checkInvariants());
 }
