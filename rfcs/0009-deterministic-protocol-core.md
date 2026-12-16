@@ -1,6 +1,6 @@
 # RFC-0009 — Deterministic protocol decisions for 0.3.0
 
-**Status** — Design target. [RFC-0006](0006-endpoint-reactor.md) defines the executor. This RFC defines the boundary between that executor and the protocol logic Net owns.
+**Status** — Active in 0.3.0 (S1, S2, S2 follow-up, and S3 implemented; S4/S5 remain independent experiments). [RFC-0006](0006-endpoint-reactor.md) defines the executor. This RFC defines the boundary between that executor and the protocol logic Net owns.
 
 ## What changes for a caller?
 
@@ -30,7 +30,7 @@ A retry concerns registration only. Never replay an application request. Next ap
 
 ## S2 follow-up. Endpoint progress under ordinary load (P0)
 
-**Proposed for 0.3.0.** Complete the first recovery slice before this work. Reproduce contention on the 0.2.0 baseline, implement the smallest sufficient admission and wake contract, then carry the scenarios into S3 replay.
+**Implemented for 0.3.0.** Contention was reproduced against the 0.2.0 baseline, the partitioned capacity and `CapacityUnavailable` wake contract (including cumulative 4 KiB initial-read allowance, non-blocking `Stream.setClass` and `Connection.isClosed`, and one-shot `submitWatchConnection`/`submitWatchStream`) was implemented and verified on real loopback and multi-process endpoints, and the same capacity-return and cancel/revoke scenarios are carried into S3 deterministic replay.
 
 ### Scope of the guarantee
 
@@ -63,6 +63,16 @@ Start the virtual clock at zero. Order inputs by timestamp and a recorded sequen
 Record the seed, input trace, clock values and action sequence. Replaying the same trace must yield the same observable results. Limit turns without time or state progress so a busy loop produces a finite failure report. Include loss, reordering, duplication, queue exhaustion, interface changes and stale completions. Exercise a month of virtual time and repeated handovers without wall-clock sleeps.
 
 Check that resource reservations balance, each accepted operation settles exactly once, revoked peers receive no new delivery and a failed path never changes the approved identity. Keep real socket, power, interoperability and endurance checks alongside simulation.
+
+### Implemented S3 boundary and replay contract
+
+The deterministic simulator (`zig build exp-sim`, accepting optional `-Dsim-seed=<u64>`, `-Dsim-days=<1..365>`, and `-Dsim-scenario=<all|30day|capacity>`) requires zero OpenSSL linkage, zero `libjuice` linkage, zero OS sockets, and zero wall-clock sleeps. It maintains an explicit separation between real production logic and the simulated environment:
+
+| Layer | What executes | Guarantee |
+| --- | --- | --- |
+| **Production logic (single implementation)** | Relay registration recovery state machine, adaptive direct-path probe state machine, 1,200 B HMAC-SHA256 probe framing and verification, `octoii-relay.v1` WebSocket framing and control parsing, `BudgetTracker` and budgeted allocation accounting, partitioned operation slot table, protected buffer pool and capacity-return wakes, completion event ring, `PeerAddress` UTC expiry filtering, and Ed25519 `Identity`/`PeerId` pinning | Exact same transition functions and accounting rules run in production endpoints and in deterministic replay — zero duplicate state machines. |
+| **Simulated environment** | Zero-origin monotonic virtual clock with separate OS suspend/resume jumps, bounded `(timestamp, sequence)` ordered event queue, fixed-seed PRNG packet link (loss, delay, reordering, duplication, blackhole), synthetic host drain/waker observer, and finite zero-progress busy-loop guard | Replaying the same seed and input sequence produces a bit-identical SHA-256 trace digest, exact final resource balances of zero, exact-once operation settlement, zero post-revocation deliveries, zero automatic application replays, and finite failure reports on stagnant loops. |
+| **Outside S3 scope (verified live)** | OpenSSL QUIC state machine and TLS handshake, kernel UDP/TCP sockets and `kqueue`/`epoll` readiness, standalone Go `octoii-relay` server, and optional `libjuice` ICE | Validated alongside S3 by real loopback, multi-process, impairment, and external host-loop verification suites (see [RFC-0005](0005-verification-and-roadmap.md)). |
 
 ## S4 and S5. Independent experiments
 

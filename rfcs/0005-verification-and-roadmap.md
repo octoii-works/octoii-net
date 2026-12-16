@@ -48,6 +48,8 @@ All core and scenario suites are exposed as path-free build targets:
 | `zig build exp-multi-process` | Multi-process shared-identity (`octoii-relay.v1`) listener + ephemeral dialers E2E suite. |
 | `zig build exp-multi-process-impair -Dlibjuice-prefix=<prefix>` | Multi-process `octoii-relay.v1` impairment, quota rejection, and concurrent stress suite. |
 | `zig build exp-pairing-isolation` | Dual-ALPN first-pairing, invitation closure, and target-bound same-identity re-pairing isolation suite. |
+| `zig build exp-host-loop` | Independent `kqueue`/`epoll` external consumer proving `HostWaker`, budgeted `drainEvents`, reliable rearm, and S2.1 capacity isolation. |
+| `zig build exp-sim` | Deterministic virtual-clock simulation and bit-identical SHA-256 replay of production recovery, probing, framing, and S2.1 capacity/cancel/revoke logic across 30 virtual days with zero sockets or wall-clock sleeps (supports `-Dsim-seed`, `-Dsim-days`, `-Dsim-scenario`). |
 | `go test -race` | Standalone Go Relay protocol, quota, return-route authorization, and race-detector suite (run from the Relay Go module directory). |
 
 ### Release Packaging and Hygiene Invariants
