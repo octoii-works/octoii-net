@@ -170,6 +170,7 @@ All design specifications, wire formats, operational guides, and verification co
 | [RFC-0006](rfcs/0006-endpoint-reactor.md) | Per-Endpoint Single-Reactor Execution Model | Active in 0.2.0 | Single-writer per-Endpoint Reactor unifying Direct, steady-state Relay WSS, and ICE wakeups; multi-socket nearest-deadline wait; strict callback isolation; non-blocking cancel; and quantitative gates. |
 | [RFC-0007](rfcs/0007-reactor-library-evaluation.md) | Reactor and Protocol Library Evaluation | Research | Cross-thread wake measurements, protocol ownership and criteria for adopting a dependency. |
 | [RFC-0008](rfcs/0008-long-term-architecture.md) | Long-Term Architecture | Design direction | Core ownership, Sans-I/O, dependency decisions and adoption criteria. |
+| [RFC-0009](rfcs/0009-deterministic-protocol-core.md) | Deterministic Protocol Core | Design target | Explicit time, bounded actions, recovery and deterministic replay for 0.3.0. |
 
 ---
 

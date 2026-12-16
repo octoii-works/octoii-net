@@ -33,11 +33,14 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 
 | Priority | Outcome | Acceptance test |
 | --- | --- | --- |
-| E · 0.3.0 | Enforce local network policy | A Relay-only endpoint emits no direct probes or STUN. A restricted endpoint uses the specified interface across reconnects and wake. Unsupported restrictions fail explicitly. Test ordinary VPN reachability separately from strict interface enforcement. |
-| F · 0.4.0 | Pair through a self-hosted Relay | With direct UDP blocked, a previously unknown phone can pair with a provisioned host. Close the invitation, restart both sides and reconnect. Revoke the phone, then allow only a targeted re-pairing attempt through the same stable listener. Execution remains denied until fresh approval is durable. |
-| G · 0.5.0 | Verify real network transitions | Use separate devices on LAN, home broadband, cellular, CGNAT, existing VPNs and IPv4/IPv6 networks. Record the actual path, interruption duration, stream continuity and recovery after sleep. Account for Windows, iOS and Android results independently. |
-| H · 0.5.0 | Offer opt-in nearby discovery | Opening a pairing window lets a nearby device discover a candidate. Closing it stops the associated announcements. Discovery alone never approves a peer. |
-| I · 0.6.0 | Connect an existing service | Reach a single authorized TCP service from an unmodified client. Verify destination binding, local caller isolation, backpressure and revocation. Use those results to decide whether local clients need a shared process (Octoii Net Daemon). |
+| S · 0.3.0 | [Deterministic protocol core](rfcs/0009-deterministic-protocol-core.md) | Replay network changes, cancellation and recovery with explicit time and bounded actions. Use the same logic in production. ICE and QUIC replacement trials remain independent. |
+| E · 0.4.0 | Enforce local network policy | A Relay-only endpoint emits no direct probes or STUN. A restricted endpoint uses the specified interface across reconnects and wake. Unsupported restrictions fail explicitly. Test ordinary VPN reachability separately from strict interface enforcement. |
+| F · 0.5.0 | Pair through a self-hosted Relay | With direct UDP blocked, a previously unknown phone can pair with a provisioned host. Close the invitation, restart both sides and reconnect. Revoke the phone, then allow only a targeted re-pairing attempt through the same stable listener. Execution remains denied until fresh approval is durable. |
+| G · 0.6.0 | Verify real networks and evaluate UDP Relay | Compare UDP and WSS under impairment. Use separate devices on LAN, home broadband, cellular, CGNAT, existing VPNs and IPv4/IPv6 networks. Record the actual path, interruption duration, stream continuity and recovery after sleep. Account for Windows, iOS and Android results independently. |
+| H · 0.7.0 | Offer opt-in nearby discovery | Opening a pairing window lets a nearby device discover a candidate. Closing it stops the associated announcements. Discovery alone never approves a peer. |
+| I · 0.7.0 | Connect an existing service | Reach a single authorized TCP service from an unmodified client. Verify destination binding, local caller isolation, backpressure and revocation. Use those results to decide whether local clients need a shared process (Octoii Net Daemon). |
+| 0.8.0 | Evaluate Zig Relay and C ABI | Require cross-implementation parity, rollback and explicit ownership across the ABI. |
+| 0.9.0 | Stabilize compatibility | Rehearse upgrades, publish compatibility guarantees and resolve performance regressions. |
 | J · Future | Add optional Control Plane integration | Resolve a service name to an expected identity and permitted routes. Reject stale authorization and silent identity replacement. Show that an independently configured local deployment still works without a hosted account. |
 
 ## Long-term transport work
