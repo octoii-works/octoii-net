@@ -10,12 +10,14 @@ const builtin = @import("builtin");
 const recovery_sim = @import("sim/recovery_sim.zig");
 const capacity_sim = @import("sim/capacity_sim.zig");
 const dial_sim = @import("sim/dial_sim.zig");
+const admission_probe_sim = @import("sim/admission_probe_sim.zig");
 
 const Scenario = enum {
     all,
     thirty_day,
     capacity,
     dial,
+    admission_probe,
 };
 
 fn formatDigestHex(digest: [32]u8, out: *[64]u8) []const u8 {
@@ -57,6 +59,8 @@ pub fn main(init: std.process.Init) !void {
                 scenario = .capacity;
             } else if (std.mem.eql(u8, args[i], "dial")) {
                 scenario = .dial;
+            } else if (std.mem.eql(u8, args[i], "admission-probe")) {
+                scenario = .admission_probe;
             } else {
                 return error.InvalidScenario;
             }
@@ -72,8 +76,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, adaptive.State, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
-        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver
+        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine, admission_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
     , .{
@@ -288,6 +292,71 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    if (scenario == .all or scenario == .admission_probe) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const a1 = try admission_probe_sim.runCombinedAdmissionProbeReplay(io, seed);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (a1.stale_gen_deliveries != 0 or a1.post_revoke_deliveries != 0 or a1.disallowed_ice_admissions != 0 or
+            a1.premature_liveness_timeouts != 0 or a1.missed_half_timeout_retries != 0 or
+            a1.stale_net_gen_accepts != 0 or a1.unsent_false_misses != 0)
+        {
+            return error.SecurityInvariantViolation;
+        }
+        if (a1.final_queued_bytes != 0 or a1.final_active_timers != 0) return error.ResourceImbalance;
+        if (a1.stale_gen_fenced == 0 or a1.revoked_fenced == 0 or a1.ice_downgrade_fenced == 0 or
+            a1.wss_gen_fenced == 0 or a1.liveness_budget_defers == 0 or a1.liveness_queued_expiries == 0 or
+            a1.liveness_half_retries == 0 or a1.liveness_forged_rejected == 0 or a1.liveness_dead_reclaims == 0 or
+            a1.adaptive_unsent_cancels == 0 or a1.adaptive_net_invalidations == 0 or a1.equal_ts_cases == 0)
+        {
+            return error.InsufficientCoverage;
+        }
+        if (a1.max_stagnant_turns >= 16) return error.ExcessiveStagnation;
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(a1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const a2 = try admission_probe_sim.runCombinedAdmissionProbeReplay(io, seed);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &a1.digest, &a2.digest)) return error.ReplayDigestMismatch;
+            if (a1.trace_records != a2.trace_records) return error.ReplayCounterMismatch;
+        }
+
+        std.debug.print(
+            "[ADMISSION-PROBE] PASS wall_ms={d} replay_wall_ms={d} trace={d} fence_gen/rev/ice/wss={d}/{d}/{d}/{d} live_defer/qexp/retry/forged/dead={d}/{d}/{d}/{d}/{d} adapt_unsent/netgen={d}/{d} eq_ts={d} viol={d}/{d}/{d}/{d}/{d}/{d}/{d} final_q/t={d}/{d} sha256={s}\n",
+            .{
+                wall1_ms,
+                replay_wall_ms,
+                a1.trace_records,
+                a1.stale_gen_fenced,
+                a1.revoked_fenced,
+                a1.ice_downgrade_fenced,
+                a1.wss_gen_fenced,
+                a1.liveness_budget_defers,
+                a1.liveness_queued_expiries,
+                a1.liveness_half_retries,
+                a1.liveness_forged_rejected,
+                a1.liveness_dead_reclaims,
+                a1.adaptive_unsent_cancels,
+                a1.adaptive_net_invalidations,
+                a1.equal_ts_cases,
+                a1.stale_gen_deliveries,
+                a1.post_revoke_deliveries,
+                a1.disallowed_ice_admissions,
+                a1.premature_liveness_timeouts,
+                a1.missed_half_timeout_retries,
+                a1.stale_net_gen_accepts,
+                a1.unsent_false_misses,
+                a1.final_queued_bytes,
+                a1.final_active_timers,
+                hex,
+            },
+        );
+    }
+
     std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
 }
 
@@ -296,4 +365,5 @@ test {
     _ = recovery_sim;
     _ = capacity_sim;
     _ = dial_sim;
+    _ = admission_probe_sim;
 }

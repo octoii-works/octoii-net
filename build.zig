@@ -306,7 +306,7 @@ pub fn build(b: *std.Build) void {
 
     const sim_seed = b.option([]const u8, "sim-seed", "Fixed PRNG seed (decimal or 0x hex) for exp-sim deterministic replay");
     const sim_days = b.option([]const u8, "sim-days", "Virtual days (1..365, default 30) for exp-sim 30-day recovery scenario");
-    const sim_scenario = b.option([]const u8, "sim-scenario", "Scenario selector for exp-sim (all, 30day, capacity, dial)");
+    const sim_scenario = b.option([]const u8, "sim-scenario", "Scenario selector for exp-sim (all, 30day, capacity, dial, admission-probe)");
     const sim_mod = b.createModule(.{
         .root_source_file = b.path("src/sim_cli.zig"),
         .target = target,

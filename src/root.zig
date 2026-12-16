@@ -102,5 +102,6 @@ test {
     _ = @import("sim/recovery_sim.zig");
     _ = @import("sim/capacity_sim.zig");
     _ = @import("sim/dial_sim.zig");
+    _ = @import("sim/admission_probe_sim.zig");
     @import("std").testing.refAllDecls(@This());
 }
