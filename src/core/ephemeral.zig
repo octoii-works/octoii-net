@@ -3,6 +3,7 @@ const std = @import("std");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const liveness_mod = @import("../routing/liveness.zig");
 const ice = @import("../ice/agent.zig");
 const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
@@ -24,16 +25,7 @@ pub const default_ephemeral_liveness_quiet_ms: u32 = 5_000;
 pub const default_ephemeral_liveness_timeout_ms: u32 = 2_500;
 pub const default_ephemeral_idle_ttl_ms: u32 = 2_000;
 
-pub const LivenessState = enum {
-    /// Quiet period not reached yet (or last probe succeeded / could not enqueue locally).
-    idle,
-    /// Probe packet is queued in `liveness_pending_pkt` awaiting actual WSS write;
-    /// peer reply deadline has NOT started yet.
-    queued,
-    /// Probe packet was written to WSS by `runRelayLink`; awaiting authenticated
-    /// `probe.success` before `liveness_deadline_ns`.
-    sent,
-};
+pub const LivenessState = liveness_mod.Phase;
 
 /// Isolated per-instance server-side QUIC receive/send context for one `octoii-relay.v1`
 /// ephemeral dialer `(peer, route_id != 0)` bound to a specific WSS session generation.
@@ -76,21 +68,18 @@ pub const EphemeralRelayRoute = struct {
     /// traffic or silent re-attachment to a new WSS generation while letting the already
     /// validated `.direct` connection continue until direct fails or closes.
     relay_failed: bool = false,
-    /// Authenticated liveness probe state (protected by `l.mutex`) used to reclaim
+    /// Authenticated liveness probe state machine (protected by `l.mutex`) used to reclaim
     /// silently vanished peers even without FIN or Relay `0x04`, while keeping healthy
     /// idle streams alive. Strictly separates local enqueue, queued-in-memory, and
-    /// WSS-sent states so local budget pressure never causes false disconnects.
-    liveness_state: LivenessState = .idle,
-    liveness_tx: probe.Tx = @splat(0),
+    /// WSS-sent states via pure-Zig `liveness.Machine` so local budget pressure never
+    /// causes false disconnects.
+    liveness: liveness_mod.Machine = .{},
     liveness_conn: ?*ConnectionState = null,
     /// Pre-reserved `probe.size` bytes accounted inside `endpoint.tracker.queued_bytes`
     /// while this ephemeral route is attached so normal data saturation cannot starve
     /// liveness probes. Released immediately on detach / release.
     control_reserved_bytes: usize = 0,
     liveness_pending_pkt: ?path.Packet = null,
-    liveness_next_ns: i96 = 0,
-    liveness_deadline_ns: i96 = 0,
-    liveness_attempts: u8 = 0,
     packets: [32]path.Packet = undefined,
     head: usize = 0,
     count: usize = 0,
@@ -180,7 +169,7 @@ pub const EphemeralRelayRoute = struct {
     pub fn receiveDirect(self: *const EphemeralRelayRoute, now_ns: i96) bool {
         if (self.revoked or self.failed or self.detached or self.carrier == null) return false;
         if (self.active == .direct) return true;
-        if (self.auto) |state| return now_ns < state.peer_check_until;
+        if (self.auto) |state| return state.isPeerDirectReceiveAllowed(now_ns);
         return false;
     }
 
@@ -229,35 +218,34 @@ pub const EphemeralRelayRoute = struct {
         if (self.popControlPacket()) |_| {}
     }
 
+    pub fn livenessConfig(l: *const ListenerEngine) liveness_mod.Config {
+        return .{
+            .quiet_ms = l.ephemeral_liveness_quiet_ms,
+            .timeout_ms = l.ephemeral_liveness_timeout_ms,
+        };
+    }
+
+    pub fn nextLivenessDeadlineNs(self: *const EphemeralRelayRoute, l: *const ListenerEngine) ?i96 {
+        const pending_exp: ?i96 = if (self.liveness_pending_pkt) |cp| cp.expires else null;
+        return self.liveness.nextDeadlineNs(self.last_activity_ns, pending_exp, livenessConfig(l));
+    }
+
     pub fn confirmLivenessSentLocked(self: *EphemeralRelayRoute, tx: probe.Tx, sent_ns: i96, timeout_ns: i96) void {
         if (self.failed or self.relay_failed or self.revoked or self.detached or self.active != .relay) return;
-        if (!std.crypto.timing_safe.eql(probe.Tx, self.liveness_tx, tx)) return;
-        if (self.liveness_state == .queued) {
-            self.liveness_state = .sent;
-            self.liveness_attempts = 1;
-            self.liveness_next_ns = sent_ns + @divTrunc(timeout_ns, 2);
-            self.liveness_deadline_ns = sent_ns + timeout_ns;
-        }
+        _ = self.liveness.confirmSent(tx, sent_ns, timeout_ns);
     }
 
     pub fn cancelQueuedLivenessLocked(self: *EphemeralRelayRoute, tx: probe.Tx) void {
-        if (self.liveness_state == .queued and std.crypto.timing_safe.eql(probe.Tx, self.liveness_tx, tx)) {
+        if (self.liveness.cancelQueued(tx)) {
             self.clearControlPacket();
-            self.liveness_state = .idle;
             self.liveness_conn = null;
-            self.liveness_attempts = 0;
-            self.liveness_deadline_ns = 0;
-            self.liveness_next_ns = 0;
         }
     }
 
     pub fn resetLivenessLocked(self: *EphemeralRelayRoute) void {
         self.clearControlPacket();
-        self.liveness_state = .idle;
+        self.liveness.reset();
         self.liveness_conn = null;
-        self.liveness_attempts = 0;
-        self.liveness_deadline_ns = 0;
-        self.liveness_next_ns = 0;
     }
 
     pub fn enqueuePacket(self: *EphemeralRelayRoute, io: std.Io, bytes: []const u8) void {
@@ -422,14 +410,14 @@ pub fn findOrCreateEphemeralRouteLocked(
 }
 
 pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
-    if (r.liveness_state == .idle) return;
-    const expected_tx = r.liveness_tx;
+    if (r.liveness.phase == .idle) return;
     for (l.connections.items) |conn| {
         if (conn.closed or conn.ephemeral_route != r) continue;
         const keys = conn.probeKeys() orelse continue;
         const msg = probe.verify(data, keys.receive) orelse continue;
-        if (msg.kind == .success and std.crypto.timing_safe.eql(probe.Tx, expected_tx, msg.tx)) {
-            r.resetLivenessLocked();
+        if (msg.kind == .success and r.liveness.verifyReply(msg.tx)) {
+            r.clearControlPacket();
+            r.liveness_conn = null;
             r.last_activity_ns = now_ns;
             return;
         }
@@ -442,7 +430,7 @@ pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, d
 pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) bool {
     const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
     const max_unconnected_ns: i96 = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
-    const quiet_before_probe_ns: i96 = @as(i96, l.ephemeral_liveness_quiet_ms) * std.time.ns_per_ms;
+    const liveness_cfg = EphemeralRelayRoute.livenessConfig(l);
     var did_work = false;
 
     var i: usize = 0;
@@ -477,62 +465,46 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
                     }
                 }
             }
-            if (live_keys) |keys| {
-                switch (r.liveness_state) {
-                    .idle => {
-                        if ((now_ns - r.last_activity_ns) >= quiet_before_probe_ns) {
-                            var tx: probe.Tx = undefined;
-                            ep.io.random(&tx);
-                            var pkt: [probe.size]u8 = undefined;
-                            probe.request(&pkt, tx, keys.send);
-                            // Only transition to `.queued` if BudgetTracker admits the control packet.
-                            // Under local queue saturation we stay `.idle` and retry later (zero false close).
-                            if (r.enqueueControlPacket(ep.io, &pkt)) {
-                                r.liveness_state = .queued;
-                                r.liveness_tx = tx;
-                                r.liveness_conn = live_conn;
-                                r.liveness_attempts = 0;
-                                r.liveness_deadline_ns = 0;
-                                r.liveness_next_ns = 0;
-                                did_work = true;
-                            } else {
-                                // Budget temporarily full: back off 50ms instead of spinning at 0ms deadline.
-                                r.liveness_next_ns = now_ns +| 50 * std.time.ns_per_ms;
-                            }
-                        }
-                    },
-                    .queued => {
-                        // Waiting for `runRelayLink` to transmit on WSS; peer timeout has NOT started.
-                        // If the queued probe expired before WSS write, refund budget and return to `.idle`.
-                        if (r.liveness_pending_pkt) |p| {
-                            if (now_ns >= p.expires) {
-                                r.resetLivenessLocked();
-                                did_work = true;
-                            }
-                        } else {
-                            // Control packet was popped by `runRelayLink` and is currently in-flight to WSS;
-                            // `runRelayLink` will call `confirmLivenessSentLocked` or `cancelQueuedLivenessLocked`.
-                        }
-                    },
-                    .sent => {
-                        if (now_ns >= r.liveness_deadline_ns) {
-                            r.failed = true;
-                            stale_or_bad = true;
-                            did_work = true;
-                        } else if (r.liveness_attempts < 2 and now_ns >= r.liveness_next_ns and r.liveness_pending_pkt == null) {
-                            var pkt: [probe.size]u8 = undefined;
-                            probe.request(&pkt, r.liveness_tx, keys.send);
-                            if (r.enqueueControlPacket(ep.io, &pkt)) {
-                                r.liveness_attempts += 1;
-                                r.liveness_next_ns = r.liveness_deadline_ns;
-                                did_work = true;
-                            }
-                        }
-                    },
-                }
-            } else if (r.liveness_state == .idle and (now_ns - r.last_activity_ns) >= quiet_before_probe_ns) {
-                // No live connection with exporter keys yet; back off 50ms so nearest-deadline wait never spins.
-                r.liveness_next_ns = now_ns +| 50 * std.time.ns_per_ms;
+            const pending_exp: ?i96 = if (r.liveness_pending_pkt) |p| p.expires else null;
+            switch (r.liveness.tick(now_ns, r.last_activity_ns, live_keys != null, pending_exp, liveness_cfg)) {
+                .wait => {},
+                .send_initial => {
+                    const keys = live_keys.?;
+                    var tx: probe.Tx = undefined;
+                    ep.io.random(&tx);
+                    var pkt: [probe.size]u8 = undefined;
+                    probe.request(&pkt, tx, keys.send);
+                    // Only transition to `.queued` if BudgetTracker admits the control packet.
+                    // Under local queue saturation we stay `.idle` and retry later (zero false close).
+                    if (r.enqueueControlPacket(ep.io, &pkt)) {
+                        r.liveness.onInitialQueued(tx);
+                        r.liveness_conn = live_conn;
+                        did_work = true;
+                    } else {
+                        r.liveness.onEnqueueRejected(now_ns, liveness_cfg);
+                    }
+                },
+                .expired_queued => {
+                    r.clearControlPacket();
+                    r.liveness_conn = null;
+                    did_work = true;
+                },
+                .send_retry => {
+                    const keys = live_keys.?;
+                    var pkt: [probe.size]u8 = undefined;
+                    probe.request(&pkt, r.liveness.tx, keys.send);
+                    if (r.enqueueControlPacket(ep.io, &pkt)) {
+                        r.liveness.onRetryQueued();
+                        did_work = true;
+                    } else {
+                        r.liveness.onEnqueueRejected(now_ns, liveness_cfg);
+                    }
+                },
+                .dead_timeout => {
+                    r.failed = true;
+                    stale_or_bad = true;
+                    did_work = true;
+                },
             }
         }
 
@@ -602,9 +574,7 @@ pub fn receiveEphemeralDirectLocked(ep: *EndpointState, l: *ListenerEngine, r: *
         const message = probe.verify(data, keys.receive) orelse continue;
         switch (message.kind) {
             .request => {
-                if (now_ns < state.respond_at) return;
-                state.respond_at = now_ns + 50 * std.time.ns_per_ms;
-                state.peer_check_until = now_ns + @as(i96, state.config.interval_ms) * 3 * std.time.ns_per_ms;
+                if (!state.handleRequest(now_ns)) return;
                 var buf: [probe.size]u8 = undefined;
                 probe.success(&buf, message.tx, keys.send, r.logical);
                 if (r.carrier) |car| car.send(car.context, &buf);
@@ -686,18 +656,21 @@ pub fn tickEphemeralIceLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i9
                         const keys = conn.probeKeys() orelse continue;
                         var tx: probe.Tx = undefined;
                         ep.io.random(&tx);
-                        if (!state.start(now_ns, tx, &ep.tracker)) break;
-                        var packet: [probe.size]u8 = undefined;
-                        probe.request(&packet, tx, keys.send);
-                        if (r.carrier) |car| car.send(car.context, &packet);
-                        r.probe_cursor = idx;
-                        sent = true;
-                        out.did_work = true;
+                        if (r.carrier) |car| {
+                            if (!state.start(now_ns, tx, &ep.tracker)) break;
+                            var packet: [probe.size]u8 = undefined;
+                            probe.request(&packet, tx, keys.send);
+                            car.send(car.context, &packet);
+                            r.probe_cursor = idx;
+                            sent = true;
+                            out.did_work = true;
+                            break;
+                        }
                         break;
                     }
                 }
-                if (!sent) {
-                    state.next = now_ns + 100 * std.time.ns_per_ms;
+                if (!sent and state.challenge == null) {
+                    state.deferIdle(now_ns);
                 }
             },
         }

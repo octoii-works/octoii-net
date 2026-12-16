@@ -1109,7 +1109,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
                 const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
                 eng.mutex.lockUncancelable(my_io);
                 if (!route.detached and !route.failed and !route.revoked) {
-                    if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                    if (route.liveness.phase == .idle) route.last_activity_ns = now_ns;
                     _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                     eng.cond.broadcast(my_io);
                     eng.reactor_wake.signal();
@@ -1123,7 +1123,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
                 eng.mutex.lockUncancelable(my_io);
                 const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
                     is_ctrl = true;
-                    ctrl_tx = route.liveness_tx;
+                    ctrl_tx = route.liveness.tx;
                     timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
                     break :blk cp;
                 } else route.popPacket();
@@ -1252,7 +1252,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
     var saw_queued = false;
     for (0..60) |_| {
         l.mutex.lockUncancelable(io);
-        if (r_idle.liveness_state == .queued and r_idle.liveness_pending_pkt != null) {
+        if (r_idle.liveness.phase == .queued and r_idle.liveness_pending_pkt != null) {
             r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
             l.reactor_wake.signal();
             saw_queued = true;
@@ -1284,14 +1284,14 @@ test "ephemeral liveness reclaims silently vanished established client without F
         if (r_dead.popControlPacket()) |cp| {
             const now_s = std.Io.Clock.awake.now(io).nanoseconds;
             if (now_s < cp.expires) {
-                r_dead.confirmLivenessSentLocked(r_dead.liveness_tx, now_s, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
+                r_dead.confirmLivenessSentLocked(r_dead.liveness.tx, now_s, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
                 l.reactor_wake.signal();
             }
         }
-        if (!injected_forged and r_dead.liveness_state == .sent) {
+        if (!injected_forged and r_dead.liveness.phase == .sent) {
             var forged: [probe.size]u8 = undefined;
             const wrong_key: probe.Key = @splat(0xFF);
-            probe.success(&forged, r_dead.liveness_tx, wrong_key, logical);
+            probe.success(&forged, r_dead.liveness.tx, wrong_key, logical);
             handleEphemeralProbeLocked(l, r_dead, &forged, std.Io.Clock.awake.now(io).nanoseconds);
             injected_forged = true;
         }
@@ -1430,7 +1430,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
                 const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
                 eng.mutex.lockUncancelable(my_io);
                 if (!route.detached and !route.failed and !route.revoked) {
-                    if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                    if (route.liveness.phase == .idle) route.last_activity_ns = now_ns;
                     _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                     eng.cond.broadcast(my_io);
                     eng.reactor_wake.signal();
@@ -1444,7 +1444,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
                 eng.mutex.lockUncancelable(my_io);
                 const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
                     is_ctrl = true;
-                    ctrl_tx = route.liveness_tx;
+                    ctrl_tx = route.liveness.tx;
                     timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
                     break :blk cp;
                 } else route.popPacket();
@@ -1498,7 +1498,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
     var queued = false;
     for (0..80) |_| {
         l.mutex.lockUncancelable(io);
-        if (r.liveness_state == .queued and r.liveness_pending_pkt != null) {
+        if (r.liveness.phase == .queued and r.liveness_pending_pkt != null) {
             closing_first = (r.liveness_conn == conn1.state.?);
             queued = true;
             l.mutex.unlock(io);
@@ -1520,7 +1520,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
         l.mutex.lockUncancelable(io);
         defer l.mutex.unlock(io);
         try std.testing.expect(r.liveness_conn != closed_ptr);
-        if (r.liveness_state != .idle) {
+        if (r.liveness.phase != .idle) {
             try std.testing.expectEqual(survivor.state.?, r.liveness_conn.?);
         } else {
             try std.testing.expect(r.liveness_pending_pkt == null);
@@ -1704,7 +1704,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
                     const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
                     eng.mutex.lockUncancelable(my_io);
                     if (route.receiveRelay()) {
-                        if (route.liveness_state == .idle) route.last_activity_ns = now_ns;
+                        if (route.liveness.phase == .idle) route.last_activity_ns = now_ns;
                         _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
                         eng.cond.broadcast(my_io);
                         eng.reactor_wake.signal();
@@ -1743,7 +1743,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
                     eng.mutex.lockUncancelable(my_io);
                     const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
                         is_ctrl = true;
-                        ctrl_tx = route.liveness_tx;
+                        ctrl_tx = route.liveness.tx;
                         timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
                         break :blk cp;
                     } else route.popPacket();
@@ -3624,7 +3624,7 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
             r.ever_connected = true;
             r.active = .relay;
             r.last_activity_ns = now;
-            r.liveness_state = .idle;
+            r.liveness.phase = .idle;
             self.conn.ephemeral_route = r;
             self.route = r;
         }
@@ -3659,7 +3659,7 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
             const self: *@This() = @alignCast(@fieldParentPtr("node", node));
             self.l.mutex.lockUncancelable(self.ep.io);
             defer self.l.mutex.unlock(self.ep.io);
-            self.saw_queued = (self.r.liveness_state == .queued and self.r.liveness_pending_pkt != null);
+            self.saw_queued = (self.r.liveness.phase == .queued and self.r.liveness_pending_pkt != null);
             self.conn.ephemeral_route = null;
             self.r.active_refs = 0;
             self.r.clearPackets();

@@ -111,8 +111,7 @@ pub fn sslNextDeadlineNs(domain: *c.SSL, now_ns: i96, sched: *AtomicEngineWakeSt
 }
 
 pub fn nextAutoDeadlineNs(state: *const adaptive.State) i96 {
-    if (state.challenge) |ch| return ch.expires;
-    return state.next;
+    return state.nextDeadlineNs();
 }
 
 pub fn nextPortDeadlineNs(port: *const Port, now_ns: i96) ?i96 {
@@ -150,23 +149,10 @@ pub fn nextEphemeralRouteDeadlineNs(
         if (r.carrier != null and r.ice_agent == null) {
             next_dl = mergeDeadline(next_dl, now_ns + 5 * std.time.ns_per_ms);
         }
-        const quiet_ns: i96 = @as(i96, l.ephemeral_liveness_quiet_ms) * std.time.ns_per_ms;
         const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
         if (r.active_refs > 0 and r.ever_connected and !r.relay_failed and r.active == .relay) {
-            switch (r.liveness_state) {
-                .idle => {
-                    const quiet_at = r.last_activity_ns +| quiet_ns;
-                    const probe_at = @max(quiet_at, r.liveness_next_ns);
-                    next_dl = mergeDeadline(next_dl, probe_at);
-                },
-                .queued => {
-                    if (r.liveness_pending_pkt) |cp| {
-                        next_dl = mergeDeadline(next_dl, cp.expires);
-                    }
-                },
-                .sent => {
-                    next_dl = mergeDeadline(next_dl, r.liveness_deadline_ns);
-                },
+            if (r.nextLivenessDeadlineNs(l)) |dl| {
+                next_dl = mergeDeadline(next_dl, dl);
             }
         } else if (r.active_refs == 0) {
             if (!r.ever_connected) {

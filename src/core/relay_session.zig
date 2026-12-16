@@ -1683,7 +1683,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                                 .peer = r.peer,
                                 .route_id = r.route_id,
                                 .is_liveness = true,
-                                .liveness_tx = r.liveness_tx,
+                                .liveness_tx = r.liveness.tx,
                                 .liveness_timeout_ns = timeout_ns,
                                 .pkt = cp,
                             };
@@ -1726,7 +1726,9 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                     if (l.active_relay_gen == wss_gen) {
                         if (findExistingEphemeralRouteLocked(l, item.peer, item.route_id, wss_gen)) |r| {
                             r.confirmLivenessSentLocked(item.liveness_tx, sent_ns, item.liveness_timeout_ns);
-                            out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, r.liveness_deadline_ns);
+                            if (r.nextLivenessDeadlineNs(l)) |dl| {
+                                out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, dl);
+                            }
                         }
                     }
                     l.mutex.unlock(io);
@@ -1790,7 +1792,7 @@ fn dispatchRelayEventOnReactor(
                     (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, lr.logical, now_ns) catch null);
                 if (maybe_r) |r| {
                     if (r.receiveRelay()) {
-                        if (r.liveness_state == .idle) r.last_activity_ns = now_ns;
+                        if (r.liveness.phase == .idle) r.last_activity_ns = now_ns;
                         _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
                         l.io_progress_seq +%= 1;
                         l.cond.broadcast(io);

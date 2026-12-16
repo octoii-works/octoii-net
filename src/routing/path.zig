@@ -194,11 +194,15 @@ pub const Route = struct {
     head: usize = 0,
     count: usize = 0,
 
-    pub fn sendDirect(self: *const Route, socket: *const std.Io.net.Socket, io: std.Io, data: []const u8) void {
-        if (self.carrier) |c| return c.send(c.context, data);
-        if (self.ice_checks != null) return; // Never send UDP to a synthetic ICE tuple.
+    pub fn sendDirect(self: *const Route, socket: *const std.Io.net.Socket, io: std.Io, data: []const u8) bool {
+        if (self.carrier) |c| {
+            c.send(c.context, data);
+            return true;
+        }
+        if (self.ice_checks != null) return false; // Never send UDP to a synthetic ICE tuple.
         const dest = self.direct();
-        socket.send(io, &dest, data) catch {};
+        socket.send(io, &dest, data) catch return false;
+        return true;
     }
 
     pub fn direct(self: *const Route) Address {
@@ -411,7 +415,7 @@ pub const Port = struct {
                         relay_enqueued = true;
                         continue;
                     }
-                    route.sendDirect(&self.socket, io, data);
+                    _ = route.sendDirect(&self.socket, io, data);
                     continue;
                 } else if (self.strict_routes or self.findDirect(dst) != null) {
                     continue;
@@ -432,7 +436,7 @@ pub const Port = struct {
                 if (route.revoked or route.opening) return;
                 if (route.active != .direct) {
                     const state = route.auto orelse return;
-                    if (std.Io.Clock.awake.now(route.tracker.io).nanoseconds >= state.peer_check_until) return;
+                    if (!state.isPeerDirectReceiveAllowed(std.Io.Clock.awake.now(route.tracker.io).nanoseconds)) return;
                 }
                 _ = pair.injectDatagram(msg.data, route.logical) catch {};
                 return;

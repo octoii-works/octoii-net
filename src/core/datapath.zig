@@ -31,15 +31,13 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
         const message = probe.verify(msg.data, keys.receive) orelse continue;
         switch (message.kind) {
             .request => {
-                if (now < state.respond_at) return;
-                state.respond_at = now + 50 * std.time.ns_per_ms;
                 // A valid request permits receiving inner QUIC on this tuple
                 // while our own challenges still travel with asymmetric loss.
                 // Only our own fresh replies can change the transmit route.
-                state.peer_check_until = now + @as(i96, state.config.interval_ms) * 3 * std.time.ns_per_ms;
+                if (!state.handleRequest(now)) return;
                 var buf: [probe.size]u8 = undefined;
                 probe.success(&buf, message.tx, keys.send, msg.from);
-                route.sendDirect(&port.socket, ep.io, &buf);
+                _ = route.sendDirect(&port.socket, ep.io, &buf);
             },
             .success => {
                 if (state.reply(now, message.tx, route.tracker) and route.active == .relay)
@@ -126,16 +124,19 @@ pub fn tickPaths(ep: *EndpointState, engine: anytype) TickResult {
                         if (!state.start(now, tx, route.tracker)) break;
                         var packet: [probe.size]u8 = undefined;
                         probe.request(&packet, tx, keys.send);
-                        route.sendDirect(&port.socket, ep.io, &packet);
+                        if (!route.sendDirect(&port.socket, ep.io, &packet)) {
+                            state.cancelUnsent(now, route.tracker);
+                            break;
+                        }
                         route.probe_cursor = idx;
                         sent = true;
                         out.did_work = true;
                         break;
                     }
                 }
-                if (!sent) {
+                if (!sent and state.challenge == null) {
                     // Idle bindings generate no network traffic.
-                    state.next = now + 100 * std.time.ns_per_ms;
+                    state.deferIdle(now);
                 }
             },
         }
