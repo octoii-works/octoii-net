@@ -24,7 +24,7 @@ When `-Dlibjuice-prefix` is omitted, the compiled binary contains **zero** `libj
 
 ### 1.3 Distributed Package Scope
 
-The distributable Zig package includes only the SDK build metadata, SDK implementation, this documentation set (`README.md` and the RFC collection), and [LICENSE](../LICENSE). Test harnesses, experiments, and the standalone Go Relay are excluded from the Zig package archive.
+The distributable Zig package includes only the SDK build metadata, SDK implementation, this documentation set (`README.md`, `ROADMAP.md` and the RFC collection), and [LICENSE](../LICENSE). Test harnesses, experiments, and the standalone Go Relay are excluded from the Zig package archive.
 
 ---
 

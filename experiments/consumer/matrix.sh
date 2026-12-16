@@ -264,6 +264,7 @@ run_zon_paths_package_test() {
     local req_doc=""
     for req_doc in \
         README.md \
+        ROADMAP.md \
         rfcs/0001-architecture-and-trust.md \
         rfcs/0002-addressing-and-pairing.md \
         rfcs/0003-zig-sdk-contract.md \

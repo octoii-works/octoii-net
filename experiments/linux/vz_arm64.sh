@@ -55,6 +55,7 @@ WORKTREE_OVERLAY_ALLOWLIST=(
     ".github/workflows/ci.yml"
     "build.zig.zon"
     "README.md"
+    "ROADMAP.md"
     "rfcs/0001-architecture-and-trust.md"
     "rfcs/0002-addressing-and-pairing.md"
     "rfcs/0003-zig-sdk-contract.md"

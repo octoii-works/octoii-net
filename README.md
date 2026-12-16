@@ -19,6 +19,8 @@ Applications can use the Zig library in their own process. When a direct path is
 
 ## Capability Status
 
+See the [roadmap](ROADMAP.md) for the 0.2.0 release criteria and longer-term priorities.
+
 | Surface | Status | Scope & Boundaries |
 | --- | --- | --- |
 | **Core Zig SDK** (`Endpoint` / `Connection` / `Stream`) | **Available on main** | Ed25519 `PeerId`, TLS 1.3 leaf pinning, optional hybrid PQ KEX (`X25519MLKEM768`), `PeerAddress` (`octoii1_`), protocol ALPN admission & generation fencing, directional stream close/reset, `StreamClass` local queue ceilings, finite `Limits`, `revokePeer`. |

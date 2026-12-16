@@ -55,7 +55,7 @@ All core and scenario suites are exposed as path-free build targets:
 Release verification builds both the Zig SDK source package and the `octoii-relay` binary twice from a clean commit snapshot and enforces:
 
 - **Reproducibility**: Both SDK tarball builds and both Relay binary builds must match byte-for-byte by SHA-256 digest and Zig package hash.
-- **Package completeness and hygiene**: The packaged Zig archive must include the SDK build metadata, SDK sources, `README.md`, all RFC documents, and [LICENSE](../LICENSE), and must strictly exclude test suites, experiments, Relay sources, VCS metadata, private keys/certificates, symlinks, path traversals, and host-specific filesystem paths.
+- **Package completeness and hygiene**: The packaged Zig archive must include the SDK build metadata, SDK sources, `README.md`, `ROADMAP.md`, all RFC documents, and [LICENSE](../LICENSE), and must strictly exclude test suites, experiments, Relay sources, VCS metadata, private keys/certificates, symlinks, path traversals, and host-specific filesystem paths.
 - **External consumer validation**: An out-of-tree Zig consumer project must compile and execute against the extracted package archive in both dynamic default (zero-ICE) and static builds.
 - **Relay TLS smoke check**: The compiled `octoii-relay` binary must serve TLS 1.3 with verified certificate/hostname matching and terminate cleanly on `SIGINT`.
 - **Integrity vs. provenance**: Release checksums (`SHA256SUMS`) and manifests verify artifact integrity and build reproducibility; they do **not** establish cryptographic publisher provenance on their own.
