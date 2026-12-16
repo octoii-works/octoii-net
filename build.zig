@@ -208,6 +208,22 @@ pub fn build(b: *std.Build) void {
         "Build standalone OS interface disappearance & recreation probe binary",
     ).dependOn(&b.addInstallArtifact(if_disappear_exe, .{}).step);
 
+    const e4_accept_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/e4/accept.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const e4_accept_exe = b.addExecutable(.{
+        .name = "exp-e4-accept",
+        .root_module = e4_accept_mod,
+    });
+    b.step(
+        "exp-e4-accept",
+        "Build standalone cross-device E4 Host/Client acceptance CLI (public API only)",
+    ).dependOn(&b.addInstallArtifact(e4_accept_exe, .{}).step);
+
     const multi_proc_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/multi_process.zig"),
         .target = target,
