@@ -157,6 +157,14 @@ zig build exp-e4-accept -Doptimize=ReleaseSafe
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
 
+### Upgrading from `0.3.0`
+
+The default path policy allows direct traffic and optional Relay attachment. Existing `octoii-relay.v1` deployments and `octoii1_` tickets keep their wire formats.
+
+- For Relay-only operation, set `.path_policy = .{ .allow_direct = false }`, leave `listen_address` unset and attach a Relay. The endpoint exports its identity only.
+- To require an interface on Darwin or Linux, set `required_interface` to its local name. Notify the endpoint with `networkChanged()` after network changes and resume. A missing or denied interface must not trigger a less restrictive retry. The current ICE backend cannot enforce this constraint.
+- Update exhaustive error switches. Both `InitError` and `ConnectError` add `InterfaceNotFound` and `InterfacePinDenied`. Initialization also adds `InvalidPathPolicy` and `UnsupportedPathPolicy`. Path controls can return `PathPolicyDenied`.
+
 ### Upgrading from `0.2.0`
 
 **Upgrade Relay clients and servers together.** Only `octoii-relay.v1` is accepted. Remove `RelayProtocol` and `RelayConfig.protocol`. If you need a staged rollout, keep draft clients on their old Relay until the whole group can move. Roll back the group together. Direct connections and address tickets keep their existing formats. See the [Relay migration guide](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030).

@@ -1,10 +1,10 @@
 # Octoii Net roadmap
 
-**Current release: 0.3.0.** The next release focuses on local network policy. Start with shared dialing decisions and an ICE feasibility study. Keep strict path guarantees experimental until packet-level tests confirm them.
+**0.4.0** introduces experimental local path policies, shared dialing decisions and a cross-device acceptance tool. Controlled tests cover macOS loopback and an isolated multi-interface Linux VM. Physical LAN and VPN trials remain open. The next milestone is Host-managed contact permissions on a self-hosted Relay.
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
-## 0.4.0 work plan
+## 0.4.0 scope and verification
 
 ### E1 · Share network decisions across execution modes
 
