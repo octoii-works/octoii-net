@@ -1265,12 +1265,8 @@ pub const AsyncDialMachine = struct {
     alpn_buf: [255]u8 = undefined,
     alpn_len: u8 = 0,
     explicit_addr: ?PeerAddress = null,
-    /// Owned copy of caller-supplied `ConnectOptions.candidates` override (never borrowed, never truncated).
+    /// Owned copy of caller-supplied `AsyncConnectOptions.candidates` override (never borrowed, never truncated).
     override_cands: ?[]AddressCandidate = null,
-    /// Borrowed cancellation token; when non-null, caller must keep it alive until the operation's
-    /// `OpComplete` event is drained or `Endpoint.shutdown()` returns.
-    cancel_tok: ?*CancelToken = null,
-    cancel_link: sync.CancelLink = .{},
     deadline_ns: i96 = 0,
     current_cand_deadline_ns: i96 = 0,
     start_rev_seq: u64 = 0,
@@ -1296,7 +1292,6 @@ pub const AsyncDialMachine = struct {
         alpn: []const u8,
         explicit_addr: ?PeerAddress,
         override_cands: ?[]const AddressCandidate,
-        cancel_tok: ?*CancelToken,
         deadline_ns: i96,
         start_rev_seq: u64,
     ) error{OutOfMemory}!*AsyncDialMachine {
@@ -1314,7 +1309,6 @@ pub const AsyncDialMachine = struct {
             .alpn_len = @intCast(alpn.len),
             .explicit_addr = explicit_addr,
             .override_cands = owned_override,
-            .cancel_tok = cancel_tok,
             .deadline_ns = deadline_ns,
             .current_cand_deadline_ns = deadline_ns,
             .start_rev_seq = start_rev_seq,
@@ -1336,7 +1330,6 @@ pub const AsyncDialMachine = struct {
     }
 
     pub fn cleanupAndDestroy(self: *AsyncDialMachine, ep: *EndpointState) void {
-        self.cancel_link.unregister();
         self.abortCurrentCandidate(ep);
         if (self.inflight_linked) {
             ep.mutex.lockUncancelable(ep.io);
@@ -1518,7 +1511,6 @@ pub const AsyncDialMachine = struct {
                 ep.client_init_mutex.unlock(ep.io);
                 session_locked = false;
             }
-            if (self.cancel_tok) |tok| if (tok.isCanceled()) return error.Canceled;
             if (ep.isPeerOpRevoked(self.peer_id, self.start_rev_seq, &self.inflight)) {
                 return error.PeerRevoked;
             }
@@ -1688,12 +1680,9 @@ pub const AsyncDialMachine = struct {
     pub fn stepOnReactor(self: *AsyncDialMachine, ep: *EndpointState, now_ns: i96) StepOutcome {
         ep.assertReactorWriter();
         if (ep.isClosing()) return .{ .err = error.EndpointClosed };
-        if (self.cancel_tok) |tok| if (tok.isCanceled()) return .{ .err = error.Canceled };
         if (now_ns >= self.deadline_ns) return .{ .err = error.DeadlineExceeded };
 
         if (!self.initialized) {
-            self.cancel_link.register(self.cancel_tok, null, &ep.reactor_wake);
-            if (self.cancel_tok) |tok| if (tok.isCanceled()) return .{ .err = error.Canceled };
             self.initCandidates(ep, now_ns) catch |e| return .{ .err = e };
             const started = self.startNextCandidate(ep, now_ns) catch |e| return .{ .err = e };
             if (!started) return .{ .err = self.last_err orelse error.NoRoute };

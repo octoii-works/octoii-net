@@ -1,6 +1,7 @@
 const std = @import("std");
-const net = @import("octoii_net");
-const openssl = net.openssl;
+const internal_openssl = @import("internal_openssl");
+const Identity = internal_openssl.Identity;
+const openssl = internal_openssl.openssl;
 const c = openssl.c;
 
 const IpAddress = std.Io.net.IpAddress;
@@ -116,8 +117,8 @@ const UdpCarrier = struct {
 fn runScenario(io: std.Io, spec: ScenarioSpec, seed_salt: u8) !ScenarioResult {
     var result = ScenarioResult{ .name = spec.name };
 
-    const server_id = try net.Identity.fromSeed(@splat(0x40 +% seed_salt));
-    const client_id = try net.Identity.fromSeed(@splat(0x80 +% seed_salt));
+    const server_id = try Identity.fromSeed(@splat(0x40 +% seed_salt));
+    const client_id = try Identity.fromSeed(@splat(0x80 +% seed_salt));
 
     var server_bundle = try openssl.createSelfSignedCert(server_id, .{});
     defer server_bundle.deinit();

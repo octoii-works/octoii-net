@@ -3266,7 +3266,7 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
     // Cancel call MUST return immediately without waiting on the 150ms held mutexes.
     try std.testing.expect(cancel_us < 20_000);
     try std.testing.expectEqual(@as(?AcceptError, error.Canceled), waiter_err);
-    try std.testing.expectEqual(@as(u64, 0), srv.scheduleSnapshot().sync_wait_timeouts);
+    try std.testing.expectEqual(@as(u64, 0), endpoint.unstable_diagnostics.scheduleSnapshot(&srv).sync_wait_timeouts);
 }
 
 test "single-writer Reactor enforces thread ownership across cascading close, revoke, late admission, and late handler" {
@@ -3639,14 +3639,14 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
         .logical = logical,
         .conn = s_conn_st,
     };
-    srv.resetScheduleStats();
+    endpoint.unstable_diagnostics.resetScheduleStats(&srv);
     try std.testing.expect(st.submitReactorCmd(&setup.node));
     if (setup.err) |e| return e;
     const r = setup.route.?;
 
     // Sleep 230ms spanning the exact 150ms liveness quiet period (well before 150+400=550ms expiry).
     try io.sleep(.fromMilliseconds(230), .awake);
-    const snap = srv.scheduleSnapshot();
+    const snap = endpoint.unstable_diagnostics.scheduleSnapshot(&srv);
 
     // Detach synthetic link on the Reactor thread before `s_conn.close()`.
     const Teardown = struct {
@@ -4482,8 +4482,19 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
             try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
-    // Fresh gen-2 accept receives the gen-2 connection cleanly!
-    const op_new_acc = try srv.submitAcceptConnection(alpn);
+    // Fresh gen-2 accept receives the gen-2 connection cleanly (bounded retry on transient Busy)!
+    const op_new_acc = blk: {
+        const dl_sub = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        while (true) {
+            if (srv.submitAcceptConnection(alpn)) |id| break :blk id else |err| switch (err) {
+                error.Busy => {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl_sub) return error.DeadlineExceeded;
+                    try io.sleep(.fromMilliseconds(1), .awake);
+                },
+                else => return err,
+            }
+        }
+    };
     var s_gen2: ?Connection = null;
     defer if (s_gen2) |*sc| sc.close();
     const dl_a2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
@@ -4567,33 +4578,33 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     var pa_real = PeerAddress.fromPeerId(srv.peerId());
     try pa_real.addDirect(srv_addr_udp, null);
 
-    // 1. Pre-canceled `opts.cancel` MUST immediately reject both `submitConnect` and `submitConnectAddress`,
-    //    AND mid-flight `live_tok.cancel()` MUST wake the Reactor and abort a 5s parked dial promptly!
-    var pre_tok = CancelToken{};
-    pre_tok.cancel();
-    try std.testing.expectError(error.Canceled, cli.submitConnect(srv.peerId(), alpn, .{ .cancel = &pre_tok }));
-    try std.testing.expectError(error.Canceled, cli.submitConnectAddress(pa_real, alpn, .{ .cancel = &pre_tok }));
-
+    // 1. Uniform O(1) lock-free `cancelOp` MUST wake the Reactor and abort a 5s parked
+    //    `submitConnect` and `submitConnectAddress` promptly with zero `CancelToken` pointer lifetime!
     const live_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer live_sink.close(io);
     var pa_silent = PeerAddress.fromPeerId(srv.peerId());
     try pa_silent.addDirect(live_sink.address, null);
-    var live_tok = CancelToken{};
-    const op_live_cancel = try cli.submitConnectAddress(pa_silent, alpn, .{
-        .cancel = &live_tok,
+    const op_live_cancel_addr = try cli.submitConnectAddress(pa_silent, alpn, .{ .timeout_ms = 5000 });
+    const op_live_cancel_peer = try cli.submitConnect(srv.peerId(), alpn, .{
+        .candidates = &.{.{ .address = live_sink.address }},
         .timeout_ms = 5000,
     });
     try io.sleep(.fromMilliseconds(20), .awake);
     const cancel_t0 = std.Io.Clock.awake.now(io).nanoseconds;
-    live_tok.cancel();
-    var cancel_ev_buf: [4]endpoint.EndpointEvent = undefined;
-    var saw_live_cancel = false;
-    while (!saw_live_cancel) {
+    cli.cancelOp(op_live_cancel_addr);
+    cli.cancelOp(op_live_cancel_peer);
+    var cancel_ev_buf: [8]endpoint.EndpointEvent = undefined;
+    var saw_cancel_addr = false;
+    var saw_cancel_peer = false;
+    while (!saw_cancel_addr or !saw_cancel_peer) {
         const dr = cli.drainEvents(&cancel_ev_buf);
         for (cancel_ev_buf[0..dr.count]) |ev| {
-            if (ev.op_completed.op_id.eql(op_live_cancel)) {
+            if (ev.op_completed.op_id.eql(op_live_cancel_addr)) {
                 try std.testing.expectEqual(endpoint.OpResult{ .err = error.Canceled }, ev.op_completed.result);
-                saw_live_cancel = true;
+                saw_cancel_addr = true;
+            } else if (ev.op_completed.op_id.eql(op_live_cancel_peer)) {
+                try std.testing.expectEqual(endpoint.OpResult{ .err = error.Canceled }, ev.op_completed.result);
+                saw_cancel_peer = true;
             }
         }
         if (dr.count == 0) {
@@ -5994,18 +6005,18 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     }, &relay_peers);
 
     // Phase 1: Split WS header across 2 × 90ms delays on the live Reactor -> ZERO busy-spin!
-    const s1_before = ep_a.scheduleSnapshot();
+    const s1_before = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a);
     const d1_before = s1_before.reactor;
     const r1_before = s1_before.relay_link;
     phase1_go.set(io);
     phase1_sent_tail.waitUncancelable(io);
     // Give Reactor up to 300ms to deliver the completed tail frame.
     const p1_dl = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
-    while (ep_a.scheduleSnapshot().relay_link.udp_rx_wakes <= r1_before.udp_rx_wakes) {
+    while (endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).relay_link.udp_rx_wakes <= r1_before.udp_rx_wakes) {
         if (std.Io.Clock.awake.now(io).nanoseconds >= p1_dl) return error.DeadlineExceeded;
         try io.sleep(.fromMilliseconds(2), .awake);
     }
-    const d1_after = ep_a.scheduleSnapshot().reactor;
+    const d1_after = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
     try std.testing.expectEqual(@as(u64, 0), d1_after.empty_turns - d1_before.empty_turns);
     try std.testing.expect(d1_after.turns - d1_before.turns <= 24);
 
@@ -6130,9 +6141,9 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     try std.testing.expect(paused_snap.tx_pending <= relay_client.Client.max_tx_pending_bytes);
 
     // Verify ZERO POLLIN busy-spin while Relay is paused on WANT_WRITE (80ms quiet window).
-    const spin_before = ep_a.scheduleSnapshot().reactor;
+    const spin_before = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
     try io.sleep(.fromMilliseconds(80), .awake);
-    const spin_after = ep_a.scheduleSnapshot().reactor;
+    const spin_after = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
     try std.testing.expectEqual(@as(u64, 0), spin_after.empty_turns - spin_before.empty_turns);
     try std.testing.expect(spin_after.turns - spin_before.turns <= 12);
 
@@ -6185,4 +6196,663 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     try std.testing.expectEqual(@as(usize, 1024), server_pongs_seen.load(.acquire));
     const final_st = ep_a.relayStatus().?;
     try std.testing.expectEqual(@TypeOf(final_st.phase).online, final_st.phase);
+}
+
+test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered, missing KU/EKU, critical ext) and 5-way ClientEngine isolation" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "octoii-d1-cert/v1";
+
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    // 1. Owned-runtime `CA:TRUE` server is rejected with `error.CertificateInvalid`.
+    {
+        const bad_id = try Identity.fromSeed(@splat(0xC1));
+        const cli_id = try Identity.fromSeed(@splat(0xC2));
+        var bad_srv = try endpoint.initOwnedWithCertSpecForTest(.{
+            .identity = bad_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        }, .{ .is_ca = true });
+        defer bad_srv.deinit();
+        defer bad_srv.shutdown();
+        try bad_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.init(.{ .identity = cli_id });
+        defer cli.deinit();
+        defer cli.shutdown();
+        try cli.enrollPeer(bad_id.peerId(), &.{.{ .address = bad_srv.listenAddress().? }});
+        try std.testing.expectError(
+            error.CertificateInvalid,
+            cli.connectWithOptions(bad_id.peerId(), alpn, .{ .timeout_ms = 2000 }),
+        );
+    }
+
+    // 2. Borrowed-runtime matrix covering every profile violation over live QUIC loopback.
+    const bad_specs = [_]openssl.CertSpec{
+        .{ .is_ca = true },
+        .{ .not_before_offset_sec = -7200, .not_after_offset_sec = -60 },
+        .{ .tamper_signature = true },
+        .{ .include_digital_signature_ku = false },
+        .{ .eku = "" },
+        .{ .add_unsupported_critical_ext = true },
+    };
+    const cli_id = try Identity.fromSeed(@splat(0xC3));
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = cli_id });
+    defer cli.deinit();
+    defer cli.shutdown();
+
+    for (bad_specs, 0..) |spec, idx| {
+        var seed: [32]u8 = @splat(0xD0);
+        seed[0] = @intCast(idx + 1);
+        const srv_id = try Identity.fromSeed(seed);
+        var srv = try endpoint.initWithCertSpecForTest(.{ .allocator = alloc, .io = io }, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        }, spec);
+        defer srv.deinit();
+        defer srv.shutdown();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+        try std.testing.expectError(
+            error.CertificateInvalid,
+            cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 2000 }),
+        );
+    }
+
+    // 3. 5-way concurrent shared ClientEngine isolation: healthy peer + wrong identity +
+    //    wrong ALPN + denied admission + bad `CA:TRUE` cert concurrently on ONE client Endpoint.
+    {
+        const good_id = try Identity.fromSeed(@splat(0xC4));
+        const deny_id = try Identity.fromSeed(@splat(0xC5));
+        const ca_id = try Identity.fromSeed(@splat(0xC6));
+        const fake_id = try Identity.fromSeed(@splat(0xC7));
+
+        const denyAll = struct {
+            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .deny;
+            }
+        }.f;
+
+        var good_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = good_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer good_srv.deinit();
+        defer good_srv.shutdown();
+        try good_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var deny_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = deny_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer deny_srv.deinit();
+        defer deny_srv.shutdown();
+        try deny_srv.registerProtocol(alpn, .{ .admission_fn = denyAll });
+
+        var ca_srv = try endpoint.initWithCertSpecForTest(.{ .allocator = alloc, .io = io }, .{
+            .identity = ca_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        }, .{ .is_ca = true });
+        defer ca_srv.deinit();
+        defer ca_srv.shutdown();
+        try ca_srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        try cli.enrollPeer(good_id.peerId(), &.{.{ .address = good_srv.listenAddress().? }});
+        try cli.enrollPeer(fake_id.peerId(), &.{.{ .address = good_srv.listenAddress().? }});
+        try cli.enrollPeer(deny_id.peerId(), &.{.{ .address = deny_srv.listenAddress().? }});
+        try cli.enrollPeer(ca_id.peerId(), &.{.{ .address = ca_srv.listenAddress().? }});
+
+        var good_ok = std.atomic.Value(bool).init(false);
+        var mismatch_ok = std.atomic.Value(bool).init(false);
+        var proto_ok = std.atomic.Value(bool).init(false);
+        var deny_ok = std.atomic.Value(bool).init(false);
+        var cert_ok = std.atomic.Value(bool).init(false);
+
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn acceptAndEcho(ep: *Endpoint, proto: []const u8) void {
+                var sc = ep.acceptConnectionWithOptions(proto, .{ .timeout_ms = 3000 }) catch return;
+                defer sc.close();
+                var ss = sc.acceptStreamWithOptions(.{ .timeout_ms = 2000 }) catch return;
+                defer ss.close();
+                var b: [16]u8 = undefined;
+                const n = ss.readWithOptions(&b, .{ .timeout_ms = 2000 }) catch return;
+                ss.writeAllWithOptions(b[0..n], .{ .timeout_ms = 2000 }) catch return;
+                ss.finishWrite() catch {};
+            }
+        }.acceptAndEcho, .{ &good_srv, alpn });
+        try g.concurrent(io, struct {
+            fn run(ep: *Endpoint, pid: PeerId, proto: []const u8, ok: *std.atomic.Value(bool)) void {
+                var c_h = ep.connectWithOptions(pid, proto, .{ .timeout_ms = 3000 }) catch return;
+                defer c_h.close();
+                var s_h = c_h.openStream() catch return;
+                defer s_h.close();
+                s_h.writeAllWithOptions("5way-ok", .{ .timeout_ms = 2000 }) catch return;
+                var b: [16]u8 = undefined;
+                const n = s_h.readWithOptions(&b, .{ .timeout_ms = 2000 }) catch return;
+                if (std.mem.eql(u8, b[0..n], "5way-ok")) ok.store(true, .release);
+            }
+        }.run, .{ &cli, good_id.peerId(), alpn, &good_ok });
+        try g.concurrent(io, struct {
+            fn run(ep: *Endpoint, pid: PeerId, proto: []const u8, ok: *std.atomic.Value(bool)) void {
+                if (ep.connectWithOptions(pid, proto, .{ .timeout_ms = 2000 })) |*c_h| {
+                    var tmp = c_h.*;
+                    tmp.close();
+                } else |err| {
+                    if (err == error.IdentityMismatch) ok.store(true, .release);
+                }
+            }
+        }.run, .{ &cli, fake_id.peerId(), alpn, &mismatch_ok });
+        try g.concurrent(io, struct {
+            fn run(ep: *Endpoint, pid: PeerId, ok: *std.atomic.Value(bool)) void {
+                if (ep.connectWithOptions(pid, "wrong/alpn/v9", .{ .timeout_ms = 2000 })) |*c_h| {
+                    var tmp = c_h.*;
+                    tmp.close();
+                } else |err| {
+                    if (err == error.ProtocolMismatch) ok.store(true, .release);
+                }
+            }
+        }.run, .{ &cli, good_id.peerId(), &proto_ok });
+        try g.concurrent(io, struct {
+            fn run(ep: *Endpoint, pid: PeerId, proto: []const u8, ok: *std.atomic.Value(bool)) void {
+                if (ep.connectWithOptions(pid, proto, .{ .timeout_ms = 2000 })) |*c_h| {
+                    var tmp = c_h.*;
+                    defer tmp.close();
+                    // Transport handshake may complete before server AdmissionFn denies;
+                    // first stream operation must then fail with ConnectionLost/AdmissionDenied.
+                    var s_h = tmp.openStream() catch {
+                        ok.store(true, .release);
+                        return;
+                    };
+                    defer s_h.close();
+                    s_h.writeAllWithOptions("probe", .{ .timeout_ms = 1000 }) catch {
+                        ok.store(true, .release);
+                        return;
+                    };
+                    var b: [8]u8 = undefined;
+                    if (s_h.readWithOptions(&b, .{ .timeout_ms = 1500 })) |_| {} else |_| {
+                        ok.store(true, .release);
+                    }
+                } else |err| {
+                    if (err == error.AdmissionDenied or err == error.ConnectionLost) ok.store(true, .release);
+                }
+            }
+        }.run, .{ &cli, deny_id.peerId(), alpn, &deny_ok });
+        try g.concurrent(io, struct {
+            fn run(ep: *Endpoint, pid: PeerId, proto: []const u8, ok: *std.atomic.Value(bool)) void {
+                if (ep.connectWithOptions(pid, proto, .{ .timeout_ms = 2000 })) |*c_h| {
+                    var tmp = c_h.*;
+                    tmp.close();
+                } else |err| {
+                    if (err == error.CertificateInvalid) ok.store(true, .release);
+                }
+            }
+        }.run, .{ &cli, ca_id.peerId(), alpn, &cert_ok });
+        try g.await(io);
+
+        try std.testing.expect(good_ok.load(.acquire));
+        try std.testing.expect(mismatch_ok.load(.acquire));
+        try std.testing.expect(proto_ok.load(.acquire));
+        try std.testing.expect(deny_ok.load(.acquire));
+        try std.testing.expect(cert_ok.load(.acquire));
+    }
+
+    const snap = cli.budgetSnapshot();
+    try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_handshakes);
+    try std.testing.expectEqual(@as(u32, 0), snap.active_streams);
+}
+
+test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-slice checks, late-cancel prefix preservation, and WANT_WRITE setClass/cancel/reset" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const alpn = "octoii-d1-b1/v1";
+
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+
+    const NoopWaker = struct {
+        fn wakeFn(_: ?*anyopaque) void {}
+    };
+
+    const awaitOp = struct {
+        fn wait(my_io: std.Io, ep: *Endpoint, target: endpoint.OpId, timeout_ms: i64) !endpoint.OpResult {
+            var evs: [8]endpoint.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + timeout_ms * std.time.ns_per_ms;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
+                }
+                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                try my_io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+    }.wait;
+
+    // ---- Part 1: Multi-chunk >40KiB with small 2KiB per-stream quota + empty-slice validation ----
+    {
+        const srv_id = try Identity.fromSeed(@splat(0xE1));
+        const cli_id = try Identity.fromSeed(@splat(0xE2));
+
+        var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer srv.deinit();
+        defer srv.shutdown();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = cli_id,
+            .limits = .{
+                .max_queued_bytes = 8 * 1024,
+                .max_queued_bytes_per_stream = 2 * 1024,
+                .reserved_control_bytes = 1024,
+            },
+        });
+        defer cli.deinit();
+        defer cli.shutdown();
+        try cli.setHostWaker(.{ .ctx = null, .wake_fn = NoopWaker.wakeFn });
+        defer cli.setHostWaker(null) catch {};
+
+        try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+        var c_conn = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        defer c_conn.close();
+        var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s_conn.close();
+
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+
+        const total_len: usize = 40 * 1024 + 137;
+        const payload = try alloc.alloc(u8, total_len);
+        defer alloc.free(payload);
+        for (payload, 0..) |*b, i| b.* = @intCast((i * 37 + 11) & 0xff);
+
+        const rx_buf = try alloc.alloc(u8, total_len);
+        defer alloc.free(rx_buf);
+        var rx_ok = std.atomic.Value(bool).init(false);
+
+        var srv_g: std.Io.Group = .init;
+        try srv_g.concurrent(io, struct {
+            fn reader(sc: *Connection, dst: []u8, expected: []const u8, ok: *std.atomic.Value(bool)) void {
+                var ss = sc.acceptStreamWithOptions(.{ .timeout_ms = 3000 }) catch return;
+                defer ss.close();
+                var got: usize = 0;
+                while (got < dst.len) {
+                    const n = ss.readWithOptions(dst[got..], .{ .timeout_ms = 3000 }) catch return;
+                    if (n == 0) return;
+                    got += n;
+                }
+                // Wait for orderly client FIN (EOF == 0) after empty-slice check + finishWrite.
+                var eof_b: [8]u8 = undefined;
+                const eof_n = ss.readWithOptions(&eof_b, .{ .timeout_ms = 3000 }) catch return;
+                if (eof_n == 0 and std.mem.eql(u8, dst[0..got], expected)) ok.store(true, .release);
+            }
+        }.reader, .{ &s_conn, rx_buf, payload, &rx_ok });
+
+        var offset: usize = 0;
+        var chunks: usize = 0;
+        while (offset < payload.len) {
+            const op_w = try cli.submitWrite(&c_st, payload[offset..]);
+            const res = try awaitOp(io, &cli, op_w, 3000);
+            const n = switch (res) {
+                .stream_written => |w| w,
+                .err => |e| return e,
+                else => return error.UnexpectedOpResult,
+            };
+            // B1 invariant: strictly positive, <= 16 KiB, and <= 2 KiB per-stream quota.
+            try std.testing.expect(n >= 1 and n <= 2 * 1024);
+            try std.testing.expect(offset + n <= payload.len);
+            offset += n;
+            chunks += 1;
+        }
+        try std.testing.expect(chunks >= 20);
+
+        // Empty-slice validation on active stream (before FIN) -> 0 bytes.
+        {
+            const op_e = try cli.submitWrite(&c_st, "");
+            const res_e = try awaitOp(io, &cli, op_e, 2000);
+            try std.testing.expectEqual(@as(usize, 0), res_e.stream_written);
+        }
+        // Empty-slice validation after finishWrite -> error.StreamClosed, and peer sees exact EOF.
+        {
+            const op_f = try cli.submitFinishWrite(&c_st);
+            const res_f = try awaitOp(io, &cli, op_f, 2000);
+            try std.testing.expectEqual(std.meta.Tag(endpoint.OpResult).stream_finished, std.meta.activeTag(res_f));
+            const op_e2 = try cli.submitWrite(&c_st, "");
+            const res_e2 = try awaitOp(io, &cli, op_e2, 2000);
+            try std.testing.expectError(error.StreamClosed, @as(anyerror!void, res_e2.err));
+        }
+        try srv_g.await(io);
+        try std.testing.expect(rx_ok.load(.acquire));
+        // Empty-slice validation after resetWrite -> error.StreamReset.
+        {
+            var c_rst = try c_conn.openStream();
+            defer c_rst.close();
+            const op_r = try cli.submitResetWrite(&c_rst, 77);
+            const res_r = try awaitOp(io, &cli, op_r, 2000);
+            try std.testing.expectEqual(std.meta.Tag(endpoint.OpResult).stream_reset, std.meta.activeTag(res_r));
+            const op_e3 = try cli.submitWrite(&c_rst, "");
+            const res_e3 = try awaitOp(io, &cli, op_e3, 2000);
+            try std.testing.expectError(error.StreamReset, @as(anyerror!void, res_e3.err));
+        }
+        // WrongDirection on peer-initiated unidirectional stream -> immediate submit error.WrongDirection.
+        {
+            var s_uni = try s_conn.openUniStream();
+            defer s_uni.close();
+            try s_uni.writeAllWithOptions("u", .{ .timeout_ms = 2000 });
+            var c_uni = try c_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+            defer c_uni.close();
+            try std.testing.expectError(error.WrongDirection, cli.submitWrite(&c_uni, ""));
+        }
+    }
+
+    // ---- Part 2: Late `cancelOp` after `SSL_write_ex` commit MUST NOT erase committed prefix ----
+    {
+        const srv_id = try Identity.fromSeed(@splat(0xE3));
+        const cli_id = try Identity.fromSeed(@splat(0xE4));
+
+        var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer srv.deinit();
+        defer srv.shutdown();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = cli_id });
+        defer cli.deinit();
+        defer cli.shutdown();
+        try cli.setHostWaker(.{ .ctx = null, .wake_fn = NoopWaker.wakeFn });
+        defer cli.setHostWaker(null) catch {};
+        try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+        var c_conn = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        defer c_conn.close();
+        var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s_conn.close();
+
+        var c_st = try c_conn.openStream();
+        defer c_st.close();
+
+        const HookCtx = struct {
+            ep: *Endpoint,
+            hook_ran: std.atomic.Value(bool) = .init(false),
+            fn onBeforePublish(raw: ?*anyopaque, op_id: endpoint.OpId) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.ep.cancelOp(op_id);
+                self.hook_ran.store(true, .release);
+            }
+        };
+        var hctx = HookCtx{ .ep = &cli };
+        const cli_as = cli.state.?.async_state_atomic.load(.acquire).?;
+        cli_as.test_before_publish_ctx = &hctx;
+        cli_as.test_before_publish_fn = HookCtx.onBeforePublish;
+        defer {
+            cli_as.test_before_publish_fn = null;
+            cli_as.test_before_publish_ctx = null;
+        }
+
+        const msg = "committed-prefix-must-survive-late-cancel";
+        const op_w = try cli.submitWrite(&c_st, msg);
+        const res = try awaitOp(io, &cli, op_w, 3000);
+        try std.testing.expect(hctx.hook_ran.load(.acquire));
+        const written = res.stream_written;
+        try std.testing.expect(written >= 1 and written <= msg.len);
+
+        var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer s_st.close();
+        var rx: [64]u8 = undefined;
+        var got: usize = 0;
+        while (got < written) {
+            const n = try s_st.readWithOptions(rx[got..written], .{ .timeout_ms = 3000 });
+            if (n == 0) return error.UnexpectedEof;
+            got += n;
+        }
+        try std.testing.expectEqualStrings(msg[0..written], rx[0..written]);
+    }
+
+    // ---- Part 3: WANT_WRITE + setClass(.bulk) downgrade retry + pre-commit cancelOp / StreamReset / ConnectionLost ----
+    {
+        const srv_id = try Identity.fromSeed(@splat(0xE5));
+        const cli_id = try Identity.fromSeed(@splat(0xE6));
+
+        var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = srv_id,
+            .listen_address = .{ .ip4 = .loopback(0) },
+        });
+        defer srv.deinit();
+        defer srv.shutdown();
+        try srv.registerProtocol(alpn, .{ .admission_fn = admitAll });
+
+        var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = cli_id,
+            .limits = .{
+                .max_queued_bytes = 2 * 1024 * 1024,
+                .max_queued_bytes_per_stream = 2 * 1024 * 1024,
+                .reserved_control_bytes = 1024 * 1024,
+            },
+        });
+        defer cli.deinit();
+        defer cli.shutdown();
+        try cli.setHostWaker(.{ .ctx = null, .wake_fn = NoopWaker.wakeFn });
+        defer cli.setHostWaker(null) catch {};
+        try cli.enrollPeer(srv_id.peerId(), &.{.{ .address = srv.listenAddress().? }});
+
+        var c_conn = try cli.connectWithOptions(srv_id.peerId(), alpn, .{ .timeout_ms = 3000 });
+        defer c_conn.close();
+        var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+        defer s_conn.close();
+
+        var chunk: [16 * 1024]u8 = undefined;
+        for (&chunk, 0..) |*b, i| b.* = @intCast((i * 13 + 7) & 0xff);
+
+        // 3a. Fill a `.control` stream until a 16KiB `submitWrite` parks on OpenSSL `WANT_WRITE`
+        //     (`retry_len != null` & `pinned_class == .control`), downgrade via `setClass(.bulk)`,
+        //     then drain from peer -> parked write MUST complete cleanly without deadlocking!
+        {
+            var c_st = try c_conn.openStreamWithOptions(.{ .class = .control });
+            defer c_st.close();
+            // Send 1 byte first so peer can accept the stream, then keep peer idle to induce backpressure.
+            const op_init = try cli.submitWrite(&c_st, "!");
+            _ = try awaitOp(io, &cli, op_init, 2000);
+            var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            defer s_st.close();
+
+            var parked_op: ?endpoint.OpId = null;
+            var committed_bytes: usize = 1;
+            var attempts: usize = 0;
+            while (attempts < 128) : (attempts += 1) {
+                const op_w = try cli.submitWrite(&c_st, &chunk);
+                if (awaitOp(io, &cli, op_w, 40)) |res| {
+                    committed_bytes += res.stream_written;
+                } else |err| {
+                    if (err == error.DeadlineExceeded) {
+                        parked_op = op_w;
+                        break;
+                    }
+                    return err;
+                }
+            }
+            const op_p = parked_op orelse return error.ExpectedBackpressure;
+
+            // Inspect op record on Reactor to confirm WANT_WRITE pinned_class == .control.
+            const QueryOp = struct {
+                node: cmd.CmdNode,
+                st: *EndpointState,
+                idx: u16,
+                saw_retry: bool = false,
+                saw_pinned_control: bool = false,
+                fn run(n: *cmd.CmdNode) void {
+                    const self: *@This() = @fieldParentPtr("node", n);
+                    const as = self.st.async_state_atomic.load(.acquire) orelse return;
+                    const rec = &as.ops[self.idx];
+                    self.saw_retry = rec.retry_len != null;
+                    self.saw_pinned_control = rec.pinned_class == .control;
+                }
+            };
+            var q = QueryOp{ .node = .{ .exec = QueryOp.run }, .st = cli.state.?, .idx = op_p.index };
+            try std.testing.expect(cli.state.?.submitReactorCmd(&q.node));
+            try std.testing.expect(q.saw_retry);
+            try std.testing.expect(q.saw_pinned_control);
+
+            // Downgrade class while WANT_WRITE retry is pending.
+            c_st.setClass(.bulk);
+            try std.testing.expectEqual(budget.StreamClass.bulk, c_st.class());
+
+            // Now drain on peer so the pinned `.control` retry finishes!
+            var total_drained = std.atomic.Value(usize).init(0);
+            var stop_drain = std.atomic.Value(bool).init(false);
+            var dg: std.Io.Group = .init;
+            try dg.concurrent(io, struct {
+                fn drain(ss: *Stream, cnt: *std.atomic.Value(usize), stop: *std.atomic.Value(bool)) void {
+                    var b: [16 * 1024]u8 = undefined;
+                    while (!stop.load(.acquire)) {
+                        const n = ss.readWithOptions(&b, .{ .timeout_ms = 50 }) catch |e| {
+                            if (e == error.DeadlineExceeded) continue;
+                            break;
+                        };
+                        if (n == 0) break;
+                        _ = cnt.fetchAdd(n, .acq_rel);
+                    }
+                }
+            }.drain, .{ &s_st, &total_drained, &stop_drain });
+
+            const res_p = try awaitOp(io, &cli, op_p, 3000);
+            const nw = res_p.stream_written;
+            try std.testing.expect(nw >= 1 and nw <= chunk.len);
+            committed_bytes += nw;
+            try c_st.finishWrite();
+            stop_drain.store(true, .release);
+            try dg.await(io);
+            // Finish draining any remaining bytes to EOF to confirm total integrity.
+            var tail: [16 * 1024]u8 = undefined;
+            while (true) {
+                const n = try s_st.readWithOptions(&tail, .{ .timeout_ms = 3000 });
+                if (n == 0) break;
+                _ = total_drained.fetchAdd(n, .acq_rel);
+            }
+            try std.testing.expectEqual(committed_bytes, total_drained.load(.acquire));
+        }
+
+        // 3b. Pre-commit `cancelOp` on parked `submitWrite` -> `error.Canceled`, releases `write_in_progress`.
+        {
+            var c_st = try c_conn.openStream();
+            defer c_st.close();
+            const op0 = try cli.submitWrite(&c_st, "!");
+            _ = try awaitOp(io, &cli, op0, 2000);
+            var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            defer s_st.close();
+
+            var parked_op: ?endpoint.OpId = null;
+            var attempts: usize = 0;
+            while (attempts < 128) : (attempts += 1) {
+                const op_w = try cli.submitWrite(&c_st, &chunk);
+                if (awaitOp(io, &cli, op_w, 40)) |_| {} else |err| {
+                    if (err == error.DeadlineExceeded) {
+                        parked_op = op_w;
+                        break;
+                    }
+                    return err;
+                }
+            }
+            const op_c = parked_op orelse return error.ExpectedBackpressure;
+            cli.cancelOp(op_c);
+            const res_c = try awaitOp(io, &cli, op_c, 2000);
+            try std.testing.expectError(error.Canceled, @as(anyerror!void, res_c.err));
+
+            // Drain peer and prove `write_in_progress` was released so a new write succeeds!
+            var dg: std.Io.Group = .init;
+            var stop_d = std.atomic.Value(bool).init(false);
+            try dg.concurrent(io, struct {
+                fn drain(ss: *Stream, stop: *std.atomic.Value(bool)) void {
+                    var b: [16 * 1024]u8 = undefined;
+                    while (!stop.load(.acquire)) {
+                        const n = ss.readWithOptions(&b, .{ .timeout_ms = 50 }) catch |e| {
+                            if (e == error.DeadlineExceeded) continue;
+                            break;
+                        };
+                        if (n == 0) break;
+                    }
+                }
+            }.drain, .{ &s_st, &stop_d });
+            const op_after = try cli.submitWrite(&c_st, "after-cancel");
+            const res_after = try awaitOp(io, &cli, op_after, 3000);
+            try std.testing.expect(res_after.stream_written >= 1);
+            stop_d.store(true, .release);
+            try dg.await(io);
+        }
+
+        // 3c. Peer `stopRead` on unidirectional stream while `submitWrite` is parked -> `error.StreamReset`.
+        {
+            var c_uni = try c_conn.openUniStream();
+            defer c_uni.close();
+            const op0 = try cli.submitWrite(&c_uni, "!");
+            _ = try awaitOp(io, &cli, op0, 2000);
+            var s_uni = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            defer s_uni.close();
+
+            var parked_op: ?endpoint.OpId = null;
+            var attempts: usize = 0;
+            while (attempts < 128) : (attempts += 1) {
+                const op_w = try cli.submitWrite(&c_uni, &chunk);
+                if (awaitOp(io, &cli, op_w, 40)) |_| {} else |err| {
+                    if (err == error.DeadlineExceeded) {
+                        parked_op = op_w;
+                        break;
+                    }
+                    return err;
+                }
+            }
+            const op_rst = parked_op orelse return error.ExpectedBackpressure;
+            try s_uni.stopRead(0);
+            const res_rst = try awaitOp(io, &cli, op_rst, 3000);
+            switch (res_rst) {
+                .err => |e| try std.testing.expectEqual(error.StreamReset, e),
+                else => return error.ExpectedStreamReset,
+            }
+        }
+
+        // 3d. Peer connection close while `submitWrite` is parked -> `error.ConnectionLost`, 0 leaks.
+        {
+            var c_st = try c_conn.openStream();
+            defer c_st.close();
+            const op0 = try cli.submitWrite(&c_st, "!");
+            _ = try awaitOp(io, &cli, op0, 2000);
+            var s_st = try s_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+            defer s_st.close();
+
+            var parked_op: ?endpoint.OpId = null;
+            var attempts: usize = 0;
+            while (attempts < 128) : (attempts += 1) {
+                const op_w = try cli.submitWrite(&c_st, &chunk);
+                if (awaitOp(io, &cli, op_w, 40)) |_| {} else |err| {
+                    if (err == error.DeadlineExceeded) {
+                        parked_op = op_w;
+                        break;
+                    }
+                    return err;
+                }
+            }
+            const op_lost = parked_op orelse return error.ExpectedBackpressure;
+            s_st.close();
+            s_conn.close();
+            const res_lost = try awaitOp(io, &cli, op_lost, 3000);
+            switch (res_lost) {
+                .err => |e| try std.testing.expect(e == error.ConnectionLost or e == error.StreamReset),
+                else => return error.ExpectedTerminalWriteError,
+            }
+        }
+    }
 }

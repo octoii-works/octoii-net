@@ -52,22 +52,7 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
-    if (static_openssl) {
-        const prefix = openssl_prefix orelse @panic("static OpenSSL requires -Dopenssl-prefix=/path/to/target-openssl");
-        const archives: [2][]const u8 = if (resolved_target.os.tag == .windows and resolved_target.abi == .msvc)
-            .{ "libssl.lib", "libcrypto.lib" }
-        else
-            .{ "libssl.a", "libcrypto.a" };
-        const ssl_lib_dir = resolveLibDir(b, prefix, &archives);
-        for (archives) |archive| {
-            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ ssl_lib_dir, archive }) });
-        }
-        if (resolved_target.os.tag == .windows) {
-            for ([_][]const u8{ "ws2_32", "crypt32", "advapi32", "bcrypt" }) |sys_lib| {
-                mod.linkSystemLibrary(sys_lib, .{ .use_pkg_config = .no });
-            }
-        }
-    } else configureOpenSslLink(b, mod, resolved_target, is_native_target, openssl_prefix);
+    linkOpenSsl(b, mod, resolved_target, is_native_target, static_openssl, openssl_prefix);
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -97,13 +82,24 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&mod_tests.step);
     check_step.dependOn(&integration_tests.step);
 
+    const internal_openssl_mod = b.createModule(.{
+        .root_source_file = b.path("src/internal_openssl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "c_openssl", .module = c_openssl_mod },
+        },
+    });
+    linkOpenSsl(b, internal_openssl_mod, resolved_target, is_native_target, static_openssl, openssl_prefix);
+
     const path_mig_mod = b.createModule(.{
         .root_source_file = b.path("tests/path_migration_experiment.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "octoii_net", .module = mod },
+            .{ .name = "internal_openssl", .module = internal_openssl_mod },
         },
     });
 
@@ -307,6 +303,32 @@ pub fn build(b: *std.Build) void {
         "exp-host-loop",
         "Run independent kqueue/epoll external consumer proving HostWaker + budgeted drainEvents + reliable rearm",
     ).dependOn(&run_host_loop.step);
+}
+
+fn linkOpenSsl(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    resolved_target: std.Target,
+    is_native_target: bool,
+    static_openssl: bool,
+    openssl_prefix: ?[]const u8,
+) void {
+    if (static_openssl) {
+        const prefix = openssl_prefix orelse @panic("static OpenSSL requires -Dopenssl-prefix=/path/to/target-openssl");
+        const archives: [2][]const u8 = if (resolved_target.os.tag == .windows and resolved_target.abi == .msvc)
+            .{ "libssl.lib", "libcrypto.lib" }
+        else
+            .{ "libssl.a", "libcrypto.a" };
+        const ssl_lib_dir = resolveLibDir(b, prefix, &archives);
+        for (archives) |archive| {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ ssl_lib_dir, archive }) });
+        }
+        if (resolved_target.os.tag == .windows) {
+            for ([_][]const u8{ "ws2_32", "crypt32", "advapi32", "bcrypt" }) |sys_lib| {
+                mod.linkSystemLibrary(sys_lib, .{ .use_pkg_config = .no });
+            }
+        }
+    } else configureOpenSslLink(b, mod, resolved_target, is_native_target, openssl_prefix);
 }
 
 fn configureOpenSslLink(

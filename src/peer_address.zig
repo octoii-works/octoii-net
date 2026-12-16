@@ -20,29 +20,11 @@ const identity = @import("identity.zig");
 pub const PeerId = identity.PeerId;
 pub const IpAddress = std.Io.net.IpAddress;
 
-pub const AddressError = error{
-    InvalidAddress,
-};
-
-pub const AddError = AddressError || error{
-    TooManyCandidates,
-    DuplicateCandidate,
-};
-
-pub const ValidateError = AddError;
-
-pub const EncodeError = ValidateError || error{
-    BufferTooSmall,
-};
-
-pub const DecodeError = error{
-    InvalidPrefix,
-    UnsupportedVersion,
-    MalformedTicket,
-    InvalidAddress,
-    TooManyCandidates,
-    DuplicateCandidate,
-};
+pub const AddressError = PeerAddress.AddressError;
+pub const AddError = PeerAddress.AddError;
+pub const ValidateError = PeerAddress.ValidateError;
+pub const EncodeError = PeerAddress.EncodeError;
+pub const DecodeError = PeerAddress.DecodeError;
 
 const b64url = std.base64.url_safe_no_pad;
 
@@ -204,6 +186,30 @@ pub const RelayHint = struct {
 /// Bounded, self-contained peer contact descriptor suitable for portable ASCII
 /// ticket encoding (`octoii1_...`) and direct/relay dialing via `Endpoint.connectAddress`.
 pub const PeerAddress = struct {
+    pub const AddressError = error{
+        InvalidAddress,
+    };
+
+    pub const AddError = PeerAddress.AddressError || error{
+        TooManyCandidates,
+        DuplicateCandidate,
+    };
+
+    pub const ValidateError = PeerAddress.AddError;
+
+    pub const EncodeError = PeerAddress.ValidateError || error{
+        BufferTooSmall,
+    };
+
+    pub const DecodeError = error{
+        InvalidPrefix,
+        UnsupportedVersion,
+        MalformedTicket,
+        InvalidAddress,
+        TooManyCandidates,
+        DuplicateCandidate,
+    };
+
     pub const max_direct_candidates: usize = 8;
     pub const format_version: u8 = 1;
     pub const ticket_prefix: []const u8 = "octoii1_";
@@ -238,7 +244,7 @@ pub const PeerAddress = struct {
 
     /// Programmatically append a validated numeric direct IP endpoint.
     /// Rejects invalid addresses, duplicates, or exceeding `max_direct_candidates` (8).
-    pub fn addDirect(self: *PeerAddress, address: IpAddress, expires_at_unix_s: ?u64) AddError!void {
+    pub fn addDirect(self: *PeerAddress, address: IpAddress, expires_at_unix_s: ?u64) PeerAddress.AddError!void {
         try validateAddress(address);
         if (self.direct_len >= max_direct_candidates) return error.TooManyCandidates;
         const norm = normalizeAddress(address);
@@ -253,7 +259,7 @@ pub const PeerAddress = struct {
     }
 
     /// Set (or clear with `null`) the validated numeric Relay service hint.
-    pub fn setRelayHint(self: *PeerAddress, hint: ?RelayHint) AddressError!void {
+    pub fn setRelayHint(self: *PeerAddress, hint: ?RelayHint) PeerAddress.AddressError!void {
         if (hint) |h| {
             try validateAddress(h.address);
             self.relay_hint = .{
@@ -271,7 +277,7 @@ pub const PeerAddress = struct {
     }
 
     /// Validate all fields (candidate count, address validity, uniqueness, and relay hint).
-    pub fn validate(self: *const PeerAddress) ValidateError!void {
+    pub fn validate(self: *const PeerAddress) PeerAddress.ValidateError!void {
         if (self.direct_len > max_direct_candidates) return error.TooManyCandidates;
         const list = self.direct_buf[0..self.direct_len];
         for (list, 0..) |cand, i| {
@@ -288,7 +294,7 @@ pub const PeerAddress = struct {
     /// Encode into a caller-supplied buffer using canonical ASCII format:
     /// `"octoii1_" || base64url_nopad(binary_v1_payload)`.
     /// Performs zero heap allocation and validates before writing.
-    pub fn encode(self: *const PeerAddress, out: []u8) EncodeError![]const u8 {
+    pub fn encode(self: *const PeerAddress, out: []u8) PeerAddress.EncodeError![]const u8 {
         try self.validate();
 
         var payload: [max_payload_len]u8 = undefined;
@@ -321,7 +327,7 @@ pub const PeerAddress = struct {
 
     /// Decode a canonical ASCII ticket into an owned `PeerAddress` with zero
     /// heap allocation and no lingering references to `input`.
-    pub fn decode(input: []const u8) DecodeError!PeerAddress {
+    pub fn decode(input: []const u8) PeerAddress.DecodeError!PeerAddress {
         if (input.len < ticket_prefix.len) {
             if (isUnknownVersionPrefix(input)) return error.UnsupportedVersion;
             return error.InvalidPrefix;

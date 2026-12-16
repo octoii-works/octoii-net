@@ -233,6 +233,8 @@ fn exerciseIdentityPinningAndAddressChange(mode: RuntimeMode) !void {
     defer client.deinit();
 
     // Correct address, wrong expected key -> IdentityMismatch, no dispatch on server.
+    // (Synthetic CA:TRUE leaf certificate rejection is verified in white-box unit tests
+    // without exposing OpenSSL CertSpec internals on public `Config`.)
     try client.enrollPeer(wrong_id.peerId(), &.{.{ .address = server1.listenAddress().? }});
     try std.testing.expectError(
         error.IdentityMismatch,
@@ -241,20 +243,6 @@ fn exerciseIdentityPinningAndAddressChange(mode: RuntimeMode) !void {
     try std.testing.expectError(
         error.DeadlineExceeded,
         server1.acceptConnectionWithOptions("pin/v1", .{ .timeout_ms = 50 }),
-    );
-
-    // Server presenting a forbidden CA:TRUE certificate -> rejected during handshake.
-    var bad_ca_server = try initEndpoint(mode, .{
-        .identity = wrong_id,
-        .listen_address = .{ .ip4 = .loopback(0) },
-        .cert_spec = .{ .is_ca = true },
-    });
-    defer bad_ca_server.deinit();
-    try bad_ca_server.registerProtocol("pin/v1", .{ .admission_fn = admitAll });
-    try client.updatePeerCandidates(wrong_id.peerId(), &.{.{ .address = bad_ca_server.listenAddress().? }});
-    try std.testing.expectError(
-        error.CertificateInvalid,
-        client.connectWithOptions(wrong_id.peerId(), "pin/v1", .{ .timeout_ms = 3000 }),
     );
 
     // Address change while retaining same peer key (RFC 0003 §5).
@@ -1216,13 +1204,12 @@ test "Shared outbound: concurrent dials isolate per-connection peer pins, cert e
     defer srv_b.deinit();
     try srv_b.registerProtocol("iso/v1", .{ .admission_fn = admitAll });
 
-    var srv_ca = try initEndpoint(.borrowed, .{
+    var srv_proto = try initEndpoint(.borrowed, .{
         .identity = id_ca,
         .listen_address = .{ .ip4 = .loopback(0) },
-        .cert_spec = .{ .is_ca = true },
     });
-    defer srv_ca.deinit();
-    try srv_ca.registerProtocol("iso/v1", .{ .admission_fn = admitAll });
+    defer srv_proto.deinit();
+    try srv_proto.registerProtocol("other-proto/v1", .{ .admission_fn = admitAll });
 
     const blackhole = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(std.testing.io, .{
         .mode = .dgram,
@@ -1243,7 +1230,7 @@ test "Shared outbound: concurrent dials isolate per-connection peer pins, cert e
     var err_a: ?net.ConnectError = null;
     var err_b: ?net.ConnectError = null;
     var err_wrong_pin: ?net.ConnectError = null;
-    var err_ca: ?net.ConnectError = null;
+    var err_proto: ?net.ConnectError = null;
     var err_cancel: ?net.ConnectError = null;
 
     var cancel_tok = net.CancelToken{};
@@ -1275,13 +1262,14 @@ test "Shared outbound: concurrent dials isolate per-connection peer pins, cert e
     };
 
     // Launch all 5 heterogeneous dials concurrently on ONE shared ClientEngine (max_workers = 1)!
+    // (Bad CA:TRUE certificate isolation is verified in internal white-box unit tests.)
     var g: std.Io.Group = .init;
     try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_a.peerId(), srv_a.listenAddress().?, null, &conn_a, &err_a });
     try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_b.peerId(), srv_b.listenAddress().?, null, &conn_b, &err_b });
     // Wrong pin: dialing srv_a's address expecting id_b's key!
     try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_b.peerId(), srv_a.listenAddress().?, null, null, &err_wrong_pin });
-    // Invalid CA cert: dialing srv_ca expecting id_ca!
-    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_ca.peerId(), srv_ca.listenAddress().?, null, null, &err_ca });
+    // Protocol mismatch: dialing srv_proto expecting "iso/v1" while server only offers "other-proto/v1"!
+    try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_ca.peerId(), srv_proto.listenAddress().?, null, null, &err_proto });
     // Canceled blackhole dial!
     try g.concurrent(std.testing.io, Dialer.run, .{ &client, id_a.peerId(), blackhole.address, &cancel_tok, null, &err_cancel });
     try g.concurrent(std.testing.io, struct {
@@ -1298,7 +1286,7 @@ test "Shared outbound: concurrent dials isolate per-connection peer pins, cert e
     try std.testing.expect(conn_a != null);
     try std.testing.expect(conn_b != null);
     try std.testing.expectEqual(@as(?net.ConnectError, error.IdentityMismatch), err_wrong_pin);
-    try std.testing.expectEqual(@as(?net.ConnectError, error.CertificateInvalid), err_ca);
+    try std.testing.expectEqual(@as(?net.ConnectError, error.ProtocolMismatch), err_proto);
     try std.testing.expectEqual(@as(?net.ConnectError, error.Canceled), err_cancel);
 
     const snap = client.budgetSnapshot();

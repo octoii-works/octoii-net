@@ -5,7 +5,6 @@ const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
 const path = @import("../routing/path.zig");
 const adaptive = @import("../routing/adaptive.zig");
-const openssl = @import("../transport/openssl.zig");
 
 pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
@@ -78,8 +77,6 @@ pub const Config = struct {
     limits: Limits = .{},
     /// If true, require hybrid PQ key exchange (`X25519MLKEM768`).
     require_hybrid_kex: bool = false,
-    /// Certificate generation profile. Defaults to compliant self-signed Ed25519 leaf.
-    cert_spec: openssl.CertSpec = .{},
 };
 
 pub const AdmissionDecision = enum {
@@ -103,6 +100,20 @@ pub const StreamOptions = struct {
 pub const IoOptions = struct {
     timeout_ms: ?u32 = null,
     cancel: ?*CancelToken = null,
+};
+
+/// Pointer-free options for non-blocking `Endpoint.submitConnect`.
+/// Cancellation is performed uniformly via O(1) lock-free `Endpoint.cancelOp(op_id)`.
+pub const AsyncConnectOptions = struct {
+    timeout_ms: ?u32 = null,
+    /// Optional candidate list cloned and owned by the async dial operation.
+    candidates: ?[]const AddressCandidate = null,
+};
+
+/// Pointer-free options for non-blocking `Endpoint.submitConnectAddress`.
+/// Cancellation is performed uniformly via O(1) lock-free `Endpoint.cancelOp(op_id)`.
+pub const AsyncConnectAddressOptions = struct {
+    timeout_ms: ?u32 = null,
 };
 
 pub const InitError = error{

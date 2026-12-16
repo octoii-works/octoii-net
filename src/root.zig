@@ -1,6 +1,12 @@
 // Public entry point for the `octoii_net` Zig SDK.
 // See `README.md` and `rfcs/` (distributed with the package) for usage,
-// ownership/concurrency rules, error semantics, and retryability contracts.
+// ownership/concurrency rules, error semantics, and migration contracts.
+
+const peer_address = @import("peer_address.zig");
+const relay_client = @import("transport/relay_client.zig");
+const identity = @import("identity.zig");
+const budget = @import("runtime/budget.zig");
+const endpoint = @import("endpoint.zig");
 
 // --- Core stable API (Endpoint -> Connection -> Stream, default zero-allocator) ---
 pub const PeerId = identity.PeerId;
@@ -25,6 +31,8 @@ pub const ProtocolConfig = endpoint.ProtocolConfig;
 pub const ConnectOptions = endpoint.ConnectOptions;
 pub const StreamOptions = endpoint.StreamOptions;
 pub const IoOptions = endpoint.IoOptions;
+pub const AsyncConnectOptions = endpoint.AsyncConnectOptions;
+pub const AsyncConnectAddressOptions = endpoint.AsyncConnectAddressOptions;
 
 pub const Endpoint = endpoint.Endpoint;
 pub const Connection = endpoint.Connection;
@@ -45,7 +53,7 @@ pub const StreamAcceptError = endpoint.StreamAcceptError;
 pub const StreamReadError = endpoint.StreamReadError;
 pub const StreamWriteError = endpoint.StreamWriteError;
 
-// --- Experimental public APIs (RFC 0002 / ADR 0002: Relay, path switching, opt-in ICE) ---
+// --- Experimental public APIs (Relay, path switching, opt-in ICE) ---
 pub const RelayStatus = @import("routing/recovery.zig").Status;
 pub const ReconnectPolicy = @import("routing/recovery.zig").Policy;
 pub const RelayProtocol = relay_client.Protocol;
@@ -61,15 +69,12 @@ pub const AutoPathConfig = @import("routing/adaptive.zig").Config;
 pub const PathStatus = @import("routing/path.zig").Status;
 pub const PathKind = @import("routing/path.zig").Kind;
 
-// --- Submodule re-exports (retained for compatibility) ---
-pub const peer_address = @import("peer_address.zig");
-pub const relay_client = @import("transport/relay_client.zig");
-pub const identity = @import("identity.zig");
-pub const budget = @import("runtime/budget.zig");
-pub const openssl = @import("transport/openssl.zig");
-pub const endpoint = @import("endpoint.zig");
+// --- Explicitly unstable Reactor diagnostics namespace ---
+pub const unstable_diagnostics = endpoint.unstable_diagnostics;
 
 test {
+    _ = @import("identity.zig");
+    _ = @import("peer_address.zig");
     _ = @import("runtime/wake.zig");
     _ = @import("runtime/sync.zig");
     _ = @import("runtime/cmd.zig");

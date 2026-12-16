@@ -21,8 +21,8 @@ const PeerId = identity.PeerId;
 const PeerAddress = peer_address.PeerAddress;
 const StreamClass = budget.StreamClass;
 const StreamOptions = types.StreamOptions;
-const ConnectOptions = types.ConnectOptions;
-const IoOptions = types.IoOptions;
+const AsyncConnectOptions = types.AsyncConnectOptions;
+const AsyncConnectAddressOptions = types.AsyncConnectAddressOptions;
 const Stream = stream_mod.Stream;
 const StreamState = stream_mod.StreamState;
 const Connection = connection_mod.Connection;
@@ -120,7 +120,6 @@ const AsyncOpRecord = struct {
     app_error_code: u64 = 0,
     buf_storage: []u8 = &.{},
     buf_len: usize = 0,
-    write_offset: usize = 0,
     retry_len: ?usize = null,
     pinned_class: ?StreamClass = null,
     /// True once this write op holds `st.write_in_progress`.
@@ -566,8 +565,8 @@ fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: Pee
         as.events.mu.unlock(ep.io);
 
         for (bufs_to_free[0..buf_count]) |b| as.pool.release(ep.io, ep.allocator(), b);
-        for (streams_to_close[0..stream_count]) |st| Stream.closeStateOnWriter(ep, st);
-        for (conns_to_close[0..close_conn_count]) |c_st| Connection.closeStateOnWriter(ep, c_st);
+        for (streams_to_close[0..stream_count]) |st| stream_mod.closeStateOnWriter(ep, st);
+        for (conns_to_close[0..close_conn_count]) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
         for (conns_to_release[0..conn_count]) |cs| cs.release();
         if (!more) break;
     }
@@ -590,19 +589,16 @@ pub fn cancelOp(ep: *EndpointState, op_id: OpId) void {
 }
 
 /// Non-blocking outbound dial to an enrolled peer (or Relay-bound peer).
-/// Owns a cloned copy of `opts.candidates` when provided, honors pre-canceled and live
-/// `opts.cancel` (waking the Reactor immediately when canceled; when non-null, `opts.cancel`
-/// must remain alive until the `OpComplete` event is drained or `shutdown()` returns — prefer
-/// `cancelOp(op_id)` when no shared token lifetime is desired), and runs natively on the Reactor.
-pub fn submitConnect(ep: *EndpointState, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) SubmitError!OpId {
-    return submitConnectInner(ep, peer_id, null, opts.candidates, opts.cancel, alpn, opts.timeout_ms);
+/// Owns a cloned copy of `opts.candidates` when provided, honors `opts.timeout_ms` total deadline,
+/// and cancels uniformly via O(1) lock-free `Endpoint.cancelOp(op_id)`.
+pub fn submitConnect(ep: *EndpointState, peer_id: PeerId, alpn: []const u8, opts: AsyncConnectOptions) SubmitError!OpId {
+    return submitConnectInner(ep, peer_id, null, opts.candidates, alpn, opts.timeout_ms);
 }
 
 /// Non-blocking outbound dial to a portable `PeerAddress` without mutating enrollment.
-/// When `opts.cancel` is non-null, it must remain alive until the `OpComplete` event is drained
-/// or `shutdown()` returns; prefer `cancelOp(op_id)` for fire-and-forget cancellation.
-pub fn submitConnectAddress(ep: *EndpointState, peer_addr: PeerAddress, alpn: []const u8, opts: IoOptions) SubmitError!OpId {
-    return submitConnectInner(ep, peer_addr.peer_id, peer_addr, null, opts.cancel, alpn, opts.timeout_ms);
+/// Honors `opts.timeout_ms` total deadline and cancels uniformly via O(1) lock-free `Endpoint.cancelOp(op_id)`.
+pub fn submitConnectAddress(ep: *EndpointState, peer_addr: PeerAddress, alpn: []const u8, opts: AsyncConnectAddressOptions) SubmitError!OpId {
+    return submitConnectInner(ep, peer_addr.peer_id, peer_addr, null, alpn, opts.timeout_ms);
 }
 
 fn submitConnectInner(
@@ -610,12 +606,10 @@ fn submitConnectInner(
     peer_id: PeerId,
     explicit_addr: ?PeerAddress,
     override_cands: ?[]const identity.AddressCandidate,
-    cancel_tok: ?*@import("../runtime/sync.zig").CancelToken,
     alpn: []const u8,
     timeout_ms_opt: ?u32,
 ) SubmitError!OpId {
     identity.validateAlpn(alpn) catch return error.InvalidAlpn;
-    if (cancel_tok) |tok| if (tok.isCanceled()) return error.Canceled;
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
@@ -644,7 +638,6 @@ fn submitConnectInner(
         alpn,
         explicit_addr,
         override_cands,
-        cancel_tok,
         deadline_ns,
         start_rev_seq,
     );
@@ -844,6 +837,11 @@ pub fn submitRead(ep: *EndpointState, stream: *Stream, max_bytes: usize) SubmitE
     return id;
 }
 
+/// Non-blocking single bounded stream write: copies at most `min(data.len, 16 KiB)`
+/// into a pooled chunk and completes on the FIRST `SSL_write_ex` progress with the
+/// exact committed byte count (`1 <= n <= min(data.len, 16 KiB)`, respecting lower
+/// stream/class queue budgets; never returns `0` for non-empty writes). Empty-slice
+/// writes still validate stream state and return `0` when active and writable.
 pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) SubmitError!OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
@@ -853,9 +851,10 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
     if (st.conn.revoked_atomic.load(.acquire)) return error.PeerRevoked;
 
     const as = try tryEnsureAsyncState(ep);
-    const buf: []u8 = if (data.len > 0) try as.pool.tryAcquireOrArmWake(ep.io, ep.allocator(), data.len) else &.{};
+    const take = @min(data.len, as.pool.chunk_bytes);
+    const buf: []u8 = if (take > 0) try as.pool.tryAcquireOrArmWake(ep.io, ep.allocator(), take) else &.{};
     errdefer if (buf.len > 0) as.pool.releaseNonBlocking(ep.io, ep.allocator(), buf);
-    if (data.len > 0) @memcpy(buf[0..data.len], data);
+    if (take > 0) @memcpy(buf[0..take], data[0..take]);
 
     const id = try as.tryAllocateNormalSlot(ep.io);
     st.retain();
@@ -865,7 +864,7 @@ pub fn submitWrite(ep: *EndpointState, stream: *Stream, data: []const u8) Submit
         .kind = .write,
         .stream = st,
         .buf_storage = buf,
-        .buf_len = data.len,
+        .buf_len = take,
     };
     as.tryPushInbox(ep.io, id.index) catch |err| {
         as.ops[id.index] = .{};
@@ -1052,12 +1051,12 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     var drained_closes: usize = 0;
     while (drained_closes < max_batch) : (drained_closes += 1) {
         if (as.popDeferredCloseStream()) |st_close| {
-            Stream.closeStateOnWriter(ep, st_close);
+            stream_mod.closeStateOnWriter(ep, st_close);
             res.did_work = true;
             continue;
         }
         if (as.popDeferredCloseConn()) |cs_close| {
-            Connection.closeStateOnWriter(ep, cs_close);
+            connection_mod.closeStateOnWriter(ep, cs_close);
             res.did_work = true;
             continue;
         }
@@ -1194,11 +1193,11 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
                         final_result = .{ .err = error.PeerRevoked };
                     },
                     .stream_opened, .stream_accepted => |s_val| {
-                        if (s_val.state) |st| Stream.closeStateOnWriter(ep, st);
+                        if (s_val.state) |st| stream_mod.closeStateOnWriter(ep, st);
                         final_result = .{ .err = error.PeerRevoked };
                     },
                     .connected, .connection_accepted => |c_val| {
-                        if (c_val.state) |c_st| Connection.closeStateOnWriter(ep, c_st);
+                        if (c_val.state) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
                         final_result = .{ .err = error.PeerRevoked };
                     },
                     else => {},
@@ -1323,7 +1322,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 const revoked = conn.revoked_atomic.load(.acquire) or ep.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq);
                 if (revoked or conn.lost.load(.acquire) or conn.closed_atomic.load(.acquire)) {
                     ep.mutex.unlock(ep.io);
-                    Connection.closeStateOnWriter(ep, conn);
+                    connection_mod.closeStateOnWriter(ep, conn);
                     continue;
                 }
                 conn.published = true;
@@ -1364,14 +1363,14 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .close_stream => {
             const st = op.stream.?;
             op.stream = null;
-            Stream.closeStateOnWriter(ep, st);
+            stream_mod.closeStateOnWriter(ep, st);
             finishOpOnReactor(ep, as, op, .stream_closed);
             return true;
         },
         .close_connection => {
             const cs = op.conn.?;
             op.conn = null;
-            Connection.closeStateOnWriter(ep, cs);
+            connection_mod.closeStateOnWriter(ep, cs);
             finishOpOnReactor(ep, as, op, .connection_closed);
             return true;
         },
@@ -1631,7 +1630,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 return true;
             };
             if (op.buf_len == 0) {
-                const ws_err = Stream.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
+                const ws_err = stream_mod.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
                 m.unlock(ep.io);
                 if (ws_err) |e| {
                     finishOpOnReactor(ep, as, op, .{ .err = e });
@@ -1651,26 +1650,25 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             }
 
             cs.syncStreamWriteUsageLocked(st);
-            if (Stream.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
+            if (stream_mod.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl))) |term_err| {
                 m.unlock(ep.io);
                 finishOpOnReactor(ep, as, op, .{ .err = term_err });
                 return true;
             }
 
-            const remaining = op.buf_storage[op.write_offset..op.buf_len];
-            const write_class = Stream.effectiveWriteClass(st.service_class, op.pinned_class);
-            const avail_cap = @min(remaining.len, ep.tracker.availableQueueBytesForClass(st.tracked_queued_bytes, write_class));
-            const chunk_cap = Stream.writeChunkSize(avail_cap, op.retry_len);
+            const slice = op.buf_storage[0..op.buf_len];
+            const write_class = stream_mod.effectiveWriteClass(st.service_class, op.pinned_class);
+            const avail_cap = @min(slice.len, ep.tracker.availableQueueBytesForClass(st.tracked_queued_bytes, write_class));
+            const chunk_cap = stream_mod.writeChunkSize(avail_cap, op.retry_len);
             if (chunk_cap > 0 and ep.tracker.tryReserveQueueBytesForClass(&st.tracked_queued_bytes, chunk_cap, write_class)) {
                 if (op.pinned_class == null) op.pinned_class = write_class;
                 var written: usize = 0;
-                const rc = c.SSL_write_ex(stream_ssl, remaining.ptr, chunk_cap, &written);
+                const rc = c.SSL_write_ex(stream_ssl, slice.ptr, chunk_cap, &written);
                 const err_code = if (rc == 1) c.SSL_ERROR_NONE else c.SSL_get_error(stream_ssl, rc);
                 if (written < chunk_cap) {
                     ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, chunk_cap - written);
                 }
                 if (rc == 1 and written > 0) {
-                    op.write_offset += written;
                     op.retry_len = null;
                     op.pinned_class = null;
                     _ = c.SSL_handle_events(cs.ssl.?);
@@ -1678,13 +1676,20 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     _ = cs.owner.flushOutgoingLocked(ep.io);
                     cs.owner.bumpIoProgressLocked();
                     cs.owner.cond().broadcast(ep.io);
-                    if (op.write_offset >= op.buf_len) {
-                        const total = op.buf_len;
-                        m.unlock(ep.io);
-                        finishOpOnReactor(ep, as, op, .{ .stream_written = total });
-                        return true;
-                    }
                     m.unlock(ep.io);
+                    // B1: Complete immediately on FIRST progress (`1 <= written <= min(data.len, 16 KiB)`).
+                    // A late `cancelOp` after this commit cannot erase already-committed bytes.
+                    finishOpOnReactor(ep, as, op, .{ .stream_written = written });
+                    return true;
+                }
+                if (rc == 1 and written == 0) {
+                    // Non-empty write MUST NEVER succeed with 0 bytes.
+                    _ = c.SSL_handle_events(cs.ssl.?);
+                    cs.syncStreamWriteUsageLocked(st);
+                    _ = cs.owner.flushOutgoingLocked(ep.io);
+                    const ws_err = stream_mod.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
+                    m.unlock(ep.io);
+                    finishOpOnReactor(ep, as, op, .{ .err = ws_err orelse error.ConnectionLost });
                     return true;
                 }
                 if (err_code != c.SSL_ERROR_WANT_WRITE and err_code != c.SSL_ERROR_WANT_READ) {
@@ -1692,7 +1697,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     _ = c.SSL_handle_events(cs.ssl.?);
                     cs.syncStreamWriteUsageLocked(st);
                     _ = cs.owner.flushOutgoingLocked(ep.io);
-                    const ws_err = Stream.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
+                    const ws_err = stream_mod.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
                     m.unlock(ep.io);
                     if (ws_err) |e| {
                         finishOpOnReactor(ep, as, op, .{ .err = e });
@@ -1753,13 +1758,13 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             };
             if (c.SSL_stream_conclude(stream_ssl, 0) != 1) {
                 openssl.drainOpenSslErrors();
-                const ws_err = Stream.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
+                const ws_err = stream_mod.classifyStreamWriteState(c.SSL_get_stream_write_state(stream_ssl));
                 m.unlock(ep.io);
                 finishOpOnReactor(ep, as, op, .{ .err = ws_err orelse error.ConnectionLost });
                 return true;
             }
             st.write_concluded = true;
-            Stream.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+            stream_mod.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
             if (cs.ssl) |conn_ssl| {
                 _ = c.SSL_handle_events(conn_ssl);
                 _ = cs.owner.flushOutgoingLocked(ep.io);
@@ -1814,14 +1819,14 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 openssl.drainOpenSslErrors();
                 const ws = c.SSL_get_stream_write_state(stream_ssl);
                 if (ws != c.SSL_STREAM_STATE_RESET_LOCAL and ws != c.SSL_STREAM_STATE_RESET_REMOTE) {
-                    const ws_err = Stream.classifyStreamWriteState(ws);
+                    const ws_err = stream_mod.classifyStreamWriteState(ws);
                     m.unlock(ep.io);
                     finishOpOnReactor(ep, as, op, .{ .err = ws_err orelse error.ConnectionLost });
                     return true;
                 }
             }
             st.write_reset_local = true;
-            Stream.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+            stream_mod.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
             if (cs.ssl) |conn_ssl| {
                 _ = c.SSL_handle_events(conn_ssl);
                 _ = cs.owner.flushOutgoingLocked(ep.io);
@@ -1859,7 +1864,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             }
             if (!st.read_stopped_local) {
                 st.read_stopped_local = true;
-                Stream.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
+                stream_mod.releaseSslIfReadStoppedAndWriteDoneLocked(ep, st);
                 if (cs.ssl) |conn_ssl| {
                     _ = c.SSL_handle_events(conn_ssl);
                     _ = cs.owner.flushOutgoingLocked(ep.io);

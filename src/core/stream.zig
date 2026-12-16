@@ -116,115 +116,6 @@ pub const Stream = struct {
         return self.writeWithOptions(data, .{});
     }
 
-    // After WANT, wait for room for the entire original attempt.
-    pub fn writeChunkSize(available: usize, retry_len: ?usize) usize {
-        const len = retry_len orelse return available;
-        return if (available >= len) len else 0;
-    }
-
-    // Once a write attempt has been submitted to OpenSSL (`pinned_class != null`),
-    // keep its admission class fixed until that write call finishes so a concurrent
-    // `setClass` downgrade cannot shrink the ceiling below `retry_len` and strand
-    // the retry forever. Subsequent write calls use the updated `current_class`.
-    pub fn effectiveWriteClass(current_class: StreamClass, pinned_class: ?StreamClass) StreamClass {
-        return pinned_class orelse current_class;
-    }
-
-    test "write retry waits for the original length across budget changes" {
-        const initial = writeChunkSize(11630, null);
-        try std.testing.expectEqual(@as(usize, 11630), initial);
-        try std.testing.expectEqual(@as(usize, 0), writeChunkSize(8192, initial));
-        try std.testing.expectEqual(initial, writeChunkSize(11630, initial));
-        try std.testing.expectEqual(initial, writeChunkSize(16384, initial));
-    }
-
-    test "in-flight write pins its admission class across setClass downgrade without altering retry_len" {
-        const limits = Limits{
-            .max_queued_bytes = 24 * 1024,
-            .max_queued_bytes_per_stream = 20 * 1024,
-            .reserved_control_bytes = 6 * 1024,
-        };
-        try limits.validate();
-        // bulk ceiling = 18 KiB < 20 KiB retry_len, control ceiling = 24 KiB >= 20 KiB.
-        try std.testing.expectEqual(@as(usize, 18 * 1024), limits.queueCeilingForClass(.bulk));
-        try std.testing.expectEqual(@as(usize, 24 * 1024), limits.queueCeilingForClass(.control));
-
-        var tracker = budget.BudgetTracker.init(limits, std.testing.io);
-        defer tracker.deinit(std.testing.allocator);
-
-        // Before OpenSSL submission (pinned == null), upgrading bulk -> control takes effect immediately.
-        var current: StreamClass = .bulk;
-        var pinned: ?StreamClass = null;
-        try std.testing.expectEqual(StreamClass.bulk, effectiveWriteClass(current, pinned));
-        current = .control;
-        try std.testing.expectEqual(StreamClass.control, effectiveWriteClass(current, pinned));
-
-        // First OpenSSL attempt submits 20 KiB under `.control` and hits WANT_WRITE.
-        const first_class = effectiveWriteClass(current, pinned);
-        const first_avail = tracker.availableQueueBytesForClass(0, first_class);
-        const retry_len = writeChunkSize(first_avail, null);
-        try std.testing.expectEqual(@as(usize, 20 * 1024), retry_len);
-        pinned = first_class;
-
-        // Concurrent `setClass(.bulk)` downgrades the stream while WANT_WRITE retry is pending.
-        current = .bulk;
-        // Without pinning, bulk ceiling (18 KiB) < retry_len (20 KiB) would return 0 forever:
-        try std.testing.expectEqual(@as(usize, 0), writeChunkSize(tracker.availableQueueBytesForClass(0, .bulk), retry_len));
-        // With pinning, the in-flight retry keeps `.control` and retries the exact same 20 KiB length:
-        const retry_class = effectiveWriteClass(current, pinned);
-        try std.testing.expectEqual(StreamClass.control, retry_class);
-        try std.testing.expectEqual(retry_len, writeChunkSize(tracker.availableQueueBytesForClass(0, retry_class), retry_len));
-
-        // Subsequent write call starts unpinned and observes the new `.bulk` class (18 KiB ceiling).
-        pinned = null;
-        const next_class = effectiveWriteClass(current, pinned);
-        try std.testing.expectEqual(StreamClass.bulk, next_class);
-        try std.testing.expectEqual(@as(usize, 18 * 1024), tracker.availableQueueBytesForClass(0, next_class));
-    }
-
-    pub fn classifyStreamWriteState(ws: c_int) ?StreamWriteError {
-        return switch (ws) {
-            c.SSL_STREAM_STATE_RESET_REMOTE, c.SSL_STREAM_STATE_RESET_LOCAL => error.StreamReset,
-            c.SSL_STREAM_STATE_FINISHED => error.StreamClosed,
-            c.SSL_STREAM_STATE_WRONG_DIR => error.WrongDirection,
-            c.SSL_STREAM_STATE_CONN_CLOSED => error.ConnectionLost,
-            else => null,
-        };
-    }
-
-    pub fn waitWriteCondLocked(
-        ep: *EndpointState,
-        cs: *ConnectionState,
-        m: *std.Io.Mutex,
-        deadline_ns: ?i96,
-        cancel: ?*CancelToken,
-    ) StreamWriteError!void {
-        if (deadline_ns) |dl| {
-            const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
-            if (now >= dl) return error.DeadlineExceeded;
-        }
-        _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
-    }
-
-    const max_quic_app_error_code: u64 = (@as(u64, 1) << 62) - 1;
-
-    /// Release `st.ssl` once both local directions are inactive so OpenSSL 3.6.3
-    /// emits QUIC STOP_SENDING(0) for an unfinished receive side while preserving
-    /// any already-concluded write buffer + FIN. Caller holds `cs.owner.mutex()`.
-    pub fn releaseSslIfReadStoppedAndWriteDoneLocked(ep: *EndpointState, st: *StreamState) void {
-        ep.assertReactorWriter();
-        if (!st.read_stopped_local) return;
-        const write_done = !st.can_write or st.write_concluded or st.write_reset_local;
-        if (!write_done) return;
-        if (st.tracked_queued_bytes > 0) {
-            ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
-        }
-        if (st.ssl) |stream_ssl| {
-            c.SSL_free(stream_ssl);
-            st.ssl = null;
-        }
-    }
-
     pub fn writeWithOptions(self: *Stream, data: []const u8, opts: IoOptions) StreamWriteError!usize {
         const st = self.state orelse return error.StreamClosed;
         const ep = st.conn.endpoint;
@@ -240,7 +131,7 @@ pub const Stream = struct {
         return writeWithDeadline(st, data, opts.cancel, deadline_ns, opts.timeout_ms == 0);
     }
 
-    pub fn writeWithDeadline(
+    fn writeWithDeadline(
         st: *StreamState,
         data: []const u8,
         cancel: ?*CancelToken,
@@ -1107,16 +998,125 @@ pub const Stream = struct {
         // Release caller handle's ref (may destroy `st` and release its ref on `cs`).
         st.release();
     }
+};
 
-    /// Close and release a caller-owned `StreamState` directly on the single-writer
-    /// Reactor thread (used by non-blocking deferred/async close paths so the host
-    /// thread never blocks waiting on `submitReactorCmd`).
-    pub fn closeStateOnWriter(ep: *EndpointState, st: *StreamState) void {
-        ep.assertReactorWriter();
-        const removed_from_conn = closeStreamOnWriter(ep, st.conn, st);
-        if (removed_from_conn) {
-            st.release();
-        }
+const max_quic_app_error_code: u64 = (@as(u64, 1) << 62) - 1;
+
+// After WANT, wait for room for the entire original attempt.
+pub fn writeChunkSize(available: usize, retry_len: ?usize) usize {
+    const len = retry_len orelse return available;
+    return if (available >= len) len else 0;
+}
+
+// Once a write attempt has been submitted to OpenSSL (`pinned_class != null`),
+// keep its admission class fixed until that write call finishes so a concurrent
+// `setClass` downgrade cannot shrink the ceiling below `retry_len` and strand
+// the retry forever. Subsequent write calls use the updated `current_class`.
+pub fn effectiveWriteClass(current_class: StreamClass, pinned_class: ?StreamClass) StreamClass {
+    return pinned_class orelse current_class;
+}
+
+pub fn classifyStreamWriteState(ws: c_int) ?StreamWriteError {
+    return switch (ws) {
+        c.SSL_STREAM_STATE_RESET_REMOTE, c.SSL_STREAM_STATE_RESET_LOCAL => error.StreamReset,
+        c.SSL_STREAM_STATE_FINISHED => error.StreamClosed,
+        c.SSL_STREAM_STATE_WRONG_DIR => error.WrongDirection,
+        c.SSL_STREAM_STATE_CONN_CLOSED => error.ConnectionLost,
+        else => null,
+    };
+}
+
+fn waitWriteCondLocked(
+    ep: *EndpointState,
+    cs: *ConnectionState,
+    m: *std.Io.Mutex,
+    deadline_ns: ?i96,
+    cancel: ?*CancelToken,
+) StreamWriteError!void {
+    if (deadline_ns) |dl| {
+        const now = std.Io.Clock.awake.now(ep.io).nanoseconds;
+        if (now >= dl) return error.DeadlineExceeded;
+    }
+    _ = try cs.owner.cond().waitCancelable(ep.io, m, deadline_ns, cancel, null, cs.owner.wakeSignal(), &ep.sync_wait_timeouts);
+}
+
+/// Release `st.ssl` once both local directions are inactive so OpenSSL 3.6.3
+/// emits QUIC STOP_SENDING(0) for an unfinished receive side while preserving
+/// any already-concluded write buffer + FIN. Caller holds `cs.owner.mutex()`.
+pub fn releaseSslIfReadStoppedAndWriteDoneLocked(ep: *EndpointState, st: *StreamState) void {
+    ep.assertReactorWriter();
+    if (!st.read_stopped_local) return;
+    const write_done = !st.can_write or st.write_concluded or st.write_reset_local;
+    if (!write_done) return;
+    if (st.tracked_queued_bytes > 0) {
+        ep.tracker.releaseQueueBytes(&st.tracked_queued_bytes, st.tracked_queued_bytes);
+    }
+    if (st.ssl) |stream_ssl| {
+        c.SSL_free(stream_ssl);
+        st.ssl = null;
+    }
+}
+
+/// Close and release a caller-owned `StreamState` directly on the single-writer
+/// Reactor thread (used by non-blocking deferred/async close paths so the host
+/// thread never blocks waiting on `submitReactorCmd`).
+pub fn closeStateOnWriter(ep: *EndpointState, st: *StreamState) void {
+    ep.assertReactorWriter();
+    const removed_from_conn = Stream.closeStreamOnWriter(ep, st.conn, st);
+    if (removed_from_conn) {
         st.release();
     }
-};
+    st.release();
+}
+
+test "write retry waits for the original length across budget changes" {
+    const initial = writeChunkSize(11630, null);
+    try std.testing.expectEqual(@as(usize, 11630), initial);
+    try std.testing.expectEqual(@as(usize, 0), writeChunkSize(8192, initial));
+    try std.testing.expectEqual(initial, writeChunkSize(11630, initial));
+    try std.testing.expectEqual(initial, writeChunkSize(16384, initial));
+}
+
+test "in-flight write pins its admission class across setClass downgrade without altering retry_len" {
+    const limits = Limits{
+        .max_queued_bytes = 24 * 1024,
+        .max_queued_bytes_per_stream = 20 * 1024,
+        .reserved_control_bytes = 6 * 1024,
+    };
+    try limits.validate();
+    // bulk ceiling = 18 KiB < 20 KiB retry_len, control ceiling = 24 KiB >= 20 KiB.
+    try std.testing.expectEqual(@as(usize, 18 * 1024), limits.queueCeilingForClass(.bulk));
+    try std.testing.expectEqual(@as(usize, 24 * 1024), limits.queueCeilingForClass(.control));
+
+    var tracker = budget.BudgetTracker.init(limits, std.testing.io);
+    defer tracker.deinit(std.testing.allocator);
+
+    // Before OpenSSL submission (pinned == null), upgrading bulk -> control takes effect immediately.
+    var current: StreamClass = .bulk;
+    var pinned: ?StreamClass = null;
+    try std.testing.expectEqual(StreamClass.bulk, effectiveWriteClass(current, pinned));
+    current = .control;
+    try std.testing.expectEqual(StreamClass.control, effectiveWriteClass(current, pinned));
+
+    // First OpenSSL attempt submits 20 KiB under `.control` and hits WANT_WRITE.
+    const first_class = effectiveWriteClass(current, pinned);
+    const first_avail = tracker.availableQueueBytesForClass(0, first_class);
+    const retry_len = writeChunkSize(first_avail, null);
+    try std.testing.expectEqual(@as(usize, 20 * 1024), retry_len);
+    pinned = first_class;
+
+    // Concurrent `setClass(.bulk)` downgrades the stream while WANT_WRITE retry is pending.
+    current = .bulk;
+    // Without pinning, bulk ceiling (18 KiB) < retry_len (20 KiB) would return 0 forever:
+    try std.testing.expectEqual(@as(usize, 0), writeChunkSize(tracker.availableQueueBytesForClass(0, .bulk), retry_len));
+    // With pinning, the in-flight retry keeps `.control` and retries the exact same 20 KiB length:
+    const retry_class = effectiveWriteClass(current, pinned);
+    try std.testing.expectEqual(StreamClass.control, retry_class);
+    try std.testing.expectEqual(retry_len, writeChunkSize(tracker.availableQueueBytesForClass(0, retry_class), retry_len));
+
+    // Subsequent write call starts unpinned and observes the new `.bulk` class (18 KiB ceiling).
+    pinned = null;
+    const next_class = effectiveWriteClass(current, pinned);
+    try std.testing.expectEqual(StreamClass.bulk, next_class);
+    try std.testing.expectEqual(@as(usize, 18 * 1024), tracker.availableQueueBytesForClass(0, next_class));
+}

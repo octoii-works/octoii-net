@@ -32,8 +32,6 @@ pub const Limits = budget.Limits;
 pub const BudgetSnapshot = budget.BudgetSnapshot;
 pub const StreamClass = budget.StreamClass;
 
-pub const EngineWakeStats = sync.EngineWakeStats;
-pub const ScheduleSnapshot = sync.ScheduleSnapshot;
 pub const Runtime = sync.Runtime;
 pub const CancelToken = sync.CancelToken;
 
@@ -51,6 +49,8 @@ pub const ProtocolConfig = endpoint_state.ProtocolConfig;
 pub const ConnectOptions = types.ConnectOptions;
 pub const StreamOptions = types.StreamOptions;
 pub const IoOptions = types.IoOptions;
+pub const AsyncConnectOptions = types.AsyncConnectOptions;
+pub const AsyncConnectAddressOptions = types.AsyncConnectAddressOptions;
 pub const InitError = types.InitError;
 pub const ConnectError = types.ConnectError;
 pub const AcceptError = types.AcceptError;
@@ -81,16 +81,16 @@ pub const Endpoint = struct {
         try config.limits.validate();
         const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
         errdefer owned_rt.destroy();
-        return try initInternal(owned_rt.runtime(), config, owned_rt);
+        return try initInternal(owned_rt.runtime(), config, owned_rt, .{});
     }
 
     /// Host-integration constructor borrowing caller `Allocator` and `std.Io`.
     pub fn initWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
         try config.limits.validate();
-        return try initInternal(runtime, config, null);
+        return try initInternal(runtime, config, null, .{});
     }
 
-    fn initInternal(runtime: Runtime, config: Config, owned_rt: ?*OwnedRuntime) InitError!Endpoint {
+    fn initInternal(runtime: Runtime, config: Config, owned_rt: ?*OwnedRuntime, cert_spec: openssl.CertSpec) InitError!Endpoint {
         if (@sizeOf(EndpointState) > config.limits.max_tracked_memory) {
             return error.ResourceExhausted;
         }
@@ -99,7 +99,7 @@ pub const Endpoint = struct {
         errdefer runtime.allocator.destroy(state);
 
         const id = config.identity orelse Identity.generate(runtime.io);
-        var cert_bundle = try openssl.createSelfSignedCert(id, config.cert_spec);
+        var cert_bundle = try openssl.createSelfSignedCert(id, cert_spec);
         errdefer cert_bundle.deinit();
 
         var reactor_wake = try reactor.initWake();
@@ -165,32 +165,6 @@ pub const Endpoint = struct {
     pub fn budgetSnapshot(self: *const Endpoint) BudgetSnapshot {
         const st = self.state orelse return std.mem.zeroes(BudgetSnapshot);
         return st.tracker.snapshot();
-    }
-
-    pub fn scheduleSnapshot(self: *const Endpoint) ScheduleSnapshot {
-        const st = self.state orelse return .{};
-        return .{
-            .reactor = st.reactor_sched.snapshot(),
-            .client = st.client_sched.snapshot(),
-            .listener = st.listener_sched.snapshot(),
-            .relay_link = st.relay_sched.snapshot(),
-            .sync_wait_timeouts = st.sync_wait_timeouts.load(.monotonic),
-            .cmd_submits = st.cmd_queue.submit_count.load(.monotonic),
-            .cmd_submit_wait_ns = st.cmd_queue.submit_wait_ns_total.load(.monotonic),
-            .cmd_exec_ns = st.cmd_queue.exec_ns_total.load(.monotonic),
-        };
-    }
-
-    pub fn resetScheduleStats(self: *Endpoint) void {
-        const st = self.state orelse return;
-        st.reactor_sched.reset();
-        st.client_sched.reset();
-        st.listener_sched.reset();
-        st.relay_sched.reset();
-        st.sync_wait_timeouts.store(0, .monotonic);
-        st.cmd_queue.submit_count.store(0, .monotonic);
-        st.cmd_queue.submit_wait_ns_total.store(0, .monotonic);
-        st.cmd_queue.exec_ns_total.store(0, .monotonic);
     }
 
     pub fn enrollPeer(self: *Endpoint, peer_id: PeerId, candidates: []const AddressCandidate) error{ EndpointClosed, OutOfMemory }!void {
@@ -315,12 +289,12 @@ pub const Endpoint = struct {
         async_api.releaseEventBuffer(st, buf);
     }
 
-    pub fn submitConnect(self: *Endpoint, peer_id: PeerId, alpn: []const u8, opts: ConnectOptions) SubmitError!OpId {
+    pub fn submitConnect(self: *Endpoint, peer_id: PeerId, alpn: []const u8, opts: AsyncConnectOptions) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitConnect(st, peer_id, alpn, opts);
     }
 
-    pub fn submitConnectAddress(self: *Endpoint, peer_addr: PeerAddress, alpn: []const u8, opts: IoOptions) SubmitError!OpId {
+    pub fn submitConnectAddress(self: *Endpoint, peer_addr: PeerAddress, alpn: []const u8, opts: AsyncConnectAddressOptions) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitConnectAddress(st, peer_addr, alpn, opts);
     }
@@ -393,5 +367,54 @@ pub const Endpoint = struct {
     pub fn cancelOp(self: *Endpoint, op_id: OpId) void {
         const st = self.state orelse return;
         async_api.cancelOp(st, op_id);
+    }
+};
+
+/// Package-internal test constructor allowing synthetic certificate fault injection
+/// without exposing OpenSSL certificate internals on public `Config`.
+pub fn initWithCertSpecForTest(runtime: Runtime, config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
+    try config.limits.validate();
+    return try Endpoint.initInternal(runtime, config, null, cert_spec);
+}
+
+/// Package-internal owned-runtime test constructor allowing synthetic certificate fault injection.
+pub fn initOwnedWithCertSpecForTest(config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
+    try config.limits.validate();
+    const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
+    errdefer owned_rt.destroy();
+    return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, cert_spec);
+}
+
+/// Explicitly unstable Reactor scheduling & wake diagnostics.
+/// Intended for benchmarks and regression telemetry; fields and counters may change
+/// without notice across minor releases.
+pub const unstable_diagnostics = struct {
+    pub const EngineWakeStats = sync.EngineWakeStats;
+    pub const ScheduleSnapshot = sync.ScheduleSnapshot;
+
+    pub fn scheduleSnapshot(ep: *const Endpoint) ScheduleSnapshot {
+        const st = ep.state orelse return .{};
+        return .{
+            .reactor = st.reactor_sched.snapshot(),
+            .client = st.client_sched.snapshot(),
+            .listener = st.listener_sched.snapshot(),
+            .relay_link = st.relay_sched.snapshot(),
+            .sync_wait_timeouts = st.sync_wait_timeouts.load(.monotonic),
+            .cmd_submits = st.cmd_queue.submit_count.load(.monotonic),
+            .cmd_submit_wait_ns = st.cmd_queue.submit_wait_ns_total.load(.monotonic),
+            .cmd_exec_ns = st.cmd_queue.exec_ns_total.load(.monotonic),
+        };
+    }
+
+    pub fn resetScheduleStats(ep: *Endpoint) void {
+        const st = ep.state orelse return;
+        st.reactor_sched.reset();
+        st.client_sched.reset();
+        st.listener_sched.reset();
+        st.relay_sched.reset();
+        st.sync_wait_timeouts.store(0, .monotonic);
+        st.cmd_queue.submit_count.store(0, .monotonic);
+        st.cmd_queue.submit_wait_ns_total.store(0, .monotonic);
+        st.cmd_queue.exec_ns_total.store(0, .monotonic);
     }
 };

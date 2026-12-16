@@ -605,7 +605,7 @@ pub const Connection = struct {
         };
     }
 
-    pub fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel(Stream), epoch: u64, policy: path.IcePolicy) !void {
+    fn negotiateAttempt(cs: *ConnectionState, ch: *control.Channel(Stream), epoch: u64, policy: path.IcePolicy) !void {
         const ep = cs.endpoint;
         const mutex = cs.owner.mutex();
         _ = try ch.remaining();
@@ -663,7 +663,7 @@ pub const Connection = struct {
         route.installIce(ep, agent);
     }
 
-    pub fn iceRouteLocked(cs: *ConnectionState) !IceRouteHandle {
+    fn iceRouteLocked(cs: *ConnectionState) !IceRouteHandle {
         if (cs.closed) return mapConnectionTerminalError(cs.terminal_err);
         if (cs.ephemeral_route) |r| {
             if (r.ice_checks == null) return error.InvalidRoute;
@@ -704,25 +704,25 @@ pub const Connection = struct {
 
     /// ADR 0001: Open a bidirectional QUIC stream on this connection.
     pub fn openStream(self: *Connection) StreamOpenError!Stream {
-        return self.openStreamInternal(false, .interactive);
+        return openStreamInternal(self, false, .interactive);
     }
 
     /// Open a bidirectional QUIC stream with explicit service-class hint.
     pub fn openStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
-        return self.openStreamInternal(false, opts.class);
+        return openStreamInternal(self, false, opts.class);
     }
 
     /// RFC 0001 §5: Open a unidirectional QUIC stream on this connection.
     pub fn openUniStream(self: *Connection) StreamOpenError!Stream {
-        return self.openStreamInternal(true, .interactive);
+        return openStreamInternal(self, true, .interactive);
     }
 
     /// Open a unidirectional QUIC stream with explicit service-class hint.
     pub fn openUniStreamWithOptions(self: *Connection, opts: StreamOptions) StreamOpenError!Stream {
-        return self.openStreamInternal(true, opts.class);
+        return openStreamInternal(self, true, opts.class);
     }
 
-    pub fn openStreamInternal(self: *Connection, unidirectional: bool, class: StreamClass) StreamOpenError!Stream {
+    fn openStreamInternal(self: *Connection, unidirectional: bool, class: StreamClass) StreamOpenError!Stream {
         const cs = self.state orelse return error.ConnectionClosed;
         const ep = cs.endpoint;
         if (!ep.beginOp()) return error.EndpointClosed;
@@ -769,10 +769,33 @@ pub const Connection = struct {
                 var flags: u64 = c.SSL_STREAM_FLAG_NO_BLOCK;
                 if (op.unidirectional) flags |= c.SSL_STREAM_FLAG_UNI;
 
+                openssl.drainOpenSslErrors();
                 const stream_ssl = c.SSL_new_stream(conn_ssl, flags) orelse {
                     op.ep.tracker.releaseStream(&op.cs.active_streams);
                     budget_reserved = false;
-                    op.result = error.ResourceExhausted;
+                    const last_err = c.ERR_peek_last_error();
+                    openssl.drainOpenSslErrors();
+                    var close_info: c.SSL_CONN_CLOSE_INFO = undefined;
+                    const conn_closed = (c.SSL_get_shutdown(conn_ssl) != 0) or
+                        (c.SSL_get_conn_close_info(conn_ssl, &close_info, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1);
+                    if (conn_closed) {
+                        op.cs.closeLocked(error.ConnectionLost, false);
+                        op.result = error.ConnectionLost;
+                    } else if (last_err != 0 and c.ERR_GET_REASON(last_err) == c.ERR_R_MALLOC_FAILURE) {
+                        op.result = error.OutOfMemory;
+                    } else {
+                        var avail: u64 = 0;
+                        const avail_id: u32 = if (op.unidirectional)
+                            c.SSL_VALUE_QUIC_STREAM_UNI_LOCAL_AVAIL
+                        else
+                            c.SSL_VALUE_QUIC_STREAM_BIDI_LOCAL_AVAIL;
+                        const got_avail = (c.SSL_get_value_uint(conn_ssl, c.SSL_VALUE_CLASS_GENERIC, avail_id, &avail) == 1);
+                        if (got_avail and avail == 0) {
+                            op.result = error.ResourceExhausted;
+                        } else {
+                            op.result = error.OpenSslError;
+                        }
+                    }
                     return;
                 };
                 _ = c.SSL_set_mode(stream_ssl, c.SSL_MODE_ENABLE_PARTIAL_WRITE | c.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
@@ -993,37 +1016,37 @@ pub const Connection = struct {
         // Release caller handle's ref.
         cs.release();
     }
+};
 
-    /// Close and release a caller-owned `ConnectionState` directly on the single-writer
-    /// Reactor thread (used by non-blocking `submitCloseConnection` and deferred cleanup
-    /// so host threads never block waiting on `submitReactorCmd` or `drainIce`).
-    pub fn closeStateOnWriter(ep: *EndpointState, cs: *ConnectionState) void {
-        ep.assertReactorWriter();
-        const m = cs.owner.mutex();
-        m.lockUncancelable(ep.io);
-        cs.closeLocked(error.ConnectionClosed, true);
-        cs.detachStreamsLocked();
-        m.unlock(ep.io);
+/// Close and release a caller-owned `ConnectionState` directly on the single-writer
+/// Reactor thread (used by non-blocking `submitCloseConnection` and deferred cleanup
+/// so host threads never block waiting on `submitReactorCmd` or `drainIce`).
+pub fn closeStateOnWriter(ep: *EndpointState, cs: *ConnectionState) void {
+    ep.assertReactorWriter();
+    const m = cs.owner.mutex();
+    m.lockUncancelable(ep.io);
+    cs.closeLocked(error.ConnectionClosed, true);
+    cs.detachStreamsLocked();
+    m.unlock(ep.io);
 
-        ep.scheduleDrainIceOffReactor();
+    ep.scheduleDrainIceOffReactor();
 
-        ep.mutex.lockUncancelable(ep.io);
-        var removed_from_ep = false;
-        for (ep.all_connections.items, 0..) |item, idx| {
-            if (item == cs) {
-                _ = ep.all_connections.swapRemove(idx);
-                removed_from_ep = true;
-                break;
-            }
+    ep.mutex.lockUncancelable(ep.io);
+    var removed_from_ep = false;
+    for (ep.all_connections.items, 0..) |item, idx| {
+        if (item == cs) {
+            _ = ep.all_connections.swapRemove(idx);
+            removed_from_ep = true;
+            break;
         }
-        ep.mutex.unlock(ep.io);
+    }
+    ep.mutex.unlock(ep.io);
 
-        if (removed_from_ep) {
-            cs.release();
-        }
+    if (removed_from_ep) {
         cs.release();
     }
-};
+    cs.release();
+}
 
 pub fn openIceControl(conn: *Connection, stream: *Stream, opts: IoOptions) !control.Channel(Stream) {
     const cs = conn.state orelse return error.ConnectionClosed;

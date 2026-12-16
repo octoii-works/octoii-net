@@ -43,7 +43,7 @@ fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision 
     return .admit;
 }
 
-fn printEngineStats(label: []const u8, e: net.endpoint.EngineWakeStats) void {
+fn printEngineStats(label: []const u8, e: net.unstable_diagnostics.EngineWakeStats) void {
     std.debug.print(
         "  {s}: turns={d} empty={d} udp_rx={d} ctrl={d} to_empty={d} to_work={d} cancel={d} wait_ms=[{d}..{d},last={d}] ssl_raw(inf={d},gt20ms={d})\n",
         .{
@@ -69,8 +69,8 @@ fn printWindowReport(
     wall_ms: u64,
     before_p: ProcSample,
     after_p: ProcSample,
-    srv_s: net.endpoint.ScheduleSnapshot,
-    cli_s: net.endpoint.ScheduleSnapshot,
+    srv_s: net.unstable_diagnostics.ScheduleSnapshot,
+    cli_s: net.unstable_diagnostics.ScheduleSnapshot,
 ) void {
     const du = after_p.cpu_user_us -| before_p.cpu_user_us;
     const ds = after_p.cpu_sys_us -| before_p.cpu_sys_us;
@@ -162,8 +162,8 @@ fn runActiveEchoWindow(
     var samples_us: [200]u64 = undefined;
     const n = @min(rounds, samples_us.len);
 
-    srv.resetScheduleStats();
-    cli.resetScheduleStats();
+    net.unstable_diagnostics.resetScheduleStats(&srv);
+    net.unstable_diagnostics.resetScheduleStats(&cli);
     const p0 = try ProcSample.capture();
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
 
@@ -186,7 +186,7 @@ fn runActiveEchoWindow(
     const t1 = std.Io.Clock.awake.now(io).nanoseconds;
     const p1 = try ProcSample.capture();
     const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-    printWindowReport(name, wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+    printWindowReport(name, wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
 
     std.mem.sort(u64, samples_us[0..n], {}, std.sort.asc(u64));
     std.debug.print(
@@ -244,15 +244,15 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
 
     // Window 1: Direct Idle (NO sync waiters -> pure SDK internal engine loops)
     {
-        srv.resetScheduleStats();
-        cli.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&cli);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try io.sleep(.fromMilliseconds(idle_ms), .awake);
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-        printWindowReport("direct_idle_no_waiters", wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+        printWindowReport("direct_idle_no_waiters", wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
     }
 
     // Window 2: Direct Idle (WITH 1 sync acceptConnection + 1 sync stream read waiter)
@@ -283,15 +283,15 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         }.run, .{ &srv_st, &cancel_tok, &read_done });
 
         try io.sleep(.fromMilliseconds(30), .awake);
-        srv.resetScheduleStats();
-        cli.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&cli);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try io.sleep(.fromMilliseconds(idle_ms), .awake);
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-        printWindowReport("direct_idle_with_sync_waiters", wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+        printWindowReport("direct_idle_with_sync_waiters", wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
 
         const c0 = std.Io.Clock.awake.now(io).nanoseconds;
         cancel_tok.cancel();
@@ -317,8 +317,8 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         var go_buf: [2]u8 = undefined;
         try readExact(&bulk_srv, &go_buf);
 
-        srv.resetScheduleStats();
-        cli.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&cli);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
 
@@ -358,7 +358,7 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         const p1 = try ProcSample.capture();
         const wall_us: u64 = @intCast(@max(@divTrunc(t1 - t0, std.time.ns_per_us), 1));
         const wall_ms: u64 = @max(wall_us / 1000, 1);
-        printWindowReport("direct_bulk_throughput_4MiB", wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+        printWindowReport("direct_bulk_throughput_4MiB", wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
         const mib_per_s_x10: u64 = (@as(u64, total_bytes) * 10_000_000) / (1024 * 1024 * wall_us);
         std.debug.print("  bulk_throughput(4MiB): wall_us={d} rate={d}.{d} MiB/s\n", .{
             wall_us,
@@ -394,16 +394,16 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         try readExact(&peer_in_st, &hb);
 
         try io.sleep(.fromMilliseconds(100), .awake);
-        srv.resetScheduleStats();
-        peer_out.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&peer_out);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try io.sleep(.fromMilliseconds(idle_ms), .awake);
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-        const hub_snap = srv.scheduleSnapshot();
-        printWindowReport("direct_unified_hub_idle", wall_ms, p0, p1, hub_snap, peer_out.scheduleSnapshot());
+        const hub_snap = net.unstable_diagnostics.scheduleSnapshot(&srv);
+        printWindowReport("direct_unified_hub_idle", wall_ms, p0, p1, hub_snap, net.unstable_diagnostics.scheduleSnapshot(&peer_out));
         std.debug.print("  unified_hub: active_workers={d} reactor_turns={d} reactor_empty={d}\n", .{
             srv.budgetSnapshot().active_workers,
             hub_snap.reactor.turns,
@@ -437,8 +437,8 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         var bulk_rx_err: ?anyerror = null;
         var echo_srv_err: ?anyerror = null;
 
-        srv.resetScheduleStats();
-        cli.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&cli);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
 
@@ -520,7 +520,7 @@ fn runDirectBaseline(alloc: std.mem.Allocator, io: std.Io, idle_ms: u32) !void {
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@max(@divTrunc(t1 - t0, std.time.ns_per_ms), 1));
-        printWindowReport("direct_fairness_per_sample_progress", wall_ms, p0, p1, srv.scheduleSnapshot(), cli.scheduleSnapshot());
+        printWindowReport("direct_fairness_per_sample_progress", wall_ms, p0, p1, net.unstable_diagnostics.scheduleSnapshot(&srv), net.unstable_diagnostics.scheduleSnapshot(&cli));
 
         std.mem.sort(u64, all_rtts[0..sample_count], {}, std.sort.asc(u64));
         std.mem.sort(u64, overlap_rtts[0..overlap_count], {}, std.sort.asc(u64));
@@ -670,16 +670,16 @@ fn runRelayBaseline(
     if (srv_workers != 1 or cli_workers != 1) return error.UnexpectedRelayWorkerCount;
 
     {
-        srv.resetScheduleStats();
-        cli.resetScheduleStats();
+        net.unstable_diagnostics.resetScheduleStats(&srv);
+        net.unstable_diagnostics.resetScheduleStats(&cli);
         const p0 = try ProcSample.capture();
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try io.sleep(.fromMilliseconds(idle_ms), .awake);
         const t1 = std.Io.Clock.awake.now(io).nanoseconds;
         const p1 = try ProcSample.capture();
         const wall_ms: u64 = @intCast(@divTrunc(t1 - t0, std.time.ns_per_ms));
-        const srv_idle = srv.scheduleSnapshot();
-        const cli_idle = cli.scheduleSnapshot();
+        const srv_idle = net.unstable_diagnostics.scheduleSnapshot(&srv);
+        const cli_idle = net.unstable_diagnostics.scheduleSnapshot(&cli);
         printWindowReport(
             if (use_ice) "relay_ice_direct_idle" else "relay_draft2_idle",
             wall_ms,
