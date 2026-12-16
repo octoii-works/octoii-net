@@ -68,8 +68,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_logic: recovery.Machine, adaptive.State, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
-        \\simulated_env: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard
+        \\production_layer: recovery.Machine, adaptive.State, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
     , .{
@@ -90,8 +90,26 @@ pub fn main(init: std.process.Init) !void {
         if (r1.final_queued_bytes != 0 or r1.final_timers != 0 or r1.final_workers != 0) {
             return error.ResourceImbalance;
         }
-        if (r1.app_requests_replayed != 0 or r1.post_revoke_deliveries != 0 or !r1.identity_preserved) {
+        if (r1.app_requests_replayed != 0 or
+            r1.post_revoke_deliveries != 0 or
+            r1.wrong_identity_deliveries != 0 or
+            r1.cross_gen_misdeliveries != 0 or
+            r1.duplicate_app_deliveries != 0 or
+            !r1.identity_preserved)
+        {
             return error.SecurityInvariantViolation;
+        }
+        // Require non-zero defense coverage (never pass vacuously with unexercised paths).
+        if (r1.revocation_events == 0 or
+            r1.reenroll_events == 0 or
+            r1.revoked_frames_fenced == 0 or
+            r1.stale_relay_frames_dropped == 0 or
+            r1.wrong_identity_frames_rejected == 0 or
+            r1.forged_probes_rejected == 0 or
+            r1.audited_emits == 0 or
+            r1.audited_accepts == 0)
+        {
+            return error.InsufficientCoverage;
         }
         if (r1.max_stagnant_turns >= 16) return error.ExcessiveStagnation;
 
@@ -112,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
         const ns_per_day: i96 = 24 * 60 * 60 * std.time.ns_per_s;
         const virtual_days = @divTrunc(r1.final_now_ns, ns_per_day);
         std.debug.print(
-            "[30DAY] PASS virtual_days={d} wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} gen={d} installs={d} discards={d} promotions={d} fallbacks={d} forged_rej={d} dup_ign={d} suspends={d} ws_frames={d} app_sent/fail/replay={d}/{d}/{d} post_revoke={d} id_ok={any} final_q/t/w={d}/{d}/{d} sha256={s}\n",
+            "[30DAY] PASS virtual_days={d} wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} gen={d} installs={d} discards={d} promotions={d} fallbacks={d} suspends={d} rev/reenroll={d}/{d} fenced_rev={d} stale_drop={d} wrong_id_rej={d} forged_rej={d} link_dup_drop={d} audited_emit/acc={d}/{d} viol_replay/rev/id/gen/dup={d}/{d}/{d}/{d}/{d} id_ok={any} final_q/t/w={d}/{d}/{d} sha256={s}\n",
             .{
                 virtual_days,
                 wall1_ms,
@@ -125,14 +143,21 @@ pub fn main(init: std.process.Init) !void {
                 r1.discards,
                 r1.promotions,
                 r1.fallbacks,
-                r1.forged_probes_rejected,
-                r1.duplicate_probes_ignored,
                 r1.suspend_count,
-                r1.relay_frames_delivered,
-                r1.app_requests_sent,
-                r1.app_requests_failed_no_replay,
+                r1.revocation_events,
+                r1.reenroll_events,
+                r1.revoked_frames_fenced,
+                r1.stale_relay_frames_dropped,
+                r1.wrong_identity_frames_rejected,
+                r1.forged_probes_rejected,
+                r1.link_duplicates_dropped,
+                r1.audited_emits,
+                r1.audited_accepts,
                 r1.app_requests_replayed,
                 r1.post_revoke_deliveries,
+                r1.wrong_identity_deliveries,
+                r1.cross_gen_misdeliveries,
+                r1.duplicate_app_deliveries,
                 r1.identity_preserved,
                 r1.final_queued_bytes,
                 r1.final_timers,
@@ -151,6 +176,9 @@ pub fn main(init: std.process.Init) !void {
             return error.ExactOnceSettlementViolation;
         }
         if (c1.post_revoke_deliveries != 0) return error.RevocationFencingViolation;
+        if (c1.revoked_fenced == 0 or c1.audited_claims != c1.drained or c1.audited_app_deliveries == 0) {
+            return error.InsufficientCoverage;
+        }
         if (c1.final_live_buffers != 0 or c1.final_active_slots != 0 or c1.final_ring_count != 0 or c1.final_tracked_memory != 0 or c1.final_queued_bytes != 0) {
             return error.ResourceImbalance;
         }
@@ -171,7 +199,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         std.debug.print(
-            "[CAPACITY] PASS wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} accepted={d} cap_rej={d} settled={d} drained={d} dbl_settle={d} canceled={d} revoked_fenced={d} post_revoke={d} host_wakes={d} final_buf/slot/ring/mem/q={d}/{d}/{d}/{d}/{d} sha256={s}\n",
+            "[CAPACITY] PASS wall_ms={d} replay_wall_ms={d} turns={d} trace={d} max_stagnant={d} accepted={d} cap_rej={d} settled={d} drained={d} audited_claim/app={d}/{d} canceled={d} revoked_fenced={d} viol_dbl/rev={d}/{d} host_wakes={d} final_buf/slot/ring/mem/q={d}/{d}/{d}/{d}/{d} sha256={s}\n",
             .{
                 wall1_ms,
                 replay_wall_ms,
@@ -182,9 +210,11 @@ pub fn main(init: std.process.Init) !void {
                 c1.rejected_capacity,
                 c1.settled,
                 c1.drained,
-                c1.double_settle_attempts,
+                c1.audited_claims,
+                c1.audited_app_deliveries,
                 c1.canceled_settlements,
                 c1.revoked_fenced,
+                c1.double_settle_attempts,
                 c1.post_revoke_deliveries,
                 c1.host_waker_fires,
                 c1.final_live_buffers,
@@ -198,4 +228,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
+}
+
+test {
+    _ = @import("sim/engine.zig");
+    _ = recovery_sim;
+    _ = capacity_sim;
 }
