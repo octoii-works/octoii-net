@@ -190,3 +190,51 @@ Applications that explicitly enable LAN or NAT-traversal ICE must configure:
 - **Upstream `libjuice` caveat**: While the SDK filters SDP exchange and fails closed before installing data paths, `libjuice` performs its own internal STUN connectivity checks on the bound socket during negotiation. Callers must therefore bind only to explicitly authorized interfaces and pass only explicitly authorized STUN targets.
 - **Protocol opt-out**: Any protocol registered with `ProtocolConfig.allow_direct_ice = false` is excluded from ICE direct routes even if the remote peer has an ICE-enabled route.
 - **VPN and multi-homed hosts**: Strict OS-level interface pinning and VPN-route-aware automatic interface selection are not yet shipped ([RFC-0005](0005-verification-and-roadmap.md#4-evolution-roadmap-and-acceptance-gates)).
+
+## Host-managed contact permissions
+
+**Proposal for 0.5.0.** A self-hosted operator provisions one Host identity on one Relay. The Host application then manages its own contacts without administrator edits, a Relay restart, an application-specific relay or a hosted account. This section describes a future capability. The static registration rules above still apply to 0.3.0.
+
+### Separate three kinds of access
+
+| Case | Registration and forwarding | Host responsibility |
+| --- | --- | --- |
+| Static, available in 0.3.0 | The operator lists known identities. The optional route filter only narrows access. | Attach a nonempty fixed peer set. Updating address hints cannot add a Relay slot. |
+| Managed contacts, first 0.5.0 slice | An operator grants a Host the right to manage contact with itself. Start with one stable listener and zero contacts. | Restore approved peers from durable application state and reconcile changes on the live endpoint. |
+| First contact, second 0.5.0 slice | A bounded invitation permits a temporary dialer to reach one Host. The Relay cannot inspect the inner service protocol. | Verify the authenticated identity and invitation, obtain explicit local approval and persist it before enabling service. |
+
+Operator policy sets Host quotas for contacts, invitations, attempts, sessions, queued bytes and rates. Operator withdrawal overrides all Host grants. Derive the managed namespace from the authenticated Host and its current listener lease. A grant cannot authorize a listener registration, another Host or transit between clients. Check the destination on every forward, including calls from statically registered peers. Preserve exact return leases and aggregate per-identity limits. Never union a temporary grant with a broader route.
+
+### Registration and invitation exchange
+
+Keep the four `octoii-relay.v1` data messages unchanged. Add an explicitly negotiated, separately versioned contact-control capability on the same Relay service. A deployment must support both the control exchange and scoped dialer registration before enabling this mode. Fail explicitly against a static-only deployment. Never try a less restrictive registration. The control exchange owns no second stable listener.
+
+1. The operator authorizes a Host public key. The Host authenticates the control channel with mutual TLS and obtains a short-lived, single-use binding nonce. Present the nonce on the listener upgrade under the same authenticated key. Bind the control channel to the resulting unique listener lease before accepting mutations. The Relay starts with no contact grants. Both peers independently verify the configured Relay TLS identity.
+2. The Host opens a short, single-use window. Net registers a random contact capability verifier, target Host, expiry, limits and optional repair target. The application shares the corresponding secret out of band alongside the expected Host identity and contact hints. Keep the application pairing proof independent. Neither secret belongs in a public address, URL, diagnostic or persistent contact entry.
+3. An unknown device proves possession of its own key via mutual TLS and presents the contact capability over that protected registration exchange. The Relay atomically checks the window, binds the claim to the authenticated device and current Host lease, and consumes it. A failed or abandoned claim requires a new invitation. Reject a wrong target or repair identity before consuming the claim. Rate-limit pending claims before allocating route state.
+4. Before forwarding, the Relay informs the Host of the device, nonzero route ID, grant kind, invitation ID and lease generation. Wait for acknowledgement that the Host installed that exact route. A control disconnect, missing acknowledgement or stale generation cannot turn an unknown route into an ordinary contact. The Host matches the inner QUIC identity and admits only the configured pairing protocol on a temporary route. Enforce this again at publication. Forbid direct promotion and ordinary service on this route.
+5. The application verifies a fresh exchange and obtains local approval. Persist the decision before requesting a normal grant. End the temporary route on approval, denial, expiry or cancellation. A durable approval may be waiting for synchronization. Only a fresh normal dial can start service after synchronization and application admission. A lost receipt never triggers automatic execution replay.
+
+A known client reconnects with its persistent identity and target Host using scoped dialer registration. It needs no invitation. A Host may have multiple simultaneous dialers with the same identity. An invitation ending must not close their independent approved routes.
+
+### Endpoint operations and recovery
+
+The following are proposed operations, with names subject to implementation review. Use existing cancellable operation IDs, bounded completions and host wakes. No host-loop call waits for a remote acknowledgement.
+
+| Operation | Contract |
+| --- | --- |
+| `submitAttachRelayHost(config)` | Attach once with no peer tuples. Report missing capability or a duplicate listener explicitly. |
+| `submitSyncRelayContacts(revision, contacts)` | Reconcile a bounded desired set, including the empty set. Apply only the difference. Preserve unchanged leases and active streams. Removing contact removes Relay reachability. |
+| `submitOpenRelayInvite(options)` / `submitCloseRelayInvite(id)` | Bind the window to a pairing protocol, deadline and optional revoked target. Close pending claims and admitted pairing streams for this window only. |
+| `submitAttachRelayDialer(config, target, claim?)` | Bind one dialer to a verified target. Omit the claim for a previously approved contact. Continue through ordinary application dialing. |
+| `relayStatus()` and a synchronization completion | Report listener generation, desired and applied revisions, pending work and last failure. Online alone does not imply that grants are current. |
+
+Use a bounded snapshot first. A stale revision cannot overwrite a newer one. Repeating an identical revision and content is idempotent. Reject conflicting content at the same revision. Acknowledgements include the listener generation and revision. A new generation starts unsynchronized, even when the desired revision is unchanged. Rebuild from the Host's durable set and invalidate old invitations. Scope grants to the live lease, expire them on control loss and deny new managed traffic until reconciled. Cancellation after dispatch can leave the remote outcome unknown. Reconcile before reporting success. Local denial takes effect independently of remote availability.
+
+For device revocation, deny application delivery immediately, submit the local fence with `submitRevokePeer`, persist denial and remove the contact from the desired set. Keep the application gate closed while retrying or reporting a failed step. Fence late completions, old sessions and old invitations even after re-enrollment. A targeted repair window permits only the specified key and revocation generation through an isolated pairing admission context on the same listener. Keep ordinary revocation in force through durable reapproval. Never use early enrollment to bypass it. Service-specific denial belongs to the application when other services still trust the device. An independently validated direct connection requires local application or endpoint revocation to end it.
+
+### Acceptance gates
+
+- Block direct UDP, STUN, ICE and external coordination. Start with just the operator-approved Host. Pair an unknown device, verify no execution before approval and require a fresh service connection afterwards. Check expired, rejected, consumed, closed, wrong-Host and cross-Host claims, including static-registration bypass attempts.
+- Keep a second device's terminal interactive during contact addition, invite closure, revocation and repair. Exercise simultaneous same-identity clients. Never rebuild the endpoint to edit one contact. Test operator withdrawal and quota exhaustion.
+- Restart both endpoints and the Relay. Require fresh connections, empty initial Relay state and recovery without another invitation. Exercise lost acknowledgements, stale synchronization, failed updates, reconnect during revocation and cancellation under capacity pressure. Verify a revoked key can only repair through a fresh targeted invitation. Account for every operation and resource after shutdown.
