@@ -586,7 +586,6 @@ fn runRelayBaseline(
         .address = relay_addr,
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .listener,
     }, .{
         .remote = cli_id.peerId(),
@@ -599,7 +598,6 @@ fn runRelayBaseline(
         .address = relay_addr,
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .dialer,
     }, .{
         .remote = srv_id.peerId(),
@@ -681,7 +679,7 @@ fn runRelayBaseline(
         const srv_idle = net.unstable_diagnostics.scheduleSnapshot(&srv);
         const cli_idle = net.unstable_diagnostics.scheduleSnapshot(&cli);
         printWindowReport(
-            if (use_ice) "relay_ice_direct_idle" else "relay_draft2_idle",
+            if (use_ice) "relay_ice_direct_idle" else "relay_v1_idle",
             wall_ms,
             p0,
             p1,
@@ -695,7 +693,7 @@ fn runRelayBaseline(
 
     try runActiveEchoWindow(
         io,
-        if (use_ice) "relay_ice_active_echo_50x1KiB" else "relay_draft2_active_echo_50x1KiB",
+        if (use_ice) "relay_ice_active_echo_50x1KiB" else "relay_v1_active_echo_50x1KiB",
         &srv,
         &cli,
         &srv_st,

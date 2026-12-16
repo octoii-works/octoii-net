@@ -402,7 +402,7 @@ fn runIceProbe(io: std.Io) !void {
     defer ep.deinit();
     const ip = Address{ .ip4 = .loopback(1) };
     const res = ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct, .ice = .{} },
     );
     if (res) |_| {
@@ -440,7 +440,6 @@ fn runRelayServer(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .listener,
         .reconnect = .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 40 },
     };
@@ -537,7 +536,6 @@ fn runRelayDialer(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .dialer,
         .reconnect = if (ice_cfg != null) .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 40 } else null,
     }, .{
@@ -841,7 +839,6 @@ fn runRelayListenerProbe(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .listener,
     }, .{
         .remote = peer_id,
@@ -885,7 +882,6 @@ fn runRelayDialerExpectRejected(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .dialer,
     }, .{
         .remote = srv_id,

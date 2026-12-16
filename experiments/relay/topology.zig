@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
 
     const a_out: std.Io.net.IpAddress = .{ .ip4 = .loopback((try a.prepareOutbound(.ip4)).getPort()) };
     const b_listen = b.listenAddress().?;
-    try a.attachRelay(cfg, .{ .role = .dialer, .logical = b_listen, .remote = b_id.peerId(), .initial = .relay });
+    try a.attachRelayPeers(cfg, &.{.{ .remote = b_id.peerId(), .listen_address = b_listen, .dial_address = b_listen, .initial = .relay }});
     try b.attachRelay(cfg, .{ .role = .listener, .logical = a_out, .remote = a_id.peerId(), .initial = .relay });
     try a.enrollPeer(b_id.peerId(), &.{.{ .address = b_listen }});
 

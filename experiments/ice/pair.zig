@@ -165,13 +165,25 @@ fn switchRun(side: u8, port: u16, ca: [:0]const u8, auto: bool) !void {
     const logical = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
     // The CLI fixture allows one pending upgrade. Register the listener first.
     if (client) barrier();
-    try ep.attachRelay(.{ .address = .{ .ip4 = .loopback(port) }, .server_name = "localhost", .ca_file = ca }, .{
-        .remote = remote,
-        .logical = logical,
-        .role = if (client) .dialer else .listener,
-        .initial = .relay,
-        .automatic = if (auto) .{ .interval_ms = 120, .timeout_ms = 90, .min_dwell_ms = 600, .promote_after = 2, .fail_after = 2 } else null,
-    });
+    const relay_cfg = net.RelayConfig{ .address = .{ .ip4 = .loopback(port) }, .server_name = "localhost", .ca_file = ca };
+    const auto_cfg: ?net.AutoPathConfig = if (auto) .{ .interval_ms = 120, .timeout_ms = 90, .min_dwell_ms = 600, .promote_after = 2, .fail_after = 2 } else null;
+    if (client) {
+        try ep.attachRelayPeers(relay_cfg, &.{.{
+            .remote = remote,
+            .listen_address = logical,
+            .dial_address = logical,
+            .initial = .relay,
+            .automatic = auto_cfg,
+        }});
+    } else {
+        try ep.attachRelay(relay_cfg, .{
+            .remote = remote,
+            .logical = logical,
+            .role = .listener,
+            .initial = .relay,
+            .automatic = auto_cfg,
+        });
+    }
     const st = ep.state.?;
     if (client) carrier.install(st.client_v4.?, st.io) else carrier.install(st.listener.?, st.io);
     if (!client) barrier();

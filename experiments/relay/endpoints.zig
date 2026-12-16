@@ -44,7 +44,10 @@ fn exercise(io: std.Io, cfg: net.RelayConfig, borrowed: bool, relay_only: bool) 
     var server = try initEndpoint(io, borrowed, .{ .identity = server_id, .listen_address = .{ .ip4 = .loopback(0) } });
     defer server.deinit();
     try server.registerProtocol(alpn, .{ .admission_fn = admit, .admission_ctx = &expected });
-    var client = try initEndpoint(io, borrowed, .{ .identity = client_id });
+    var client = try initEndpoint(io, borrowed, .{
+        .identity = client_id,
+        .listen_address = if (relay_only) null else .{ .ip4 = .loopback(0) },
+    });
     defer client.deinit();
     // These logical ports have no SDK listener. An accidental direct send
     // cannot reach the other endpoint during this run.
@@ -53,7 +56,7 @@ fn exercise(io: std.Io, cfg: net.RelayConfig, borrowed: bool, relay_only: bool) 
     const client_addr = std.Io.net.IpAddress{ .ip4 = .loopback(if (relay_only) 2 else client_port) };
     const initial: net.PathKind = if (borrowed and !relay_only) .direct else .relay;
     const server_binding = net.RelayBinding{ .remote = client_id.peerId(), .logical = client_addr, .role = .listener, .initial = initial };
-    const client_binding = net.RelayBinding{ .remote = server_id.peerId(), .logical = server_addr, .role = .dialer, .initial = initial };
+    const client_binding = net.RelayBinding{ .remote = server_id.peerId(), .logical = server_addr, .role = .dialer, .initial = .relay };
     var wrong_name = cfg;
     wrong_name.server_name = "not-the-relay.invalid";
     if (server.attachRelay(wrong_name, server_binding)) return error.UnverifiedHost else |err| if (err != error.TlsHandshakeFailed) return err;
@@ -63,12 +66,24 @@ fn exercise(io: std.Io, cfg: net.RelayConfig, borrowed: bool, relay_only: bool) 
         if (denied.attachRelay(cfg, client_binding)) return error.UnlistedKeyAccepted else |err| if (err != error.Unauthorized) return err;
     }
     try server.attachRelay(cfg, server_binding);
-    try client.attachRelay(cfg, client_binding);
+    if (relay_only) {
+        try client.attachRelay(cfg, client_binding);
+    } else {
+        // Manual static direct <-> relay switching uses stable listener leases (`route_id = 0`) on both sides.
+        try client.attachRelayPeers(cfg, &.{.{
+            .remote = server_id.peerId(),
+            .listen_address = server_addr,
+            .dial_address = server_addr,
+            .initial = initial,
+        }});
+    }
     try client.enrollPeer(server_id.peerId(), &.{.{ .address = server_addr }});
     // An alternate IP family must never bypass the dedicated relay binding.
-    if (client.connectWithOptions(server_id.peerId(), alpn, .{ .candidates = &.{.{ .address = .{ .ip6 = .loopback(1) } }} })) |_| {
-        return error.UnexpectedConnection;
-    } else |err| if (err != error.NoRoute) return err;
+    if (relay_only) {
+        if (client.connectWithOptions(server_id.peerId(), alpn, .{ .candidates = &.{.{ .address = .{ .ip6 = .loopback(1) } }} })) |_| {
+            return error.UnexpectedConnection;
+        } else |err| if (err != error.NoRoute) return err;
+    }
     var out = try client.connect(server_id.peerId(), alpn);
     defer out.close();
     var incoming = try server.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
@@ -184,6 +199,7 @@ fn exercisePeerAddressRelay(io: std.Io, cfg: net.RelayConfig) !void {
     };
     try server.attachRelay(cfg, server_binding);
     try client.attachRelay(cfg, client_binding);
+    const cli_base_queued = client.budgetSnapshot().queued_bytes;
 
     // 1. Dedicated synthetic Relay listener exports identity-only PeerAddress.
     const srv_exported = try server.address();
@@ -287,11 +303,15 @@ fn exercisePeerAddressRelay(io: std.Io, cfg: net.RelayConfig) !void {
 
     const csnap = client.budgetSnapshot();
     const ssnap = server.budgetSnapshot();
-    if (csnap.active_connections != 0 or csnap.active_streams != 0 or csnap.active_handshakes != 0 or csnap.queued_bytes != 0) {
+    if (csnap.active_connections != 0 or csnap.active_streams != 0 or csnap.active_handshakes != 0 or csnap.queued_bytes != cli_base_queued) {
         return error.ClientBudgetDrift;
     }
-    if (ssnap.active_connections != 0 or ssnap.active_streams != 0 or ssnap.active_handshakes != 0 or ssnap.queued_bytes != 0) {
+    if (ssnap.active_connections != 0 or ssnap.active_streams != 0 or ssnap.active_handshakes != 0) {
         return error.ServerBudgetDrift;
     }
+    client.shutdown();
+    server.shutdown();
+    if (client.budgetSnapshot().queued_bytes != 0) return error.ClientBudgetDrift;
+    if (server.budgetSnapshot().queued_bytes != 0) return error.ServerBudgetDrift;
     std.debug.print("PeerAddress standalone Go Relay route tests: PASS (0 trap UDP, 0 budget drift)\n", .{});
 }

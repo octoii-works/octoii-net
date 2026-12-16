@@ -109,8 +109,12 @@ fn verifyCompileTimeApiContract() void {
         if (@hasDecl(net.Stream, "closeStateOnWriter")) @compileError("internal Stream helper leaked");
 
         // Experimental public exports
+        if (@hasDecl(net, "RelayProtocol")) @compileError("RelayProtocol draft selector must be removed in octoii-relay.v1");
+        if (@hasField(net.RelayConfig, "protocol")) @compileError("RelayConfig must not expose a draft protocol selector");
+        if (!@hasField(net.RelayConfig, "role")) @compileError("RelayConfig must expose role");
         _ = net.RelayStatus;
         _ = net.ReconnectPolicy;
+        _ = net.RelayRole;
         _ = net.RelayConfig;
         _ = net.RelayBinding;
         _ = net.RelayPeer;

@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	"github.com/octoii-works/octoii-net/relay"
 )
 
 var endpoints = flag.String("endpoints", "", "compiled Zig endpoint probe")
@@ -234,6 +238,47 @@ func TestStandalone(t *testing.T) {
 		}
 		return
 	} else {
+		// Verify standalone binary strictly rejects draft1, draft2, mixed, unknown, and missing subprotocols.
+		roots := x509.NewCertPool()
+		roots.AddCert(root)
+		for _, tc := range []struct {
+			name      string
+			subprotos []string
+			role      string
+		}{
+			{"draft1", []string{"octoii-relay.draft1"}, relay.RoleListener},
+			{"draft2", []string{"octoii-relay.draft2"}, relay.RoleListener},
+			{"mixed_v1_draft2", []string{relay.Subprotocol, "octoii-relay.draft2"}, relay.RoleListener},
+			{"unknown", []string{"octoii-relay.v2"}, relay.RoleListener},
+			{"missing_subprotocol", nil, relay.RoleListener},
+			{"missing_role", []string{relay.Subprotocol}, ""},
+		} {
+			tr := &http.Transport{TLSClientConfig: &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				RootCAs:      roots,
+				ServerName:   "localhost",
+				Certificates: []tls.Certificate{certs[0]},
+			}}
+			hdr := http.Header{}
+			if tc.role != "" {
+				hdr.Set(relay.RoleHeader, tc.role)
+			}
+			conn, resp, err := websocket.Dial(ctx, "wss://"+addr+"/relay", &websocket.DialOptions{
+				HTTPClient:      &http.Client{Transport: tr},
+				Subprotocols:    tc.subprotos,
+				HTTPHeader:      hdr,
+				CompressionMode: websocket.CompressionDisabled,
+			})
+			tr.CloseIdleConnections()
+			if err == nil {
+				conn.CloseNow()
+				t.Fatalf("standalone octoii-relay accepted disallowed negotiation %s", tc.name)
+			}
+			if resp == nil || resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("standalone octoii-relay %s: expected 400, got resp=%v err=%v", tc.name, resp, err)
+			}
+		}
+
 		if err := l.connect(ctx, "wss://"+addr+"/relay", root, certs); err != nil {
 			t.Fatal(err)
 		}

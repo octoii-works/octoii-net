@@ -206,7 +206,7 @@ pub fn build(b: *std.Build) void {
     multi_proc_run.addArtifactArg(multi_proc_exe);
     b.step(
         "exp-multi-process",
-        "Run true multi-process shared-identity direct UDP + standalone draft2 Relay E2E suite",
+        "Run true multi-process shared-identity direct UDP + standalone octoii-relay.v1 E2E suite",
     ).dependOn(&multi_proc_run.step);
 
     const multi_proc_impair_mod = b.createModule(.{

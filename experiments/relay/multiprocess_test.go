@@ -260,8 +260,8 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 		srv.waitExit(t, 5*time.Second)
 	})
 
-	// Part 2: Same-Relay octoii-relay.draft2 multi-process E2E with real standalone octoii-relay binary.
-	t.Run("SameRelay_Draft2_MultiProcess_FullLifecycle", func(t *testing.T) {
+	// Part 2: Same-Relay octoii-relay.v1 multi-process E2E with real standalone octoii-relay binary.
+	t.Run("SameRelay_RelayV1_MultiProcess_FullLifecycle", func(t *testing.T) {
 		dir := t.TempDir()
 		relayBin := filepath.Join(dir, "octoii-relay")
 		build := exec.CommandContext(ctx, "go", "build", "-o", relayBin, "github.com/octoii-works/octoii-net/relay/cmd/octoii-relay")
@@ -337,7 +337,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 		}
 		defer stopRelay()
 
-		// 1. Start Target Server S (seed 0x41, draft2 listener, allows 0x42 & 0x43).
+		// 1. Start Target Server S (seed 0x41, v1 listener, allows 0x42 & 0x43).
 		srv := startPeerProc(t, ctx, "relay-server", *peerExe, "relay-server", "0x41", port, crt, "ark/v1", "0x42", "0x43")
 		srv.expectExact(t, "READY", 8*time.Second)
 
@@ -504,7 +504,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 
 	// Part 3: Real multi-process SIGKILL (silent exit without FIN/CONNECTION_CLOSE) +
 	// healthy idle stream survival across multiple liveness probe intervals.
-	t.Run("SameRelay_Draft2_SilentExitSigkillAndHealthyIdleStream", func(t *testing.T) {
+	t.Run("SameRelay_RelayV1_SilentExitSigkillAndHealthyIdleStream", func(t *testing.T) {
 		dir := t.TempDir()
 		relayBin := filepath.Join(dir, "octoii-relay")
 		build := exec.CommandContext(ctx, "go", "build", "-o", relayBin, "github.com/octoii-works/octoii-net/relay/cmd/octoii-relay")
@@ -729,7 +729,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 	// survival of validated direct connections without gen-2 re-attachment, SIGKILL reclaim,
 	// revokePeer tearing down both direct and relay same-PeerId instances while U survives,
 	// and zero residual budget/timers.
-	t.Run("SameRelay_Draft2_MultiProcess_ICE_IPv4_FullLifecycle", func(t *testing.T) {
+	t.Run("SameRelay_RelayV1_MultiProcess_ICE_IPv4_FullLifecycle", func(t *testing.T) {
 		if !iceEnabled(t) {
 			t.Skip("peer binary compiled without ICE (-Dlibjuice-prefix not set); IceUnavailable verified")
 		}
@@ -1054,7 +1054,7 @@ func TestMultiProcessSharedIdentity(t *testing.T) {
 
 	// Part 5 (Stage 5F Batch 2): True multi-process IPv6 loopback (`::1`) ICE upgrade,
 	// independent A/B paths, single-side networkChanged fallback & renegotiation, zero leak.
-	t.Run("SameRelay_Draft2_MultiProcess_ICE_IPv6_Loopback", func(t *testing.T) {
+	t.Run("SameRelay_RelayV1_MultiProcess_ICE_IPv6_Loopback", func(t *testing.T) {
 		if !iceEnabled(t) {
 			t.Skip("peer binary compiled without ICE (-Dlibjuice-prefix not set); IceUnavailable verified")
 		}

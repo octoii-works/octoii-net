@@ -3,7 +3,7 @@
 // Reuses:
 //   - Stage 4C deterministic user-space `ImpairmentCore` (`experiments/impairment.zig`)
 //   - Stage 4D loopback STUN + host-stripped `typ srflx` proxy pattern (`ImpairedIceMapper`)
-//   - Stage 5F `octoii-relay.draft2` multi-process shared device identity
+//   - Stage 5F `octoii-relay.v1` multi-process shared device identity
 //
 // Strictly loopback-only (`127.0.0.1`). Never touches WAN, public STUN, OS network
 // settings, or private keys in logs.
@@ -793,7 +793,6 @@ fn runRelayServerImpair(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .listener,
         .reconnect = .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 40 },
     };
@@ -894,7 +893,6 @@ fn runRelayDialerImpair(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .dialer,
         .reconnect = if (expect_quota_fail) null else .{ .initial_ms = 40, .max_ms = 200, .max_attempts = 40 },
     }, .{
@@ -1515,7 +1513,6 @@ fn runRelayListenerHold(io: std.Io, args: []const [:0]const u8) !void {
         .address = .{ .ip4 = .loopback(relay_port) },
         .server_name = "localhost",
         .ca_file = ca_file,
-        .protocol = .draft2,
         .role = .listener,
     }, .{
         .remote = peer_id,
@@ -1541,7 +1538,7 @@ fn runIceProbe(io: std.Io) !void {
     defer ep.deinit();
     const ip = IpAddress{ .ip4 = .loopback(1) };
     const res = ep.attachRelay(
-        .{ .address = ip, .server_name = "localhost", .protocol = .draft2, .role = .dialer },
+        .{ .address = ip, .server_name = "localhost", .role = .dialer },
         .{ .remote = id_b, .logical = ip, .role = .dialer, .initial = .direct, .ice = .{} },
     );
     if (res) |_| {

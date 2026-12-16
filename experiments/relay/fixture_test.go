@@ -19,7 +19,7 @@ import (
 	"github.com/octoii-works/octoii-net/relay"
 )
 
-const protocol = "octoii-relay.draft1"
+const protocol = relay.Subprotocol
 
 type key [32]byte
 
@@ -74,15 +74,26 @@ func (l *link) connect(ctx context.Context, url string, root *x509.Certificate, 
 	roots.AddCert(root)
 	for i, cert := range certs {
 		tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{cert}}}
-		ws, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: &http.Client{Transport: tr}, Subprotocols: []string{protocol}})
+		hdr := http.Header{}
+		hdr.Set(relay.RoleHeader, relay.RoleListener)
+		ws, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+			HTTPClient:      &http.Client{Transport: tr},
+			Subprotocols:    []string{protocol},
+			HTTPHeader:      hdr,
+			CompressionMode: websocket.CompressionDisabled,
+		})
 		if err != nil {
 			return err
 		}
 		l.ws[i] = ws
-		ws.SetReadLimit(65536)
+		ws.SetReadLimit(relay.MaxFrameBytes)
 		typ, msg, err := ws.Read(ctx)
-		if err != nil || typ != websocket.MessageBinary || !bytes.Equal(msg, []byte{1}) || ws.Subprotocol() != protocol {
+		if err != nil || typ != websocket.MessageBinary || ws.Subprotocol() != protocol {
 			return fmt.Errorf("registration failed: %v", err)
+		}
+		rid, decErr := relay.DecodeRegistered(msg)
+		if decErr != nil || rid != 0 {
+			return fmt.Errorf("registration frame invalid: rid=%d err=%v", rid, decErr)
 		}
 	}
 	return nil
@@ -93,10 +104,10 @@ func (l *link) forward(ctx context.Context, src int, p []byte) error {
 		return fmt.Errorf("plaintext at relay boundary")
 	}
 	dst := 1 - src
-	msg := make([]byte, 33+len(p))
-	msg[0] = 2
-	copy(msg[1:], l.id[dst][:])
-	copy(msg[33:], p)
+	msg, err := relay.EncodeSend(l.id[dst], 0, p)
+	if err != nil {
+		return err
+	}
 	if err := l.ws[src].Write(ctx, websocket.MessageBinary, msg); err != nil {
 		return err
 	}
@@ -104,9 +115,13 @@ func (l *link) forward(ctx context.Context, src int, p []byte) error {
 	if err != nil {
 		return err
 	}
-	if typ != websocket.MessageBinary || len(got) != len(msg) || got[0] != 3 || !bytes.Equal(got[1:33], l.id[src][:]) || !bytes.Equal(got[33:], p) {
-		return fmt.Errorf("bad forwarded frame")
+	if typ != websocket.MessageBinary {
+		return fmt.Errorf("bad forwarded frame type: %v", typ)
 	}
-	copy(p, got[33:])
+	srcKey, srcRoute, gotPayload, err := relay.DecodeDeliver(got)
+	if err != nil || srcKey != l.id[src] || srcRoute != 0 || !bytes.Equal(gotPayload, p) {
+		return fmt.Errorf("bad forwarded frame: route=%d err=%v", srcRoute, err)
+	}
+	copy(p, gotPayload)
 	return nil
 }
