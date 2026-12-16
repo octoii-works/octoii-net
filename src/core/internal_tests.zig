@@ -9029,52 +9029,64 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     const st_srv = ep_srv.state.?;
     const l = st_srv.listener.?;
     const session = st_srv.relay_session.?;
-    const rcli = session.active_client.?;
+    // Inspect and release the connection's partial write on its owning reactor.
+    // A session-wide cap set from this thread can stall an earlier ACK instead.
+    const ProbeControl = struct {
+        node: cmd.CmdNode = .{ .exec = run },
+        session: *relay_session.RelaySession,
+        action: enum { arm, inspect, release },
+        stalled: bool = false,
+
+        fn run(n: *cmd.CmdNode) void {
+            const self: *@This() = @fieldParentPtr("node", n);
+            const client = self.session.active_client orelse return;
+            switch (self.action) {
+                .arm => self.session.test_probe_budget = 128,
+                .inspect => self.stalled = self.session.pending_liveness_flushes.len == 1 and
+                    client.test_tx_byte_budget.load(.acquire) == 0 and client.wantsWrite(),
+                .release => client.test_tx_byte_budget.store(-1, .release),
+            }
+        }
+    };
+    var arm = ProbeControl{ .session = session, .action = .arm };
+    try std.testing.expect(st_srv.submitReactorCmd(&arm.node));
     {
         l.mutex.lockUncancelable(io);
         l.ephemeral_liveness_quiet_ms = 60;
         l.ephemeral_liveness_timeout_ms = 200;
         l.mutex.unlock(io);
     }
-    rcli.test_tx_byte_budget.store(128, .release);
     st_srv.reactor_wake.signal();
 
-    // 1. Wait until the liveness probe has been popped & partially written to TCP (`wantsWrite() == true`
-    //    and `r.liveness.phase == .queued` with `r.liveness_pending_pkt == null`).
     const wait_part_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
-        l.mutex.lockUncancelable(io);
-        const partially_flushed = if (l.ephemeral_routes.items.len == 1)
-            (l.ephemeral_routes.items[0].liveness.phase == .queued and
-                l.ephemeral_routes.items[0].liveness_pending_pkt == null and
-                rcli.wantsWrite())
-        else
-            false;
-        l.mutex.unlock(io);
-        if (partially_flushed) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_part_dl) return error.DeadlineExceeded;
+        var q = ProbeControl{ .session = session, .action = .inspect };
+        try std.testing.expect(st_srv.submitReactorCmd(&q.node));
+        if (q.stalled) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_part_dl) return error.ProbeDidNotStall;
         try io.sleep(.fromMilliseconds(5), .awake);
     }
 
-    // 2. Hold the partial TCP write stall for 320 ms (> 200 ms liveness timeout, < 2500 ms WSS io_timeout)!
-    //    Remote liveness timeout MUST NOT have started and the healthy route MUST stay alive!
+    // Hold the partial frame beyond the 200 ms reply timeout but below the WSS timeout.
     try io.sleep(.fromMilliseconds(320), .awake);
     {
+        var q = ProbeControl{ .session = session, .action = .inspect };
+        try std.testing.expect(st_srv.submitReactorCmd(&q.node));
+        try std.testing.expect(q.stalled);
         l.mutex.lockUncancelable(io);
         defer l.mutex.unlock(io);
         try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
         const r = l.ephemeral_routes.items[0];
         try std.testing.expectEqual(ephemeral.LivenessState.queued, r.liveness.phase);
+        try std.testing.expect(r.liveness_pending_pkt == null);
         try std.testing.expect(!r.failed);
-        try std.testing.expect(rcli.wantsWrite());
     }
     try std.testing.expectEqual(@as(u32, 0), mock.srv_probes_seen.load(.acquire));
 
-    // 3. Unblock local TCP writes while dropping probe attempt #1 (`drop_next_probes = 1`):
-    //    tail byte flushes -> `.sent` starts ONLY NOW -> attempt #1 dropped -> Reactor wakes at
-    //    `~timeout/2 = 100 ms` and sends attempt #2 -> real `ep_cli` replies -> route recovers!
+    // Only the tail flush starts the reply clock. Drop the first attempt and require a retry.
     mock.drop_next_probes.store(1, .release);
-    rcli.test_tx_byte_budget.store(-1, .release);
+    var unblock = ProbeControl{ .session = session, .action = .release };
+    try std.testing.expect(st_srv.submitReactorCmd(&unblock.node));
     st_srv.signalRelayWake();
 
     const recover_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;

@@ -614,6 +614,9 @@ pub const RelaySession = struct {
     /// Bounded Reactor-exclusive tracker confirming ephemeral liveness probes ONLY when
     /// their final ciphertext byte has actually been handed to local TCP.
     pending_liveness_flushes: liveness_mod.PendingFlushQueue = .{},
+    // Arm a single initial probe on the writer so unrelated QUIC traffic
+    // cannot consume the test's partial-write budget.
+    test_probe_budget: if (@import("builtin").is_test) ?i64 else void = if (@import("builtin").is_test) null else {},
 
     pub fn findPeerSlot(self: *const RelaySession, peer: PeerId) ?*const RelayPeerSlot {
         for (self.peers) |*slot| {
@@ -1893,6 +1896,12 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
                         l.mutex.unlock(io);
                     }
                     continue;
+                }
+                if (@import("builtin").is_test and item.is_initial_liveness) {
+                    if (session.test_probe_budget) |limit| {
+                        client.test_tx_byte_budget.store(limit, .release);
+                        session.test_probe_budget = null;
+                    }
                 }
                 const end_tcp_offset = client.queueSendToRouteNonBlock(item.peer, item.route_id, item.pkt.bytes[0..item.pkt.len]) catch |err| {
                     out.did_work = true;
