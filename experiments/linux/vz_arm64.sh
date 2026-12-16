@@ -982,12 +982,12 @@ if [[ "${MODE}" == "path-policy" ]]; then
     IF_TMP="\$(mktemp -d /tmp/octoii-e2-if.XXXXXX)"
     (cd relay && CGO_ENABLED=0 go build -o "\$IF_TMP/octoii-relay" ./cmd/octoii-relay)
     # Generate self-signed server cert valid for localhost + 198.51.100.1 and allowlist for seeds 0x41 & 0x42
-    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$IF_TMP/tls.key"
-    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -x509 -new -key "\$IF_TMP/tls.key" -out "\$IF_TMP/tls.crt" \
+    /usr/bin/openssl genpkey -algorithm ED25519 -out "\$IF_TMP/tls.key"
+    /usr/bin/openssl req -x509 -new -key "\$IF_TMP/tls.key" -out "\$IF_TMP/tls.crt" \
         -days 1 -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:198.51.100.1" \
         -addext "extendedKeyUsage=serverAuth"
-    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" python3 - "\$IF_TMP" <<'PYEOF'
+    python3 - "\$IF_TMP" <<'PYEOF'
 import os, subprocess, sys
 d = sys.argv[1]
 # Compute exact Ed25519 public keys for seeds 0x41*32 and 0x42*32 via OpenSSL
@@ -997,7 +997,7 @@ with open(os.path.join(d, "peers"), "w") as out:
         pkcs8 = bytes.fromhex("302e020100300506032b657004220420") + bytes([b] * 32)
         p = os.path.join(d, f"id_{b:02x}.der")
         open(p, "wb").write(pkcs8)
-        pub_der = subprocess.check_output(["/tmp/octoii-ossl-lib64/bin/openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])
+        pub_der = subprocess.check_output(["/usr/bin/openssl", "pkey", "-inform", "DER", "-in", p, "-pubout", "-outform", "DER"])
         pub_raw = pub_der[-32:]
         out.write(pub_raw.hex() + "\n")
 PYEOF
