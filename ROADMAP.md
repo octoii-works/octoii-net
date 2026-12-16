@@ -47,6 +47,10 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 
 Verify [endpoint progress under ordinary load](rfcs/0009-deterministic-protocol-core.md#s2-follow-up-endpoint-progress-under-ordinary-load-p0). Saturate ordinary operations on a bulk connection. A separate connection on the same endpoint must still accept a stream, classify its first request and return a short reply. Cancellation and close must progress. Returning capacity must restore eligible work without polling or unrelated traffic. Test each resource separately before combining them.
 
+### S2.2 · Establish the first Relay wire baseline
+
+After the endpoint progress checks, migrate the Zig client and Go server together to [Relay v1](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030). Verify the shared wire vectors, deliberate rejection of draft clients and servers, and a coordinated upgrade or rollback. Keep independent version numbers for the software and each protocol.
+
 ## Long-term transport work
 
 The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig networking core and a separately deployable Zig Relay. Go remains the supported Relay and interoperability reference. These tracks have independent acceptance criteria and do not block 0.2.0.

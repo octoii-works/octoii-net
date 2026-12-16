@@ -6,6 +6,26 @@
 
 ---
 
+## Relay v1 transition for 0.3.0
+
+**Accepted target, pending implementation.** The draft descriptions below document the 0.2.0 baseline. The first numbered profile will be `octoii-relay.v1`. It retains the draft2 message layout and role semantics under a new, explicitly negotiated WebSocket subprotocol. Remove draft selection from the public configuration. Both sides must reject missing, ambiguous, draft or unknown protocol selections without automatic fallback.
+
+A registration has exactly one role. Each identity may hold one stable listener and multiple temporary dialer leases. Keep the authenticated sender, exact return authorization, per-identity quotas and session-generation checks. A fresh registration cannot inherit an old return grant. Preserve direct-path survival and never replay operations across a Relay restart.
+
+For independent codec tests, let K be the 32 bytes from 00 through 1f in ascending order and R be the eight bytes 01 02 03 04 05 06 07 08. Concatenation below is bytewise. These vectors exclude WebSocket framing and masking.
+
+| Message | Bytes | Length |
+| --- | --- | ---: |
+| Listener registered | `01 00 00 00 00 00 00 00 00` | 9 |
+| Dialer registered | `01 R` | 9 |
+| Send to temporary route | `02 K R ff` | 42 |
+| Deliver from temporary route | `03 K R ff` | 42 |
+| Unavailable | `04 K R` | 41 |
+
+Verify both codecs against fixed bytes, including zero route IDs, a 65,495-byte payload, empty and oversized payloads, malformed lengths and incorrect directions. Test negotiation separately from decoding. The identical draft2 payload cannot identify a negotiated version.
+
+Upgrade the Relay and its clients as a set. For a staged migration use separate service addresses for the two cohorts. Roll back both sides together if needed. The 0.1.0 and 0.2.0 releases retain their original identifiers. Existing address tickets, ICE control messages, probe tags and exporter labels stay unchanged. Application ALPNs and external standards have independent owners. Future incompatible extensions require a distinct negotiation decision.
+
 ## 1. Blind Relay Design Principle
 
 When direct UDP connectivity is blocked by NATs or restrictive firewalls, Octoii Net endpoints can exchange encrypted QUIC datagrams through a self-hosted WebSocket-over-TLS (`wss://`) Relay (`octoii-relay`).
