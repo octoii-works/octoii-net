@@ -105,7 +105,8 @@ func TestManagedInvitePairingAndRepairStandalone(t *testing.T) {
 	}
 	defer func() { _ = stopRelayCleanly(managedCmd) }()
 
-	probe := exec.CommandContext(ctx, *inviteProbe, staticAddr, managedAddr, crtPath)
+	storePath := filepath.Join(dir, "host_approvals.db")
+	probe := exec.CommandContext(ctx, *inviteProbe, staticAddr, managedAddr, crtPath, storePath)
 	probeStdin, err := probe.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
