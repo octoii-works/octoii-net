@@ -161,6 +161,12 @@ zig build exp-e4-accept -Doptimize=ReleaseSafe
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
 
+### Upgrading to 0.5.0
+
+For managed deployments, provision the Host public key with `-managed-host` or `-managed-host-file`. Attach the Host once and synchronize its approved contacts after each new listener registration. An empty initial contact set needs an explicit synchronization too. Check the applied revision before reporting that the route is ready.
+
+Keep the application pairing proof separate from the Relay claim. Persist approval locally and use a fresh connection for ordinary service. Review exhaustive switches for the new Relay completion events and errors. See the [SDK contract](rfcs/0003-zig-sdk-contract.md) and [managed Relay guide](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions).
+
 ### Deploying matching builds
 
 **Upgrade or roll back the Relay and its clients together.** Octoii Net maintains one current implementation with zero compatibility layers or downgrade paths. Public APIs, configuration, handshake requirements and frame layouts may change in place. Both Relay protocol identifiers (`octoii-relay.v1` and `octoii-relay-control.v1`) stay fixed at v1. Matching identifiers alone do not guarantee interoperability across releases. Use the [current Relay contract](rfcs/0004-relay-and-path-selection.md#relay-v1-contract) and test both ends of the deployment together.

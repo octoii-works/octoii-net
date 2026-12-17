@@ -1,12 +1,12 @@
 # Octoii Net roadmap
 
-**0.4.0** introduced experimental local path policies, shared dialing decisions and a cross-device acceptance tool. Controlled tests cover macOS loopback and an isolated multi-interface Linux VM; physical LAN and VPN trials remain open. **0.5.0** Host-managed contact permissions (F1) and single-use invitations with targeted revocation repair (F2) are implemented on the single `octoii-relay.v1` and `octoii-relay-control.v1` contract and under pre-release qualification across deterministic replay, macOS loopback and an isolated ARM64 Linux VM, while physical LAN/WAN trials, native bare-metal Linux x86_64 execution, Windows runtime execution, one-hour endurance runs and Ark integration remain open.
+**0.5.0** adds Host-managed contacts and single-use pairing on a self-hosted Relay. Controlled evidence covers deterministic replay, macOS loopback and an isolated ARM64 Linux VM. Physical LAN, VPN and public network trials remain open.
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
 ## 0.5.0 · Self-hosted Relay contacts and pairing
 
-An operator provisions a Host once. The application on that Host manages subsequent device changes without editing a Relay allowlist or restarting the service. The [contact proposal](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions) defines the trust boundary. Both F1 and F2 slices are implemented and undergoing pre-release verification across deterministic replay, macOS loopback and an isolated ARM64 Linux virtual machine.
+An operator provisions a Host once. The application on that Host manages subsequent device changes without editing a Relay allowlist or restarting the service. The [contact protocol](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions) defines the trust boundary.
 
 ### F1 · Manage known contacts on a running Host
 
