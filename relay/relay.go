@@ -499,6 +499,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var boundCtrl *controlSession
 	var inviteCtrl *controlSession
+	var inviteRef *managedInvite
 	var scopeEchoHex string
 	var regErr error
 	switch {
@@ -528,7 +529,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid target host key or invite claim", http.StatusBadRequest)
 			return
 		}
-		inviteCtrl, regErr = s.reserveInviteDialerLease(sess, targetKey, claimSecret)
+		inviteCtrl, inviteRef, regErr = s.reserveInviteDialerLease(sess, targetKey, claimSecret)
 		if regErr == nil {
 			scopeEchoHex = formatHex32Lower(targetKey)
 		}
@@ -627,11 +628,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			accepted = false
 		case <-confirmTimer.C:
 			accepted = false
-			// Clean up timed-out pending invite and inform Host so any late ACK is rejected.
-			s.expireInvite(inviteCtrl, sess.scopedTargetLeaseID, sess.inviteID)
+			// Clean up timed-out pending invite (exact instance) and inform Host so any late ACK is rejected.
+			s.expireInvite(inviteCtrl, sess.scopedTargetLeaseID, inviteRef)
 		}
 		confirmTimer.Stop()
-		if !accepted || !sess.inviteHostConfirmed.Load() || s.cfg.Now().After(sess.inviteExpiresAt) {
+		if !accepted || !sess.inviteHostConfirmed.Load() || isExpiredAt(s.cfg.Now(), sess.inviteExpiresAt) {
 			_ = conn.Close(websocket.StatusPolicyViolation, "invite claim not confirmed")
 			return
 		}
@@ -864,10 +865,10 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	now := s.cfg.Now()
 	if src.inviteManaged {
 		// F2 invite dialer can ONLY send to its exact bound Host listener lease AFTER Host
-		// confirmed pairing-route installation (`inviteHostConfirmed`) and before TTL expiry.
+		// confirmed pairing-route installation (`inviteHostConfirmed`) and strictly before expiry (`now < expiresAt`).
 		if dstRouteID != 0 ||
 			!src.inviteHostConfirmed.Load() ||
-			now.After(src.inviteExpiresAt) ||
+			isExpiredAt(now, src.inviteExpiresAt) ||
 			!dst.managedListener ||
 			dst.key != src.scopedTargetKey ||
 			dst.leaseID != src.scopedTargetLeaseID ||
@@ -899,7 +900,7 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 		allowedByContact := dst.boundControl != nil && dst.boundControl.boundLeaseID == dst.leaseID && dst.boundControl.hasContactLocked(src.key)
 		allowedByInvite := src.inviteManaged &&
 			src.inviteHostConfirmed.Load() &&
-			!now.After(src.inviteExpiresAt) &&
+			!isExpiredAt(now, src.inviteExpiresAt) &&
 			src.scopedTargetKey == dst.key &&
 			src.scopedTargetLeaseID == dst.leaseID &&
 			dst.boundControl != nil &&
@@ -913,12 +914,12 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	}
 	if dst.inviteManaged {
 		// Invite dialer can ONLY receive return frames from its exact bound Host lease while
-		// Host-confirmed and non-expired.
+		// Host-confirmed and strictly before expiry (`now < expiresAt`).
 		if !src.managedListener ||
 			src.key != dst.scopedTargetKey ||
 			src.leaseID != dst.scopedTargetLeaseID ||
 			!dst.inviteHostConfirmed.Load() ||
-			now.After(dst.inviteExpiresAt) ||
+			isExpiredAt(now, dst.inviteExpiresAt) ||
 			src.boundControl == nil ||
 			src.boundControl.boundLeaseID != src.leaseID ||
 			!src.boundControl.hasConfirmedInviteLocked(dst.inviteID, dst.routeID, dst.key, now) {

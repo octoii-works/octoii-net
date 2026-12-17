@@ -1885,3 +1885,264 @@ func TestManagedInviteConcurrentClaimsTargetedRepairAndNegatives(t *testing.T) {
 		t.Fatal("expected active invite dialer to terminate after RevokeManagedHost")
 	}
 }
+
+func TestManagedInviteExactBoundaryExpiryMatchesZig(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host := newTestPeer(t)
+	clientA := newTestPeer(t)
+	clientB := newTestPeer(t)
+	clientC := newTestPeer(t)
+
+	var clockMu sync.Mutex
+	curTime := time.Now().Truncate(time.Millisecond)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	setTime := func(tm time.Time) {
+		clockMu.Lock()
+		curTime = tm
+		clockMu.Unlock()
+	}
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts:          [][32]byte{host.key},
+		MaxOpenInvitesPerHost: 4,
+		Now:                   nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctrl, list, leaseID, _ := connectManagedHost(t, ctx, ts.URL, host)
+	defer ctrl.CloseNow()
+	defer list.CloseNow()
+	syncContactsExpectAck(t, ctx, ctrl, leaseID, 1, nil)
+
+	// Open 3 invites with 30s TTL at t0 (real wall timer won't fire during this test; fake clock controls exact boundary).
+	t0 := nowFn()
+	exactExpiry := t0.Add(30 * time.Second)
+	var sOpen, sConfirm, sForward [32]byte
+	for i := range sOpen {
+		sOpen[i] = byte(0x10 + i)
+		sConfirm[i] = byte(0x30 + i)
+		sForward[i] = byte(0x50 + i)
+	}
+	openInviteExpectAck(t, ctx, ctrl, 100, leaseID, 301, 30_000, sOpen, false, [32]byte{})
+	openInviteExpectAck(t, ctx, ctrl, 101, leaseID, 302, 30_000, sConfirm, false, [32]byte{})
+	openInviteExpectAck(t, ctx, ctrl, 102, leaseID, 303, 30_000, sForward, false, [32]byte{})
+
+	// Claim sForward and sConfirm at t0 (wall confirmTimeout=5s, fake clock controls exact decision boundary).
+	fwdConn, _, err := dialInviteRaw(t, ctx, ts.URL, clientC, host, sForward)
+	if err != nil {
+		t.Fatalf("claim 303 at t0: %v", err)
+	}
+	defer fwdConn.CloseNow()
+	_, cl303, err := ctrl.Read(ctx)
+	if err != nil {
+		t.Fatalf("read 0x24 for 303: %v", err)
+	}
+	_, _, r303, _, _ := DecodeCtrlInviteClaimed(cl303)
+
+	confConn, _, err := dialInviteRaw(t, ctx, ts.URL, clientB, host, sConfirm)
+	if err != nil {
+		t.Fatalf("claim 302 at t0: %v", err)
+	}
+	defer confConn.CloseNow()
+	_, cl302, err := ctrl.Read(ctx)
+	if err != nil {
+		t.Fatalf("read 0x24 for 302: %v", err)
+	}
+	_, _, r302, _, _ := DecodeCtrlInviteClaimed(cl302)
+
+	// At exactExpiry - 1ns: confirm 303 (0x25 accept), verify 0x01 + bidirectional forwarding,
+	// and verify open invite 301 is NOT pruned yet.
+	setTime(exactExpiry.Add(-time.Nanosecond))
+	srv.mu.Lock()
+	if pruned := srv.pruneExpiredInvitesLocked(srv.controls[host.key], nowFn()); len(pruned) != 0 {
+		srv.mu.Unlock()
+		t.Fatalf("unexpected prune at exactExpiry-1ns: %d", len(pruned))
+	}
+	if _, stillOpen := srv.controls[host.key].invites[301]; !stillOpen {
+		srv.mu.Unlock()
+		t.Fatal("open invite 301 must remain valid at exactExpiry-1ns")
+	}
+	srv.mu.Unlock()
+
+	ack303, _ := EncodeCtrlInviteClaimAck(103, leaseID, 303, r303, InviteClaimActionAccept)
+	if err := ctrl.Write(ctx, websocket.MessageBinary, ack303); err != nil {
+		t.Fatalf("write 0x25 for 303: %v", err)
+	}
+	if _, _, err := fwdConn.Read(ctx); err != nil {
+		t.Fatalf("fwdConn read 0x01 at exactExpiry-1ns: %v", err)
+	}
+	sfOk, _ := EncodeSend(host.key, 0, []byte("before-boundary"))
+	if err := fwdConn.Write(ctx, websocket.MessageBinary, sfOk); err != nil {
+		t.Fatalf("fwdConn write before-boundary: %v", err)
+	}
+	if _, df, err := list.Read(ctx); err != nil {
+		t.Fatalf("list read before-boundary: %v", err)
+	} else if _, _, p, err := DecodeDeliver(df); err != nil || string(p) != "before-boundary" {
+		t.Fatalf("unexpected deliver before-boundary: %q %v", p, err)
+	}
+	rfOk, _ := EncodeSend(clientC.key, r303, []byte("before-boundary-reply"))
+	if err := list.Write(ctx, websocket.MessageBinary, rfOk); err != nil {
+		t.Fatalf("list write before-boundary-reply: %v", err)
+	}
+	if _, df, err := fwdConn.Read(ctx); err != nil {
+		t.Fatalf("fwdConn read before-boundary-reply: %v", err)
+	} else if _, _, p, err := DecodeDeliver(df); err != nil || string(p) != "before-boundary-reply" {
+		t.Fatalf("unexpected deliver before-boundary-reply: %q %v", p, err)
+	}
+
+	// Advance fake clock to EXACT `now == expiresAt`:
+	setTime(exactExpiry)
+
+	// 1. Entry check: open invite 301 MUST be rejected with 403 at `now == expiresAt`.
+	if c, resp, err := dialInviteRaw(t, ctx, ts.URL, clientA, host, sOpen); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		if c != nil {
+			c.CloseNow()
+		}
+		t.Fatalf("expected 403 for open invite at exact now==expiresAt, got resp=%v err=%v", resp, err)
+	}
+
+	// 2. Confirm check: 0x25(accept) for 302 at `now == expiresAt` MUST fail with CtrlErrInviteExpired and close dialer.
+	ack302, _ := EncodeCtrlInviteClaimAck(104, leaseID, 302, r302, InviteClaimActionAccept)
+	if err := ctrl.Write(ctx, websocket.MessageBinary, ack302); err != nil {
+		t.Fatalf("write 0x25 for 302: %v", err)
+	}
+	_, errFrame, err := ctrl.Read(ctx)
+	if err != nil {
+		t.Fatalf("read 0x14 for 302: %v", err)
+	}
+	if req, _, _, code, err := DecodeCtrlError(errFrame); err != nil || req != 104 || code != CtrlErrInviteExpired {
+		t.Fatalf("expected CtrlErrInviteExpired at exact now==expiresAt, got req=%d code=%d err=%v", req, code, err)
+	}
+	if _, _, err := confConn.Read(ctx); err == nil {
+		t.Fatal("expected confConn to close when 0x25 arrived at exact now==expiresAt")
+	}
+
+	// 3. Bidirectional forwarding check: confirmed invite 303 MUST return 0x04 in BOTH directions at `now == expiresAt`!
+	sfExp, _ := EncodeSend(host.key, 0, []byte("at-boundary-c2h"))
+	if err := fwdConn.Write(ctx, websocket.MessageBinary, sfExp); err != nil {
+		t.Fatalf("fwdConn write at-boundary: %v", err)
+	}
+	if _, u1, err := fwdConn.Read(ctx); err != nil {
+		t.Fatalf("fwdConn read 0x04 at-boundary: %v", err)
+	} else if uk, ur, err := DecodeUnavailable(u1); err != nil || uk != host.key || ur != 0 {
+		t.Fatalf("expected 0x04 for dialer->host at exact now==expiresAt, got %x %d %v", uk, ur, err)
+	}
+	rfExp, _ := EncodeSend(clientC.key, r303, []byte("at-boundary-h2c"))
+	if err := list.Write(ctx, websocket.MessageBinary, rfExp); err != nil {
+		t.Fatalf("list write at-boundary: %v", err)
+	}
+	if _, u2, err := list.Read(ctx); err != nil {
+		t.Fatalf("list read 0x04 at-boundary: %v", err)
+	} else if uk, ur, err := DecodeUnavailable(u2); err != nil || uk != clientC.key || ur != r303 {
+		t.Fatalf("expected 0x04 for host->dialer at exact now==expiresAt, got %x %d %v", uk, ur, err)
+	}
+
+	// 4. Prune check: `pruneExpiredInvitesLocked` at exact `now == expiresAt` removes open 301 and confirmed 303.
+	srv.mu.Lock()
+	pruned := srv.pruneExpiredInvitesLocked(srv.controls[host.key], nowFn())
+	remCount := len(srv.controls[host.key].invites)
+	srv.mu.Unlock()
+	if remCount != 0 || len(pruned) != 1 {
+		t.Fatalf("expected prune at exact now==expiresAt to remove all invites and return 1 dialer, got rem=%d pruned=%d", remCount, len(pruned))
+	}
+	for _, d := range pruned {
+		d.terminate(websocket.StatusGoingAway, "invite expired")
+	}
+}
+
+func TestManagedInviteStaleExpireCallbackCannotDeleteReopenedSameID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host := newTestPeer(t)
+	client := newTestPeer(t)
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts:          [][32]byte{host.key},
+		MaxOpenInvitesPerHost: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctrl, list, leaseID, _ := connectManagedHost(t, ctx, ts.URL, host)
+	defer ctrl.CloseNow()
+	defer list.CloseNow()
+	syncContactsExpectAck(t, ctx, ctrl, leaseID, 1, nil)
+
+	// Open invite id=500, capture its exact internal *managedInvite instance, then close id=500.
+	var oldSecret, newSecret [32]byte
+	for i := range oldSecret {
+		oldSecret[i] = byte(0x41 + i)
+		newSecret[i] = byte(0x91 + i)
+	}
+	openInviteExpectAck(t, ctx, ctrl, 200, leaseID, 500, 30_000, oldSecret, false, [32]byte{})
+
+	srv.mu.RLock()
+	ctrlSess := srv.controls[host.key]
+	oldInv := ctrlSess.invites[500]
+	srv.mu.RUnlock()
+	if ctrlSess == nil || oldInv == nil {
+		t.Fatal("expected internal controlSession and old *managedInvite instance")
+	}
+
+	closeOld, _ := EncodeCtrlCloseInvite(201, leaseID, 500)
+	if err := ctrl.Write(ctx, websocket.MessageBinary, closeOld); err != nil {
+		t.Fatalf("write close 500: %v", err)
+	}
+	if _, closedB, err := ctrl.Read(ctx); err != nil {
+		t.Fatalf("read close 500 ack: %v", err)
+	} else if _, _, invID, reason, err := DecodeCtrlInviteClosed(closedB); err != nil || invID != 500 || reason != InviteCloseHostClosed {
+		t.Fatalf("bad close 500 ack: inv=%d reason=%d err=%v", invID, reason, err)
+	}
+
+	// Re-open a brand-new invite reusing the exact same invite_id=500 on the same lease!
+	openInviteExpectAck(t, ctx, ctrl, 202, leaseID, 500, 30_000, newSecret, false, [32]byte{})
+
+	// Deterministically fire the stale timer / confirm-timeout callback from `oldInv`!
+	srv.expireInvite(ctrlSess, leaseID, oldInv)
+
+	// The new invite id=500 MUST remain intact, claimable, confirmable, and ZERO spurious 0x23 may arrive!
+	invConn, _, err := dialInviteRaw(t, ctx, ts.URL, client, host, newSecret)
+	if err != nil {
+		t.Fatalf("expected reopened invite 500 to survive stale expireInvite callback, got %v", err)
+	}
+	defer invConn.CloseNow()
+
+	// Next control frame MUST be 0x24 CTRL_INVITE_CLAIMED (NOT a spurious 0x23 CTRL_INVITE_CLOSED!).
+	_, frame, err := ctrl.Read(ctx)
+	if err != nil {
+		t.Fatalf("read control frame after stale callback: %v", err)
+	}
+	cLease, cInv, cRoute, cPeer, err := DecodeCtrlInviteClaimed(frame)
+	if err != nil || cLease != leaseID || cInv != 500 || cPeer != client.key {
+		t.Fatalf("expected 0x24 for reopened invite 500 (zero spurious 0x23), got err=%v raw=%x", err, frame)
+	}
+	cack, _ := EncodeCtrlInviteClaimAck(203, leaseID, 500, cRoute, InviteClaimActionAccept)
+	if err := ctrl.Write(ctx, websocket.MessageBinary, cack); err != nil {
+		t.Fatalf("write 0x25 for reopened 500: %v", err)
+	}
+	if _, _, err := invConn.Read(ctx); err != nil {
+		t.Fatalf("invConn read 0x01 for reopened 500: %v", err)
+	}
+}

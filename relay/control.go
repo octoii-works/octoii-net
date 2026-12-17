@@ -670,6 +670,11 @@ func (cs *controlSession) hasContactLocked(peer [32]byte) bool {
 	return ok
 }
 
+// isExpiredAt enforces exact `now >= expiresAt` expiry semantics, aligned with Zig `now_ns >= expiry_ns`.
+func isExpiredAt(now, expiresAt time.Time) bool {
+	return !now.Before(expiresAt)
+}
+
 // hasConfirmedInviteLocked returns true iff `inviteID` is currently Host-confirmed for the
 // exact `(dialerRouteID, dialerKey)` on this Host's active bound lease and has not expired.
 // Caller MUST hold `s.mu.RLock()` or `s.mu.Lock()`.
@@ -684,7 +689,7 @@ func (cs *controlSession) hasConfirmedInviteLocked(inviteID, dialerRouteID uint6
 	if inv.claimedDialer == nil || inv.claimedRoute != dialerRouteID || inv.claimedDialer.key != dialerKey {
 		return false
 	}
-	return !now.After(inv.expiresAt)
+	return !isExpiredAt(now, inv.expiresAt)
 }
 
 // clearAllInvitesLocked stops all invite timers, clears `cs.invites`, and returns all
@@ -1177,7 +1182,7 @@ func (s *Server) reserveManagedListenerLease(sess *peerSession, nonce [BindingNo
 	if ctrl == nil || ctrl.nonceConsumed || ctrl.boundListener != nil {
 		return nil, errInvalidBindNonce
 	}
-	if s.cfg.Now().After(ctrl.nonceExpiresAt) {
+	if isExpiredAt(s.cfg.Now(), ctrl.nonceExpiresAt) {
 		return nil, errInvalidBindNonce
 	}
 	if subtle.ConstantTimeCompare(ctrl.nonce[:], nonce[:]) != 1 {
@@ -1230,7 +1235,7 @@ func (s *Server) pruneExpiredInvitesLocked(cs *controlSession, now time.Time) []
 	}
 	var expiredDialers []*peerSession
 	for id, inv := range cs.invites {
-		if now.After(inv.expiresAt) {
+		if isExpiredAt(now, inv.expiresAt) {
 			if inv.expiryTimer != nil {
 				inv.expiryTimer.Stop()
 				inv.expiryTimer = nil
@@ -1245,13 +1250,19 @@ func (s *Server) pruneExpiredInvitesLocked(cs *controlSession, now time.Time) []
 	return expiredDialers
 }
 
-func (s *Server) expireInvite(cs *controlSession, leaseID, inviteID uint64) {
+func (s *Server) expireInvite(cs *controlSession, leaseID uint64, target *managedInvite) {
+	if cs == nil || target == nil {
+		return
+	}
 	var toClose *peerSession
 	notifyHost := false
+	inviteID := target.inviteID
 
 	s.mu.Lock()
 	if !s.closed && s.controls[cs.hostKey] == cs && cs.boundLeaseID == leaseID && cs.invites != nil {
-		if inv, ok := cs.invites[inviteID]; ok && inv.leaseID == leaseID {
+		// Exact instance identity check (`inv == target`) ensures a late timer or stale confirm-timeout
+		// callback from a closed invite can NEVER delete a newly opened invite that reused `inviteID`.
+		if inv, ok := cs.invites[inviteID]; ok && inv == target && inv.leaseID == leaseID {
 			if inv.expiryTimer != nil {
 				inv.expiryTimer.Stop()
 				inv.expiryTimer = nil
@@ -1293,9 +1304,9 @@ func (s *Server) handleOpenInvite(cs *controlSession, requestID, leaseID, invite
 		effectiveTTLMs = maxTTLMs
 	}
 
-	now := s.cfg.Now()
 	var expiredDialers []*peerSession
 	s.mu.Lock()
+	now := s.cfg.Now()
 	if s.closed || s.controls[cs.hostKey] != cs {
 		s.mu.Unlock()
 		return nil
@@ -1358,7 +1369,7 @@ func (s *Server) handleOpenInvite(cs *controlSession, requestID, leaseID, invite
 		inv.targetPeer = *targetPeer
 	}
 	inv.expiryTimer = time.AfterFunc(ttlDur, func() {
-		s.expireInvite(cs, leaseID, inviteID)
+		s.expireInvite(cs, leaseID, inv)
 	})
 	cs.invites[inviteID] = inv
 	ack, _ := EncodeCtrlInviteAck(requestID, leaseID, inviteID, effectiveTTLMs)
@@ -1410,11 +1421,11 @@ func (s *Server) handleCloseInvite(cs *controlSession, requestID, leaseID, invit
 }
 
 func (s *Server) handleInviteClaimAck(cs *controlSession, requestID, leaseID, inviteID, routeID uint64, action byte) ([]byte, *peerSession) {
-	now := s.cfg.Now()
 	var toReject *peerSession
 	var resp []byte
 
 	s.mu.Lock()
+	now := s.cfg.Now()
 	if s.closed || s.controls[cs.hostKey] != cs {
 		s.mu.Unlock()
 		return nil, nil
@@ -1439,7 +1450,7 @@ func (s *Server) handleInviteClaimAck(cs *controlSession, requestID, leaseID, in
 		f, _ := EncodeCtrlError(requestID, leaseID, inviteID, CtrlErrInviteNotFound)
 		return f, nil
 	}
-	if now.After(inv.expiresAt) {
+	if isExpiredAt(now, inv.expiresAt) {
 		if inv.expiryTimer != nil {
 			inv.expiryTimer.Stop()
 			inv.expiryTimer = nil
@@ -1471,11 +1482,10 @@ func (s *Server) handleInviteClaimAck(cs *controlSession, requestID, leaseID, in
 	return resp, toReject
 }
 
-func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte, claimSecret [InviteSecretBytes]byte) (*controlSession, error) {
+func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte, claimSecret [InviteSecretBytes]byte) (*controlSession, *managedInvite, error) {
 	claimHash := HashInviteClaimSecret(claimSecret)
-	now := s.cfg.Now()
 
-	findOpenInviteLocked := func() (*peerSession, *controlSession, *managedInvite, error) {
+	findOpenInviteLocked := func(now time.Time) (*peerSession, *controlSession, *managedInvite, error) {
 		if s.closed {
 			return nil, nil, nil, errServerClosed
 		}
@@ -1497,7 +1507,7 @@ func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte,
 			if inv.leaseID != targetListener.leaseID || inv.state != inviteOpen {
 				continue
 			}
-			if now.After(inv.expiresAt) {
+			if isExpiredAt(now, inv.expiresAt) {
 				continue
 			}
 			if subtle.ConstantTimeCompare(inv.claimHash[:], claimHash[:]) == 1 {
@@ -1512,41 +1522,41 @@ func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte,
 	}
 
 	var expectedLeaseID uint64
-	var expectedInviteID uint64
+	var expectedInviteRef *managedInvite
 	if s.cfg.AllowRoute != nil {
 		// Evaluate external AllowRoute strictly OUTSIDE s.mu, then re-verify exact
-		// target lease, invite ID, open state, expiry, and operator authorization on re-lock.
+		// target lease, invite instance, open state, expiry, and operator authorization on re-lock.
 		s.mu.RLock()
-		targetListener, _, inv, err := findOpenInviteLocked()
+		targetListener, _, inv, err := findOpenInviteLocked(s.cfg.Now())
 		if err == nil {
 			expectedLeaseID = targetListener.leaseID
-			expectedInviteID = inv.inviteID
+			expectedInviteRef = inv
 		}
 		s.mu.RUnlock()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !s.cfg.AllowRoute(sess.key, targetKey) {
-			return nil, errForbidden
+			return nil, nil, errForbidden
 		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now = s.cfg.Now()
-	targetListener, ctrl, inv, err := findOpenInviteLocked()
+	now := s.cfg.Now()
+	targetListener, ctrl, inv, err := findOpenInviteLocked(now)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if expectedLeaseID != 0 && (targetListener.leaseID != expectedLeaseID || inv.inviteID != expectedInviteID) {
-		return nil, errForbidden
+	if expectedLeaseID != 0 && (targetListener.leaseID != expectedLeaseID || inv != expectedInviteRef) {
+		return nil, nil, errForbidden
 	}
 	if len(s.listeners)+len(s.ephemeral) >= s.cfg.MaxLivePeers {
-		return nil, errLivePeerCap
+		return nil, nil, errLivePeerCap
 	}
 	q := s.quotas[sess.key]
 	if q != nil && q.sessions >= s.cfg.MaxSessionsPerPeer {
-		return nil, errPeerSessionCap
+		return nil, nil, errPeerSessionCap
 	}
 	if q == nil {
 		q = &peerQuota{
@@ -1572,14 +1582,15 @@ func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte,
 
 	// Single-use atomic consumption under s.mu.Lock(): concurrent racing claims cannot win.
 	// Forwarding stays strictly blocked (`inviteHostConfirmed == false`) until Host sends
-	// `0x25 CTRL_INVITE_CLAIM_ACK(accept)` after installing its isolated pairing route!
+	// `0x25 CTRL_INVITE_CLAIM_ACK(accept)` confirming its isolated pairing route is installed
+	// (NOT application user approval!).
 	inv.state = inviteClaimedPendingConfirm
 	inv.claimedDialer = sess
 	inv.claimedRoute = sess.routeID
 
 	s.ephemeral[sess.routeID] = sess
 	s.sessionWG.Add(1)
-	return ctrl, nil
+	return ctrl, inv, nil
 }
 
 func (s *Server) reserveScopedDialerLease(sess *peerSession, targetKey [32]byte) error {
