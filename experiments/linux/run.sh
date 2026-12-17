@@ -29,6 +29,7 @@ LIBJUICE_PREFIX=""
 WITH_ICE="false"
 WITH_SOAK=""
 WITH_MULTI_PROCESS="false"
+WITH_MANAGED_RELAY="false"
 SKIP_RELAY="false"
 SELF_TEST="false"
 SOURCE_CACHE="${OCTOII_SOURCE_CACHE_DIR:-}"
@@ -46,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --with-soak) WITH_SOAK="true"; shift ;;
         --skip-soak) WITH_SOAK="false"; shift ;;
         --with-multi-process) WITH_MULTI_PROCESS="true"; shift ;;
+        --with-managed-relay) WITH_MANAGED_RELAY="true"; shift ;;
         --skip-relay) SKIP_RELAY="true"; shift ;;
         --source-cache) SOURCE_CACHE="$2"; shift 2 ;;
         --jobs) JOBS="$2"; shift 2 ;;
@@ -64,6 +66,7 @@ Usage: experiments/linux/run.sh [options]
   --libjuice-prefix PATH     Prebuilt native libjuice prefix (implies --with-ice)
   --with-soak / --skip-soak  Explicitly enable or skip Stage 5B short lifecycle soak
   --with-multi-process       Run Stage 5F true multi-process E2E suites (zero-ICE + ICE, plus weak-net/stress if present)
+  --with-managed-relay       Run 0.5.0 F1/F2 standalone Relay E2E suites (exp-relay-managed + exp-relay-invite)
   --skip-relay               Skip Go Relay / Stage 5D rehearsal check
   --source-cache DIR         Offline cache directory containing verified upstream tarballs
                              (openssl-<ver>.tar.gz, libjuice-<ver>.tar.gz); SHA-256 still enforced
@@ -775,7 +778,7 @@ echo "git: head=${GIT_HEAD} uncommitted_entries=${GIT_WORKTREE_CHANGES} (rehears
 echo "zig=$(zig version) (min=${ZIG_MIN_VERSION}) go=$(go version | awk '{print $3}') (min=${GO_MIN_VERSION})"
 echo "openssl: prefix=${OPENSSL_PREFIX:-system} version=${SSL_VERSION} layout=${SSL_LAYOUT} dyn=${HAS_DYN_SSL} static=${HAS_STATIC_SSL}"
 echo "libjuice: enabled=${WITH_ICE} prefix=${LIBJUICE_PREFIX:-none}"
-echo "mode=${MODE} soak=${WITH_SOAK} multi_process=${WITH_MULTI_PROCESS} relay=$([[ "$SKIP_RELAY" == "true" ]] && echo false || echo true)"
+echo "mode=${MODE} soak=${WITH_SOAK} multi_process=${WITH_MULTI_PROCESS} managed_relay=${WITH_MANAGED_RELAY} relay=$([[ "$SKIP_RELAY" == "true" ]] && echo false || echo true)"
 
 cd "$REPO_ROOT_PHYS"
 
@@ -915,6 +918,20 @@ if [[ "$WITH_MULTI_PROCESS" == "true" ]]; then
                 zig build exp-multi-process-impair -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}" "-Dlibjuice-prefix=$LIBJUICE_PREFIX"
             fi
         fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4e. 0.5.0 F1/F2 Managed Relay Contacts & Single-Use Invites (ReleaseSafe)
+# ---------------------------------------------------------------------------
+if [[ "$WITH_MANAGED_RELAY" == "true" ]]; then
+    echo ">>> [4e/5] 0.5.0 F1/F2 managed Relay contacts & single-use invite E2E (ReleaseSafe)"
+    if [[ "$STATIC_ONLY" == "true" ]]; then
+        zig build exp-relay-managed -j2 -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+        zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+    else
+        zig build exp-relay-managed -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
+        zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
     fi
 fi
 

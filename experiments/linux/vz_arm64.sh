@@ -36,7 +36,7 @@ REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 # shellcheck source=../release/deps.env
 source "$REPO_ROOT/experiments/release/deps.env"
 
-MODE="full" # smoke | multi-process | path-policy | e4 | full
+MODE="full" # smoke | multi-process | path-policy | e4 | managed-relay | full
 GIT_REF="HEAD"
 OVERLAY_WORKTREE="false"
 OVERLAY_FILES=()
@@ -119,11 +119,12 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: experiments/linux/vz_arm64.sh [options]
-  --mode smoke|multi-process|path-policy|e4|full
+  --mode smoke|multi-process|path-policy|e4|managed-relay|full
                           Verification scope inside ARM64 Linux VM (default: full;
                           multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race;
                           path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery;
-                          e4 runs 0.4.0 E4 cross-interface acceptance rehearsal + multi-interface octoii0/octoii1 + minimal consumer + unit tests)
+                          e4 runs 0.4.0 E4 cross-interface acceptance rehearsal + multi-interface octoii0/octoii1 + minimal consumer + unit tests;
+                          managed-relay runs 0.5.0 F1/F2 standalone Go Relay + exp-relay-managed + exp-relay-invite + exp-sim + epoll host-loop + ReleaseSafe unit tests + out-of-tree consumers)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -150,8 +151,8 @@ USAGE
     esac
 done
 
-if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "e4" && "$MODE" != "full" ]]; then
-    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', 'e4', or 'full', got '$MODE'" >&2
+if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "e4" && "$MODE" != "managed-relay" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', 'e4', 'managed-relay', or 'full', got '$MODE'" >&2
     exit 2
 fi
 
@@ -951,6 +952,134 @@ bash experiments/linux/run.sh --self-test
 
 if [[ "${MODE}" == "smoke" ]]; then
     echo "ALL_LINUX_ARM64_VM_SMOKE_CHECKS_PASSED"
+    exit 0
+fi
+
+if [[ "${MODE}" == "managed-relay" ]]; then
+    echo "=== [F1F2-VM] Native Linux ARM64 VM 0.5.0 F1/F2 Managed Relay + Single-Use Invite Verification ==="
+    OSSL_CACHE="/tmp/octoii-ossl-lib64"
+    OSSL_BUILD="/tmp/octoii-ossl-build"
+    F1F2_LOG_DIR="\$(mktemp -d /tmp/octoii-f1f2-logs.XXXXXX)"
+    F1F2_RUN_TOKEN="octoii-f1f2-vm-\$\$-\$(date +%s)"
+    export OCTOII_LINUX_RUN_TOKEN="\$F1F2_RUN_TOKEN"
+    mkdir -p "\$OSSL_CACHE" "\$OSSL_BUILD"
+    echo "${OPENSSL_SHA256}  /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c -
+    tar -xzf /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz -C "\$OSSL_BUILD"
+    (
+        cd "\$OSSL_BUILD/openssl-${OPENSSL_VERSION}"
+        ./Configure linux-aarch64 --prefix="\$OSSL_CACHE" --libdir=lib64 no-tests no-docs "-Wl,-rpath,\$OSSL_CACHE/lib64" >/dev/null
+        make -j"${CPUS}" >/dev/null
+        make install_sw >/dev/null
+    )
+    rm -rf "\$OSSL_BUILD"
+    echo "[ok] Built pinned OpenSSL ${OPENSSL_VERSION} into \$OSSL_CACHE (\$("\$OSSL_CACHE/bin/openssl" version))"
+
+    check_f1f2_log_clean() {
+        local label="\$1" rc="\$2" log_file="\$3"
+        if [[ "\$rc" -ne 0 ]]; then
+            echo "FAIL: \${label} exited with non-zero status rc=\${rc}" >&2
+            return 1
+        fi
+        if grep -Eiq '(segmentation fault|sigsegv|sigabrt|sigbus|(^|[[:space:]])aborted([[:space:]]*\(core dumped\)|[[:space:]]*\$)|panic:|fatal error:|reached unreachable|stack trace|core dumped|WARNING: DATA RACE)' "\$log_file"; then
+            echo "FAIL: \${label} emitted crash/panic/race signature in log despite rc=\${rc}" >&2
+            return 1
+        fi
+        return 0
+    }
+
+    # Negative controls: verify check_f1f2_log_clean rejects rc=0 + crash signature AND non-zero rc
+    printf 'PASS_ALL_F2_INVITE\nSegmentation fault at address 0x0\n' > "\$F1F2_LOG_DIR/neg_crash.log"
+    if check_f1f2_log_clean "neg-crash-text" 0 "\$F1F2_LOG_DIR/neg_crash.log" >/dev/null 2>&1; then
+        echo "FAIL: negative control did not catch rc=0 + segfault text" >&2
+        exit 1
+    fi
+    printf 'clean output\n' > "\$F1F2_LOG_DIR/neg_rc.log"
+    if check_f1f2_log_clean "neg-nonzero-rc" 139 "\$F1F2_LOG_DIR/neg_rc.log" >/dev/null 2>&1; then
+        echo "FAIL: negative control did not catch non-zero rc=139" >&2
+        exit 1
+    fi
+    echo "[ok] F1/F2 exit-code & crash/race-signature gate negative controls verified"
+
+    run_f1f2_step() {
+        local step_id="\$1"
+        local expected_marker="\$2"
+        shift 2
+        local log_file="\$F1F2_LOG_DIR/\${step_id}.log"
+        local rc=0
+        set +e
+        "\$@" >"\$log_file" 2>&1
+        rc=\$?
+        set -e
+        cat "\$log_file"
+        if ! check_f1f2_log_clean "\$step_id" "\$rc" "\$log_file"; then
+            echo "=== [F1F2-VM FAIL] step=\${step_id} rc=\${rc} ===" >&2
+            dmesg | tail -n 20 >&2 || true
+            exit 1
+        fi
+        if [[ -n "\$expected_marker" ]] && ! grep -Fq "\$expected_marker" "\$log_file"; then
+            echo "FAIL: \${step_id} exited 0 without expected marker '\${expected_marker}'" >&2
+            exit 1
+        fi
+        echo "[ok] \${step_id}: rc=\${rc}, clean log, marker verified"
+    }
+
+    echo "=== [F1F2-VM.1] Standalone Go Relay go vet & go test -race ==="
+    run_f1f2_step "go-relay-race" "" bash -euo pipefail -c 'cd relay && go vet ./... && go test -race -count=1 ./... && cd ../experiments/relay && go vet ./...'
+
+    echo "=== [F1F2-VM.2] Real standalone Go Relay + zig build exp-relay-managed (ReleaseSafe) ==="
+    run_f1f2_step "exp-relay-managed" "PASS 11/11" zig build exp-relay-managed -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
+    echo "=== [F1F2-VM.3] Real standalone Go Relay + zig build exp-relay-invite (ReleaseSafe) ==="
+    run_f1f2_step "exp-relay-invite" "PASS_ALL_F2_INVITE" zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
+    echo "=== [F1F2-VM.4] Deterministic S3 replay (all 6 scenarios incl. contact-sync + invite, ReleaseSafe) ==="
+    run_f1f2_step "exp-sim" "=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===" zig build exp-sim -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
+    echo "=== [F1F2-VM.5] Single-loop Linux epoll host consumer (zig build exp-host-loop, ReleaseSafe) ==="
+    run_f1f2_step "exp-host-loop" "PASS: single-loop both-ends OS multiplexer (epoll)" zig build exp-host-loop -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
+    echo "=== [F1F2-VM.6] Native Linux ReleaseSafe zig build test -j2 ==="
+    run_f1f2_step "zig-build-test" "" zig build test -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE" --summary all
+
+    echo "=== [F1F2-VM.7] Standalone out-of-tree package consumers (minimal + contract F1/F2 + epoll host-loop, ReleaseSafe) ==="
+    run_f1f2_step "consumer-minimal" "PASS: minimal external consumer verified" bash experiments/consumer/run.sh --minimal --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE"
+    run_f1f2_step "consumer-contract" "PASS: Stage 5C external consumer public API & error contract verified" bash experiments/consumer/run.sh --contract --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE"
+    run_f1f2_step "consumer-host-loop" "PASS: single-loop both-ends OS multiplexer (epoll)" bash experiments/consumer/run.sh --host-loop --optimize ReleaseSafe --openssl-prefix "\$OSSL_CACHE"
+
+    echo "=== [F1F2-VM.8] Residual process & kernel fault audit ==="
+    RESIDUAL=""
+    SELF_PID="\$\$"
+    for p in /proc/[0-9]*; do
+        pid="\${p#/proc/}"
+        [[ "\$pid" == "\$SELF_PID" ]] && continue
+        [[ -r "\$p/cmdline" ]] || continue
+        cmd="\$({ tr '\0' ' ' < "\$p/cmdline"; } 2>/dev/null || true)"
+        env_data=""
+        if [[ -n "\$cmd" && -r "\$p/environ" ]]; then
+            env_data="\$({ tr '\0' '\n' < "\$p/environ"; } 2>/dev/null || true)"
+        fi
+        if [[ "\$cmd" == *octoii-relay* || "\$cmd" == *exp-relay-* || "\$cmd" == *exp-host-loop* || "\$cmd" == *octoii-consumer* || "\$env_data" == *"OCTOII_LINUX_RUN_TOKEN=\${F1F2_RUN_TOKEN}"* ]]; then
+            ppid="\$(awk '/^PPid:/{print \$2; exit}' "\$p/status" 2>/dev/null || true)"
+            if [[ "\$ppid" == "\$SELF_PID" && "\$cmd" == *"/bin/bash"* ]]; then
+                continue
+            fi
+            RESIDUAL+="\${pid} \${cmd}"\$'\n'
+        fi
+    done
+    if [[ -n "\$RESIDUAL" ]]; then
+        echo "FAIL: residual octoii processes detected after F1/F2 Linux VM verification:" >&2
+        printf '%s' "\$RESIDUAL" >&2
+        exit 1
+    fi
+    if dmesg 2>/dev/null | grep -Eiq '(segfault at|unhandled.*fault|Out of memory: Killed process|traps:.*general protection)'; then
+        echo "FAIL: kernel fault/OOM signature detected in dmesg:" >&2
+        dmesg | grep -Ei '(segfault at|unhandled.*fault|Out of memory: Killed process|traps:.*general protection)' >&2
+        exit 1
+    fi
+    echo "[ok] Cleanup audit: 0 residual octoii/relay/consumer processes, 0 kernel fault/OOM signatures in dmesg"
+
+    rm -rf "\$OSSL_CACHE" "\$F1F2_LOG_DIR"
+    echo "ALL_LINUX_ARM64_VM_MANAGED_RELAY_CHECKS_PASSED"
     exit 0
 fi
 
