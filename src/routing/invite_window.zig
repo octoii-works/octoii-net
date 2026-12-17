@@ -1,0 +1,808 @@
+// Pure Sans-I/O Host-side F2 single-use invitation & targeted-repair window state machine
+// (RFC-0004 F2 + RFC-0009). Zero sockets, zero OpenSSL, zero heap allocation, explicit
+// monotonic timestamps (`now_ns`), bounded actions, and exact nearest deadline.
+//
+// The exact same implementation drives production managed-Host `RelaySession` invite
+// lifecycle on the single per-Endpoint Reactor, unit tests, and S3 deterministic replay.
+const std = @import("std");
+const identity = @import("../identity.zig");
+const rc = @import("../transport/relay_control.zig");
+
+const PeerId = identity.PeerId;
+
+pub const max_local_invites: usize = 8;
+pub const max_pairing_alpn_bytes: usize = 64;
+
+pub const InviteError = error{
+    UnsupportedCapability,
+    NotBound,
+    LeaseMismatch,
+    QuotaExceeded,
+    InvalidConfig,
+    InvalidInviteId,
+    InvalidInviteTtl,
+    InviteConflict,
+    InviteNotFound,
+    InviteExpired,
+    RateLimited,
+    ConnectionLost,
+    Canceled,
+    DeadlineExceeded,
+};
+
+pub const SlotState = enum {
+    empty,
+    /// `0x20 CTRL_OPEN_INVITE` queued/sent; waiting for `0x21 CTRL_INVITE_ACK`.
+    opening,
+    /// Relay confirmed invite is open; awaiting at most one single-use claim or expiry/close.
+    open,
+    /// Single-use claim received (`0x24`), Host installed isolated pairing route & sent `0x25(accept)`.
+    claimed_active,
+    /// `0x22 CTRL_CLOSE_INVITE` queued/sent; local route already torn down, waiting for `0x23`.
+    closing,
+};
+
+pub const InviteSlot = struct {
+    state: SlotState = .empty,
+    invite_id: u64 = 0,
+    generation: u64 = 0,
+    lease_id: u64 = 0,
+    ttl_ms: u32 = 0,
+    expires_ns: i96 = 0,
+    claim_hash: [32]u8 = @splat(0),
+    /// Non-null only for targeted repair of a specific revoked PeerId at `repair_rev_seq`.
+    target_peer: ?PeerId = null,
+    repair_rev_seq: u64 = 0,
+    pairing_alpn_buf: [max_pairing_alpn_bytes]u8 = undefined,
+    pairing_alpn_len: u8 = 0,
+
+    // Claimed single-use dialer binding (valid only in `.claimed_active`).
+    claimed_peer: ?PeerId = null,
+    claimed_route_id: u64 = 0,
+
+    // Pending `open` op correlation (`open_op_token != 0` while unsettled).
+    open_op_token: u64 = 0,
+    open_request_id: u64 = 0,
+    open_deadline_ns: i96 = 0,
+    open_handed_to_transport: bool = false,
+    open_canceled: bool = false,
+
+    // Pending `close` op correlation (`close_op_token != 0` while unsettled).
+    close_op_token: u64 = 0,
+    close_request_id: u64 = 0,
+    close_deadline_ns: i96 = 0,
+    close_handed_to_transport: bool = false,
+    close_canceled: bool = false,
+
+    pub fn pairingAlpn(self: *const InviteSlot) []const u8 {
+        return self.pairing_alpn_buf[0..self.pairing_alpn_len];
+    }
+};
+
+pub const OpenedResult = struct {
+    op_token: u64,
+    invite_id: u64,
+    listener_generation: u64,
+    bound_lease_id: u64,
+    effective_ttl_ms: u32,
+};
+
+pub const Action = union(enum) {
+    send_open_invite: struct {
+        op_token: u64,
+        request_id: u64,
+        lease_id: u64,
+        invite_id: u64,
+        ttl_ms: u32,
+        claim_hash: [32]u8,
+        target_peer: ?PeerId,
+    },
+    send_close_invite: struct {
+        op_token: u64,
+        request_id: u64,
+        lease_id: u64,
+        invite_id: u64,
+    },
+    install_pairing_route_and_ack: struct {
+        request_id: u64,
+        lease_id: u64,
+        invite_id: u64,
+        dialer_route_id: u64,
+        dialer_peer: PeerId,
+        pairing_alpn_buf: [max_pairing_alpn_bytes]u8,
+        pairing_alpn_len: u8,
+        repair_rev_seq: u64,
+    },
+    send_claim_reject: struct {
+        request_id: u64,
+        lease_id: u64,
+        invite_id: u64,
+        dialer_route_id: u64,
+    },
+    teardown_pairing_route: struct {
+        invite_id: u64,
+        dialer_route_id: u64,
+    },
+    complete_open_ok: OpenedResult,
+    complete_open_err: struct {
+        op_token: u64,
+        err: InviteError,
+    },
+    complete_close_ok: struct {
+        op_token: u64,
+        invite_id: u64,
+    },
+    complete_close_err: struct {
+        op_token: u64,
+        err: InviteError,
+    },
+};
+
+pub const max_step_actions: usize = max_local_invites * 3 + 4;
+
+pub const Step = struct {
+    buf: [max_step_actions]Action = undefined,
+    len: usize = 0,
+
+    pub fn actions(self: *const Step) []const Action {
+        return self.buf[0..self.len];
+    }
+
+    pub fn push(self: *Step, act: Action) void {
+        std.debug.assert(self.len < self.buf.len);
+        self.buf[self.len] = act;
+        self.len += 1;
+    }
+};
+
+pub const Machine = struct {
+    host_peer: PeerId,
+    supports_invites: bool = false,
+    listener_generation: u64 = 0,
+    bound_lease_id: u64 = 0,
+    next_invite_id: u64 = 1,
+    slots: [max_local_invites]InviteSlot = @splat(.{}),
+
+    pub fn init(host_peer: PeerId) Machine {
+        return .{ .host_peer = host_peer };
+    }
+
+    pub fn activeCount(self: *const Machine) usize {
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.state != .empty) n += 1;
+        }
+        return n;
+    }
+
+    /// Nearest monotonic deadline across all active open/close op deadlines and invite TTLs.
+    pub fn nextDeadlineNs(self: *const Machine) ?i96 {
+        var nearest: ?i96 = null;
+        for (self.slots) |s| {
+            if (s.state == .empty) continue;
+            if (s.open_op_token != 0 and s.open_deadline_ns != 0) {
+                nearest = if (nearest) |cur| @min(cur, s.open_deadline_ns) else s.open_deadline_ns;
+            }
+            if (s.close_op_token != 0 and s.close_deadline_ns != 0) {
+                nearest = if (nearest) |cur| @min(cur, s.close_deadline_ns) else s.close_deadline_ns;
+            }
+            if ((s.state == .open or s.state == .claimed_active) and s.expires_ns != 0) {
+                nearest = if (nearest) |cur| @min(cur, s.expires_ns) else s.expires_ns;
+            }
+        }
+        return nearest;
+    }
+
+    /// Bind a fresh managed listener generation; immediately tears down any leftover invites
+    /// from any prior generation (invites NEVER survive Relay restarts or control loss).
+    pub fn onBound(self: *Machine, generation: u64, lease_id: u64, supports_invites: bool) Step {
+        var step = self.clearAll(error.ConnectionLost);
+        self.listener_generation = generation;
+        self.bound_lease_id = lease_id;
+        self.supports_invites = supports_invites;
+        _ = &step;
+        return step;
+    }
+
+    /// Control or bound listener dropped: immediately tear down every active invite route and
+    /// fail all unsettled open/close operations with `error.ConnectionLost`.
+    pub fn onTransportLost(self: *Machine) Step {
+        const step = self.clearAll(error.ConnectionLost);
+        self.bound_lease_id = 0;
+        self.supports_invites = false;
+        return step;
+    }
+
+    /// Open a bounded single-use Relay invitation (or targeted repair invite for `target_peer`).
+    pub fn onOpenInvite(
+        self: *Machine,
+        op_token: u64,
+        request_id: u64,
+        pairing_alpn: []const u8,
+        ttl_ms: u32,
+        target_peer: ?PeerId,
+        repair_rev_seq: u64,
+        claim_hash: [32]u8,
+        now_ns: i96,
+        timeout_ns: i96,
+    ) InviteError!Step {
+        if (op_token == 0 or request_id == 0) return error.InvalidConfig;
+        if (pairing_alpn.len == 0 or pairing_alpn.len > max_pairing_alpn_bytes) return error.InvalidConfig;
+        if (ttl_ms < rc.min_invite_ttl_ms or ttl_ms > rc.max_invite_ttl_ms) return error.InvalidInviteTtl;
+        if (rc.isAllZero32(claim_hash)) return error.InvalidConfig;
+        if (target_peer) |tp| {
+            if (tp.eql(self.host_peer)) return error.InvalidConfig;
+        }
+        if (self.bound_lease_id == 0) return error.NotBound;
+        if (!self.supports_invites) return error.UnsupportedCapability;
+
+        // Enforce unique claim hash and bounded local slot capacity.
+        var free_idx: ?usize = null;
+        for (&self.slots, 0..) |*s, idx| {
+            if (s.state == .empty) {
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (std.mem.eql(u8, &s.claim_hash, &claim_hash)) return error.InviteConflict;
+        }
+        const idx = free_idx orelse return error.QuotaExceeded;
+
+        const invite_id = self.next_invite_id;
+        self.next_invite_id +%= 1;
+        if (self.next_invite_id == 0) self.next_invite_id = 1;
+
+        const effective_timeout: i96 = if (timeout_ns > 0) timeout_ns else 5 * std.time.ns_per_s;
+        var slot = InviteSlot{
+            .state = .opening,
+            .invite_id = invite_id,
+            .generation = self.listener_generation,
+            .lease_id = self.bound_lease_id,
+            .ttl_ms = ttl_ms,
+            .expires_ns = now_ns + @as(i96, ttl_ms) * std.time.ns_per_ms,
+            .claim_hash = claim_hash,
+            .target_peer = target_peer,
+            .repair_rev_seq = repair_rev_seq,
+            .pairing_alpn_len = @intCast(pairing_alpn.len),
+            .open_op_token = op_token,
+            .open_request_id = request_id,
+            .open_deadline_ns = now_ns + effective_timeout,
+        };
+        @memcpy(slot.pairing_alpn_buf[0..pairing_alpn.len], pairing_alpn);
+        self.slots[idx] = slot;
+
+        var step: Step = .{};
+        step.push(.{ .send_open_invite = .{
+            .op_token = op_token,
+            .request_id = request_id,
+            .lease_id = self.bound_lease_id,
+            .invite_id = invite_id,
+            .ttl_ms = ttl_ms,
+            .claim_hash = claim_hash,
+            .target_peer = target_peer,
+        } });
+        return step;
+    }
+
+    pub fn markRequestTransmitted(self: *Machine, request_id: u64) bool {
+        if (request_id == 0) return false;
+        for (&self.slots) |*s| {
+            if (s.state == .empty) continue;
+            if (s.open_request_id == request_id and !s.open_canceled) {
+                s.open_handed_to_transport = true;
+                return true;
+            }
+            if (s.close_request_id == request_id and !s.close_canceled) {
+                s.close_handed_to_transport = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isUnsentRequest(self: *const Machine, op_token: u64, request_id: u64) bool {
+        if (op_token == 0 or request_id == 0) return false;
+        for (self.slots) |s| {
+            if (s.state == .empty) continue;
+            if (s.open_op_token == op_token and s.open_request_id == request_id) {
+                return !s.open_canceled and !s.open_handed_to_transport;
+            }
+            if (s.close_op_token == op_token and s.close_request_id == request_id) {
+                return !s.close_canceled and !s.close_handed_to_transport;
+            }
+        }
+        return false;
+    }
+
+    /// Process `0x21 CTRL_INVITE_ACK` strictly correlated by `(gen, lease_id, request_id, invite_id)`.
+    /// If the open op was already canceled after dispatch, automatically issues `0x22 CTRL_CLOSE_INVITE`
+    /// to close the zombie Relay invite without double-settling the canceled caller!
+    pub fn onInviteAck(self: *Machine, recv_gen: u64, ack: rc.InviteAck, now_ns: i96, cleanup_req_id: u64) Step {
+        var step: Step = .{};
+        if (self.bound_lease_id == 0 or recv_gen != self.listener_generation) return step;
+        if (ack.listener_lease_id != self.bound_lease_id) return step;
+
+        for (&self.slots) |*s| {
+            if (s.state != .opening) continue;
+            if (s.generation != recv_gen or
+                s.lease_id != ack.listener_lease_id or
+                s.invite_id != ack.invite_id or
+                s.open_request_id != ack.request_id or
+                !s.open_handed_to_transport)
+            {
+                continue;
+            }
+
+            if (s.open_canceled) {
+                // Caller already received Canceled after open was transmitted; immediately close
+                // the opened Relay window so it never lingers open as an orphan!
+                const iid = s.invite_id;
+                const lid = s.lease_id;
+                s.* = .{};
+                if (cleanup_req_id != 0) {
+                    step.push(.{ .send_close_invite = .{
+                        .op_token = 0,
+                        .request_id = cleanup_req_id,
+                        .lease_id = lid,
+                        .invite_id = iid,
+                    } });
+                }
+                return step;
+            }
+
+            const tok = s.open_op_token;
+            s.state = .open;
+            s.ttl_ms = ack.effective_ttl_ms;
+            s.expires_ns = now_ns + @as(i96, ack.effective_ttl_ms) * std.time.ns_per_ms;
+            s.open_op_token = 0;
+            s.open_request_id = 0;
+            s.open_deadline_ns = 0;
+            s.open_handed_to_transport = false;
+
+            step.push(.{ .complete_open_ok = .{
+                .op_token = tok,
+                .invite_id = s.invite_id,
+                .listener_generation = s.generation,
+                .bound_lease_id = s.lease_id,
+                .effective_ttl_ms = ack.effective_ttl_ms,
+            } });
+            return step;
+        }
+        return step;
+    }
+
+    /// Process `0x24 CTRL_INVITE_CLAIMED` from Relay.
+    /// Authorizes pairing-route installation ONLY if the invite is `.open` on this exact
+    /// `(generation, lease_id)`, not expired, matches `target_peer` (when targeted repair),
+    /// and `repair_target_still_valid` confirms the peer's revocation generation has not changed.
+    /// Always emits either `.install_pairing_route_and_ack` (accept) or `.send_claim_reject` (reject).
+    pub fn onInviteClaimed(
+        self: *Machine,
+        recv_gen: u64,
+        claim: rc.InviteClaimed,
+        ack_request_id: u64,
+        now_ns: i96,
+        repair_target_still_valid: bool,
+    ) Step {
+        var step: Step = .{};
+        if (self.bound_lease_id == 0 or recv_gen != self.listener_generation) return step;
+        if (claim.listener_lease_id != self.bound_lease_id) return step;
+
+        for (&self.slots) |*s| {
+            if (s.state == .empty or s.invite_id != claim.invite_id) continue;
+            if (s.state != .open or
+                s.generation != recv_gen or
+                s.lease_id != claim.listener_lease_id or
+                now_ns >= s.expires_ns)
+            {
+                step.push(.{ .send_claim_reject = .{
+                    .request_id = ack_request_id,
+                    .lease_id = claim.listener_lease_id,
+                    .invite_id = claim.invite_id,
+                    .dialer_route_id = claim.dialer_route_id,
+                } });
+                return step;
+            }
+            if (s.target_peer) |expected_target| {
+                if (!claim.dialer_peer.eql(expected_target) or !repair_target_still_valid) {
+                    step.push(.{ .send_claim_reject = .{
+                        .request_id = ack_request_id,
+                        .lease_id = claim.listener_lease_id,
+                        .invite_id = claim.invite_id,
+                        .dialer_route_id = claim.dialer_route_id,
+                    } });
+                    return step;
+                }
+            } else if (claim.dialer_peer.eql(self.host_peer)) {
+                step.push(.{ .send_claim_reject = .{
+                    .request_id = ack_request_id,
+                    .lease_id = claim.listener_lease_id,
+                    .invite_id = claim.invite_id,
+                    .dialer_route_id = claim.dialer_route_id,
+                } });
+                return step;
+            }
+
+            // Single-use claim accepted: transition `.open -> .claimed_active` and instruct
+            // Host Reactor to install the isolated pairing-only route BEFORE sending `0x25(accept)`!
+            s.state = .claimed_active;
+            s.claimed_peer = claim.dialer_peer;
+            s.claimed_route_id = claim.dialer_route_id;
+            step.push(.{ .install_pairing_route_and_ack = .{
+                .request_id = ack_request_id,
+                .lease_id = s.lease_id,
+                .invite_id = s.invite_id,
+                .dialer_route_id = claim.dialer_route_id,
+                .dialer_peer = claim.dialer_peer,
+                .pairing_alpn_buf = s.pairing_alpn_buf,
+                .pairing_alpn_len = s.pairing_alpn_len,
+                .repair_rev_seq = s.repair_rev_seq,
+            } });
+            return step;
+        }
+
+        // Unknown/already-closed invite: reject explicitly so Relay closes the dialer immediately.
+        step.push(.{ .send_claim_reject = .{
+            .request_id = ack_request_id,
+            .lease_id = claim.listener_lease_id,
+            .invite_id = claim.invite_id,
+            .dialer_route_id = claim.dialer_route_id,
+        } });
+        return step;
+    }
+
+    /// Close an invite window immediately on Host (tearing down any isolated pairing route
+    /// right away) and transmit `0x22 CTRL_CLOSE_INVITE` to the Relay.
+    pub fn onCloseInvite(
+        self: *Machine,
+        op_token: u64,
+        request_id: u64,
+        invite_id: u64,
+        now_ns: i96,
+        timeout_ns: i96,
+    ) InviteError!Step {
+        if (op_token == 0 or request_id == 0) return error.InvalidConfig;
+        if (invite_id == 0) return error.InvalidInviteId;
+        if (self.bound_lease_id == 0) return error.NotBound;
+        if (!self.supports_invites) return error.UnsupportedCapability;
+
+        var step: Step = .{};
+        for (&self.slots) |*s| {
+            if (s.state == .empty or s.invite_id != invite_id) continue;
+            if (s.close_op_token != 0) return error.InviteConflict;
+
+            if (s.claimed_route_id != 0) {
+                step.push(.{ .teardown_pairing_route = .{
+                    .invite_id = s.invite_id,
+                    .dialer_route_id = s.claimed_route_id,
+                } });
+                s.claimed_route_id = 0;
+            }
+            if (s.open_op_token != 0 and !s.open_canceled) {
+                const ot = s.open_op_token;
+                s.open_op_token = 0;
+                s.open_canceled = true;
+                step.push(.{ .complete_open_err = .{ .op_token = ot, .err = error.Canceled } });
+            }
+
+            const effective_timeout: i96 = if (timeout_ns > 0) timeout_ns else 5 * std.time.ns_per_s;
+            s.state = .closing;
+            s.close_op_token = op_token;
+            s.close_request_id = request_id;
+            s.close_deadline_ns = now_ns + effective_timeout;
+            s.close_handed_to_transport = false;
+            s.close_canceled = false;
+
+            step.push(.{ .send_close_invite = .{
+                .op_token = op_token,
+                .request_id = request_id,
+                .lease_id = self.bound_lease_id,
+                .invite_id = invite_id,
+            } });
+            return step;
+        }
+        // Idempotent close of an already-expired/unknown invite: still complete cleanly via Relay
+        // or return InviteNotFound? Returning `error.InviteNotFound` makes stale IDs explicit.
+        return error.InviteNotFound;
+    }
+
+    /// Immediately invalidate any targeted-repair invite whose target peer was revoked AGAIN
+    /// (new revocation sequence > `repair_rev_seq`), tearing down its isolated pairing route
+    /// and sending `0x22 CTRL_CLOSE_INVITE` to the Relay so the stale window cannot be reused!
+    pub fn onPeerRevoked(self: *Machine, peer: PeerId, new_rev_seq: u64, cleanup_req_id_base: *u64) Step {
+        var step: Step = .{};
+        for (&self.slots) |*s| {
+            if (s.state == .empty) continue;
+            const tp = s.target_peer orelse continue;
+            if (!tp.eql(peer) or new_rev_seq <= s.repair_rev_seq) continue;
+
+            if (s.claimed_route_id != 0) {
+                step.push(.{ .teardown_pairing_route = .{
+                    .invite_id = s.invite_id,
+                    .dialer_route_id = s.claimed_route_id,
+                } });
+            }
+            if (s.open_op_token != 0 and !s.open_canceled) {
+                step.push(.{ .complete_open_err = .{ .op_token = s.open_op_token, .err = error.Canceled } });
+            }
+            if (s.close_op_token != 0 and !s.close_canceled) {
+                step.push(.{ .complete_close_ok = .{ .op_token = s.close_op_token, .invite_id = s.invite_id } });
+            }
+            const iid = s.invite_id;
+            const lid = s.lease_id;
+            s.* = .{};
+            if (self.bound_lease_id != 0 and lid == self.bound_lease_id) {
+                const req_id = cleanup_req_id_base.*;
+                cleanup_req_id_base.* +%= 1;
+                if (cleanup_req_id_base.* == 0) cleanup_req_id_base.* = 1;
+                step.push(.{ .send_close_invite = .{
+                    .op_token = 0,
+                    .request_id = req_id,
+                    .lease_id = lid,
+                    .invite_id = iid,
+                } });
+            }
+        }
+        return step;
+    }
+
+    /// Process `0x23 CTRL_INVITE_CLOSED` (either explicit close ACK with `request_id != 0`
+    /// or unsolicited Relay expiry/dialer-gone notification with `request_id == 0`).
+    pub fn onInviteClosed(self: *Machine, recv_gen: u64, closed: rc.InviteClosed) Step {
+        var step: Step = .{};
+        if (self.bound_lease_id == 0 or recv_gen != self.listener_generation) return step;
+        if (closed.listener_lease_id != self.bound_lease_id) return step;
+
+        for (&self.slots) |*s| {
+            if (s.state == .empty or s.invite_id != closed.invite_id) continue;
+            if (s.generation != recv_gen or s.lease_id != closed.listener_lease_id) continue;
+
+            if (closed.request_id != 0) {
+                // Explicit ACK for `0x22 CTRL_CLOSE_INVITE`: MUST match exact `close_request_id`!
+                if (s.state != .closing or s.close_request_id != closed.request_id or !s.close_handed_to_transport) {
+                    return step;
+                }
+                const ctok = s.close_op_token;
+                const iid = s.invite_id;
+                const canceled = s.close_canceled;
+                s.* = .{};
+                if (ctok != 0 and !canceled) {
+                    step.push(.{ .complete_close_ok = .{ .op_token = ctok, .invite_id = iid } });
+                }
+                return step;
+            }
+
+            // Unsolicited Relay notification (`request_id == 0`): NEVER settles a pending explicit
+            // `close_op` with non-zero `close_request_id`; tears down local route on expiry/disconnect.
+            if (s.state == .closing) return step;
+            if (s.claimed_route_id != 0) {
+                step.push(.{ .teardown_pairing_route = .{
+                    .invite_id = s.invite_id,
+                    .dialer_route_id = s.claimed_route_id,
+                } });
+            }
+            if (s.open_op_token != 0 and !s.open_canceled) {
+                step.push(.{ .complete_open_err = .{ .op_token = s.open_op_token, .err = error.InviteExpired } });
+            }
+            s.* = .{};
+            return step;
+        }
+        return step;
+    }
+
+    /// Process `0x14 CTRL_ERROR` strictly matching a transmitted in-flight invite `request_id`.
+    pub fn onControlError(self: *Machine, recv_gen: u64, ef: rc.ControlErrorFrame) Step {
+        var step: Step = .{};
+        if (self.bound_lease_id == 0 or recv_gen != self.listener_generation) return step;
+        if (ef.request_id == 0) return step;
+
+        for (&self.slots) |*s| {
+            if (s.state == .empty or s.generation != recv_gen) continue;
+            if (s.open_request_id == ef.request_id and s.open_handed_to_transport) {
+                const tok = s.open_op_token;
+                const canceled = s.open_canceled;
+                s.* = .{};
+                if (tok != 0 and !canceled) {
+                    step.push(.{ .complete_open_err = .{ .op_token = tok, .err = mapError(ef.code) } });
+                }
+                return step;
+            }
+            if (s.close_request_id == ef.request_id and s.close_handed_to_transport) {
+                const tok = s.close_op_token;
+                const canceled = s.close_canceled;
+                s.* = .{};
+                if (tok != 0 and !canceled) {
+                    step.push(.{ .complete_close_err = .{ .op_token = tok, .err = mapError(ef.code) } });
+                }
+                return step;
+            }
+        }
+        return step;
+    }
+
+    /// O(1) cancellation of an in-flight `open` or `close` operation by `op_token`.
+    pub fn onCancelOp(self: *Machine, op_token: u64) Step {
+        var step: Step = .{};
+        if (op_token == 0) return step;
+        for (&self.slots) |*s| {
+            if (s.state == .empty) continue;
+            if (s.open_op_token == op_token and !s.open_canceled) {
+                if (!s.open_handed_to_transport) {
+                    s.* = .{};
+                } else {
+                    s.open_canceled = true;
+                    s.open_op_token = 0;
+                }
+                step.push(.{ .complete_open_err = .{ .op_token = op_token, .err = error.Canceled } });
+                return step;
+            }
+            if (s.close_op_token == op_token and !s.close_canceled) {
+                if (!s.close_handed_to_transport) {
+                    s.* = .{};
+                } else {
+                    s.close_canceled = true;
+                    s.close_op_token = 0;
+                }
+                step.push(.{ .complete_close_err = .{ .op_token = op_token, .err = error.Canceled } });
+                return step;
+            }
+        }
+        return step;
+    }
+
+    /// Advance explicit monotonic time: expires pending open/close op timeouts AND active invite TTLs.
+    pub fn onTick(self: *Machine, now_ns: i96) Step {
+        var step: Step = .{};
+        for (&self.slots) |*s| {
+            if (s.state == .empty) continue;
+            if (s.state == .opening and s.open_deadline_ns != 0 and now_ns >= s.open_deadline_ns) {
+                const tok = s.open_op_token;
+                const canceled = s.open_canceled;
+                s.* = .{};
+                if (tok != 0 and !canceled) {
+                    step.push(.{ .complete_open_err = .{ .op_token = tok, .err = error.DeadlineExceeded } });
+                }
+                continue;
+            }
+            if (s.state == .closing and s.close_deadline_ns != 0 and now_ns >= s.close_deadline_ns) {
+                const tok = s.close_op_token;
+                const canceled = s.close_canceled;
+                s.* = .{};
+                if (tok != 0 and !canceled) {
+                    step.push(.{ .complete_close_err = .{ .op_token = tok, .err = error.DeadlineExceeded } });
+                }
+                continue;
+            }
+            if ((s.state == .open or s.state == .claimed_active) and s.expires_ns != 0 and now_ns >= s.expires_ns) {
+                if (s.claimed_route_id != 0) {
+                    step.push(.{ .teardown_pairing_route = .{
+                        .invite_id = s.invite_id,
+                        .dialer_route_id = s.claimed_route_id,
+                    } });
+                }
+                s.* = .{};
+            }
+        }
+        return step;
+    }
+
+    fn clearAll(self: *Machine, err: InviteError) Step {
+        var step: Step = .{};
+        for (&self.slots) |*s| {
+            if (s.state == .empty) continue;
+            if (s.claimed_route_id != 0) {
+                step.push(.{ .teardown_pairing_route = .{
+                    .invite_id = s.invite_id,
+                    .dialer_route_id = s.claimed_route_id,
+                } });
+            }
+            if (s.open_op_token != 0 and !s.open_canceled) {
+                step.push(.{ .complete_open_err = .{ .op_token = s.open_op_token, .err = err } });
+            }
+            if (s.close_op_token != 0 and !s.close_canceled) {
+                step.push(.{ .complete_close_err = .{ .op_token = s.close_op_token, .err = err } });
+            }
+            s.* = .{};
+        }
+        return step;
+    }
+};
+
+fn mapError(code: rc.ControlErrorCode) InviteError {
+    return switch (code) {
+        .not_bound => error.NotBound,
+        .lease_mismatch => error.LeaseMismatch,
+        .quota_exceeded => error.QuotaExceeded,
+        .rate_limited => error.RateLimited,
+        .invite_conflict => error.InviteConflict,
+        .invite_not_found => error.InviteNotFound,
+        .invite_expired => error.InviteExpired,
+        .stale_revision, .conflicting_revision, .invalid_contact => error.InvalidConfig,
+    };
+}
+
+// ===========================================================================
+// Pure Sans-I/O Unit Tests
+// ===========================================================================
+
+test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TTL expiry, cancel, and gen loss" {
+    const host = PeerId{ .bytes = @splat(0x51) };
+    const peer_a = PeerId{ .bytes = @splat(0x61) };
+    const peer_b = PeerId{ .bytes = @splat(0x62) };
+    const hash1 = rc.hashInviteClaimSecret(@splat(0xaa));
+    const hash2 = rc.hashInviteClaimSecret(@splat(0xbb));
+    const ns_ms: i96 = std.time.ns_per_ms;
+
+    var m = Machine.init(host);
+    // Reject when unbound or when Relay lacks F2 capability.
+    try std.testing.expectError(error.NotBound, m.onOpenInvite(1, 1, "pair/1", 10_000, null, 0, hash1, 0, 5000 * ns_ms));
+    _ = m.onBound(1, 100, false);
+    try std.testing.expectError(error.UnsupportedCapability, m.onOpenInvite(1, 1, "pair/1", 10_000, null, 0, hash1, 0, 5000 * ns_ms));
+
+    // Bind F2-capable gen 1, lease 100.
+    _ = m.onBound(1, 100, true);
+    const s_open = try m.onOpenInvite(10, 101, "pair/1", 5_000, null, 0, hash1, 1000 * ns_ms, 2000 * ns_ms);
+    try std.testing.expectEqual(@as(usize, 1), s_open.actions().len);
+    const inv1 = s_open.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.isUnsentRequest(10, 101));
+    try std.testing.expect(m.markRequestTransmitted(101));
+    try std.testing.expect(!m.isUnsentRequest(10, 101));
+
+    // Wrong-gen or wrong-request_id ACK is ignored cleanly.
+    try std.testing.expectEqual(@as(usize, 0), m.onInviteAck(2, .{ .request_id = 101, .listener_lease_id = 100, .invite_id = inv1, .effective_ttl_ms = 5_000 }, 1010 * ns_ms, 999).actions().len);
+    try std.testing.expectEqual(@as(usize, 0), m.onInviteAck(1, .{ .request_id = 102, .listener_lease_id = 100, .invite_id = inv1, .effective_ttl_ms = 5_000 }, 1010 * ns_ms, 999).actions().len);
+
+    // Matching ACK transitions `.opening -> .open` and settles open op once.
+    const s_ack = m.onInviteAck(1, .{ .request_id = 101, .listener_lease_id = 100, .invite_id = inv1, .effective_ttl_ms = 5_000 }, 1010 * ns_ms, 999);
+    try std.testing.expectEqual(@as(usize, 1), s_ack.actions().len);
+    try std.testing.expectEqual(@as(u64, 10), s_ack.actions()[0].complete_open_ok.op_token);
+
+    // Single-use claim by peer_a installs isolated pairing route and emits accept;
+    // a second claim on the same invite_id MUST be rejected!
+    const s_claim1 = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = 77, .dialer_peer = peer_a }, 102, 1100 * ns_ms, true);
+    try std.testing.expectEqual(@as(usize, 1), s_claim1.actions().len);
+    try std.testing.expectEqual(@as(u64, 77), s_claim1.actions()[0].install_pairing_route_and_ack.dialer_route_id);
+    const s_claim_dup = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = 78, .dialer_peer = peer_b }, 103, 1105 * ns_ms, true);
+    try std.testing.expectEqual(@as(usize, 1), s_claim_dup.actions().len);
+    try std.testing.expectEqual(@as(u64, 78), s_claim_dup.actions()[0].send_claim_reject.dialer_route_id);
+
+    // Explicit close tears down pairing route immediately and sends 0x22.
+    const s_close = try m.onCloseInvite(20, 104, inv1, 1200 * ns_ms, 2000 * ns_ms);
+    try std.testing.expectEqual(@as(usize, 2), s_close.actions().len);
+    try std.testing.expectEqual(@as(u64, 77), s_close.actions()[0].teardown_pairing_route.dialer_route_id);
+    try std.testing.expectEqual(@as(u64, 104), s_close.actions()[1].send_close_invite.request_id);
+    try std.testing.expect(m.markRequestTransmitted(104));
+    // Unsolicited request_id=0 closed frame MUST NOT settle explicit close op 20!
+    try std.testing.expectEqual(@as(usize, 0), m.onInviteClosed(1, .{ .request_id = 0, .listener_lease_id = 100, .invite_id = inv1, .reason = .expired }).actions().len);
+    // Exact request_id=104 ACK settles close op 20 and frees slot.
+    const s_cdone = m.onInviteClosed(1, .{ .request_id = 104, .listener_lease_id = 100, .invite_id = inv1, .reason = .host_closed });
+    try std.testing.expectEqual(@as(u64, 20), s_cdone.actions()[0].complete_close_ok.op_token);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // Targeted repair invite for peer_a at repair_rev_seq=3:
+    // - wrong peer_b rejected WITHOUT consuming invite
+    // - new revocation seq 4 invalidates the targeted repair invite immediately!
+    const s_rep = try m.onOpenInvite(30, 105, "repair/1", 2_000, peer_a, 3, hash2, 2000 * ns_ms, 2000 * ns_ms);
+    const inv2 = s_rep.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(105));
+    _ = m.onInviteAck(1, .{ .request_id = 105, .listener_lease_id = 100, .invite_id = inv2, .effective_ttl_ms = 2_000 }, 2010 * ns_ms, 999);
+    const s_wrong = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv2, .dialer_route_id = 88, .dialer_peer = peer_b }, 106, 2050 * ns_ms, true);
+    try std.testing.expectEqual(@as(u64, 88), s_wrong.actions()[0].send_claim_reject.dialer_route_id);
+    try std.testing.expectEqual(@as(usize, 1), m.activeCount()); // invite STILL open for peer_a!
+
+    var next_cleanup: u64 = 500;
+    const s_rev = m.onPeerRevoked(peer_a, 4, &next_cleanup);
+    try std.testing.expectEqual(@as(usize, 1), s_rev.actions().len);
+    try std.testing.expectEqual(@as(u64, inv2), s_rev.actions()[0].send_close_invite.invite_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // Canceled after transmission -> late ACK triggers automatic cleanup close without double-settling!
+    const s_copen = try m.onOpenInvite(40, 107, "pair/1", 5_000, null, 0, hash1, 3000 * ns_ms, 2000 * ns_ms);
+    const inv3 = s_copen.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(107));
+    const s_cancel = m.onCancelOp(40);
+    try std.testing.expectEqual(error.Canceled, s_cancel.actions()[0].complete_open_err.err);
+    const s_late = m.onInviteAck(1, .{ .request_id = 107, .listener_lease_id = 100, .invite_id = inv3, .effective_ttl_ms = 5_000 }, 3050 * ns_ms, 600);
+    try std.testing.expectEqual(@as(usize, 1), s_late.actions().len);
+    try std.testing.expectEqual(@as(u64, 600), s_late.actions()[0].send_close_invite.request_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+}

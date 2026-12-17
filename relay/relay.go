@@ -161,6 +161,7 @@ type Config struct {
 	MaxSessionsPerPeer         int
 	MaxReturnRoutesPerDialer   int
 	MaxManagedContactsPerHost  int
+	MaxOpenInvitesPerHost      int
 	MaxControlMsgRatePerHost   float64
 	MaxQueuedBytesPerPeer      int
 	MaxQueuedBytesTotal        int
@@ -174,9 +175,11 @@ type Config struct {
 	MaxConsecutiveDropsPerPeer int
 
 	// Deadlines (zero values fall back to finite defaults).
-	RegistrationTimeout time.Duration
-	ControlBindTimeout  time.Duration
-	PingInterval        time.Duration
+	RegistrationTimeout       time.Duration
+	ControlBindTimeout        time.Duration
+	MaxInviteTTL              time.Duration
+	InviteClaimConfirmTimeout time.Duration
+	PingInterval              time.Duration
 	PongTimeout         time.Duration
 	WriteTimeout        time.Duration
 
@@ -202,6 +205,12 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxManagedContactsPerHost > MaxWireContacts {
 		c.MaxManagedContactsPerHost = MaxWireContacts
+	}
+	if c.MaxOpenInvitesPerHost <= 0 {
+		c.MaxOpenInvitesPerHost = DefaultMaxOpenInvitesPerHost
+	}
+	if c.MaxOpenInvitesPerHost > MaxOpenInvitesPerHostCap {
+		c.MaxOpenInvitesPerHost = MaxOpenInvitesPerHostCap
 	}
 	if c.MaxControlMsgRatePerHost <= 0 {
 		c.MaxControlMsgRatePerHost = 20
@@ -244,6 +253,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.ControlBindTimeout <= 0 {
 		c.ControlBindTimeout = 10 * time.Second
+	}
+	if c.MaxInviteTTL <= 0 {
+		c.MaxInviteTTL = DefaultInviteTTLMs * time.Millisecond
+	}
+	if c.MaxInviteTTL > MaxInviteTTLMs*time.Millisecond {
+		c.MaxInviteTTL = MaxInviteTTLMs * time.Millisecond
+	}
+	if c.InviteClaimConfirmTimeout <= 0 {
+		c.InviteClaimConfirmTimeout = 5 * time.Second
 	}
 	if c.PingInterval <= 0 {
 		c.PingInterval = 15 * time.Second
@@ -425,12 +443,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseUpgrade()
 
-	// Reject reserved F2 invite-claim headers explicitly in F1 deployments.
-	if len(r.Header.Values(InviteClaimHeader)) > 0 {
-		http.Error(w, "invite claims not supported in F1", http.StatusNotImplemented)
-		return
-	}
-
 	// Reject unauthorized clients before WebSocket upgrade or registration.
 	peerKey, err := ValidateClientCert(r.TLS, s.cfg.Now())
 	if err != nil {
@@ -472,7 +484,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	bindVals := r.Header.Values(ControlBindHeader)
 	targetVals := r.Header.Values(TargetHeader)
-	if len(bindVals) > 1 || len(targetVals) > 1 || (len(bindVals) > 0 && len(targetVals) > 0) {
+	claimVals := r.Header.Values(InviteClaimHeader)
+	if len(bindVals) > 1 || len(targetVals) > 1 || len(claimVals) > 1 ||
+		(len(bindVals) > 0 && (len(targetVals) > 0 || len(claimVals) > 0)) ||
+		(len(claimVals) > 0 && len(targetVals) != 1) {
 		http.Error(w, "conflicting or duplicate managed relay headers", http.StatusBadRequest)
 		return
 	}
@@ -483,6 +498,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess := newPeerSession(s, peerKey, role, sessCtx, sessCancel)
 
 	var boundCtrl *controlSession
+	var inviteCtrl *controlSession
 	var scopeEchoHex string
 	var regErr error
 	switch {
@@ -499,6 +515,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		boundCtrl, regErr = s.reserveManagedListenerLease(sess, nonce)
+	case len(claimVals) == 1:
+		if role != roleDialer {
+			sessCancel()
+			http.Error(w, "invite claim requires dialer role", http.StatusBadRequest)
+			return
+		}
+		targetKey, validTarget := parseHex32Lower(strings.TrimSpace(targetVals[0]))
+		claimSecret, validClaim := parseHex32Lower(strings.TrimSpace(claimVals[0]))
+		if !validTarget || !validClaim || targetKey == peerKey {
+			sessCancel()
+			http.Error(w, "invalid target host key or invite claim", http.StatusBadRequest)
+			return
+		}
+		inviteCtrl, regErr = s.reserveInviteDialerLease(sess, targetKey, claimSecret)
+		if regErr == nil {
+			scopeEchoHex = formatHex32Lower(targetKey)
+		}
 	case len(targetVals) == 1:
 		if role != roleDialer {
 			sessCancel()
@@ -567,6 +600,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(MaxFrameBytes)
 	sess.setConn(conn)
+
+	// F2 single-use invite barrier: notify Host (`0x24 CTRL_INVITE_CLAIMED`) and WAIT for
+	// explicit Host confirmation (`0x25 CTRL_INVITE_CLAIM_ACK(accept)`) AFTER Host installs
+	// its isolated pairing route — strictly BEFORE sending `0x01 REGISTERED` or permitting
+	// ANY forwarded traffic!
+	if sess.inviteManaged {
+		claimedFrame, encErr := EncodeCtrlInviteClaimed(sess.scopedTargetLeaseID, sess.inviteID, sess.routeID, sess.key)
+		if encErr != nil || inviteCtrl == nil || inviteCtrl.writeFrame(claimedFrame) != nil {
+			_ = conn.Close(websocket.StatusGoingAway, "invite claim notify failed")
+			return
+		}
+		confirmTimeout := s.cfg.InviteClaimConfirmTimeout
+		if rem := sess.inviteExpiresAt.Sub(s.cfg.Now()); rem < confirmTimeout {
+			confirmTimeout = rem
+		}
+		if confirmTimeout <= 0 {
+			_ = conn.Close(websocket.StatusPolicyViolation, "invite expired")
+			return
+		}
+		confirmTimer := time.NewTimer(confirmTimeout)
+		var accepted bool
+		select {
+		case accepted = <-sess.inviteConfirmCh:
+		case <-sessCtx.Done():
+			accepted = false
+		case <-confirmTimer.C:
+			accepted = false
+			// Clean up timed-out pending invite and inform Host so any late ACK is rejected.
+			s.expireInvite(inviteCtrl, sess.scopedTargetLeaseID, sess.inviteID)
+		}
+		confirmTimer.Stop()
+		if !accepted || !sess.inviteHostConfirmed.Load() || s.cfg.Now().After(sess.inviteExpiresAt) {
+			_ = conn.Close(websocket.StatusPolicyViolation, "invite claim not confirmed")
+			return
+		}
+	}
 
 	// Send 0x01 registration confirmation within finite deadline before marking session routable.
 	regFrame := EncodeRegistered(sess.routeID)
@@ -664,6 +733,9 @@ func (s *Server) reserveLease(sess *peerSession) error {
 // bound to that exact (listenerKey, listenerLeaseID) are released immediately.
 func (s *Server) releaseLease(sess *peerSession) {
 	var boundCtrl *controlSession
+	var notifyInviteCtrl *controlSession
+	var notifyInviteLease uint64
+	var notifyInviteID uint64
 	var scopedToClose []*peerSession
 
 	s.mu.Lock()
@@ -693,6 +765,21 @@ func (s *Server) releaseLease(sess *peerSession) {
 				boundCtrl.appliedRevision = 0
 				boundCtrl.boundLeaseID = 0
 				boundCtrl.boundListener = nil
+				scopedToClose = append(scopedToClose, boundCtrl.clearAllInvitesLocked()...)
+			}
+		} else if sess.inviteManaged {
+			// Clean up the single-use invite bound to this exiting dialer and inform Host if still live.
+			if ctrl := s.controls[sess.scopedTargetKey]; ctrl != nil && ctrl.boundLeaseID == sess.scopedTargetLeaseID && ctrl.invites != nil {
+				if inv, ok := ctrl.invites[sess.inviteID]; ok && inv.claimedDialer == sess {
+					if inv.expiryTimer != nil {
+						inv.expiryTimer.Stop()
+						inv.expiryTimer = nil
+					}
+					delete(ctrl.invites, sess.inviteID)
+					notifyInviteCtrl = ctrl
+					notifyInviteLease = sess.scopedTargetLeaseID
+					notifyInviteID = sess.inviteID
+				}
 			}
 		}
 		if q, ok := s.quotas[sess.key]; ok && q == sess.quota {
@@ -709,6 +796,11 @@ func (s *Server) releaseLease(sess *peerSession) {
 	}
 	if boundCtrl != nil {
 		boundCtrl.terminate(websocket.StatusGoingAway, "host listener closed")
+	}
+	if notifyInviteCtrl != nil {
+		if frame, err := EncodeCtrlInviteClosed(0, notifyInviteLease, notifyInviteID, InviteCloseDialerGone); err == nil {
+			_ = notifyInviteCtrl.writeFrame(frame)
+		}
 	}
 }
 
@@ -767,9 +859,26 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 		return
 	}
 
-	// Enforce strict managed-Host and scoped-dialer destination checks on EVERY forward,
-	// including traffic initiated by statically registered peers (RFC-0004 F1).
-	if src.scopedManaged {
+	// Enforce strict managed-Host, scoped-dialer, and F2 invite-dialer destination checks on
+	// EVERY forward, including traffic initiated by statically registered peers (RFC-0004 F1+F2).
+	now := s.cfg.Now()
+	if src.inviteManaged {
+		// F2 invite dialer can ONLY send to its exact bound Host listener lease AFTER Host
+		// confirmed pairing-route installation (`inviteHostConfirmed`) and before TTL expiry.
+		if dstRouteID != 0 ||
+			!src.inviteHostConfirmed.Load() ||
+			now.After(src.inviteExpiresAt) ||
+			!dst.managedListener ||
+			dst.key != src.scopedTargetKey ||
+			dst.leaseID != src.scopedTargetLeaseID ||
+			dst.boundControl == nil ||
+			dst.boundControl.boundLeaseID != dst.leaseID ||
+			!dst.boundControl.hasConfirmedInviteLocked(src.inviteID, src.routeID, src.key, now) {
+			s.mu.RUnlock()
+			s.sendUnavailable(src, dstKey, dstRouteID)
+			return
+		}
+	} else if src.scopedManaged {
 		// Scoped managed dialer can ONLY send to its exact bound Host listener lease while granted.
 		if dstRouteID != 0 ||
 			!dst.managedListener ||
@@ -785,14 +894,39 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	}
 	if dst.managedListener {
 		// EVERY forward to a managed listener (even from a statically registered peer) MUST
-		// be explicitly permitted by that Host's active bound contact table.
-		if dst.boundControl == nil || dst.boundControl.boundLeaseID != dst.leaseID || !dst.boundControl.hasContactLocked(src.key) {
+		// be explicitly permitted by either that Host's active bound contact table OR an exact
+		// Host-confirmed, non-expired F2 invite route.
+		allowedByContact := dst.boundControl != nil && dst.boundControl.boundLeaseID == dst.leaseID && dst.boundControl.hasContactLocked(src.key)
+		allowedByInvite := src.inviteManaged &&
+			src.inviteHostConfirmed.Load() &&
+			!now.After(src.inviteExpiresAt) &&
+			src.scopedTargetKey == dst.key &&
+			src.scopedTargetLeaseID == dst.leaseID &&
+			dst.boundControl != nil &&
+			dst.boundControl.boundLeaseID == dst.leaseID &&
+			dst.boundControl.hasConfirmedInviteLocked(src.inviteID, src.routeID, src.key, now)
+		if !allowedByContact && !allowedByInvite {
 			s.mu.RUnlock()
 			s.sendUnavailable(src, dstKey, dstRouteID)
 			return
 		}
 	}
-	if dst.scopedManaged {
+	if dst.inviteManaged {
+		// Invite dialer can ONLY receive return frames from its exact bound Host lease while
+		// Host-confirmed and non-expired.
+		if !src.managedListener ||
+			src.key != dst.scopedTargetKey ||
+			src.leaseID != dst.scopedTargetLeaseID ||
+			!dst.inviteHostConfirmed.Load() ||
+			now.After(dst.inviteExpiresAt) ||
+			src.boundControl == nil ||
+			src.boundControl.boundLeaseID != src.leaseID ||
+			!src.boundControl.hasConfirmedInviteLocked(dst.inviteID, dst.routeID, dst.key, now) {
+			s.mu.RUnlock()
+			s.sendUnavailable(src, dstKey, dstRouteID)
+			return
+		}
+	} else if dst.scopedManaged {
 		// Scoped managed dialers can ONLY receive return frames from their exact bound Host lease
 		// while still granted in that Host's active contact table.
 		if !src.managedListener ||
@@ -814,8 +948,9 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 				s.sendUnavailable(src, dstKey, dstRouteID)
 				return
 			}
-		} else {
-			// Managed Host returning to any ephemeral dialer MUST still have that dialer granted.
+		} else if !dst.inviteManaged {
+			// Managed Host returning to any non-invite ephemeral dialer MUST still have that dialer granted.
+			// (Invite-scoped dialers were already strictly verified above via `hasConfirmedInviteLocked`.)
 			if src.boundControl == nil || src.boundControl.boundLeaseID != src.leaseID || !src.boundControl.hasContactLocked(dst.key) {
 				s.mu.RUnlock()
 				s.sendUnavailable(src, dstKey, dstRouteID)
@@ -894,12 +1029,18 @@ type peerSession struct {
 	quota   *peerQuota
 	ready   atomic.Bool
 
-	// Managed Host / scoped dialer binding fields (immutable once registered under s.mu).
+	// Managed Host / scoped dialer / F2 invite binding fields (immutable once registered under s.mu,
+	// except `inviteHostConfirmed` which transitions false -> true atomically on Host 0x25 accept).
 	managedListener     bool
 	boundControl        *controlSession
 	scopedManaged       bool
 	scopedTargetKey     [32]byte
 	scopedTargetLeaseID uint64
+	inviteManaged       bool
+	inviteID            uint64
+	inviteExpiresAt     time.Time
+	inviteHostConfirmed atomic.Bool
+	inviteConfirmCh     chan bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -941,6 +1082,16 @@ func (p *peerSession) getConn() *websocket.Conn {
 	p.connMu.Lock()
 	defer p.connMu.Unlock()
 	return p.conn
+}
+
+func (p *peerSession) signalInviteConfirm(accepted bool) {
+	if p.inviteConfirmCh == nil {
+		return
+	}
+	select {
+	case p.inviteConfirmCh <- accepted:
+	default:
+	}
 }
 
 func (p *peerSession) terminate(code websocket.StatusCode, reason string) {

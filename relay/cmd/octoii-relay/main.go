@@ -38,6 +38,7 @@ func main() {
 		managedHostFile      = flag.String("managed-host-file", "", "Optional path to file containing operator-authorized managed Host 64-hex Ed25519 keys (one per line)")
 		managedHostKeys      multiFlag
 		maxManagedContacts   = flag.Int("max-managed-contacts-per-host", relay.DefaultMaxManagedContactsPerHost, "Maximum managed contacts permitted per Host")
+		maxOpenInvites       = flag.Int("max-open-invites-per-host", relay.DefaultMaxOpenInvitesPerHost, "Maximum concurrent open invitations per Host")
 
 		maxPendingUpgrades = flag.Int("max-pending-upgrades", 64, "Maximum concurrent pending WebSocket upgrades")
 		maxLivePeers       = flag.Int("max-live-peers", 1024, "Maximum concurrent live sessions")
@@ -85,6 +86,7 @@ func main() {
 		AllowedPeers:              allowed,
 		ManagedHosts:              managedHosts,
 		MaxManagedContactsPerHost: *maxManagedContacts,
+		MaxOpenInvitesPerHost:     *maxOpenInvites,
 		MaxPendingUpgrades:        *maxPendingUpgrades,
 		MaxLivePeers:              *maxLivePeers,
 		MaxSessionsPerPeer:        *maxSessionsPerPeer,

@@ -3584,6 +3584,7 @@ pub fn stepRelayControlOnReactor(
                             .complete_ok, .applied_canceled => unreachable,
                         }
                     },
+                    .invite_ack, .invite_closed, .invite_claimed => {},
                     .hello, .bound => {
                         out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.ProtocolError, now_ns);
                         return out;

@@ -531,6 +531,7 @@ fn mapControlError(code: rc.ControlErrorCode) SyncError {
         .quota_exceeded => error.QuotaExceeded,
         .invalid_contact => error.InvalidContact,
         .rate_limited => error.RateLimited,
+        .invite_conflict, .invite_not_found, .invite_expired => error.InvalidContact,
     };
 }
 
@@ -543,6 +544,7 @@ fn mapFailureReason(code: rc.ControlErrorCode) LastSyncFailure {
         .quota_exceeded => .quota_exceeded,
         .invalid_contact => .invalid_contact,
         .rate_limited => .rate_limited,
+        .invite_conflict, .invite_not_found, .invite_expired => .invalid_contact,
     };
 }
 

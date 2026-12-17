@@ -100,6 +100,7 @@ test {
     _ = @import("routing/liveness.zig");
     _ = @import("routing/recovery.zig");
     _ = @import("routing/contact_sync.zig");
+    _ = @import("routing/invite_window.zig");
     _ = @import("routing/dial_machine.zig");
     _ = @import("routing/admission_policy.zig");
     _ = @import("ice/agent.zig");
