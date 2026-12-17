@@ -1017,3 +1017,106 @@ test "contact_sync_sim: scoped-dialer recovery revocation suppression, stale in-
     const d2 = try runReplay(0x5303_F1_D1A1);
     try std.testing.expectEqualSlices(u8, &d1, &d2);
 }
+
+test "contact_sync_sim: dialer-before-host 503 recovery window vs retry cap vs terminal 403 replay" {
+    const runReplay = struct {
+        fn exec(seed: u64) ![32]u8 {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rand = prng.random();
+            var clock = engine.VirtualClock{};
+            var hasher = engine.TraceRecorder.init(seed);
+
+            // Model Relay managed-host recovery window:
+            //   host_revoked_by_op => 403 Unauthorized
+            //   !host_online or host_applied_rev == 0 => 503 RelayUnavailable (zero route allocated)
+            //   host_applied_rev > 0 and !granted => 403 Unauthorized
+            //   host_applied_rev > 0 and granted => 101 OK
+            const RelayDecision = enum { ok_101, unavailable_503, unauthorized_403 };
+            const decide = struct {
+                fn f(host_revoked: bool, host_online: bool, applied_rev: u64, granted: bool) RelayDecision {
+                    if (host_revoked) return .unauthorized_403;
+                    if (!host_online or applied_rev == 0) return .unavailable_503;
+                    if (!granted) return .unauthorized_403;
+                    return .ok_101;
+                }
+            }.f;
+
+            // 1. Dialer arrives BEFORE Host reconciles (2x 503 RelayUnavailable), then Host syncs rev 1 -> gen 2 online!
+            var dialer = recovery.Machine.init(.{ .initial_ms = 50, .max_ms = 200, .max_attempts = 8 });
+            _ = dialer.onAttemptSucceeded(recovery.Machine.initial_attempt_token, clock.now_ns);
+            const lost1 = dialer.onLinkLost(error.RelayClosed, clock.now_ns, rand.int(u8));
+            var host_online = false;
+            var applied_rev: u64 = 0;
+            var granted = false;
+            var saw_503: u64 = 0;
+
+            var next_dl = lost1.next_deadline_ns.?;
+            for (0..3) |attempt_idx| {
+                try clock.advanceTo(next_dl);
+                const d_step = dialer.onDeadline(clock.now_ns);
+                try std.testing.expectEqual(@as(usize, 1), d_step.actions().len);
+                const tok = d_step.actions()[0].start_attempt.token;
+                if (attempt_idx == 1) host_online = true; // listener bound, applied_rev still 0 -> STILL 503!
+                if (attempt_idx == 2) {
+                    applied_rev = 1;
+                    granted = true;
+                }
+                switch (decide(false, host_online, applied_rev, granted)) {
+                    .unavailable_503 => {
+                        saw_503 += 1;
+                        const fail_step = dialer.onAttemptFailed(tok, error.RelayUnavailable, clock.now_ns + 5 * ns_per_ms, rand.int(u8));
+                        try std.testing.expectEqual(@FieldType(recovery.Status, "phase").backoff, dialer.status.phase);
+                        next_dl = fail_step.next_deadline_ns.?;
+                    },
+                    .ok_101 => {
+                        const ok_step = dialer.onAttemptSucceeded(tok, clock.now_ns + 5 * ns_per_ms);
+                        try std.testing.expectEqual(@as(usize, 1), ok_step.actions().len);
+                        try std.testing.expectEqual(@as(u64, 2), dialer.status.generation);
+                    },
+                    .unauthorized_403 => return error.UnexpectedUnauthorized,
+                }
+                hasher.record(clock.now_ns, @intCast(attempt_idx), @truncate(dialer.status.generation), saw_503, dialer.status.attempts);
+            }
+            try std.testing.expectEqual(@as(u64, 2), saw_503);
+            try std.testing.expectEqual(@FieldType(recovery.Status, "phase").online, dialer.status.phase);
+
+            // 2. Bounded max_attempts=2 exhaustion during persistent 503 window -> clean `.offline` (zero spin).
+            var capped = recovery.Machine.init(.{ .initial_ms = 40, .max_ms = 80, .max_attempts = 2 });
+            _ = capped.onAttemptSucceeded(recovery.Machine.initial_attempt_token, clock.now_ns);
+            var cap_dl = capped.onLinkLost(error.RelayClosed, clock.now_ns, rand.int(u8)).next_deadline_ns.?;
+            for (0..2) |i| {
+                try clock.advanceTo(cap_dl);
+                const tok = capped.onDeadline(clock.now_ns).actions()[0].start_attempt.token;
+                const fs = capped.onAttemptFailed(tok, error.RelayUnavailable, clock.now_ns + 5 * ns_per_ms, rand.int(u8));
+                if (i == 0) {
+                    cap_dl = fs.next_deadline_ns.?;
+                } else {
+                    try std.testing.expectEqual(@as(?i96, null), fs.next_deadline_ns);
+                    try std.testing.expectEqual(@FieldType(recovery.Status, "phase").offline, capped.status.phase);
+                    try std.testing.expectEqual(@as(u32, 2), capped.status.attempts);
+                }
+                hasher.record(clock.now_ns, 10 + @as(u64, i), @truncate(capped.status.attempts), 503, 0);
+            }
+
+            // 3. Confirmed empty table (`applied_rev=2, granted=false`) -> 403 `Unauthorized` -> immediate terminal `.offline` on attempt 1!
+            const lost2 = dialer.onLinkLost(error.RelayClosed, clock.now_ns, rand.int(u8));
+            try clock.advanceTo(lost2.next_deadline_ns.?);
+            const tok_unauth = dialer.onDeadline(clock.now_ns).actions()[0].start_attempt.token;
+            try std.testing.expectEqual(RelayDecision.unauthorized_403, decide(false, true, 2, false));
+            const fs_unauth = dialer.onAttemptFailed(tok_unauth, error.Unauthorized, clock.now_ns + 5 * ns_per_ms, rand.int(u8));
+            try std.testing.expectEqual(@as(?i96, null), fs_unauth.next_deadline_ns);
+            try std.testing.expectEqual(@FieldType(recovery.Status, "phase").offline, dialer.status.phase);
+            try std.testing.expectEqual(@as(u32, 1), dialer.status.attempts);
+            try std.testing.expectEqual(@as(?anyerror, error.Unauthorized), dialer.status.last_error);
+            // Operator-revoked host also strictly returns 403 even with no listener!
+            try std.testing.expectEqual(RelayDecision.unauthorized_403, decide(true, false, 0, false));
+            hasher.record(clock.now_ns, 20, @truncate(dialer.status.attempts), 403, 1);
+
+            return hasher.digest();
+        }
+    }.exec;
+
+    const d1 = try runReplay(0x5303_F1_0503);
+    const d2 = try runReplay(0x5303_F1_0503);
+    try std.testing.expectEqualSlices(u8, &d1, &d2);
+}
