@@ -21,6 +21,7 @@ const stream_mod = @import("stream.zig");
 const connection_mod = @import("connection.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const relay_session = @import("relay_session.zig");
+const admission = @import("admission.zig");
 const peers = @import("peers.zig");
 const dial = @import("dial.zig");
 
@@ -119,6 +120,8 @@ pub const OpResult = union(enum) {
     relay_dialer_attached: void,
     relay_invite_opened: relay_session.RelayInviteOpened,
     relay_invite_closed: void,
+    direct_window_opened: types.DirectPairingWindowOpened,
+    direct_window_closed: void,
     shutdown_complete: void,
     err: anyerror,
 };
@@ -160,6 +163,8 @@ const OpKind = enum(u8) {
     relay_contacts_sync,
     relay_invite_open,
     relay_invite_close,
+    direct_window_open,
+    direct_window_close,
 };
 
 const AsyncOpRecord = struct {
@@ -815,6 +820,86 @@ pub const AsyncState = struct {
             if (!more) break;
         }
     }
+
+    /// Single-pass Reactor-thread scrub of still-undrained `QueuedEvent` entries bound to a
+    /// closed, expired, replaced, or second-revoked local Direct pairing/repair window.
+    pub fn scrubDirectWindowEventsOnReactor(self: *AsyncState, ep: *EndpointState, window_id: u64, term_err: anyerror) void {
+        ep.assertReactorWriter();
+        var bufs_to_free: [32][]u8 = undefined;
+        var streams_to_close: [32]*StreamState = undefined;
+        var conns_to_close: [32]*ConnectionState = undefined;
+        var conns_to_release: [32]*ConnectionState = undefined;
+
+        while (true) {
+            var buf_count: usize = 0;
+            var stream_count: usize = 0;
+            var close_conn_count: usize = 0;
+            var conn_count: usize = 0;
+            var more = false;
+
+            self.events.mu.lockUncancelable(ep.io);
+            const cap = self.events.buf.len;
+            var i: usize = 0;
+            while (i < self.events.count) : (i += 1) {
+                const idx = (self.events.head + i) % cap;
+                const entry = &self.events.buf[idx];
+                const cs = entry.conn orelse continue;
+                if (cs.origin != .direct_window or cs.origin.direct_window.window_id != window_id) continue;
+
+                if (conn_count >= conns_to_release.len) {
+                    more = true;
+                    break;
+                }
+                const err_out: anyerror = if (cs.revoked_atomic.load(.acquire)) error.PeerRevoked else term_err;
+                switch (entry.event.op_completed.result) {
+                    .stream_read => |rd| {
+                        if (rd.buf.storage.len > 0) {
+                            if (buf_count >= bufs_to_free.len) {
+                                more = true;
+                                break;
+                            }
+                            bufs_to_free[buf_count] = rd.buf.storage;
+                            buf_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    .stream_opened, .stream_accepted => |s_val| {
+                        if (s_val.state) |st| {
+                            if (stream_count >= streams_to_close.len) {
+                                more = true;
+                                break;
+                            }
+                            streams_to_close[stream_count] = st;
+                            stream_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    .connected, .connection_accepted => |c_val| {
+                        if (c_val.state) |c_st| {
+                            if (close_conn_count >= conns_to_close.len) {
+                                more = true;
+                                break;
+                            }
+                            conns_to_close[close_conn_count] = c_st;
+                            close_conn_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    else => {},
+                }
+                entry.conn = null;
+                conns_to_release[conn_count] = cs;
+                conn_count += 1;
+            }
+            self.events.mu.unlock(ep.io);
+
+            for (bufs_to_free[0..buf_count]) |b| self.pool.release(ep.io, ep.allocator(), b);
+            for (streams_to_close[0..stream_count]) |st| stream_mod.closeStateOnWriter(ep, st);
+            for (conns_to_close[0..close_conn_count]) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
+            for (conns_to_release[0..conn_count]) |cs| cs.release();
+            if (!more) break;
+        }
+    }
 };
 
 pub fn isShutdownPending(ep: *EndpointState) bool {
@@ -926,6 +1011,15 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                             };
                             if (r.isInviteExpired(now_ns)) break :blk error.ConnectionLost;
                         }
+                    }
+                    if (cs.origin == .direct_window) {
+                        if (cs.direct_window_closed_atomic.load(.acquire)) break :blk error.ConnectionLost;
+                        const now_ns = cached_now_ns orelse nblk: {
+                            const t = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                            cached_now_ns = t;
+                            break :nblk t;
+                        };
+                        if (cs.isDirectWindowClosedOrExpired(now_ns)) break :blk error.ConnectionLost;
                     }
                     break :blk null;
                 };
@@ -2162,6 +2256,27 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             }
             return false;
         },
+        .direct_window_open => {
+            const alpn = op.alpn_buf[0..op.alpn_len];
+            const res = admission.openDirectPairingWindowInternal(ep, .{
+                .alpn = alpn,
+                .ttl_ms = op.invite_ttl_ms,
+                .target_peer = op.invite_target_peer,
+            }, op.invite_repair_rev_seq) catch |err| {
+                finishOpOnReactor(ep, as, op, .{ .err = err });
+                return true;
+            };
+            finishOpOnReactor(ep, as, op, .{ .direct_window_opened = res });
+            return true;
+        },
+        .direct_window_close => {
+            admission.closeDirectPairingWindowInternal(ep, op.invite_id) catch |err| {
+                finishOpOnReactor(ep, as, op, .{ .err = err });
+                return true;
+            };
+            finishOpOnReactor(ep, as, op, .direct_window_closed);
+            return true;
+        },
         .relay_contacts_sync => {
             if (!op.sync_dispatched) {
                 op.sync_dispatched = true;
@@ -2256,7 +2371,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                         const conn = entry.?.accept_queue.orderedRemove(0);
                         switch (admission_policy.decideDeliverQueued(.{
                             .conn_revoked = conn.revoked_atomic.load(.acquire),
-                            .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false, now_ns),
+                            .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), conn.origin, false, now_ns),
                             .conn_lost = conn.lost.load(.acquire),
                             .conn_closed = conn.closed_atomic.load(.acquire),
                             .origin_allowed = admission_policy.originMatches(entry.?.config.allowed_origin, conn.origin.kind()),
@@ -3569,6 +3684,95 @@ pub fn submitCloseRelayInvite(
         .kind = .relay_invite_close,
         .invite_id = invite_id,
         .sync_timeout_ns = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms,
+    };
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Strictly non-blocking M2 host-loop submission to open a bounded local Direct UDP pairing
+/// or targeted revocation-repair window on the existing Host Endpoint's fixed UDP listener.
+/// Cancellable via O(1) `cancelOp(op_id)` before Reactor dispatch; settles via
+/// `.direct_window_opened` or `.err`.
+pub fn submitOpenDirectPairingWindow(
+    ep: *EndpointState,
+    opts: types.DirectPairingWindowOptions,
+) !OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+
+    try identity.validateAlpn(opts.alpn);
+    if (opts.alpn.len > invite_window.max_pairing_alpn_bytes) return error.InvalidAlpn;
+    if (opts.ttl_ms < relay_control.min_invite_ttl_ms or opts.ttl_ms > relay_control.max_invite_ttl_ms) {
+        return error.InvalidInviteTtl;
+    }
+    if (!ep.path_policy.allow_direct) return error.PathPolicyDenied;
+    const l = ep.listener_atomic.load(.acquire) orelse return error.PathPolicyDenied;
+    if (l.port.socket == null or l.port.direct_disabled) return error.PathPolicyDenied;
+    if (opts.target_peer) |tp| {
+        if (tp.eql(ep.id.peerId())) return error.InvalidConfig;
+    }
+
+    const as = try tryEnsureAsyncState(ep);
+
+    var expected_repair_seq: ?u64 = null;
+    {
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        const pentry = ep.protocols.get(opts.alpn);
+        if (pentry == null or pentry.?.removed) return error.ProtocolNotRegistered;
+        const allowed = pentry.?.config.allowed_origin;
+        if (allowed != .any and allowed != .direct_window_only) return error.InvalidConfig;
+        if (opts.target_peer) |tp| {
+            expected_repair_seq = ep.currentRevokeSeqLocked(tp) orelse return error.PeerNotRevoked;
+        }
+    }
+
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+    }
+
+    var rec = AsyncOpRecord{
+        .active = false,
+        .id = id,
+        .kind = .direct_window_open,
+        .alpn_len = @intCast(opts.alpn.len),
+        .invite_ttl_ms = opts.ttl_ms,
+        .invite_target_peer = opts.target_peer,
+        .invite_repair_rev_seq = expected_repair_seq,
+    };
+    @memcpy(rec.alpn_buf[0..opts.alpn.len], opts.alpn);
+    as.ops[id.index] = rec;
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Strictly non-blocking M2 host-loop submission to close an active local Direct pairing
+/// or targeted revocation-repair window and immediately tear down its bound connections.
+pub fn submitCloseDirectPairingWindow(
+    ep: *EndpointState,
+    window_id: u64,
+) (SubmitError || error{InvalidInviteId})!OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+    if (window_id == 0) return error.InvalidInviteId;
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+    }
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .direct_window_close,
+        .invite_id = window_id,
     };
     try as.tryPushInbox(ep.io, id.index);
     ep.reactor_wake.signal();

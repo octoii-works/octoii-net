@@ -12827,16 +12827,22 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
     };
     @memcpy(repair_route.invite_alpn_buf[0.."octoii.pair/1".len], "octoii.pair/1");
 
+    const repair_origin: ConnectionOrigin = .{ .relay_invite = .{
+        .invite_id = 9,
+        .listener_generation = 1,
+        .listener_lease_id = 1,
+        .targeted_repair = true,
+    } };
     // Exact revoked target on exact repair ALPN is ALLOWED without early enrollPeer before expiry!
-    try std.testing.expect(!ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
+    try std.testing.expect(!ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", repair_origin, false, 5_000 * std.time.ns_per_ms));
     // At exact expiry boundary (`now_ns == invite_expires_ns`), invite route is IMMEDIATELY rejected!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 10_000 * std.time.ns_per_ms));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", repair_origin, false, 10_000 * std.time.ns_per_ms));
     // Ordinary service ALPN on the same repair route is STRICTLY REJECTED!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.svc/1", false, 5_000 * std.time.ns_per_ms));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.svc/1", repair_origin, false, 5_000 * std.time.ns_per_ms));
     // Wrong peer on the repair route is STRICTLY REJECTED!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, other_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, other_peer, rev1, &repair_route, "octoii.pair/1", repair_origin, false, 5_000 * std.time.ns_per_ms));
     // Ordinary non-invite route STILL strictly rejects the revoked peer!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, null, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, null, "octoii.pair/1", .{ .direct = {} }, false, 5_000 * std.time.ns_per_ms));
     st.mutex.unlock(io);
 
     // Second revokePeer bumps revocation generation -> immediately invalidates repair_route!
@@ -12845,7 +12851,7 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
     const rev2 = st.currentRevokeSeqLocked(target_peer).?;
     try std.testing.expect(rev2 > rev1);
     try std.testing.expect(!st.isRepairRevocationGenerationValidLocked(target_peer, rev1));
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", repair_origin, false, 5_000 * std.time.ns_per_ms));
     st.mutex.unlock(io);
 }
 
@@ -14272,4 +14278,238 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
     try grp2.concurrent(io, DialCtx.run, .{&dctx2});
     grp2.await(io) catch {};
     try std.testing.expectEqual(calls_before, gate.calls.load(.acquire));
+}
+
+test "0.6.0 slow admission callback on targeted Direct repair window fenced when window closes before publish" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0x93));
+    const target_id = try Identity.fromSeed(@splat(0x94));
+    const pair_alpn = "octoii.060.dir-slow/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+
+    const Gate = struct {
+        io: std.Io,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        saw_targeted: std.atomic.Value(bool) = .init(false),
+
+        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (info.origin == .direct_window and info.origin.direct_window.targeted_repair) {
+                self.saw_targeted.store(true, .release);
+            }
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+    try srv.registerProtocol(pair_alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+        .allowed_origin = .direct_window_only,
+    });
+    try srv.revokePeer(target_id.peerId());
+    const opened = try srv.openDirectPairingWindow(.{
+        .alpn = pair_alpn,
+        .ttl_ms = 10_000,
+        .target_peer = target_id.peerId(),
+    });
+    try std.testing.expect(opened.targeted_repair);
+
+    const srv_addr = try srv.address();
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = target_id });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+
+    const DialCtx = struct {
+        ep: *Endpoint,
+        addr: PeerAddress,
+        fn run(self: *@This()) void {
+            var conn = self.ep.connectAddressWithOptions(self.addr, pair_alpn, .{ .timeout_ms = 2000 }) catch return;
+            defer conn.close();
+            var st = conn.openStream() catch return;
+            defer st.close();
+            st.writeAllWithOptions("hi", .{ .timeout_ms = 400 }) catch {};
+            var b: [16]u8 = undefined;
+            _ = st.readWithOptions(&b, .{ .timeout_ms = 400 }) catch {};
+        }
+    };
+    var dctx = DialCtx{ .ep = &cli, .addr = srv_addr };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, DialCtx.run, .{&dctx});
+
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!gate.entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(gate.saw_targeted.load(.acquire));
+
+    // Close the Direct repair window while callback is still in flight.
+    try srv.closeDirectPairingWindow(opened.window_id);
+    gate.release.store(true, .release);
+    grp.await(io) catch {};
+
+    // Late-finishing callback MUST be fenced at publish — zero accepted connections!
+    try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions(pair_alpn, .{ .timeout_ms = 80 }));
+}
+
+test "0.6.0 queued undrained EventRing events for Direct window scrubbed on close while sibling intact" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0x95));
+    const rep_id = try Identity.fromSeed(@splat(0x96));
+    const sib_id = try Identity.fromSeed(@splat(0x97));
+    const pair_alpn = "octoii.060.dir-scrub/1";
+    const svc_alpn = "octoii.060.svc-scrub/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(pair_alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_window_only });
+    try srv.registerProtocol(svc_alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    try srv.enrollPeer(sib_id.peerId(), &.{});
+    try srv.revokePeer(rep_id.peerId());
+
+    const opened = try srv.openDirectPairingWindow(.{
+        .alpn = pair_alpn,
+        .ttl_ms = 10_000,
+        .target_peer = rep_id.peerId(),
+    });
+    const srv_addr = try srv.address();
+
+    var rep_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = rep_id });
+    defer {
+        rep_cli.shutdown();
+        rep_cli.deinit();
+    }
+    var sib_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = sib_id });
+    defer {
+        sib_cli.shutdown();
+        sib_cli.deinit();
+    }
+
+    // Queue an undrained async `submitAcceptConnection` for the Direct repair window AND one for sibling.
+    const rep_acc_op = try srv.submitAcceptConnection(pair_alpn);
+    const sib_acc_op = try srv.submitAcceptConnection(svc_alpn);
+
+    var rep_conn = try rep_cli.connectAddressWithOptions(srv_addr, pair_alpn, .{ .timeout_ms = 3000 });
+    defer rep_conn.close();
+    var sib_conn = try sib_cli.connectAddressWithOptions(srv_addr, svc_alpn, .{ .timeout_ms = 3000 });
+    defer sib_conn.close();
+
+    // Wait until BOTH `.connection_accepted` events are sitting undrained in `EventRing`!
+    const as = srv.state.?.async_state_atomic.load(.acquire).?;
+    const wait_dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (true) {
+        as.events.mu.lockUncancelable(io);
+        const cnt = as.events.count;
+        as.events.mu.unlock(io);
+        if (cnt >= 2) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    // Close the Direct window BEFORE calling `drainEvents` -> repair connection event MUST be scrubbed,
+    // while sibling connection event MUST still deliver cleanly!
+    try srv.closeDirectPairingWindow(opened.window_id);
+
+    var evs: [8]endpoint.EndpointEvent = undefined;
+    var got_rep_err = false;
+    var got_sib_conn = false;
+    const dr_dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+    while (!got_rep_err or !got_sib_conn) {
+        const dr = srv.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id == rep_acc_op) {
+                try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), oc.result.err);
+                got_rep_err = true;
+            } else if (oc.op_id == sib_acc_op) {
+                var sc = oc.result.connection_accepted;
+                try std.testing.expect((sc.origin().?) == .direct);
+                sc.close();
+                got_sib_conn = true;
+            }
+        }
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dr_dl) return error.DeadlineExceeded;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+}
+
+test "0.6.0 async submitOpenDirectPairingWindow canceled before Reactor dispatch opens no window" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0x98));
+    const pair_alpn = "octoii.060.dir-cancel/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(pair_alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_window_only });
+
+    const async_api_mod = @import("async_api.zig");
+    const as = try async_api_mod.ensureAsyncState(srv.state.?);
+    as.test_pause_step.store(true, .release);
+    const op_id = try srv.submitOpenDirectPairingWindow(.{
+        .alpn = pair_alpn,
+        .ttl_ms = 5000,
+    });
+    srv.cancelOp(op_id);
+    as.test_pause_step.store(false, .release);
+    srv.state.?.reactor_wake.signal();
+
+    var evs: [4]endpoint.EndpointEvent = undefined;
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+    var got_canceled = false;
+    while (!got_canceled) {
+        const dr = srv.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id == op_id) {
+                try std.testing.expectEqual(@as(anyerror, error.Canceled), ev.op_completed.result.err);
+                got_canceled = true;
+            }
+        }
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    // Confirm ZERO Direct windows were left open on the Endpoint.
+    srv.state.?.mutex.lockUncancelable(io);
+    const next_dl = srv.state.?.direct_windows.nextDeadlineNs();
+    srv.state.?.mutex.unlock(io);
+    try std.testing.expectEqual(@as(?i96, null), next_dl);
 }

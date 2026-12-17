@@ -62,6 +62,10 @@ pub const ConnectionState = struct {
     /// Immutable transport provenance established at connection ingress or initial dial binding.
     /// Written once before publication and never mutated on subsequent path switches.
     origin: types.ConnectionOrigin = .{ .direct = {} },
+    /// Immutable monotonic expiry timestamp for `.direct_window` connections (`0` otherwise).
+    direct_window_expires_ns: i96 = 0,
+    /// Cross-thread atomic close/expiry/revoke fence for `.direct_window` connections.
+    direct_window_closed_atomic: std.atomic.Value(bool) = .init(false),
 
     // The accept queue and the packet pump use different locks.
     lost: std.atomic.Value(bool) = .init(false),
@@ -78,6 +82,12 @@ pub const ConnectionState = struct {
     protected_cap_wait: std.atomic.Value(bool) = .init(false),
     active_accept_stream_ops: std.atomic.Value(u32) = .init(0),
     accept_stream_cap_wait: std.atomic.Value(bool) = .init(false),
+
+    pub fn isDirectWindowClosedOrExpired(self: *const ConnectionState, now_ns: i96) bool {
+        if (self.origin != .direct_window) return false;
+        if (self.direct_window_closed_atomic.load(.acquire)) return true;
+        return self.direct_window_expires_ns <= 0 or now_ns >= self.direct_window_expires_ns;
+    }
 
     pub fn retain(self: *ConnectionState) void {
         _ = self.refs.fetchAdd(1, .monotonic);

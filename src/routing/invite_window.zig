@@ -169,6 +169,322 @@ pub const Step = struct {
     }
 };
 
+/// Local bounded Direct UDP pairing / targeted revocation-repair window slot
+/// sharing the exact TTL bounds (`min_invite_ttl_ms..max_invite_ttl_ms`), ALPN length cap,
+/// `now_ns >= expires_ns` expiry boundary, and targeted `repair_rev_seq` semantics as F2
+/// Relay invitations—without minting any Relay credential or introducing persistent storage.
+pub const DirectWindowSlot = struct {
+    active: bool = false,
+    window_id: u64 = 0,
+    alpn_buf: [max_pairing_alpn_bytes]u8 = undefined,
+    alpn_len: u8 = 0,
+    protocol_generation: u64 = 0,
+    expires_ns: i96 = 0,
+    target_peer: ?PeerId = null,
+    repair_rev_seq: u64 = 0,
+
+    pub fn alpn(self: *const DirectWindowSlot) []const u8 {
+        return self.alpn_buf[0..self.alpn_len];
+    }
+
+    pub fn isExpired(self: *const DirectWindowSlot, now_ns: i96) bool {
+        return self.expires_ns <= 0 or now_ns >= self.expires_ns;
+    }
+};
+
+pub const DirectWindowOpened = struct {
+    window_id: u64,
+    protocol_generation: u64,
+    ttl_ms: u32,
+    targeted_repair: bool,
+    expires_ns: i96,
+};
+
+pub const DirectWindowMatch = struct {
+    window_id: u64,
+    protocol_generation: u64,
+    targeted_repair: bool,
+    repair_rev_seq: u64,
+    expires_ns: i96,
+};
+
+/// Pure Sans-I/O local Direct pairing & targeted revocation-repair window table
+/// (zero sockets, zero OpenSSL, zero heap allocations, explicit monotonic `now_ns`).
+pub const DirectWindowMachine = struct {
+    next_window_id: u64 = 1,
+    slots: [max_local_invites]DirectWindowSlot = @splat(.{}),
+
+    pub fn activeCount(self: *const DirectWindowMachine, now_ns: i96) usize {
+        var n: usize = 0;
+        for (self.slots) |s| {
+            if (s.active and !s.isExpired(now_ns)) n += 1;
+        }
+        return n;
+    }
+
+    pub fn nextDeadlineNs(self: *const DirectWindowMachine) ?i96 {
+        var nearest: ?i96 = null;
+        for (self.slots) |s| {
+            if (!s.active or s.expires_ns <= 0) continue;
+            nearest = if (nearest) |cur| @min(cur, s.expires_ns) else s.expires_ns;
+        }
+        return nearest;
+    }
+
+    pub fn open(
+        self: *DirectWindowMachine,
+        host_peer: PeerId,
+        alpn: []const u8,
+        protocol_generation: u64,
+        ttl_ms: u32,
+        target_peer: ?PeerId,
+        repair_rev_seq: u64,
+        now_ns: i96,
+    ) error{ InvalidConfig, InvalidInviteTtl, InviteConflict, QuotaExceeded }!DirectWindowOpened {
+        if (alpn.len == 0 or alpn.len > max_pairing_alpn_bytes or protocol_generation == 0) {
+            return error.InvalidConfig;
+        }
+        if (ttl_ms < rc.min_invite_ttl_ms or ttl_ms > rc.max_invite_ttl_ms) {
+            return error.InvalidInviteTtl;
+        }
+        if (target_peer) |tp| {
+            if (tp.eql(host_peer) or repair_rev_seq == 0) return error.InvalidConfig;
+        } else if (repair_rev_seq != 0) {
+            return error.InvalidConfig;
+        }
+
+        // Reject duplicate active non-expired window for the same (alpn, target_peer).
+        var free_idx: ?usize = null;
+        for (self.slots, 0..) |s, idx| {
+            if (!s.active) {
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (s.isExpired(now_ns)) continue;
+            const same_alpn = std.mem.eql(u8, s.alpn(), alpn);
+            const same_target = if (s.target_peer) |st|
+                (if (target_peer) |tp| st.eql(tp) else false)
+            else
+                (target_peer == null);
+            if (same_alpn and same_target) return error.InviteConflict;
+        }
+        const idx = free_idx orelse return error.QuotaExceeded;
+
+        const wid = self.next_window_id;
+        self.next_window_id +%= 1;
+        if (self.next_window_id == 0) self.next_window_id = 1;
+
+        const expires_ns: i96 = now_ns + @as(i96, ttl_ms) * std.time.ns_per_ms;
+        var slot = DirectWindowSlot{
+            .active = true,
+            .window_id = wid,
+            .alpn_len = @intCast(alpn.len),
+            .protocol_generation = protocol_generation,
+            .expires_ns = expires_ns,
+            .target_peer = target_peer,
+            .repair_rev_seq = repair_rev_seq,
+        };
+        @memcpy(slot.alpn_buf[0..alpn.len], alpn);
+        self.slots[idx] = slot;
+
+        return .{
+            .window_id = wid,
+            .protocol_generation = protocol_generation,
+            .ttl_ms = ttl_ms,
+            .targeted_repair = (target_peer != null),
+            .expires_ns = expires_ns,
+        };
+    }
+
+    pub fn close(self: *DirectWindowMachine, window_id: u64) error{ InvalidInviteId, InviteNotFound }!DirectWindowSlot {
+        if (window_id == 0) return error.InvalidInviteId;
+        for (&self.slots) |*s| {
+            if (s.active and s.window_id == window_id) {
+                const copy = s.*;
+                s.* = .{};
+                return copy;
+            }
+        }
+        return error.InviteNotFound;
+    }
+
+    /// Match an inbound Direct UDP handshake against active non-expired local windows.
+    /// - Revoked peers match ONLY a targeted repair window with exact `(target_peer, alpn, protocol_generation, current_rev_seq)`.
+    /// - Non-revoked peers match ONLY an untargeted window with exact `(alpn, protocol_generation)`.
+    pub fn matchInbound(
+        self: *const DirectWindowMachine,
+        peer_id: PeerId,
+        alpn: []const u8,
+        protocol_generation: u64,
+        now_ns: i96,
+        is_revoked: bool,
+        current_rev_seq: ?u64,
+    ) ?DirectWindowMatch {
+        for (self.slots) |s| {
+            if (!s.active or s.isExpired(now_ns)) continue;
+            if (s.protocol_generation != protocol_generation) continue;
+            if (!std.mem.eql(u8, s.alpn(), alpn)) continue;
+            if (is_revoked) {
+                const tp = s.target_peer orelse continue;
+                const rev = current_rev_seq orelse continue;
+                if (!tp.eql(peer_id) or s.repair_rev_seq == 0 or s.repair_rev_seq != rev) continue;
+                return .{
+                    .window_id = s.window_id,
+                    .protocol_generation = s.protocol_generation,
+                    .targeted_repair = true,
+                    .repair_rev_seq = s.repair_rev_seq,
+                    .expires_ns = s.expires_ns,
+                };
+            } else {
+                if (s.target_peer != null) continue;
+                return .{
+                    .window_id = s.window_id,
+                    .protocol_generation = s.protocol_generation,
+                    .targeted_repair = false,
+                    .repair_rev_seq = 0,
+                    .expires_ns = s.expires_ns,
+                };
+            }
+        }
+        return null;
+    }
+
+    pub fn isWindowValid(
+        self: *const DirectWindowMachine,
+        window_id: u64,
+        peer_id: PeerId,
+        alpn: []const u8,
+        protocol_generation: u64,
+        now_ns: i96,
+        is_revoked: bool,
+        current_rev_seq: ?u64,
+    ) bool {
+        if (window_id == 0) return false;
+        for (self.slots) |s| {
+            if (!s.active or s.window_id != window_id) continue;
+            if (s.isExpired(now_ns)) return false;
+            if (s.protocol_generation != protocol_generation) return false;
+            if (!std.mem.eql(u8, s.alpn(), alpn)) return false;
+            if (s.target_peer) |tp| {
+                if (!tp.eql(peer_id) or s.repair_rev_seq == 0) return false;
+                if (is_revoked) {
+                    const rev = current_rev_seq orelse return false;
+                    return rev == s.repair_rev_seq;
+                }
+                // After durable approval + `enrollPeer` clears revocation, the repair window
+                // remains usable until explicitly closed/expired (ordinary service ALPNs still
+                // require a brand-new connection).
+                return true;
+            }
+            return !is_revoked;
+        }
+        return false;
+    }
+
+    pub fn invalidateExpired(self: *DirectWindowMachine, now_ns: i96, out_ids: *[max_local_invites]u64) usize {
+        var n: usize = 0;
+        for (&self.slots) |*s| {
+            if (s.active and s.isExpired(now_ns)) {
+                out_ids[n] = s.window_id;
+                n += 1;
+                s.* = .{};
+            }
+        }
+        return n;
+    }
+
+    pub fn invalidateForPeer(self: *DirectWindowMachine, peer_id: PeerId, out_ids: *[max_local_invites]u64) usize {
+        var n: usize = 0;
+        for (&self.slots) |*s| {
+            if (!s.active) continue;
+            if (s.target_peer) |tp| {
+                if (tp.eql(peer_id)) {
+                    out_ids[n] = s.window_id;
+                    n += 1;
+                    s.* = .{};
+                }
+            }
+        }
+        return n;
+    }
+
+    pub fn invalidateForProtocol(self: *DirectWindowMachine, alpn: []const u8, keep_generation: ?u64, out_ids: *[max_local_invites]u64) usize {
+        var n: usize = 0;
+        for (&self.slots) |*s| {
+            if (!s.active) continue;
+            if (!std.mem.eql(u8, s.alpn(), alpn)) continue;
+            if (keep_generation) |kg| {
+                if (s.protocol_generation == kg) continue;
+            }
+            out_ids[n] = s.window_id;
+            n += 1;
+            s.* = .{};
+        }
+        return n;
+    }
+
+    pub fn invalidateAll(self: *DirectWindowMachine, out_ids: *[max_local_invites]u64) usize {
+        var n: usize = 0;
+        for (&self.slots) |*s| {
+            if (s.active) {
+                out_ids[n] = s.window_id;
+                n += 1;
+                s.* = .{};
+            }
+        }
+        return n;
+    }
+};
+
+test "DirectWindowMachine enforces TTL bounds, targeted revocation generation, protocol generation, and exact expiry" {
+    const ns_ms: i96 = std.time.ns_per_ms;
+    const host = PeerId{ .bytes = @splat(0x01) };
+    const peer_a = PeerId{ .bytes = @splat(0xaa) };
+    const peer_b = PeerId{ .bytes = @splat(0xbb) };
+
+    var m = DirectWindowMachine{};
+    try std.testing.expectError(error.InvalidInviteTtl, m.open(host, "pair/1", 1, 50, null, 0, 1000 * ns_ms));
+    try std.testing.expectError(error.InvalidInviteTtl, m.open(host, "pair/1", 1, 300_001, null, 0, 1000 * ns_ms));
+    try std.testing.expectError(error.InvalidConfig, m.open(host, "pair/1", 1, 5_000, host, 1, 1000 * ns_ms));
+    try std.testing.expectError(error.InvalidConfig, m.open(host, "pair/1", 1, 5_000, peer_a, 0, 1000 * ns_ms));
+
+    // Open targeted repair window for revoked `peer_a` at rev_seq=3 on protocol_generation=2.
+    const w1 = try m.open(host, "pair/1", 2, 1_000, peer_a, 3, 1000 * ns_ms);
+    try std.testing.expect(w1.targeted_repair);
+    try std.testing.expectEqual(@as(?i96, 2000 * ns_ms), m.nextDeadlineNs());
+    // Duplicate active window for same (alpn, target) rejected.
+    try std.testing.expectError(error.InviteConflict, m.open(host, "pair/1", 2, 1_000, peer_a, 3, 1010 * ns_ms));
+
+    // Exact match succeeds; wrong peer, wrong ALPN, wrong protocol_gen, wrong rev_seq, or exact expiry fail.
+    try std.testing.expect(m.matchInbound(peer_a, "pair/1", 2, 1999 * ns_ms, true, 3) != null);
+    try std.testing.expect(m.matchInbound(peer_b, "pair/1", 2, 1500 * ns_ms, true, 3) == null);
+    try std.testing.expect(m.matchInbound(peer_b, "pair/1", 2, 1500 * ns_ms, false, null) == null);
+    try std.testing.expect(m.matchInbound(peer_a, "svc/1", 2, 1500 * ns_ms, true, 3) == null);
+    try std.testing.expect(m.matchInbound(peer_a, "pair/1", 3, 1500 * ns_ms, true, 3) == null);
+    try std.testing.expect(m.matchInbound(peer_a, "pair/1", 2, 1500 * ns_ms, true, 4) == null);
+    try std.testing.expect(m.matchInbound(peer_a, "pair/1", 2, 2000 * ns_ms, true, 3) == null);
+
+    // Second revocation (`invalidateForPeer`) immediately clears slot.
+    var ids: [max_local_invites]u64 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), m.invalidateForPeer(peer_a, &ids));
+    try std.testing.expectEqual(w1.window_id, ids[0]);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount(1500 * ns_ms));
+
+    // Untargeted first-contact window rejects revoked peers and invalidates on protocol replacement & exact expiry.
+    const w2 = try m.open(host, "pair/1", 4, 500, null, 0, 3000 * ns_ms);
+    try std.testing.expect(!w2.targeted_repair);
+    try std.testing.expect(m.matchInbound(peer_b, "pair/1", 4, 3499 * ns_ms, false, null) != null);
+    try std.testing.expect(m.matchInbound(peer_a, "pair/1", 4, 3499 * ns_ms, true, 4) == null);
+    try std.testing.expectEqual(@as(usize, 1), m.invalidateExpired(3500 * ns_ms, &ids));
+    try std.testing.expectEqual(w2.window_id, ids[0]);
+
+    const w3 = try m.open(host, "pair/1", 5, 5_000, null, 0, 4000 * ns_ms);
+    try std.testing.expectEqual(@as(usize, 1), m.invalidateForProtocol("pair/1", 6, &ids));
+    try std.testing.expectEqual(w3.window_id, ids[0]);
+    try std.testing.expectError(error.InviteNotFound, m.close(w3.window_id));
+    try std.testing.expectError(error.InvalidInviteId, m.close(0));
+}
+
 pub const Machine = struct {
     host_peer: PeerId,
     supports_invites: bool = false,

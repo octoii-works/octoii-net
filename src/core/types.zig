@@ -134,6 +134,26 @@ pub const AdmissionInfo = struct {
     origin: ConnectionOrigin,
 };
 
+/// Options for opening a local, bounded Direct UDP pairing or targeted revocation-repair
+/// window on an existing Host Endpoint UDP listener (zero Relay credentials, zero SDK storage).
+pub const DirectPairingWindowOptions = struct {
+    /// Registered pairing ALPN bound to this window (1..64 bytes).
+    alpn: []const u8,
+    /// Bounded window lifetime in milliseconds ([100 ms, 300,000 ms], default 60,000 ms).
+    ttl_ms: u32 = 60_000,
+    /// Optional currently revoked PeerId for targeted revocation repair on the same UDP port
+    /// without early `enrollPeer`.
+    target_peer: ?PeerId = null,
+};
+
+/// Result returned when a local Direct UDP pairing or targeted repair window opens.
+pub const DirectPairingWindowOpened = struct {
+    window_id: u64,
+    protocol_generation: u64,
+    ttl_ms: u32,
+    targeted_repair: bool,
+};
+
 pub const AdmissionDecision = enum {
     admit,
     deny,

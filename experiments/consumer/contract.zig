@@ -1701,7 +1701,70 @@ fn checkF2InviteLocalContract(io: std.Io, rt: net.Runtime) !void {
         secret,
     ));
 
-    std.debug.print("[ok] F2 single-use invite & targeted repair public API surface and fail-closed contracts verified\n", .{});
+    // 5. 0.6.0 same-port Direct pairing & targeted repair window public API surface and fail-closed contracts.
+    var dir_host = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        dir_host.shutdown();
+        dir_host.deinit();
+    }
+    try dir_host.registerProtocol("contract.pair.dir/1", .{
+        .admission_fn = admitAll,
+        .allowed_origin = .direct_window_only,
+    });
+    try expectErr(error.InvalidInviteTtl, dir_host.openDirectPairingWindow(.{ .alpn = "contract.pair.dir/1", .ttl_ms = 10 }));
+    try expectErr(error.PeerNotRevoked, dir_host.openDirectPairingWindow(.{ .alpn = "contract.pair.dir/1", .target_peer = peer_a }));
+    try expectErr(error.InvalidInviteId, dir_host.closeDirectPairingWindow(0));
+
+    // Relay-only endpoint (`allow_direct = false`) denies Direct pairing windows with zero UDP sockets.
+    var ro_ep = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        ro_ep.shutdown();
+        ro_ep.deinit();
+    }
+    try ro_ep.registerProtocol("contract.pair.dir/1", .{
+        .admission_fn = admitAll,
+        .allowed_origin = .direct_window_only,
+    });
+    try expectErr(error.PathPolicyDenied, ro_ep.openDirectPairingWindow(.{ .alpn = "contract.pair.dir/1" }));
+    try expectErr(error.PathPolicyDenied, ro_ep.submitOpenDirectPairingWindow(.{ .alpn = "contract.pair.dir/1" }));
+
+    // Async submitOpenDirectPairingWindow + submitCloseDirectPairingWindow round-trip on local UDP host.
+    const dw_open_op = try dir_host.submitOpenDirectPairingWindow(.{ .alpn = "contract.pair.dir/1", .ttl_ms = 5000 });
+    var dw_opened: ?net.DirectPairingWindowOpened = null;
+    const dw_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (dw_opened == null and std.Io.Clock.awake.now(io).nanoseconds < dw_dl) {
+        const dr = dir_host.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(dw_open_op)) {
+                dw_opened = ev.op_completed.result.direct_window_opened;
+            }
+        }
+        if (dw_opened == null) try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const dw = dw_opened orelse return error.DirectWindowAsyncOpenFailed;
+    try check(dw.window_id != 0 and !dw.targeted_repair, "unexpected DirectPairingWindowOpened");
+
+    const dw_close_op = try dir_host.submitCloseDirectPairingWindow(dw.window_id);
+    var dw_closed = false;
+    while (!dw_closed and std.Io.Clock.awake.now(io).nanoseconds < dw_dl) {
+        const dr = dir_host.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            if (ev.op_completed.op_id.eql(dw_close_op)) {
+                try check(ev.op_completed.result == .direct_window_closed, "expected direct_window_closed");
+                dw_closed = true;
+            }
+        }
+        if (!dw_closed) try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try check(dw_closed, "DirectWindow async close did not settle");
+
+    std.debug.print("[ok] F2 single-use invite & 0.6.0 Direct pairing/repair window public API surface and fail-closed contracts verified\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {

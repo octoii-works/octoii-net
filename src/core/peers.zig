@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
 const path_policy = @import("../routing/path_policy.zig");
+const invite_window = @import("../routing/invite_window.zig");
 const cmd = @import("../runtime/cmd.zig");
 const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
@@ -198,12 +199,28 @@ pub fn fencePeerRevocationLocked(st: *EndpointState, peer_id: PeerId) RevokeFenc
         op_node = node.next;
     }
 
+    // Invalidate any active targeted-repair Direct pairing window for `peer_id` so a second
+    // `revokePeer` terminates the repair window immediately and prevents reuse.
+    var inv_direct_wids: [invite_window.max_local_invites]u64 = undefined;
+    const inv_direct_len = st.direct_windows.invalidateForPeer(peer_id, &inv_direct_wids);
+
     // Mark every pre-revocation live/queued connection revoked synchronously so
     // lock-free host submitters and `drainEvents` observe revocation immediately
     // even before Reactor teardown runs and even across immediate `enrollPeer`.
     for (st.all_connections.items) |conn| {
         if (conn.peer_id.eql(peer_id) and conn.started_rev_seq < target_seq) {
             conn.revoked_atomic.store(true, .release);
+            if (conn.origin == .direct_window) {
+                conn.direct_window_closed_atomic.store(true, .release);
+            }
+        } else if (inv_direct_len > 0 and conn.origin == .direct_window) {
+            for (inv_direct_wids[0..inv_direct_len]) |wid| {
+                if (conn.origin.direct_window.window_id == wid) {
+                    conn.direct_window_closed_atomic.store(true, .release);
+                    conn.revoked_atomic.store(true, .release);
+                    break;
+                }
+            }
         }
     }
 

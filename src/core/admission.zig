@@ -2,7 +2,9 @@
 const std = @import("std");
 const identity = @import("../identity.zig");
 const admission_policy = @import("../routing/admission_policy.zig");
+const invite_window = @import("../routing/invite_window.zig");
 const path = @import("../routing/path.zig");
+const relay_control = @import("../transport/relay_control.zig");
 const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
 const types = @import("types.zig");
@@ -204,6 +206,232 @@ fn detachActiveIceForDisallowedProtocolOnWriter(self: *EndpointState, alpn: []co
     }
 }
 
+/// Immediately tear down all pending/queued/live/undrained connections belonging to a
+/// specific local Direct pairing/repair `window_id` on the single-writer Reactor, leaving
+/// all sibling connections (ordinary service ALPNs, other windows, ordinary contacts) intact.
+pub fn teardownDirectWindowOnWriter(ep: *EndpointState, window_id: u64, term_err: anyerror) void {
+    ep.assertReactorWriter();
+    if (window_id == 0) return;
+
+    if (ep.async_state_atomic.load(.acquire)) |as| {
+        as.scrubDirectWindowEventsOnReactor(ep, window_id, term_err);
+    }
+
+    // 1. Mark all matching connections closed atomically & purge unclaimed accept_queue entries.
+    while (true) {
+        var batch: [16]*ConnectionState = undefined;
+        var drops: [16]u8 = undefined;
+        var batch_len: usize = 0;
+
+        ep.mutex.lockUncancelable(ep.io);
+        for (ep.all_connections.items) |conn| {
+            if (conn.origin == .direct_window and conn.origin.direct_window.window_id == window_id) {
+                conn.direct_window_closed_atomic.store(true, .release);
+                if (term_err == error.PeerRevoked) conn.revoked_atomic.store(true, .release);
+            }
+        }
+        var proto_it = ep.protocols.valueIterator();
+        outer: while (proto_it.next()) |pptr| {
+            const p = pptr.*;
+            var i: usize = 0;
+            while (i < p.accept_queue.items.len) {
+                const queued = p.accept_queue.items[i];
+                if (queued.origin == .direct_window and queued.origin.direct_window.window_id == window_id) {
+                    if (batch_len >= batch.len) break :outer;
+                    const dropped = p.accept_queue.orderedRemove(i);
+                    dropped.direct_window_closed_atomic.store(true, .release);
+                    var drop_count: u8 = 1;
+                    var j: usize = 0;
+                    while (j < ep.all_connections.items.len) : (j += 1) {
+                        if (ep.all_connections.items[j] == dropped) {
+                            _ = ep.all_connections.swapRemove(j);
+                            drop_count += 1;
+                            break;
+                        }
+                    }
+                    batch[batch_len] = dropped;
+                    drops[batch_len] = drop_count;
+                    batch_len += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        ep.cond.broadcast(ep.io);
+        ep.mutex.unlock(ep.io);
+
+        if (batch_len == 0) break;
+        for (batch[0..batch_len], drops[0..batch_len]) |conn, dcount| {
+            const m = conn.owner.mutex();
+            m.lockUncancelable(ep.io);
+            conn.closeLocked(term_err, true);
+            conn.detachStreamsLocked();
+            m.unlock(ep.io);
+            var k: u8 = 0;
+            while (k < dcount) : (k += 1) conn.release();
+        }
+    }
+
+    // 2. Close all live connections bound to `window_id` on the listener engine.
+    if (ep.listener_atomic.load(.acquire)) |l| {
+        l.mutex.lockUncancelable(ep.io);
+        var any_closed = false;
+        for (l.connections.items) |conn| {
+            if (!conn.closed and conn.origin == .direct_window and conn.origin.direct_window.window_id == window_id) {
+                conn.direct_window_closed_atomic.store(true, .release);
+                conn.closeLocked(term_err, true);
+                conn.detachStreamsLocked();
+                any_closed = true;
+            }
+        }
+        if (any_closed) l.cond.broadcast(ep.io);
+        l.mutex.unlock(ep.io);
+    }
+}
+
+fn teardownDirectWindowsViaReactor(ep: *EndpointState, window_ids: []const u64, term_err: anyerror) void {
+    if (window_ids.len == 0) return;
+    if (ep.writer_guard.isCurrentThread()) {
+        for (window_ids) |wid| teardownDirectWindowOnWriter(ep, wid, term_err);
+        return;
+    }
+    const Op = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        wids: []const u64,
+        term_err: anyerror,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            for (op.wids) |wid| teardownDirectWindowOnWriter(op.ep, wid, op.term_err);
+        }
+    };
+    var op = Op{
+        .node = .{ .exec = Op.exec },
+        .ep = ep,
+        .wids = window_ids,
+        .term_err = term_err,
+    };
+    if (!ep.submitReactorCmd(&op.node)) {
+        if (!ep.writer_guard.isActive()) {
+            for (window_ids) |wid| teardownDirectWindowOnWriter(ep, wid, term_err);
+        }
+    }
+}
+
+/// Reactor-thread timer tick for local Direct pairing/repair windows: invalidates and tears
+/// down any expired window (`now_ns >= expires_ns`) and returns the exact next monotonic deadline.
+pub fn stepDirectWindowsOnReactor(ep: *EndpointState, now_ns: i96) ?i96 {
+    ep.assertReactorWriter();
+    var expired: [invite_window.max_local_invites]u64 = undefined;
+    var exp_len: usize = 0;
+    var next_dl: ?i96 = null;
+    {
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        exp_len = ep.direct_windows.invalidateExpired(now_ns, &expired);
+        next_dl = ep.direct_windows.nextDeadlineNs();
+    }
+    for (expired[0..exp_len]) |wid| {
+        teardownDirectWindowOnWriter(ep, wid, error.ConnectionLost);
+    }
+    return next_dl;
+}
+
+/// Core local Direct pairing/repair window opener shared by both synchronous
+/// `openDirectPairingWindow` and Reactor-driven `submitOpenDirectPairingWindow`.
+pub fn openDirectPairingWindowInternal(
+    st: *EndpointState,
+    opts: types.DirectPairingWindowOptions,
+    expected_repair_seq: ?u64,
+) !types.DirectPairingWindowOpened {
+    try identity.validateAlpn(opts.alpn);
+    if (opts.alpn.len > invite_window.max_pairing_alpn_bytes) return error.InvalidAlpn;
+    if (opts.ttl_ms < relay_control.min_invite_ttl_ms or opts.ttl_ms > relay_control.max_invite_ttl_ms) {
+        return error.InvalidInviteTtl;
+    }
+    if (!st.path_policy.allow_direct) return error.PathPolicyDenied;
+    const l = st.listener_atomic.load(.acquire) orelse return error.PathPolicyDenied;
+    if (l.port.socket == null or l.port.direct_disabled) return error.PathPolicyDenied;
+    if (opts.target_peer) |tp| {
+        if (tp.eql(st.id.peerId())) return error.InvalidConfig;
+    }
+
+    const now_ns = std.Io.Clock.awake.now(st.io).nanoseconds;
+    var expired: [invite_window.max_local_invites]u64 = undefined;
+    var exp_len: usize = 0;
+    const opened = blk: {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+
+        exp_len = st.direct_windows.invalidateExpired(now_ns, &expired);
+
+        const pentry = st.protocols.get(opts.alpn);
+        if (pentry == null or pentry.?.removed) return error.ProtocolNotRegistered;
+        const allowed = pentry.?.config.allowed_origin;
+        if (allowed != .any and allowed != .direct_window_only) return error.InvalidConfig;
+
+        var repair_rev_seq: u64 = 0;
+        if (opts.target_peer) |tp| {
+            const cur_rev = st.currentRevokeSeqLocked(tp) orelse return error.PeerNotRevoked;
+            if (expected_repair_seq) |exp_seq| {
+                if (cur_rev != exp_seq) return error.PeerRevoked;
+            }
+            repair_rev_seq = cur_rev;
+        }
+        break :blk try st.direct_windows.open(
+            st.id.peerId(),
+            opts.alpn,
+            pentry.?.generation,
+            opts.ttl_ms,
+            opts.target_peer,
+            repair_rev_seq,
+            now_ns,
+        );
+    };
+    if (exp_len > 0) {
+        teardownDirectWindowsViaReactor(st, expired[0..exp_len], error.ConnectionLost);
+    }
+    // Wake the Reactor immediately so it arms the exact `expires_ns` deadline without polling.
+    st.reactor_wake.signal();
+    return .{
+        .window_id = opened.window_id,
+        .protocol_generation = opened.protocol_generation,
+        .ttl_ms = opened.ttl_ms,
+        .targeted_repair = opened.targeted_repair,
+    };
+}
+
+pub fn openDirectPairingWindow(st: *EndpointState, opts: types.DirectPairingWindowOptions) !types.DirectPairingWindowOpened {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    return openDirectPairingWindowInternal(st, opts, null);
+}
+
+pub fn closeDirectPairingWindowInternal(st: *EndpointState, window_id: u64) !void {
+    if (window_id == 0) return error.InvalidInviteId;
+    {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        if (st.isClosing()) return error.EndpointClosed;
+        _ = try st.direct_windows.close(window_id);
+        // Mark matching connections closed atomically BEFORE releasing `st.mutex` so
+        // concurrent `drainEvents` and `connFenceError` fail closed immediately.
+        for (st.all_connections.items) |conn| {
+            if (conn.origin == .direct_window and conn.origin.direct_window.window_id == window_id) {
+                conn.direct_window_closed_atomic.store(true, .release);
+            }
+        }
+    }
+    teardownDirectWindowsViaReactor(st, &.{window_id}, error.ConnectionLost);
+}
+
+pub fn closeDirectPairingWindow(st: *EndpointState, window_id: u64) !void {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    return closeDirectPairingWindowInternal(st, window_id);
+}
+
 fn drainDetachedAcceptQueue(st: *EndpointState, detached: *std.ArrayListUnmanaged(*ConnectionState)) void {
     for (detached.items) |conn| {
         closeConnViaReactor(st, conn, error.ConnectionClosed, true, true);
@@ -226,6 +454,8 @@ pub fn registerProtocol(st: *EndpointState, alpn: []const u8, protocol: Protocol
     defer st.endOp();
 
     var detached: std.ArrayListUnmanaged(*ConnectionState) = .empty;
+    var inv_wids: [invite_window.max_local_invites]u64 = undefined;
+    var inv_wid_len: usize = 0;
     {
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
@@ -236,6 +466,14 @@ pub fn registerProtocol(st: *EndpointState, alpn: []const u8, protocol: Protocol
             existing.config = protocol;
             existing.removed = false;
             existing.generation +%= 1;
+            inv_wid_len = st.direct_windows.invalidateForProtocol(alpn, existing.generation, &inv_wids);
+            for (inv_wids[0..inv_wid_len]) |wid| {
+                for (st.all_connections.items) |conn| {
+                    if (conn.origin == .direct_window and conn.origin.direct_window.window_id == wid) {
+                        conn.direct_window_closed_atomic.store(true, .release);
+                    }
+                }
+            }
             detached = existing.accept_queue;
             existing.accept_queue = .empty;
             st.cond.broadcast(st.io);
@@ -252,6 +490,9 @@ pub fn registerProtocol(st: *EndpointState, alpn: []const u8, protocol: Protocol
         }
     }
 
+    if (inv_wid_len > 0) {
+        teardownDirectWindowsViaReactor(st, inv_wids[0..inv_wid_len], error.ConnectionLost);
+    }
     if (detached.items.len > 0 or detached.capacity > 0) {
         drainDetachedAcceptQueue(st, &detached);
     }
@@ -268,6 +509,8 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
 
     var removed_any = false;
     var detached: std.ArrayListUnmanaged(*ConnectionState) = .empty;
+    var inv_wids: [invite_window.max_local_invites]u64 = undefined;
+    var inv_wid_len: usize = 0;
     {
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
@@ -275,6 +518,14 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
             if (!entry.removed or entry.accept_queue.items.len > 0) {
                 entry.removed = true;
                 entry.generation +%= 1;
+                inv_wid_len = st.direct_windows.invalidateForProtocol(alpn, null, &inv_wids);
+                for (inv_wids[0..inv_wid_len]) |wid| {
+                    for (st.all_connections.items) |conn| {
+                        if (conn.origin == .direct_window and conn.origin.direct_window.window_id == wid) {
+                            conn.direct_window_closed_atomic.store(true, .release);
+                        }
+                    }
+                }
                 detached = entry.accept_queue;
                 entry.accept_queue = .empty;
                 removed_any = true;
@@ -282,6 +533,9 @@ pub fn unregisterProtocol(st: *EndpointState, alpn: []const u8) void {
                 st.reactor_wake.signal();
             }
         }
+    }
+    if (inv_wid_len > 0) {
+        teardownDirectWindowsViaReactor(st, inv_wids[0..inv_wid_len], error.ConnectionLost);
     }
     if (detached.items.len > 0 or detached.capacity > 0) {
         drainDetachedAcceptQueue(st, &detached);
@@ -354,10 +608,11 @@ pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: I
                 const conn = entry.?.accept_queue.orderedRemove(0);
                 // A restored WSS registration or revocation (even across re-enrollment) must not
                 // publish an old pre-revocation or already-closed connection from the accept queue.
+                const pop_now_ns = if (now_ns != 0) now_ns else std.Io.Clock.awake.now(st.io).nanoseconds;
                 switch (admission_policy.decideDeliverQueued(.{
                     .conn_revoked = conn.revoked_atomic.load(.acquire),
-                    .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(st, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false, now_ns),
-                    .conn_lost = conn.lost.load(.acquire),
+                    .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(st, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), conn.origin, false, pop_now_ns),
+                    .conn_lost = conn.lost.load(.acquire) or conn.isDirectWindowClosedOrExpired(pop_now_ns),
                     .conn_closed = conn.closed_atomic.load(.acquire),
                     .origin_allowed = admission_policy.originMatches(entry.?.config.allowed_origin, conn.origin.kind()),
                 })) {
@@ -399,6 +654,7 @@ pub const ReadyInbound = struct {
     slot: *InboundAdmissionSlot,
     ephemeral_route: ?*EphemeralRelayRoute,
     origin: types.ConnectionOrigin,
+    direct_window_expires_ns: i96 = 0,
     alpn_buf: [255]u8,
     alpn_len: u8,
 };
@@ -419,7 +675,7 @@ pub fn rejectUnspawnedInbound(ep: *EndpointState, l: *ListenerEngine, item: Read
     if (item.ephemeral_route) |r| r.release();
 }
 
-pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96, started_rev_seq: u64, slot: *InboundAdmissionSlot, ephemeral_route: ?*EphemeralRelayRoute, origin: types.ConnectionOrigin) void {
+pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96, started_rev_seq: u64, slot: *InboundAdmissionSlot, ephemeral_route: ?*EphemeralRelayRoute, origin: types.ConnectionOrigin, direct_window_expires_ns: i96) void {
     const l = ep.listener orelse {
         ep.mutex.lockUncancelable(ep.io);
         ep.releaseInboundSlotLocked(slot);
@@ -473,7 +729,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         const pre_now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
         const pre = admission_policy.decideInboundPreCheck(
             ep.isClosing(),
-            slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false, pre_now_ns),
+            slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, origin, false, pre_now_ns),
             protocolSnapshot(entry),
             origin.kind(),
         );
@@ -502,7 +758,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     const post_cb_revoked = blk: {
         ep.mutex.lockUncancelable(ep.io);
         defer ep.mutex.unlock(ep.io);
-        break :blk slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false, finish_ns);
+        break :blk slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, origin, false, finish_ns);
     };
     if (admission_policy.decideInboundAfterCallback(.{
         .admitted = decision == .admit,
@@ -540,6 +796,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         .ephemeral_route = ephemeral_route,
         .ephemeral_active_counted = (ephemeral_route != null),
         .origin = origin,
+        .direct_window_expires_ns = direct_window_expires_ns,
     };
     eph_held = false;
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
@@ -617,7 +874,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     };
 
     ep.mutex.lockUncancelable(ep.io);
-    const fence_rev = slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false, pub_now_ns);
+    const fence_rev = slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, origin, false, pub_now_ns);
     const pentry = ep.protocols.get(alpn);
     const publish_decision = admission_policy.decideInboundPublish(.{
         .closing = ep.isClosing(),

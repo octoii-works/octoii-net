@@ -10,6 +10,7 @@ const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
 const ws = @import("../transport/ws.zig");
 const identity = @import("../identity.zig");
+const types = @import("types.zig");
 const engines = @import("engines.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
@@ -349,6 +350,7 @@ pub fn isInboundConnRevokedLocked(
     started_rev_seq: u64,
     ephemeral_route: ?*const EphemeralRelayRoute,
     alpn: []const u8,
+    origin: types.ConnectionOrigin,
     pre_link: bool,
     now_ns: i96,
 ) bool {
@@ -361,22 +363,28 @@ pub fn isInboundConnRevokedLocked(
             }
         }
     }
+    if (origin == .direct_window) {
+        const dw = origin.direct_window;
+        const pentry = ep.protocols.get(alpn) orelse return true;
+        if (pentry.removed or pentry.generation != dw.protocol_generation) return true;
+        const cur_rev = ep.currentRevokeSeqLocked(peer_id);
+        const is_rev = cur_rev != null;
+        if (!ep.direct_windows.isWindowValid(dw.window_id, peer_id, alpn, dw.protocol_generation, now_ns, is_rev, cur_rev)) {
+            return true;
+        }
+        if (dw.targeted_repair) {
+            return false;
+        }
+    }
     return if (pre_link)
         ep.isPreLinkInboundRevokedLocked(peer_id, started_rev_seq)
     else
         ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
 }
 
-/// Authoritative connection-level trust & invite-route lifecycle fence (safe to call from
-/// either the single-writer Reactor or synchronous `Connection` helpers; acquires `ep.mutex`
-/// briefly and never acquires `l.mutex`).
-/// - Ordinary connections (`ephemeral_route == null` or `!r.isInviteRoute()`): strictly enforces
-///   `cs.revoked_atomic` and `ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)`.
-/// - Untargeted first-contact invites: requires exact `(r.peer, r.inviteAlpn())`, non-revoked
-///   peer, and open/non-expired invite (`!r.invite_closed_atomic` and `now_ns < r.invite_expires_ns`).
-/// - Targeted revocation repair invites: permits operations ONLY on exact `(r.peer, r.inviteAlpn())`
-///   at exact `r.invite_repair_rev_seq` without early `enrollPeer`; ANY second `revokePeer`
-///   immediately returns `error.PeerRevoked`, and invite close/expiry returns `error.ConnectionLost`.
+/// Authoritative connection-level trust & invite-route/direct-window lifecycle fence (safe
+/// to call from either the single-writer Reactor or synchronous `Connection` helpers; acquires
+/// `ep.mutex` briefly and never acquires `l.mutex`).
 pub fn connFenceError(ep: *EndpointState, cs: *const ConnectionState, now_ns: i96) ?anyerror {
     if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
     if (cs.ephemeral_route) |r| {
@@ -396,6 +404,31 @@ pub fn connFenceError(ep: *EndpointState, cs: *const ConnectionState, now_ns: i9
             }
             return null;
         }
+    }
+    if (cs.origin == .direct_window) {
+        const dw = cs.origin.direct_window;
+        ep.mutex.lockUncancelable(ep.io);
+        const cur_rev = ep.currentRevokeSeqLocked(cs.peer_id);
+        const is_rev = cur_rev != null;
+        const pentry = ep.protocols.get(cs.alpnSlice());
+        const gen_ok = (pentry != null and !pentry.?.removed and pentry.?.generation == dw.protocol_generation);
+        const win_ok = gen_ok and ep.direct_windows.isWindowValid(
+            dw.window_id,
+            cs.peer_id,
+            cs.alpnSlice(),
+            dw.protocol_generation,
+            now_ns,
+            is_rev,
+            cur_rev,
+        );
+        const second_revoked = if (dw.targeted_repair)
+            (if (cur_rev) |cr| cr > cs.started_rev_seq else false)
+        else
+            ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq);
+        ep.mutex.unlock(ep.io);
+        if (second_revoked) return error.PeerRevoked;
+        if (!win_ok or cs.isDirectWindowClosedOrExpired(now_ns)) return error.ConnectionLost;
+        return null;
     }
     if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
     return null;

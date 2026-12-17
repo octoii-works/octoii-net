@@ -149,10 +149,11 @@ pub fn main(init: std.process.Init) !void {
     };
 
     // -----------------------------------------------------------------------
-    // 1/3: REAL MIXED MODE — One Host Endpoint with BOTH Direct UDP listen_address
+    // 1/5: REAL MIXED MODE — One Host Endpoint with BOTH Direct UDP listen_address
     //      AND attachRelayHost (managed Relay + F2 single-use Relay invite)!
     // -----------------------------------------------------------------------
-    var host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+    {
+        var host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = host_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
     });
@@ -432,7 +433,8 @@ pub fn main(init: std.process.Init) !void {
         try echoClient(&rc2, "mixed-gen2-relay");
         try srv_r2.await(io);
     }
-    try printLine(io, "PASS 1/2 mixed Direct UDP + managed Relay + F2 invite on single Host; wrong-entry rejected pre-callback; gen 1->2 provenance verified", .{});
+    }
+    try printLine(io, "PASS 1/5 mixed Direct UDP + managed Relay + F2 invite on single Host; wrong-entry rejected pre-callback; gen 1->2 provenance verified", .{});
 
     // -----------------------------------------------------------------------
     // 2/2: Live path switch (Relay -> Direct -> Relay via AutoPath / selectPath)
@@ -544,6 +546,548 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u8, rx[0..rn], "after-relay-fallback")) return error.EchoMismatch;
         try srv_sw_fut.await(io);
     }
-    try printLine(io, "PASS 2/2 live path switch (Relay <-> Direct) preserved stream continuity and immutable Connection.origin()", .{});
+    try printLine(io, "PASS 2/5 live path switch (Relay <-> Direct) preserved stream continuity and immutable Connection.origin()", .{});
+
+    // -----------------------------------------------------------------------
+    // 3/5: SAME-PORT DIRECT TARGETED REPAIR WINDOW + DISK PERSISTENCE +
+    //      SIBLING CONTINUITY + HOST RESTART ON EXACT FIXED UDP PORT
+    // -----------------------------------------------------------------------
+    {
+        const pair_dir_alpn = "octoii.060.pair.direct/1";
+        const sib_id = idFromSeed(0x85);
+        const target_id = idFromSeed(0x86);
+        const wrong_id = idFromSeed(0x87);
+        const sib_peer = sib_id.peerId();
+        const target_peer = target_id.peerId();
+
+        // Application-owned durable state file on disk (Octoii Net itself holds ZERO storage).
+        const AppStore = struct {
+            path_buf: [128]u8 = undefined,
+            path_len: usize = 0,
+            revoked: bool = false,
+            approved: bool = false,
+
+            fn setup(self: *@This(), seed_port: u16) !void {
+                const s = try std.fmt.bufPrint(&self.path_buf, "/tmp/octoii-060-appstore-{d}.txt", .{seed_port});
+                self.path_len = s.len;
+            }
+            fn path(self: *const @This()) []const u8 {
+                return self.path_buf[0..self.path_len];
+            }
+            fn save(self: *const @This(), io_v: std.Io) !void {
+                var f = try std.Io.Dir.createFileAbsolute(io_v, self.path(), .{ .truncate = true });
+                defer f.close(io_v);
+                var buf: [64]u8 = undefined;
+                const data = try std.fmt.bufPrint(&buf, "revoked={d}\napproved={d}\n", .{
+                    @as(u8, @intFromBool(self.revoked)),
+                    @as(u8, @intFromBool(self.approved)),
+                });
+                try f.writeStreamingAll(io_v, data);
+            }
+            fn load(self: *@This(), io_v: std.Io) !void {
+                var f = try std.Io.Dir.openFileAbsolute(io_v, self.path(), .{});
+                defer f.close(io_v);
+                var buf: [64]u8 = undefined;
+                var r = f.reader(io_v, &buf);
+                const content = try r.interface.allocRemaining(std.heap.page_allocator, .limited(256));
+                defer std.heap.page_allocator.free(content);
+                self.revoked = std.mem.indexOf(u8, content, "revoked=1") != null;
+                self.approved = std.mem.indexOf(u8, content, "approved=1") != null;
+            }
+            fn remove(self: *const @This(), io_v: std.Io) void {
+                std.Io.Dir.deleteFileAbsolute(io_v, self.path()) catch {};
+            }
+        };
+
+        // Pick an ephemeral free UDP port once, then reuse that EXACT fixed UDP port across restart!
+        var host_dir = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        const fixed_addr = try host_dir.address();
+        const fixed_port: u16 = switch (fixed_addr.directEndpoints()[0].address) {
+            .ip4 => |a| a.port,
+            .ip6 => |a| a.port,
+        };
+        var store = AppStore{};
+        try store.setup(fixed_port);
+        defer store.remove(io);
+
+        {
+            defer {
+                host_dir.shutdown();
+                checkZeroLeaks(&host_dir, "dir-repair-host-1") catch unreachable;
+                host_dir.deinit();
+            }
+
+            var svc_dir_rec = OriginRecorder{ .io = io };
+            var pair_dir_rec = OriginRecorder{ .io = io };
+            try host_dir.registerProtocol(svc_alpn, .{
+                .admission_fn = OriginRecorder.admit,
+                .admission_ctx = &svc_dir_rec,
+                .allowed_origin = .direct_only,
+            });
+            try host_dir.registerProtocol(pair_dir_alpn, .{
+                .admission_fn = OriginRecorder.admit,
+                .admission_ctx = &pair_dir_rec,
+                .allowed_origin = .direct_window_only,
+            });
+            try host_dir.enrollPeer(sib_peer, &.{});
+            try host_dir.enrollPeer(target_peer, &.{});
+
+            // 3a. Establish sibling approved device's continuous interactive stream BEFORE revocation & repair!
+            var sib_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = sib_id });
+            defer {
+                sib_ep.shutdown();
+                checkZeroLeaks(&sib_ep, "dir-sib") catch unreachable;
+                sib_ep.deinit();
+            }
+            var sib_stop = std.atomic.Value(bool).init(false);
+            var sib_srv_fut = try io.concurrent(struct {
+                fn run(ep: *net.Endpoint, stop: *std.atomic.Value(bool)) !void {
+                    var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                    defer c.close();
+                    if ((c.origin() orelse return error.MissingOrigin) != .direct) return error.ExpectedDirectOrigin;
+                    var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                    defer st.close();
+                    var buf: [64]u8 = undefined;
+                    while (!stop.load(.acquire)) {
+                        const n = st.readWithOptions(&buf, .{ .timeout_ms = 200 }) catch |e| switch (e) {
+                            error.DeadlineExceeded => continue,
+                            else => break,
+                        };
+                        if (n == 0) break;
+                        st.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 2000 }) catch break;
+                    }
+                }
+            }.run, .{ &host_dir, &sib_stop });
+            var sib_conn = try sib_ep.connectAddressWithOptions(fixed_addr, svc_alpn, .{ .timeout_ms = 4000 });
+            defer sib_conn.close();
+            var sib_st = try sib_conn.openStream();
+            defer sib_st.close();
+            {
+                try sib_st.writeAllWithOptions("sib-before-repair", .{ .timeout_ms = 2000 });
+                var rx: [64]u8 = undefined;
+                const n = try sib_st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+                if (!std.mem.eql(u8, rx[0..n], "sib-before-repair")) return error.SiblingEchoFailed;
+            }
+
+            // 3b. Revoke target U, persist to disk, and open targeted Direct repair window (NO early enrollPeer!).
+            try host_dir.revokePeer(target_peer);
+            store.revoked = true;
+            store.approved = false;
+            try store.save(io);
+
+            const opened = try host_dir.openDirectPairingWindow(.{
+                .alpn = pair_dir_alpn,
+                .ttl_ms = 10_000,
+                .target_peer = target_peer,
+            });
+            if (opened.window_id == 0 or !opened.targeted_repair) return error.BadDirectRepairWindow;
+
+            // Unrelated peer MUST be rejected on `pair_dir_alpn` BEFORE AdmissionFn (`calls == 0`)!
+            var wrong_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = wrong_id });
+            defer {
+                wrong_ep.shutdown();
+                checkZeroLeaks(&wrong_ep, "dir-wrong") catch unreachable;
+                wrong_ep.deinit();
+            }
+            try assertDialRejected(&wrong_ep, fixed_addr, pair_dir_alpn);
+            if (pair_dir_rec.calls.load(.acquire) != 0) return error.WrongPeerReachedRepairCallback;
+
+            // Target U trying ordinary `svc_alpn` BEFORE durable approval MUST be rejected BEFORE AdmissionFn!
+            var target_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = target_id });
+            defer {
+                target_ep.shutdown();
+                checkZeroLeaks(&target_ep, "dir-target") catch unreachable;
+                target_ep.deinit();
+            }
+            const svc_calls_before = svc_dir_rec.calls.load(.acquire);
+            try assertDialRejected(&target_ep, fixed_addr, svc_alpn);
+            if (svc_dir_rec.calls.load(.acquire) != svc_calls_before) return error.RevokedPeerReachedSvcCallback;
+
+            // Exact target U connects on `pair_dir_alpn` over the SAME fixed UDP port (NO early enrollPeer)!
+            // Verify M2 async read/write on the Direct repair connection BEFORE enrollPeer!
+            const acc_op = try host_dir.submitAcceptConnection(pair_dir_alpn);
+            var target_pair_conn = try target_ep.connectAddressWithOptions(fixed_addr, pair_dir_alpn, .{ .timeout_ms = 4000 });
+            defer target_pair_conn.close();
+
+            var evs: [8]net.EndpointEvent = undefined;
+            var host_pair_conn_opt: ?net.Connection = null;
+            const acc_dl = std.Io.Clock.awake.now(io).nanoseconds + 4000 * std.time.ns_per_ms;
+            while (host_pair_conn_opt == null) {
+                const dr = host_dir.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(acc_op)) {
+                        host_pair_conn_opt = ev.op_completed.result.connection_accepted;
+                    }
+                }
+                if (host_pair_conn_opt == null) {
+                    if (std.Io.Clock.awake.now(io).nanoseconds >= acc_dl) return error.DeadlineExceeded;
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                }
+            }
+            var host_pair_conn = host_pair_conn_opt.?;
+            defer host_pair_conn.close();
+
+            const pair_orig = host_pair_conn.origin() orelse return error.MissingOrigin;
+            if (pair_orig != .direct_window or
+                pair_orig.direct_window.window_id != opened.window_id or
+                pair_orig.direct_window.protocol_generation != opened.protocol_generation or
+                !pair_orig.direct_window.targeted_repair)
+            {
+                return error.BadDirectWindowOrigin;
+            }
+            if (!pair_orig.eql(pair_dir_rec.takeLastOrigin() orelse return error.MissingCallbackOrigin)) {
+                return error.DirectWindowOriginMismatch;
+            }
+
+            // Exchange application pairing proof via M2 async stream BEFORE durable approval / enrollPeer!
+            var cli_proof_st = try target_pair_conn.openStream();
+            defer cli_proof_st.close();
+            try cli_proof_st.writeAllWithOptions("direct-repair-proof-v1", .{ .timeout_ms = 3000 });
+            const st_acc_op = try host_dir.submitAcceptStream(&host_pair_conn);
+            var host_proof_st_opt: ?net.Stream = null;
+            while (host_proof_st_opt == null) {
+                const dr = host_dir.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(st_acc_op)) {
+                        host_proof_st_opt = ev.op_completed.result.stream_accepted;
+                    }
+                }
+                if (host_proof_st_opt == null) try io.sleep(.fromMilliseconds(2), .awake);
+            }
+            var host_proof_st = host_proof_st_opt.?;
+            defer host_proof_st.close();
+
+            const rd_op = try host_dir.submitRead(&host_proof_st, 64);
+            var got_proof = false;
+            while (!got_proof) {
+                const dr = host_dir.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| {
+                    if (ev.op_completed.op_id.eql(rd_op)) {
+                        const rd = ev.op_completed.result.stream_read;
+                        defer host_dir.releaseEventBuffer(rd.buf);
+                        if (!std.mem.eql(u8, rd.buf.slice(), "direct-repair-proof-v1")) return error.BadProofPayload;
+                        got_proof = true;
+                    }
+                }
+                if (!got_proof) try io.sleep(.fromMilliseconds(2), .awake);
+            }
+
+            // Ordinary `svc_alpn` is STILL strictly denied before durable approval!
+            try assertDialRejected(&target_ep, fixed_addr, svc_alpn);
+
+            // Sibling stream MUST still be completely uninterrupted during active targeted repair!
+            {
+                try sib_st.writeAllWithOptions("sib-during-repair", .{ .timeout_ms = 2000 });
+                var rx: [64]u8 = undefined;
+                const n = try sib_st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+                if (!std.mem.eql(u8, rx[0..n], "sib-during-repair")) return error.SiblingInterrupted;
+            }
+
+            // 3c. Application persists durable approval on disk, then enrolls target U & closes repair window.
+            store.revoked = false;
+            store.approved = true;
+            try store.save(io);
+            try host_dir.enrollPeer(target_peer, &.{});
+            try host_dir.closeDirectPairingWindow(opened.window_id);
+
+            // Closing the window MUST tear down the old pairing connection immediately!
+            var closed_buf: [16]u8 = undefined;
+            if (host_proof_st.readWithOptions(&closed_buf, .{ .timeout_ms = 500 })) |_| {
+                return error.ExpectedRepairStreamClosed;
+            } else |_| {}
+
+            // Brand-new ordinary service connection on `svc_alpn` now succeeds with `origin == .direct`!
+            var svc_fut = try io.concurrent(struct {
+                fn run(ep: *net.Endpoint) !void {
+                    var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                    defer c.close();
+                    if ((c.origin() orelse return error.MissingOrigin) != .direct) return error.ExpectedDirectAfterEnroll;
+                    try echoServerOne(&c);
+                }
+            }.run, .{&host_dir});
+            var new_svc_conn = try target_ep.connectAddressWithOptions(fixed_addr, svc_alpn, .{ .timeout_ms = 4000 });
+            defer new_svc_conn.close();
+            try echoClient(&new_svc_conn, "repaired-fresh-svc");
+            try svc_fut.await(io);
+
+            // Sibling stream STILL alive after window close + target re-enrollment!
+            {
+                try sib_st.writeAllWithOptions("sib-after-repair", .{ .timeout_ms = 2000 });
+                var rx: [64]u8 = undefined;
+                const n = try sib_st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+                if (!std.mem.eql(u8, rx[0..n], "sib-after-repair")) return error.SiblingInterruptedAfter;
+            }
+            sib_stop.store(true, .release);
+            sib_st.finishWrite() catch {};
+            try sib_srv_fut.await(io);
+
+            // Persist a fresh revocation to disk before full Host restart.
+            store.revoked = true;
+            store.approved = false;
+            try store.save(io);
+        }
+
+        // 3d. Restart Host Endpoint on the EXACT SAME fixed UDP port, restore revocation from disk:
+        //     old window MUST NOT revive, and a fresh targeted repair window MUST work!
+        try store.load(io);
+        if (!store.revoked) return error.PersistenceLoadFailed;
+
+        var host_restarted = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", fixed_port),
+        });
+        defer {
+            host_restarted.shutdown();
+            checkZeroLeaks(&host_restarted, "dir-repair-host-restarted") catch unreachable;
+            host_restarted.deinit();
+        }
+        var restart_pair_rec = OriginRecorder{ .io = io };
+        try host_restarted.registerProtocol(pair_dir_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &restart_pair_rec,
+            .allowed_origin = .direct_window_only,
+        });
+        if (store.revoked) try host_restarted.revokePeer(target_peer);
+
+        var target_ep2 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = target_id });
+        defer {
+            target_ep2.shutdown();
+            checkZeroLeaks(&target_ep2, "dir-target-2") catch unreachable;
+            target_ep2.deinit();
+        }
+        // Old window from pre-restart MUST NOT revive -> rejected BEFORE AdmissionFn!
+        try assertDialRejected(&target_ep2, fixed_addr, pair_dir_alpn);
+        if (restart_pair_rec.calls.load(.acquire) != 0) return error.OldWindowRevivedAfterRestart;
+
+        // Fresh targeted repair window on rebuilt Host works on the exact same UDP port!
+        const w_restarted = try host_restarted.openDirectPairingWindow(.{
+            .alpn = pair_dir_alpn,
+            .ttl_ms = 10_000,
+            .target_peer = target_peer,
+        });
+        var srv_r_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, wid: u64) !void {
+                var c = try ep.acceptConnectionWithOptions(pair_dir_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const o = c.origin() orelse return error.MissingOrigin;
+                if (o != .direct_window or o.direct_window.window_id != wid or !o.direct_window.targeted_repair) {
+                    return error.BadRestartWindowOrigin;
+                }
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host_restarted, w_restarted.window_id });
+        var rc2 = try target_ep2.connectAddressWithOptions(fixed_addr, pair_dir_alpn, .{ .timeout_ms = 4000 });
+        defer rc2.close();
+        try echoClient(&rc2, "restarted-same-port-repair");
+        try srv_r_fut.await(io);
+        try host_restarted.closeDirectPairingWindow(w_restarted.window_id);
+    }
+    try printLine(io, "PASS 3/5 same-port Direct targeted repair window, disk persistence, sibling continuity, and restart non-revival verified", .{});
+
+    // -----------------------------------------------------------------------
+    // 4/5: SECOND REVOKE IMMEDIATE TEARDOWN + REACTOR EXPIRY + PROTOCOL REPLACE
+    //      + UNTARGETED DIRECT PAIRING WINDOW
+    // -----------------------------------------------------------------------
+    {
+        const pair_dir_alpn = "octoii.060.pair.direct2/1";
+        const target_id = idFromSeed(0x88);
+        const sib_id = idFromSeed(0x89);
+        const fresh_id = idFromSeed(0x8a);
+        const target_peer = target_id.peerId();
+        const sib_peer = sib_id.peerId();
+
+        var host2 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            host2.shutdown();
+            checkZeroLeaks(&host2, "dir-sec-host") catch unreachable;
+            host2.deinit();
+        }
+        const addr2 = try host2.address();
+        var pair_rec2 = OriginRecorder{ .io = io };
+        var svc_rec2 = OriginRecorder{ .io = io };
+        try host2.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &svc_rec2,
+            .allowed_origin = .direct_only,
+        });
+        try host2.registerProtocol(pair_dir_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &pair_rec2,
+            .allowed_origin = .direct_window_only,
+        });
+        try host2.enrollPeer(sib_peer, &.{});
+        try host2.revokePeer(target_peer);
+
+        // Live sibling stream throughout second-revocation & expiry!
+        var sib2 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = sib_id });
+        defer {
+            sib2.shutdown();
+            checkZeroLeaks(&sib2, "dir-sib2") catch unreachable;
+            sib2.deinit();
+        }
+        var sib2_stop = std.atomic.Value(bool).init(false);
+        var sib2_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, stop: *std.atomic.Value(bool)) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                defer st.close();
+                var buf: [64]u8 = undefined;
+                while (!stop.load(.acquire)) {
+                    const n = st.readWithOptions(&buf, .{ .timeout_ms = 200 }) catch |e| switch (e) {
+                        error.DeadlineExceeded => continue,
+                        else => break,
+                    };
+                    if (n == 0) break;
+                    st.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 2000 }) catch break;
+                }
+            }
+        }.run, .{ &host2, &sib2_stop });
+        var sib2_conn = try sib2.connectAddressWithOptions(addr2, svc_alpn, .{ .timeout_ms = 4000 });
+        defer sib2_conn.close();
+        var sib2_st = try sib2_conn.openStream();
+        defer sib2_st.close();
+
+        // 4a. Second `revokePeer(target)` terminates active targeted Direct repair connection with `error.PeerRevoked`!
+        const w_sec = try host2.openDirectPairingWindow(.{
+            .alpn = pair_dir_alpn,
+            .ttl_ms = 10_000,
+            .target_peer = target_peer,
+        });
+        var t_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = target_id });
+        defer {
+            t_ep.shutdown();
+            checkZeroLeaks(&t_ep, "dir-sec-target") catch unreachable;
+            t_ep.deinit();
+        }
+        var t_cli_conn = try t_ep.connectAddressWithOptions(addr2, pair_dir_alpn, .{ .timeout_ms = 4000 });
+        defer t_cli_conn.close();
+        var t_srv_conn = try host2.acceptConnectionWithOptions(pair_dir_alpn, .{ .timeout_ms = 4000 });
+        defer t_srv_conn.close();
+        var t_cli_st = try t_cli_conn.openStream();
+        defer t_cli_st.close();
+        try t_cli_st.writeAllWithOptions("before-second-revoke", .{ .timeout_ms = 2000 });
+        var t_srv_st = try t_srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer t_srv_st.close();
+        var tmp_rx: [64]u8 = undefined;
+        const rn0 = try t_srv_st.readWithOptions(&tmp_rx, .{ .timeout_ms = 2000 });
+        if (!std.mem.eql(u8, tmp_rx[0..rn0], "before-second-revoke")) return error.EchoMismatch;
+
+        try host2.revokePeer(target_peer);
+        if (t_srv_st.readWithOptions(&tmp_rx, .{ .timeout_ms = 1000 })) |_| {
+            return error.ExpectedPeerRevokedOnSecondRevoke;
+        } else |e| {
+            if (e != error.PeerRevoked) return error.ExpectedPeerRevokedError;
+        }
+        // Old window is gone -> closing it returns `InviteNotFound` and new dial fails pre-callback.
+        if (host2.closeDirectPairingWindow(w_sec.window_id) != error.InviteNotFound) return error.WindowNotInvalidatedOnSecondRevoke;
+        const calls_after_sec = pair_rec2.calls.load(.acquire);
+        try assertDialRejected(&t_ep, addr2, pair_dir_alpn);
+        if (pair_rec2.calls.load(.acquire) != calls_after_sec) return error.RevokedWindowAcceptedNewDial;
+
+        // Sibling stream untouched by second revoke!
+        {
+            try sib2_st.writeAllWithOptions("sib-after-second-revoke", .{ .timeout_ms = 2000 });
+            const n = try sib2_st.readWithOptions(&tmp_rx, .{ .timeout_ms = 2000 });
+            if (!std.mem.eql(u8, tmp_rx[0..n], "sib-after-second-revoke")) return error.SiblingFailedAfterSecondRevoke;
+        }
+
+        // 4b. Automatic Reactor-deadline expiry (`ttl_ms = 120`, zero polling) terminates active untargeted window!
+        const w_exp = try host2.openDirectPairingWindow(.{
+            .alpn = pair_dir_alpn,
+            .ttl_ms = 120,
+        });
+        if (w_exp.targeted_repair) return error.ExpectedUntargetedWindow;
+        var fresh_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = fresh_id });
+        defer {
+            fresh_ep.shutdown();
+            checkZeroLeaks(&fresh_ep, "dir-fresh") catch unreachable;
+            fresh_ep.deinit();
+        }
+        var f_cli_conn = try fresh_ep.connectAddressWithOptions(addr2, pair_dir_alpn, .{ .timeout_ms = 2000 });
+        defer f_cli_conn.close();
+        var f_srv_conn = try host2.acceptConnectionWithOptions(pair_dir_alpn, .{ .timeout_ms = 2000 });
+        defer f_srv_conn.close();
+        const f_orig = f_srv_conn.origin() orelse return error.MissingOrigin;
+        if (f_orig != .direct_window or f_orig.direct_window.targeted_repair) return error.ExpectedUntargetedOrigin;
+        var f_cli_st = try f_cli_conn.openStream();
+        defer f_cli_st.close();
+        try f_cli_st.writeAllWithOptions("before-expiry", .{ .timeout_ms = 2000 });
+        var f_srv_st = try f_srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
+        defer f_srv_st.close();
+        _ = try f_srv_st.readWithOptions(&tmp_rx, .{ .timeout_ms = 2000 });
+
+        // Wait past 120 ms expiry -> Reactor timer tears down connection automatically!
+        try io.sleep(.fromMilliseconds(220), .awake);
+        if (f_srv_st.readWithOptions(&tmp_rx, .{ .timeout_ms = 400 })) |_| {
+            return error.ExpectedExpiryTeardown;
+        } else |_| {}
+        const calls_after_exp = pair_rec2.calls.load(.acquire);
+        try assertDialRejected(&fresh_ep, addr2, pair_dir_alpn);
+        if (pair_rec2.calls.load(.acquire) != calls_after_exp) return error.ExpiredWindowReachedCallback;
+
+        // 4c. Protocol replacement tears down active Direct window & prevents old-generation reuse!
+        const w_rep = try host2.openDirectPairingWindow(.{
+            .alpn = pair_dir_alpn,
+            .ttl_ms = 10_000,
+        });
+        var rep_c = try fresh_ep.connectAddressWithOptions(addr2, pair_dir_alpn, .{ .timeout_ms = 2000 });
+        defer rep_c.close();
+        var rep_s = try host2.acceptConnectionWithOptions(pair_dir_alpn, .{ .timeout_ms = 2000 });
+        defer rep_s.close();
+        try host2.registerProtocol(pair_dir_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &pair_rec2,
+            .allowed_origin = .direct_window_only,
+        });
+        if (host2.closeDirectPairingWindow(w_rep.window_id) != error.InviteNotFound) return error.WindowSurvivedProtocolReplace;
+
+        sib2_stop.store(true, .release);
+        sib2_st.finishWrite() catch {};
+        try sib2_fut.await(io);
+    }
+    try printLine(io, "PASS 4/5 Direct window second-revoke teardown, Reactor TTL expiry, untargeted pairing, and protocol-replace verified", .{});
+
+    // -----------------------------------------------------------------------
+    // 5/5: RELAY-ONLY ZERO-UDP PRESERVATION (allow_direct = false)
+    // -----------------------------------------------------------------------
+    {
+        var ro_host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .path_policy = .{ .allow_direct = false, .allow_relay = true },
+        });
+        defer {
+            ro_host.shutdown();
+            checkZeroLeaks(&ro_host, "relay-only-host") catch unreachable;
+            ro_host.deinit();
+        }
+        var ro_rec = OriginRecorder{ .io = io };
+        try ro_host.registerProtocol(pair_inv_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &ro_rec,
+            .allowed_origin = .any,
+        });
+        try ro_host.attachRelayHost(relay_cfg_managed);
+        // Zero direct addresses exported (no UDP socket created!)
+        const ro_addr = try ro_host.address();
+        if (ro_addr.directEndpoints().len != 0) return error.RelayOnlyExportedDirectAddress;
+        // Both sync & async Direct pairing window APIs MUST fail closed with `PathPolicyDenied`!
+        if (ro_host.openDirectPairingWindow(.{ .alpn = pair_inv_alpn, .ttl_ms = 5000 }) != error.PathPolicyDenied) {
+            return error.RelayOnlyAllowedDirectWindow;
+        }
+        if (ro_host.submitOpenDirectPairingWindow(.{ .alpn = pair_inv_alpn, .ttl_ms = 5000 }) != error.PathPolicyDenied) {
+            return error.RelayOnlyAllowedAsyncDirectWindow;
+        }
+        // Existing F2 Relay invite still works cleanly on the Relay-only Endpoint!
+        const ro_inv = try ro_host.openRelayInvite(.{ .alpn = pair_inv_alpn, .ttl_ms = 5000 });
+        try ro_host.closeRelayInvite(ro_inv.invite_id, .{});
+    }
+    try printLine(io, "PASS 5/5 Relay-only zero-UDP denies Direct pairing windows while preserving F2 Relay invites", .{});
     try printLine(io, "PASS_ALL_060_ORIGIN_REPAIR", .{});
 }

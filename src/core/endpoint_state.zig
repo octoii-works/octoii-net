@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const path_policy_mod = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const invite_window = @import("../routing/invite_window.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
 const sync = @import("../runtime/sync.zig");
@@ -94,6 +95,8 @@ pub const EndpointState = struct {
 
     peers: std.AutoHashMapUnmanaged([32]u8, PeerEntry) = .empty,
     protocols: std.StringHashMapUnmanaged(*ProtocolEntry) = .empty,
+    /// Local short-lived Direct UDP pairing & targeted revocation-repair windows (protected by `mutex`).
+    direct_windows: invite_window.DirectWindowMachine = .{},
     /// All active connections registered for lookup/revocation/shutdown.
     all_connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
     /// Intrusive stack-allocated list of in-flight inbound admissions and outbound dials

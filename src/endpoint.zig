@@ -51,6 +51,8 @@ pub const AdmissionInfo = types.AdmissionInfo;
 pub const AdmissionFn = types.AdmissionFn;
 pub const ConnectionOrigin = types.ConnectionOrigin;
 pub const AllowedOrigin = types.AllowedOrigin;
+pub const DirectPairingWindowOptions = types.DirectPairingWindowOptions;
+pub const DirectPairingWindowOpened = types.DirectPairingWindowOpened;
 pub const ConnectionHandlerFn = endpoint_state.ConnectionHandlerFn;
 pub const ProtocolConfig = endpoint_state.ProtocolConfig;
 pub const ConnectOptions = types.ConnectOptions;
@@ -288,6 +290,16 @@ pub const Endpoint = struct {
         return relay_session.closeRelayInvite(st, invite_id, opts);
     }
 
+    pub fn openDirectPairingWindow(self: *Endpoint, opts: DirectPairingWindowOptions) !DirectPairingWindowOpened {
+        const st = self.state orelse return error.EndpointClosed;
+        return admission.openDirectPairingWindow(st, opts);
+    }
+
+    pub fn closeDirectPairingWindow(self: *Endpoint, window_id: u64) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        return admission.closeDirectPairingWindow(st, window_id);
+    }
+
     pub fn selectPeerPath(self: *Endpoint, peer: PeerId, kind: path.Kind) !void {
         const st = self.state orelse return error.EndpointClosed;
         return relay_session.selectPeerPath(st, peer, kind);
@@ -457,6 +469,22 @@ pub const Endpoint = struct {
     ) (SubmitError || error{InvalidInviteId})!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitCloseRelayInvite(st, invite_id, opts);
+    }
+
+    pub fn submitOpenDirectPairingWindow(
+        self: *Endpoint,
+        opts: DirectPairingWindowOptions,
+    ) !OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitOpenDirectPairingWindow(st, opts);
+    }
+
+    pub fn submitCloseDirectPairingWindow(
+        self: *Endpoint,
+        window_id: u64,
+    ) (SubmitError || error{InvalidInviteId})!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitCloseDirectPairingWindow(st, window_id);
     }
 
     pub fn submitShutdown(self: *Endpoint) SubmitError!OpId {

@@ -627,6 +627,46 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
     hashTrace(&hasher, 7, 2, 42, 0);
     summary.trace_records += 1;
 
+    // 6. DirectWindowMachine deterministic replay (0.6.0 same-port Direct pairing & targeted repair):
+    //    exact (target_peer, alpn, protocol_generation, rev_seq) matching, exact `now >= expires_ns`,
+    //    second-revocation invalidation, protocol replacement, and conflict/quota bounds.
+    var dwm = invite_window.DirectWindowMachine{};
+    const d_target = PeerId{ .bytes = @splat(0x71) };
+    const d_other = PeerId{ .bytes = @splat(0x72) };
+    const d_open1 = try dwm.open(host_peer, "octoii.pair.dir/1", 1, 1000, d_target, 5, clock.now_ns);
+    if (!d_open1.targeted_repair) return error.ExpectedTargetedDirectWindow;
+    // Duplicate active (alpn, target) MUST fail with InviteConflict.
+    if (dwm.open(host_peer, "octoii.pair.dir/1", 1, 1000, d_target, 5, clock.now_ns) != error.InviteConflict) {
+        return error.ExpectedDirectWindowConflict;
+    }
+    // Wrong peer, wrong ALPN, wrong protocol generation, and wrong rev_seq MUST fail to match.
+    if (dwm.matchInbound(d_other, "octoii.pair.dir/1", 1, clock.now_ns + 100, true, 5) != null) return error.WrongPeerMatchedDirectWindow;
+    if (dwm.matchInbound(d_target, "octoii.svc/1", 1, clock.now_ns + 100, true, 5) != null) return error.WrongAlpnMatchedDirectWindow;
+    if (dwm.matchInbound(d_target, "octoii.pair.dir/1", 2, clock.now_ns + 100, true, 5) != null) return error.WrongGenMatchedDirectWindow;
+    if (dwm.matchInbound(d_target, "octoii.pair.dir/1", 1, clock.now_ns + 100, true, 6) != null) return error.WrongRevSeqMatchedDirectWindow;
+    // Exact match succeeds before expiry; exact expiry boundary rejects.
+    const d_match = dwm.matchInbound(d_target, "octoii.pair.dir/1", 1, d_open1.expires_ns - 1, true, 5) orelse return error.ExpectedDirectWindowMatch;
+    if (d_match.window_id != d_open1.window_id or !d_match.targeted_repair) return error.BadDirectWindowMatch;
+    if (dwm.matchInbound(d_target, "octoii.pair.dir/1", 1, d_open1.expires_ns, true, 5) != null) return error.ExpiredDirectWindowMatched;
+    summary.exact_boundary_expiries += 1;
+
+    // Second revocation invalidates active targeted Direct window immediately.
+    var d_inv: [invite_window.max_local_invites]u64 = undefined;
+    const d_rev_n = dwm.invalidateForPeer(d_target, &d_inv);
+    if (d_rev_n != 1 or d_inv[0] != d_open1.window_id) return error.DirectWindowSecondRevokeFailed;
+    summary.second_revoke_invalidations += 1;
+
+    // Untargeted Direct window invalidated cleanly on protocol-generation replacement.
+    const d_open2 = try dwm.open(host_peer, "octoii.pair.dir/1", 2, 2000, null, 0, clock.now_ns);
+    if (dwm.matchInbound(d_other, "octoii.pair.dir/1", 2, clock.now_ns + 10, false, null) == null) return error.UntargetedDirectWindowFailed;
+    if (dwm.matchInbound(d_target, "octoii.pair.dir/1", 2, clock.now_ns + 10, true, 6) != null) return error.RevokedPeerMatchedUntargetedDirectWindow;
+    const d_rep_n = dwm.invalidateForProtocol("octoii.pair.dir/1", 3, &d_inv);
+    if (d_rep_n != 1 or d_inv[0] != d_open2.window_id) return error.DirectWindowProtocolReplaceFailed;
+    if (dwm.nextDeadlineNs() != null) return error.DirectWindowLeak;
+    summary.total_turns += 1;
+    hashTrace(&hasher, 8, d_open1.window_id, d_open2.window_id, d_rev_n + d_rep_n);
+    summary.trace_records += 1;
+
     summary.pre_confirm_forward_violations = obs.pre_confirm_forward_violations;
     summary.double_claim_violations = obs.double_claim_violations;
     summary.wrong_target_violations = obs.wrong_target_violations;

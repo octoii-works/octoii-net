@@ -2,6 +2,7 @@
 const std = @import("std");
 const reactor = @import("../runtime/reactor.zig");
 const path = @import("../routing/path.zig");
+const invite_window = @import("../routing/invite_window.zig");
 const openssl = @import("../transport/openssl.zig");
 const net_if = @import("../transport/net_if.zig");
 const types = @import("types.zig");
@@ -281,9 +282,11 @@ fn teardownResources(self: *EndpointState, snapshot: *std.ArrayListUnmanaged(*Co
         session.detachAndFree(self);
     }
 
-    // Clear protocol accept queues (dropping queue refs).
+    // Clear protocol accept queues (dropping queue refs) and invalidate all local Direct windows.
     {
         self.mutex.lockUncancelable(self.io);
+        var dropped_wids: [invite_window.max_local_invites]u64 = undefined;
+        _ = self.direct_windows.invalidateAll(&dropped_wids);
         var it = self.protocols.valueIterator();
         while (it.next()) |entry_ptr| {
             for (entry_ptr.*.accept_queue.items) |conn| {

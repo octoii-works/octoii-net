@@ -504,7 +504,7 @@ pub fn stepListenerLocked(
 
             // Derive immutable connection provenance strictly from actual ingress before
             // invoking any admission callback or queueing.
-            const inbound_origin: types.ConnectionOrigin = if (p.ephemeral_route) |r|
+            var inbound_origin: types.ConnectionOrigin = if (p.ephemeral_route) |r|
                 if (r.isInviteRoute())
                     .{ .relay_invite = .{
                         .invite_id = r.invite_id,
@@ -530,16 +530,35 @@ pub fn stepListenerLocked(
                 }
                 break :blk_orig .{ .direct = {} };
             };
+            var direct_window_expires_ns: i96 = 0;
 
             if (newly_ready_count.* < newly_ready.len) {
                 const maybe_slot: ?*InboundAdmissionSlot = blk: {
                     ep.mutex.lockUncancelable(ep.io);
                     defer ep.mutex.unlock(ep.io);
-                    if (ep.isClosing() or ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, true, now_ns)) {
+                    if (ep.isClosing()) break :blk null;
+                    const pentry = ep.protocols.get(sel_alpn) orelse break :blk null;
+                    if (pentry.removed) break :blk null;
+
+                    // On ordinary Direct UDP ingress, check whether a local short-lived Direct
+                    // pairing or targeted revocation-repair window matches `(peer_id, sel_alpn, gen)`.
+                    if (p.ephemeral_route == null and inbound_origin == .direct) {
+                        const cur_rev = ep.currentRevokeSeqLocked(peer_id);
+                        const is_rev = cur_rev != null;
+                        if (ep.direct_windows.matchInbound(peer_id, sel_alpn, pentry.generation, now_ns, is_rev, cur_rev)) |wm| {
+                            inbound_origin = .{ .direct_window = .{
+                                .window_id = wm.window_id,
+                                .protocol_generation = wm.protocol_generation,
+                                .targeted_repair = wm.targeted_repair,
+                            } };
+                            direct_window_expires_ns = wm.expires_ns;
+                        }
+                    }
+
+                    if (!admission_policy.originMatches(pentry.config.allowed_origin, inbound_origin.kind())) {
                         break :blk null;
                     }
-                    const pentry = ep.protocols.get(sel_alpn) orelse break :blk null;
-                    if (pentry.removed or !admission_policy.originMatches(pentry.config.allowed_origin, inbound_origin.kind())) {
+                    if (ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, inbound_origin, true, now_ns)) {
                         break :blk null;
                     }
                     break :blk ep.acquireInboundSlotLocked(l, peer_id);
@@ -557,6 +576,7 @@ pub fn stepListenerLocked(
                     .slot = slot,
                     .ephemeral_route = p.ephemeral_route,
                     .origin = inbound_origin,
+                    .direct_window_expires_ns = direct_window_expires_ns,
                     .alpn_buf = undefined,
                     .alpn_len = @intCast(sel_alpn.len),
                 };
@@ -874,6 +894,9 @@ fn reactorLoop(ep: *EndpointState) void {
         if (async_step.did_work) any_work = true;
         merged_dl = mergeDeadline(merged_dl, async_api.nextDeadlineNs(ep));
 
+        const dw_dl = admission.stepDirectWindowsOnReactor(ep, now_ns);
+        merged_dl = mergeDeadline(merged_dl, dw_dl);
+
         const drained_post = ep.cmd_queue.drainBatch(ep.io, cmd.default_drain_batch_limit);
         if (drained_post.drained > 0) any_work = true;
 
@@ -959,6 +982,7 @@ fn reactorLoop(ep: *EndpointState) void {
                                 a.ready.slot,
                                 a.ready.ephemeral_route,
                                 a.ready.origin,
+                                a.ready.direct_window_expires_ns,
                             );
                         }
                     }.run, .{args}) catch {
