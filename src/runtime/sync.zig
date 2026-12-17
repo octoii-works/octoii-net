@@ -487,3 +487,122 @@ test "CancelToken.cancel() is isolated from 1024 unrelated active tokens and pau
     try std.testing.expect(!unrelated_toks[unrelated_n - 1].isCanceled());
     try g.await(io);
 }
+
+/// Bounded lock-free snapshot box for plain value types (`T` must contain no borrowed pointers).
+/// - Readers (`tryRead`) NEVER acquire any mutex, NEVER block, perform only atomic word reads
+///   guarded by an even/odd sequence counter (seqlock), and return `error.Busy` after a strictly
+///   bounded retry budget (`max_read_tries`) if a writer is concurrently mid-publish.
+/// - Writers (`publish`) serialize via an internal leaf `std.Io.Mutex` held only across a few
+///   nanoseconds of atomic word stores (never nested with any other lock) and return `true`
+///   strictly when the published value actually changed (ignoring struct padding via `std.meta.eql`).
+pub fn SeqBox(comptime T: type, comptime default_value: T) type {
+    const byte_len = @sizeOf(T);
+    const word_count = (byte_len + @sizeOf(u64) - 1) / @sizeOf(u64);
+    return struct {
+        const Self = @This();
+        pub const max_read_tries: usize = 4;
+
+        write_mu: std.Io.Mutex = .init,
+        seq: std.atomic.Value(u64) = .init(0),
+        words: [word_count]std.atomic.Value(u64) = @splat(.init(0)),
+        has_value: std.atomic.Value(bool) = .init(false),
+        last_value: T = default_value,
+        last_initialized: bool = false,
+
+        /// Publish a new snapshot. Returns `true` iff the value changed from the last published
+        /// snapshot (allowing callers to suppress redundant wakeups).
+        pub fn publish(self: *Self, io: std.Io, value: T) bool {
+            self.write_mu.lockUncancelable(io);
+            defer self.write_mu.unlock(io);
+
+            if (self.last_initialized and std.meta.eql(self.last_value, value)) {
+                return false;
+            }
+            var raw: [word_count]u64 = @splat(0);
+            if (byte_len > 0) {
+                const src = std.mem.asBytes(&value);
+                const dst = std.mem.sliceAsBytes(&raw)[0..byte_len];
+                @memcpy(dst, src);
+            }
+
+            const s0 = self.seq.load(.monotonic);
+            std.debug.assert((s0 & 1) == 0);
+            self.seq.store(s0 + 1, .release);
+            for (0..word_count) |i| {
+                self.words[i].store(raw[i], .release);
+            }
+            self.has_value.store(true, .release);
+            self.seq.store(s0 + 2, .release);
+
+            self.last_value = value;
+            self.last_initialized = true;
+            return true;
+        }
+
+        /// Bounded non-blocking lock-free read. Never waits on any lock.
+        /// Returns `error.Busy` only when a writer is actively publishing across all `max_read_tries`.
+        pub fn tryRead(self: *const Self) error{Busy}!T {
+            var attempt: usize = 0;
+            while (attempt < max_read_tries) : (attempt += 1) {
+                const s1 = self.seq.load(.acquire);
+                if ((s1 & 1) != 0) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                if (s1 == 0 and !self.has_value.load(.acquire)) {
+                    return default_value;
+                }
+                var raw: [word_count]u64 = @splat(0);
+                for (0..word_count) |i| {
+                    raw[i] = self.words[i].load(.acquire);
+                }
+                const s2 = self.seq.load(.acquire);
+                if (s1 == s2) {
+                    var out: T = undefined;
+                    if (byte_len > 0) {
+                        @memcpy(std.mem.asBytes(&out), std.mem.sliceAsBytes(&raw)[0..byte_len]);
+                    }
+                    return out;
+                }
+                std.atomic.spinLoopHint();
+            }
+            return error.Busy;
+        }
+    };
+}
+
+test "SeqBox publishes atomically, deduplicates unchanged values, and returns Busy under odd-seq contention" {
+    const io = std.testing.io;
+    const Snap = struct {
+        phase: u8,
+        gen: u64,
+        rtt: ?u64,
+    };
+    var box = SeqBox(?Snap, null){};
+
+    // Default read before any publish returns `null`.
+    try std.testing.expectEqual(@as(?Snap, null), try box.tryRead());
+
+    // First publish returns true; duplicate publish returns false (no spurious wake).
+    const s1 = Snap{ .phase = 1, .gen = 7, .rtt = 1234 };
+    try std.testing.expect(box.publish(io, s1));
+    try std.testing.expect(!box.publish(io, s1));
+    try std.testing.expectEqual(@as(?Snap, s1), try box.tryRead());
+
+    // Changed value returns true and is immediately visible lock-free.
+    const s2 = Snap{ .phase = 2, .gen = 8, .rtt = null };
+    try std.testing.expect(box.publish(io, s2));
+    try std.testing.expectEqual(@as(?Snap, s2), try box.tryRead());
+
+    // Publishing null clears cleanly and deduplicates repeated null.
+    try std.testing.expect(box.publish(io, null));
+    try std.testing.expect(!box.publish(io, null));
+    try std.testing.expectEqual(@as(?Snap, null), try box.tryRead());
+
+    // Simulated mid-publish odd sequence returns `error.Busy` strictly within bounded tries.
+    const cur = box.seq.load(.acquire);
+    box.seq.store(cur + 1, .release);
+    try std.testing.expectError(error.Busy, box.tryRead());
+    box.seq.store(cur + 2, .release);
+    try std.testing.expectEqual(@as(?Snap, null), try box.tryRead());
+}

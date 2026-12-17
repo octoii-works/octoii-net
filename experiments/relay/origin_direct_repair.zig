@@ -434,7 +434,7 @@ pub fn main(init: std.process.Init) !void {
         try srv_r2.await(io);
     }
     }
-    try printLine(io, "PASS 1/5 mixed Direct UDP + managed Relay + F2 invite on single Host; wrong-entry rejected pre-callback; gen 1->2 provenance verified", .{});
+    try printLine(io, "PASS 1/7 mixed Direct UDP + managed Relay + F2 invite on single Host; wrong-entry rejected pre-callback; gen 1->2 provenance verified", .{});
 
     // -----------------------------------------------------------------------
     // 2/2: Live path switch (Relay -> Direct -> Relay via AutoPath / selectPath)
@@ -546,7 +546,7 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.eql(u8, rx[0..rn], "after-relay-fallback")) return error.EchoMismatch;
         try srv_sw_fut.await(io);
     }
-    try printLine(io, "PASS 2/5 live path switch (Relay <-> Direct) preserved stream continuity and immutable Connection.origin()", .{});
+    try printLine(io, "PASS 2/7 live path switch (Relay <-> Direct) preserved stream continuity and immutable Connection.origin()", .{});
 
     // -----------------------------------------------------------------------
     // 3/5: SAME-PORT DIRECT TARGETED REPAIR WINDOW + DISK PERSISTENCE +
@@ -885,7 +885,7 @@ pub fn main(init: std.process.Init) !void {
         try srv_r_fut.await(io);
         try host_restarted.closeDirectPairingWindow(w_restarted.window_id);
     }
-    try printLine(io, "PASS 3/5 same-port Direct targeted repair window, disk persistence, sibling continuity, and restart non-revival verified", .{});
+    try printLine(io, "PASS 3/7 same-port Direct targeted repair window, disk persistence, sibling continuity, and restart non-revival verified", .{});
 
     // -----------------------------------------------------------------------
     // 4/5: SECOND REVOKE IMMEDIATE TEARDOWN + REACTOR EXPIRY + PROTOCOL REPLACE
@@ -1052,7 +1052,7 @@ pub fn main(init: std.process.Init) !void {
         sib2_st.finishWrite() catch {};
         try sib2_fut.await(io);
     }
-    try printLine(io, "PASS 4/5 Direct window second-revoke teardown, Reactor TTL expiry, untargeted pairing, and protocol-replace verified", .{});
+    try printLine(io, "PASS 4/7 Direct window second-revoke teardown, Reactor TTL expiry, untargeted pairing, and protocol-replace verified", .{});
 
     // -----------------------------------------------------------------------
     // 5/5: RELAY-ONLY ZERO-UDP PRESERVATION (allow_direct = false)
@@ -1088,6 +1088,408 @@ pub fn main(init: std.process.Init) !void {
         const ro_inv = try ro_host.openRelayInvite(.{ .alpn = pair_inv_alpn, .ttl_ms = 5000 });
         try ro_host.closeRelayInvite(ro_inv.invite_id, .{});
     }
-    try printLine(io, "PASS 5/5 Relay-only zero-UDP denies Direct pairing windows while preserving F2 Relay invites", .{});
+    try printLine(io, "PASS 5/7 Relay-only zero-UDP denies Direct pairing windows while preserving F2 Relay invites", .{});
+
+    // -----------------------------------------------------------------------
+    // 6/7: SINGLE-LOOP NON-BLOCKING STATUS OBSERVATION (HostWaker OS pipe +
+    //      poll, zero re-entrancy): Relay connecting -> online gen 1 -> sync
+    //      rev 1 -> Relay restart -> online gen 2 -> resync rev 2, PLUS live
+    //      dual-path tryPathStatus() (.relay -> .direct -> .relay) keeping
+    //      existing stream open & immutable origin()!
+    // -----------------------------------------------------------------------
+    {
+        const WakePipe = struct {
+            rd: std.posix.fd_t,
+            wr: std.posix.fd_t,
+            wakes: std.atomic.Value(u32) = .init(0),
+
+            fn open() !@This() {
+                var fds: [2]std.posix.fd_t = .{ -1, -1 };
+                if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+                const nb: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+                for (fds) |fd| {
+                    const fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+                    if (fl < 0 or std.c.fcntl(fd, std.c.F.SETFL, fl | nb) < 0) return error.PipeFailed;
+                }
+                return .{ .rd = fds[0], .wr = fds[1] };
+            }
+            fn close(self: *@This()) void {
+                _ = std.c.close(self.rd);
+                _ = std.c.close(self.wr);
+            }
+            fn wakeFn(raw: ?*anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = self.wakes.fetchAdd(1, .acq_rel);
+                var b: [1]u8 = .{1};
+                _ = std.c.write(self.wr, &b, 1);
+            }
+            fn waitMs(self: *@This(), timeout_ms: i32) void {
+                var pfd = [_]std.c.pollfd{.{ .fd = self.rd, .events = std.c.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, timeout_ms);
+                var drain_b: [64]u8 = undefined;
+                while (std.c.read(self.rd, &drain_b, drain_b.len) > 0) {}
+            }
+        };
+
+        var wp = try WakePipe.open();
+        defer wp.close();
+
+        var obs_host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            obs_host.setHostWaker(null) catch {};
+            obs_host.shutdown();
+            checkZeroLeaks(&obs_host, "obs-host") catch unreachable;
+            obs_host.deinit();
+        }
+        var obs_rec = OriginRecorder{ .io = io };
+        try obs_host.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &obs_rec,
+            .allowed_origin = .any,
+        });
+        try obs_host.setHostWaker(.{ .ctx = &wp, .wake_fn = WakePipe.wakeFn });
+
+        // 6a. Non-blocking submitAttachRelayHost -> observe online gen 1 via HostWaker + tryRelayStatus!
+        const att_op = try obs_host.submitAttachRelayHost(relay_cfg_managed);
+        var evs: [8]net.EndpointEvent = undefined;
+        var att_done = false;
+        var saw_status_changed = false;
+        const dl1 = std.Io.Clock.awake.now(io).nanoseconds + 6000 * std.time.ns_per_ms;
+        while (!att_done) {
+            const dr = obs_host.drainEvents(&evs);
+            if (dr.status_changed) saw_status_changed = true;
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(att_op)) {
+                    if (ev.op_completed.result != .relay_host_attached) return error.ExpectedRelayHostAttached;
+                    att_done = true;
+                }
+            }
+            if (!att_done and !dr.has_more and !dr.contended and obs_host.rearmHostWaker()) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
+                wp.waitMs(200);
+            }
+        }
+        const rs_g1 = (try obs_host.tryRelayStatus()) orelse return error.MissingTryRelayStatusGen1;
+        const mc_g1 = rs_g1.managed_contacts orelse return error.MissingManagedStatusGen1;
+        if (rs_g1.phase != .online or rs_g1.generation != 1 or mc_g1.bound_lease_id == 0) {
+            return error.BadTryRelayStatusGen1;
+        }
+        const ver_g1 = obs_host.statusVersion();
+        if (ver_g1 == 0 or !saw_status_changed) return error.MissingStatusChangeSignalGen1;
+
+        // 6b. Non-blocking submitSyncRelayContacts(rev=1) -> observe applied_revision == 1!
+        const sync_op1 = try obs_host.submitSyncRelayContacts(1, &.{dual_peer}, .{ .timeout_ms = 5000 });
+        var sync1_done = false;
+        while (!sync1_done) {
+            const dr = obs_host.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(sync_op1)) {
+                    const r = ev.op_completed.result.relay_contacts_synced;
+                    if (r.applied_revision != 1 or r.contact_count != 1) return error.BadAsyncSync1;
+                    sync1_done = true;
+                }
+            }
+            if (!sync1_done and !dr.has_more and !dr.contended and obs_host.rearmHostWaker()) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
+                wp.waitMs(200);
+            }
+        }
+        const rs_s1 = (try obs_host.tryRelayStatus()) orelse return error.MissingTryRelayStatusSync1;
+        if (rs_s1.managed_contacts.?.applied_revision != 1 or obs_host.statusVersion() <= ver_g1) {
+            return error.TryRelayStatusMissedSync1;
+        }
+
+        // 6c. Restart managed Relay -> observe recovery to gen 2 (applied_revision drops to 0 on new lease!)
+        //     strictly via HostWaker wakeups + tryRelayStatus() (zero blocking status calls!).
+        const ver_before_restart = obs_host.statusVersion();
+        try sendCmdAndWaitAck(io, "CMD:RESTART_MANAGED_RELAY", "OK:RESTARTED");
+        var saw_gen2_unsynced = false;
+        const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 6000 * std.time.ns_per_ms;
+        while (!saw_gen2_unsynced) {
+            const dr = obs_host.drainEvents(&evs);
+            if (dr.status_changed or obs_host.statusVersion() != ver_before_restart) {
+                if (try obs_host.tryRelayStatus()) |st_now| {
+                    if (st_now.phase == .online and st_now.generation >= 2) {
+                        if (st_now.managed_contacts) |mc_now| {
+                            if (mc_now.bound_lease_id != 0 and mc_now.applied_revision == 0) {
+                                saw_gen2_unsynced = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!saw_gen2_unsynced and !dr.has_more and !dr.contended and obs_host.rearmHostWaker()) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
+                wp.waitMs(200);
+            }
+        }
+
+        // Re-sync rev 2 on gen 2 -> observe applied_revision == 2 non-blockingly!
+        const sync_op2 = try obs_host.submitSyncRelayContacts(2, &.{dual_peer}, .{ .timeout_ms = 5000 });
+        var sync2_done = false;
+        while (!sync2_done) {
+            const dr = obs_host.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(sync_op2)) {
+                    const r = ev.op_completed.result.relay_contacts_synced;
+                    if (r.applied_revision != 2) return error.BadAsyncSync2;
+                    sync2_done = true;
+                }
+            }
+            if (!sync2_done and !dr.has_more and !dr.contended and obs_host.rearmHostWaker()) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
+                wp.waitMs(200);
+            }
+        }
+        const rs_s2 = (try obs_host.tryRelayStatus()) orelse return error.MissingTryRelayStatusSync2;
+        if (rs_s2.generation < 2 or rs_s2.managed_contacts.?.applied_revision != 2) {
+            return error.TryRelayStatusMissedSync2;
+        }
+        if (wp.wakes.load(.acquire) == 0) return error.ExpectedHostWakerFires;
+
+        // 6d. Dual-path live switch observed non-blockingly via `tryPathStatus()` + `status_changed`:
+        //     stream stays open across Relay -> Direct -> Relay while `origin()` stays immutable!
+        var wp2 = try WakePipe.open();
+        defer wp2.close();
+        var srv_obs = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            srv_obs.shutdown();
+            checkZeroLeaks(&srv_obs, "srv-obs") catch unreachable;
+            srv_obs.deinit();
+        }
+        var cli_obs = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = dual_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            cli_obs.setHostWaker(null) catch {};
+            cli_obs.shutdown();
+            checkZeroLeaks(&cli_obs, "cli-obs") catch unreachable;
+            cli_obs.deinit();
+        }
+        var srv_obs_rec = OriginRecorder{ .io = io };
+        try srv_obs.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &srv_obs_rec,
+            .allowed_origin = .any,
+        });
+        try cli_obs.setHostWaker(.{ .ctx = &wp2, .wake_fn = WakePipe.wakeFn });
+        const srv_obs_local = (try srv_obs.address()).directEndpoints()[0].address;
+        const cli_obs_bind = try cli_obs.prepareOutbound(.ip4);
+        const cli_obs_local = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = cli_obs_bind.ip4.port } };
+        try srv_obs.attachRelay(.{
+            .address = static_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, .{ .remote = dual_peer, .logical = cli_obs_local, .role = .listener, .initial = .relay });
+        try cli_obs.attachRelayPeers(.{
+            .address = static_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, &.{.{ .remote = host_peer, .listen_address = srv_obs_local, .dial_address = srv_obs_local, .initial = .relay }});
+        try cli_obs.enrollPeer(host_peer, &.{.{ .address = srv_obs_local }});
+
+        var srv_echo_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                defer st.close();
+                var b: [64]u8 = undefined;
+                while (true) {
+                    const n = st.readWithOptions(&b, .{ .timeout_ms = 3000 }) catch break;
+                    if (n == 0) break;
+                    st.writeAllWithOptions(b[0..n], .{ .timeout_ms = 3000 }) catch break;
+                }
+            }
+        }.run, .{&srv_obs});
+
+        var cc = try cli_obs.connectWithOptions(host_peer, svc_alpn, .{ .timeout_ms = 4000 });
+        defer cc.close();
+        const cc_orig = cc.origin() orelse return error.MissingOrigin;
+        if (cc_orig != .relay) return error.ExpectedRelayOrigin;
+        if (((try cc.tryPathStatus()) orelse return error.MissingTryPathStatus).active != .relay) return error.ExpectedRelayTryPath;
+
+        var st = try cc.openStream();
+        defer st.close();
+        try st.writeAllWithOptions("obs-relay-1", .{ .timeout_ms = 2000 });
+        var rx: [64]u8 = undefined;
+        var rn = try st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+        if (!std.mem.eql(u8, rx[0..rn], "obs-relay-1")) return error.EchoMismatch;
+
+        // Clear dirty flag and switch Relay -> Direct -> verify `status_changed` + `tryPathStatus().active == .direct`!
+        _ = cli_obs.drainEvents(&evs);
+        const v_pre_sw = cli_obs.statusVersion();
+        try srv_obs.selectPath(.direct);
+        try cli_obs.selectPath(.direct);
+        const dr_sw = cli_obs.drainEvents(&evs);
+        if (!dr_sw.status_changed or cli_obs.statusVersion() <= v_pre_sw) return error.ExpectedPathSwitchStatusChange;
+        if (((try cc.tryPathStatus()) orelse return error.MissingTryPathStatus).active != .direct) return error.ExpectedDirectTryPath;
+        if (!cc_orig.eql(cc.origin().?)) return error.OriginMutated;
+
+        try st.writeAllWithOptions("obs-direct-2", .{ .timeout_ms = 2000 });
+        rn = try st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+        if (!std.mem.eql(u8, rx[0..rn], "obs-direct-2")) return error.EchoMismatch;
+
+        // Switch Direct -> Relay -> verify `status_changed` + `tryPathStatus().active == .relay` on SAME open stream!
+        const v_pre_fb = cli_obs.statusVersion();
+        try srv_obs.selectPath(.relay);
+        try cli_obs.selectPath(.relay);
+        const dr_fb = cli_obs.drainEvents(&evs);
+        if (!dr_fb.status_changed or cli_obs.statusVersion() <= v_pre_fb) return error.ExpectedPathFallbackStatusChange;
+        if (((try cc.tryPathStatus()) orelse return error.MissingTryPathStatus).active != .relay) return error.ExpectedRelayTryPathFallback;
+
+        try st.writeAllWithOptions("obs-relay-3", .{ .timeout_ms = 2000 });
+        try st.finishWrite();
+        rn = try st.readWithOptions(&rx, .{ .timeout_ms = 2000 });
+        if (!std.mem.eql(u8, rx[0..rn], "obs-relay-3")) return error.EchoMismatch;
+        try srv_echo_fut.await(io);
+    }
+    try printLine(io, "PASS 6/7 single-loop HostWaker non-blocking Relay & dual-path observation verified across gen 1->2 & path switches", .{});
+
+    // -----------------------------------------------------------------------
+    // 7/7: ORDINARY DIRECT DISCONNECT + FRESH AUTHENTICATED RE-DIAL
+    //      (ZERO AUTOMATIC REPLAY OF UNACKNOWLEDGED DATA!)
+    // -----------------------------------------------------------------------
+    {
+        var d_srv1 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        const d_addr = try d_srv1.address();
+        const d_port: u16 = switch (d_addr.directEndpoints()[0].address) {
+            .ip4 => |a| a.port,
+            .ip6 => |a| a.port,
+        };
+        var d_rec1 = OriginRecorder{ .io = io };
+        try d_srv1.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &d_rec1,
+            .allowed_origin = .direct_only,
+        });
+
+        var d_cli = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = direct_id,
+        });
+        defer {
+            d_cli.shutdown();
+            checkZeroLeaks(&d_cli, "direct-redial-cli") catch unreachable;
+            d_cli.deinit();
+        }
+
+        // 7a. Establish ordinary Direct connection, exchange msg-1, then abruptly shut down server!
+        var srv1_stop = std.atomic.Value(bool).init(false);
+        var srv1_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, io_v: std.Io, stop: *std.atomic.Value(bool)) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                defer st.close();
+                var b: [64]u8 = undefined;
+                const n = try st.readWithOptions(&b, .{ .timeout_ms = 3000 });
+                if (!std.mem.eql(u8, b[0..n], "direct-msg-1")) return error.BadMsg1;
+                try st.writeAllWithOptions("ack-msg-1", .{ .timeout_ms = 3000 });
+                while (!stop.load(.acquire)) {
+                    io_v.sleep(.fromMilliseconds(2), .awake) catch break;
+                }
+            }
+        }.run, .{ &d_srv1, io, &srv1_stop });
+
+        var c1 = try d_cli.connectAddressWithOptions(d_addr, svc_alpn, .{ .timeout_ms = 4000 });
+        const c1_orig = c1.origin() orelse return error.MissingOrigin;
+        if (c1_orig != .direct) return error.ExpectedDirectOrigin;
+        if (((try c1.tryPathStatus()) orelse return error.MissingTryPathStatus).active != .direct) return error.ExpectedDirectTryPath;
+        var s1 = try c1.openStream();
+        try s1.writeAllWithOptions("direct-msg-1", .{ .timeout_ms = 3000 });
+        var rx: [64]u8 = undefined;
+        const rn1 = try s1.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        if (!std.mem.eql(u8, rx[0..rn1], "ack-msg-1")) return error.BadAck1;
+
+        // Watch connection loss non-blockingly and shut down server 1!
+        const watch_op = try d_cli.submitWatchConnection(&c1);
+        srv1_stop.store(true, .release);
+        d_srv1.shutdown();
+        srv1_fut.await(io) catch {};
+        checkZeroLeaks(&d_srv1, "direct-redial-srv1") catch unreachable;
+        d_srv1.deinit();
+
+        // Attempt an unacknowledged write on the dead Direct connection -> MUST NOT be auto-replayed!
+        s1.writeAllWithOptions("unacked-must-not-replay", .{ .timeout_ms = 400 }) catch {};
+        var evs: [8]net.EndpointEvent = undefined;
+        var saw_lost = false;
+        const dl_lost = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        while (!saw_lost) {
+            const dr = d_cli.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| {
+                if (ev.op_completed.op_id.eql(watch_op)) {
+                    if (ev.op_completed.result != .connection_watch or
+                        ev.op_completed.result.connection_watch != .connection_lost)
+                    {
+                        return error.ExpectedConnectionLostWatch;
+                    }
+                    saw_lost = true;
+                }
+            }
+            if (!saw_lost) {
+                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_lost) return error.DeadlineExceeded;
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+        s1.close();
+        c1.close();
+        if (try c1.tryPathStatus() != null) return error.ClosedDirectConnStillHasPathStatus;
+
+        // 7b. Restart server on the exact same UDP port; application explicitly opens a FRESH
+        //     authenticated Direct connection and sends "direct-msg-2-fresh" -> zero auto-replay!
+        var d_srv2 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", d_port),
+        });
+        defer {
+            d_srv2.shutdown();
+            checkZeroLeaks(&d_srv2, "direct-redial-srv2") catch unreachable;
+            d_srv2.deinit();
+        }
+        var d_rec2 = OriginRecorder{ .io = io };
+        try d_srv2.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &d_rec2,
+            .allowed_origin = .direct_only,
+        });
+        var srv2_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                if ((c.origin() orelse return error.MissingOrigin) != .direct) return error.ExpectedDirectOrigin2;
+                var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                defer st.close();
+                var b: [64]u8 = undefined;
+                const n = try st.readWithOptions(&b, .{ .timeout_ms = 3000 });
+                // Must receive ONLY the fresh application write — NEVER "unacked-must-not-replay"!
+                if (!std.mem.eql(u8, b[0..n], "direct-msg-2-fresh")) return error.UnexpectedReplayOnFreshConn;
+                try st.writeAllWithOptions("ack-msg-2", .{ .timeout_ms = 3000 });
+                try st.finishWrite();
+                var sink: [1]u8 = undefined;
+                _ = st.readWithOptions(&sink, .{ .timeout_ms = 1000 }) catch {};
+            }
+        }.run, .{&d_srv2});
+
+        var c2 = try d_cli.connectAddressWithOptions(d_addr, svc_alpn, .{ .timeout_ms = 4000 });
+        defer c2.close();
+        var s2 = try c2.openStream();
+        defer s2.close();
+        try s2.writeAllWithOptions("direct-msg-2-fresh", .{ .timeout_ms = 3000 });
+        try s2.finishWrite();
+        const rn2 = try s2.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        if (!std.mem.eql(u8, rx[0..rn2], "ack-msg-2")) return error.BadAck2;
+        try srv2_fut.await(io);
+    }
+    try printLine(io, "PASS 7/7 ordinary Direct disconnect reported ConnectionLost with zero automatic replay and fresh re-dial succeeded", .{});
     try printLine(io, "PASS_ALL_060_ORIGIN_REPAIR", .{});
 }

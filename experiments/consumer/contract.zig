@@ -1764,7 +1764,19 @@ fn checkF2InviteLocalContract(io: std.Io, rt: net.Runtime) !void {
     }
     try check(dw_closed, "DirectWindow async close did not settle");
 
-    std.debug.print("[ok] F2 single-use invite & 0.6.0 Direct pairing/repair window public API surface and fail-closed contracts verified\n", .{});
+    // 6. 0.6.0 non-blocking single-loop status observation public API surface (`tryRelayStatus`,
+    //    `tryPathStatus`, `statusVersion`, `DrainResult.status_changed`).
+    const try_rel_fn: *const fn (*const net.Endpoint) error{Busy}!?net.RelayStatus = &net.Endpoint.tryRelayStatus;
+    const status_ver_fn: *const fn (*const net.Endpoint) u64 = &net.Endpoint.statusVersion;
+    const try_path_fn: *const fn (*const net.Connection) error{Busy}!?net.PathStatus = &net.Connection.tryPathStatus;
+    const origin_fn: *const fn (*const net.Connection) ?net.ConnectionOrigin = &net.Connection.origin;
+    _ = .{ try_rel_fn, status_ver_fn, try_path_fn, origin_fn };
+    try check((try dir_host.tryRelayStatus()) == null, "unattached host tryRelayStatus should be null");
+    var dummy_evs: [2]net.EndpointEvent = undefined;
+    const dr_check = dir_host.drainEvents(&dummy_evs);
+    _ = dr_check.status_changed;
+
+    std.debug.print("[ok] F2 single-use invite, 0.6.0 Direct window & non-blocking status observation contracts verified\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {

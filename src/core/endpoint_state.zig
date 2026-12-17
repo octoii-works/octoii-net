@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const path_policy_mod = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const recovery = @import("../routing/recovery.zig");
 const invite_window = @import("../routing/invite_window.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
@@ -97,6 +98,7 @@ pub const EndpointState = struct {
     protocols: std.StringHashMapUnmanaged(*ProtocolEntry) = .empty,
     /// Local short-lived Direct UDP pairing & targeted revocation-repair windows (protected by `mutex`).
     direct_windows: invite_window.DirectWindowMachine = .{},
+    has_direct_windows: std.atomic.Value(bool) = .init(false),
     /// All active connections registered for lookup/revocation/shutdown.
     all_connections: std.ArrayListUnmanaged(*ConnectionState) = .empty,
     /// Intrusive stack-allocated list of in-flight inbound admissions and outbound dials
@@ -125,6 +127,12 @@ pub const EndpointState = struct {
     // so the single per-Endpoint Reactor can multiplex steady-state WSS I/O lock-free.
     relay_session: ?*RelaySession = null,
     relay_session_atomic: std.atomic.Value(?*RelaySession) = .init(null),
+    /// Bounded lock-free non-blocking Relay registration & contact-sync status snapshot
+    /// (`tryRelayStatus`) + coalesced status change/wakeup flags for single-loop hosts.
+    published_relay_status: sync.SeqBox(?recovery.Status, null) = .{},
+    status_seq: std.atomic.Value(u64) = .init(0),
+    status_dirty: std.atomic.Value(bool) = .init(false),
+    status_wake_needed: std.atomic.Value(bool) = .init(false),
     client_v4: ?*ClientEngine = null,
     client_v6: ?*ClientEngine = null,
     listener_atomic: std.atomic.Value(?*ListenerEngine) = .init(null),
@@ -167,6 +175,26 @@ pub const EndpointState = struct {
 
     pub fn signalRelayWake(self: *const EndpointState) void {
         if (self.relay_wake_sig.load(.acquire)) |w| w.signal();
+    }
+
+    pub fn noteStatusChanged(self: *EndpointState) void {
+        _ = self.status_seq.fetchAdd(1, .acq_rel);
+        self.status_dirty.store(true, .seq_cst);
+        self.status_wake_needed.store(true, .seq_cst);
+    }
+
+    pub fn publishRelayStatus(self: *EndpointState, status: ?recovery.Status) void {
+        if (self.published_relay_status.publish(self.io, status)) {
+            self.noteStatusChanged();
+        }
+    }
+
+    /// Trigger coalesced `HostWaker` notification for pending status changes.
+    /// MUST be called strictly OUTSIDE all SDK mutexes (`ep.mutex`, `client_init_mutex`,
+    /// `l.mutex`, `cl.mutex`, `events.mu`) to guarantee zero lock re-entrancy.
+    pub fn flushStatusWake(self: *EndpointState) void {
+        if (!self.status_wake_needed.swap(false, .seq_cst)) return;
+        async_api.triggerStatusWake(self);
     }
 
     pub fn signalAllEngines(self: *EndpointState) void {

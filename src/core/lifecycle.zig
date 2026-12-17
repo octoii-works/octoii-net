@@ -287,6 +287,7 @@ fn teardownResources(self: *EndpointState, snapshot: *std.ArrayListUnmanaged(*Co
         self.mutex.lockUncancelable(self.io);
         var dropped_wids: [invite_window.max_local_invites]u64 = undefined;
         _ = self.direct_windows.invalidateAll(&dropped_wids);
+        self.has_direct_windows.store(false, .release);
         var it = self.protocols.valueIterator();
         while (it.next()) |entry_ptr| {
             for (entry_ptr.*.accept_queue.items) |conn| {

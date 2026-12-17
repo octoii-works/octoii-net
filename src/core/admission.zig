@@ -322,6 +322,7 @@ fn teardownDirectWindowsViaReactor(ep: *EndpointState, window_ids: []const u64, 
 /// down any expired window (`now_ns >= expires_ns`) and returns the exact next monotonic deadline.
 pub fn stepDirectWindowsOnReactor(ep: *EndpointState, now_ns: i96) ?i96 {
     ep.assertReactorWriter();
+    if (!ep.has_direct_windows.load(.acquire)) return null;
     var expired: [invite_window.max_local_invites]u64 = undefined;
     var exp_len: usize = 0;
     var next_dl: ?i96 = null;
@@ -330,6 +331,7 @@ pub fn stepDirectWindowsOnReactor(ep: *EndpointState, now_ns: i96) ?i96 {
         defer ep.mutex.unlock(ep.io);
         exp_len = ep.direct_windows.invalidateExpired(now_ns, &expired);
         next_dl = ep.direct_windows.nextDeadlineNs();
+        ep.has_direct_windows.store(next_dl != null, .release);
     }
     for (expired[0..exp_len]) |wid| {
         teardownDirectWindowOnWriter(ep, wid, error.ConnectionLost);
@@ -379,7 +381,7 @@ pub fn openDirectPairingWindowInternal(
             }
             repair_rev_seq = cur_rev;
         }
-        break :blk try st.direct_windows.open(
+        const res_open = try st.direct_windows.open(
             st.id.peerId(),
             opts.alpn,
             pentry.?.generation,
@@ -388,6 +390,8 @@ pub fn openDirectPairingWindowInternal(
             repair_rev_seq,
             now_ns,
         );
+        st.has_direct_windows.store(true, .release);
+        break :blk res_open;
     };
     if (exp_len > 0) {
         teardownDirectWindowsViaReactor(st, expired[0..exp_len], error.ConnectionLost);
@@ -415,6 +419,7 @@ pub fn closeDirectPairingWindowInternal(st: *EndpointState, window_id: u64) !voi
         defer st.mutex.unlock(st.io);
         if (st.isClosing()) return error.EndpointClosed;
         _ = try st.direct_windows.close(window_id);
+        st.has_direct_windows.store(st.direct_windows.nextDeadlineNs() != null, .release);
         // Mark matching connections closed atomically BEFORE releasing `st.mutex` so
         // concurrent `drainEvents` and `connFenceError` fail closed immediately.
         for (st.all_connections.items) |conn| {
@@ -925,6 +930,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
 
     // Zero-fail atomic commit across `l.connections`, `ep.all_connections`, and delivery target.
     l.connections.appendAssumeCapacity(conn);
+    conn.publishPathStatusLocked();
     if (ephemeral_route) |r| r.ever_connected = true;
     ep.all_connections.appendAssumeCapacity(conn);
     ep.releaseInboundSlotLocked(slot);

@@ -1181,6 +1181,7 @@ pub fn dialSingleCandidateDualCancel(
         if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
         try st.all_connections.append(alloc, conn);
         eng.connections.appendAssumeCapacity(conn);
+        conn.publishPathStatusLocked();
         removePendingDialLocked(eng, &dial);
         dial_registered = false;
     }
@@ -1635,6 +1636,7 @@ pub const AsyncDialMachine = struct {
             if (now_ns >= self.deadline_ns) return error.DeadlineExceeded;
             try ep.all_connections.append(alloc, conn);
             eng.connections.appendAssumeCapacity(conn);
+            conn.publishPathStatusLocked();
             if (slot.dial_registered) {
                 removePendingDialLocked(eng, &slot.dial);
                 slot.dial_registered = false;

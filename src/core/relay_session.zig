@@ -185,8 +185,10 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
         try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
         session.ports_installed = true;
         st.relay_session = session;
+        st.publishRelayStatus(session.status);
         owner.wakeSignal().signal();
     }
+    st.flushStatusWake();
     registration.ready.waitUncancelable(st.io);
     if (st.isClosing()) return error.EndpointClosed;
     if (registration.failure) |err| return err;
@@ -378,8 +380,10 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
         try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
         session.ports_installed = true;
         st.relay_session = session;
+        st.publishRelayStatus(session.status);
         st.reactor_wake.signal();
     }
+    st.flushStatusWake();
     registration.ready.waitUncancelable(st.io);
     if (st.isClosing()) return error.EndpointClosed;
     if (registration.failure) |err| return err;
@@ -434,14 +438,17 @@ pub fn selectPeerPath(st: *EndpointState, peer: PeerId, kind: path.Kind) !void {
         const l = session.listener.?;
         l.mutex.lockUncancelable(st.io);
         lr.choose(kind, .manual);
+        for (l.connections.items) |conn| conn.publishPathStatusLocked();
         l.mutex.unlock(st.io);
     }
     if (slot.client_route) |cr| {
         const cl = session.client.?;
         cl.mutex.lockUncancelable(st.io);
         cr.choose(kind, .manual);
+        for (cl.connections.items) |conn| conn.publishPathStatusLocked();
         cl.mutex.unlock(st.io);
     }
+    st.flushStatusWake();
 }
 
 /// Explicit host selection for a single-peer relay binding.
@@ -1103,6 +1110,7 @@ pub const RelaySession = struct {
         _ = self.recovery_machine.onShutdown();
         self.status = self.recovery_machine.status;
         if (self.contact_sync) |*cs| self.status.managed_contacts = cs.status();
+        ep.publishRelayStatus(null);
         self.pending_liveness_flushes.clear();
         if (self.active_control) |ctrl| {
             self.active_control = null;
@@ -1519,6 +1527,7 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
     _ = session.recovery_machine.onShutdown();
     session.status = session.recovery_machine.status;
     if (session.contact_sync) |*cs| session.status.managed_contacts = cs.status();
+    ep.publishRelayStatus(session.status);
     if (session.backoff_timer_reserved) {
         session.backoff_timer_reserved = false;
         ep.tracker.releaseTimer();
@@ -1946,7 +1955,9 @@ fn syncRecoveryStatus(ep: *EndpointState, session: *RelaySession) void {
     ep.client_init_mutex.lockUncancelable(ep.io);
     session.status = session.recovery_machine.status;
     session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
+    const snap = session.status;
     ep.client_init_mutex.unlock(ep.io);
+    ep.publishRelayStatus(snap);
 }
 
 fn syncBackoffTimerBudget(ep: *EndpointState, session: *RelaySession) void {
@@ -2003,6 +2014,7 @@ fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, 
         if (session.saved) |s| break :blk s.config;
         _ = session.recovery_machine.onDispatchFailed(token, error.InvalidConfig, now_ns, 0);
         session.status = session.recovery_machine.status;
+        ep.publishRelayStatus(session.status);
         break :blk null;
     };
     const cfg = maybe_cfg orelse {
@@ -2251,6 +2263,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                     const epoch = session.network_epoch.load(.acquire);
                     session.status = session.recovery_machine.status;
                     session.status.managed_contacts = null;
+                    const adopted_snap = session.status;
                     session.active_client = res.client;
                     session.active_control = res.control;
                     session.reactor_wss_gen = ic.generation;
@@ -2277,6 +2290,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                     cl.cond.broadcast(io);
                     cl.mutex.unlock(io);
                     ep.client_init_mutex.unlock(io);
+                    ep.publishRelayStatus(adopted_snap);
 
                     if (@import("builtin").is_test) {
                         if (ep.test_after_relay_adopt_fn) |hook| {
@@ -2401,6 +2415,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                             const epoch = session.network_epoch.load(.acquire);
                             session.status = session.recovery_machine.status;
                             session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
+                            ep.publishRelayStatus(session.status);
                             session.active_client = res.client;
                             session.active_control = res.control;
                             session.reactor_wss_gen = ic.generation;
@@ -3338,6 +3353,7 @@ fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registra
     session.ports_installed = true;
     registration.session = session;
     st.relay_session = session;
+    st.publishRelayStatus(session.status);
     st.reactor_wake.signal();
 }
 
@@ -3507,6 +3523,7 @@ fn startScopedDialerSession(
     session.ports_installed = true;
     registration.session = session;
     st.relay_session = session;
+    st.publishRelayStatus(session.status);
     st.reactor_wake.signal();
 }
 

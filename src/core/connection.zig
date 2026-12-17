@@ -5,6 +5,7 @@ const path = @import("../routing/path.zig");
 const path_policy = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const budget = @import("../runtime/budget.zig");
+const sync = @import("../runtime/sync.zig");
 const cmd = @import("../runtime/cmd.zig");
 const ice = @import("../ice/agent.zig");
 const control = @import("../ice/control.zig");
@@ -82,6 +83,9 @@ pub const ConnectionState = struct {
     protected_cap_wait: std.atomic.Value(bool) = .init(false),
     active_accept_stream_ops: std.atomic.Value(u32) = .init(0),
     accept_stream_cap_wait: std.atomic.Value(bool) = .init(false),
+    /// Bounded lock-free non-blocking snapshot of this connection's mutable `path.Status`
+    /// (`Connection.tryPathStatus`), strictly separate from immutable `origin`.
+    published_path_status: sync.SeqBox(?path.Status, null) = .{},
 
     pub fn isDirectWindowClosedOrExpired(self: *const ConnectionState, now_ns: i96) bool {
         if (self.origin != .direct_window) return false;
@@ -141,6 +145,25 @@ pub const ConnectionState = struct {
         return &self.probe_keys.?;
     }
 
+    pub fn computePathStatusLocked(self: *const ConnectionState) ?path.Status {
+        if (self.closed) return null;
+        if (self.ephemeral_route) |r| {
+            return r.status();
+        }
+        if (self.owner.port().findRouteByPeer(self.peer_id)) |route| return route.status();
+        return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
+    }
+
+    pub fn publishPathStatus(self: *ConnectionState, status: ?path.Status) void {
+        if (self.published_path_status.publish(self.endpoint.io, status)) {
+            self.endpoint.noteStatusChanged();
+        }
+    }
+
+    pub fn publishPathStatusLocked(self: *ConnectionState) void {
+        self.publishPathStatus(self.computePathStatusLocked());
+    }
+
     pub fn closeLocked(self: *ConnectionState, terminal_err: ?anyerror, rapid_quic_close: bool) void {
         self.endpoint.assertReactorWriter();
         if (self.closed) {
@@ -148,10 +171,12 @@ pub const ConnectionState = struct {
                 self.terminal_err = terminal_err;
             }
             self.closed_atomic.store(true, .release);
+            self.publishPathStatus(null);
             return;
         }
         self.closed = true;
         self.closed_atomic.store(true, .release);
+        self.publishPathStatus(null);
         if (terminal_err) |err| if (err == error.ConnectionLost) self.lost.store(true, .release);
         if (self.probe_keys) |*keys| {
             std.crypto.secureZero(u8, std.mem.asBytes(keys));
@@ -718,12 +743,21 @@ pub const Connection = struct {
         const mutex = cs.owner.mutex();
         mutex.lockUncancelable(cs.endpoint.io);
         defer mutex.unlock(cs.endpoint.io);
-        if (cs.closed) return null;
-        if (cs.ephemeral_route) |r| {
-            return r.status();
-        }
-        if (cs.owner.port().findRouteByPeer(cs.peer_id)) |route| return route.status();
-        return .{ .active = .direct, .automatic = false, .reason = .initial, .last_direct_rtt_ns = null, .switches = 0 };
+        return cs.computePathStatusLocked();
+    }
+
+    /// Bounded, non-blocking, lock-free snapshot of this connection's current `path.Status`
+    /// for single-loop hosts (`kqueue`/`epoll`). Never acquires any SDK mutex and never
+    /// mutates or conflates immutable `origin()`. Returns `error.Busy` only under concurrent
+    /// snapshot publication (arming coalesced status recheck automatically).
+    pub fn tryPathStatus(self: *const Connection) error{Busy}!?path.Status {
+        const cs = self.state orelse return null;
+        if (cs.closed_atomic.load(.acquire)) return null;
+        return cs.published_path_status.tryRead() catch |err| {
+            cs.endpoint.status_dirty.store(true, .seq_cst);
+            cs.endpoint.status_wake_needed.store(true, .seq_cst);
+            return err;
+        };
     }
 
     /// Lock-free atomic state check: returns `true` if this handle was closed locally,

@@ -978,10 +978,25 @@ pub fn setHostWaker(ep: *EndpointState, waker: ?HostWaker) error{ EndpointClosed
         try dial.ensureReactorStarted(ep);
     }
     as.events.setWaker(ep.io, waker);
+    if (waker != null and ep.status_dirty.load(.acquire)) {
+        as.events.triggerStatusWake(ep.io);
+    }
+}
+
+pub fn triggerStatusWake(ep: *EndpointState) void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    as.events.triggerStatusWake(ep.io);
 }
 
 pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
-    const as = ep.async_state_atomic.load(.acquire) orelse return .{ .count = 0, .has_more = false, .contended = false };
+    ep.status_wake_needed.store(false, .seq_cst);
+    const status_changed = ep.status_dirty.swap(false, .seq_cst);
+    const as = ep.async_state_atomic.load(.acquire) orelse return .{
+        .count = 0,
+        .has_more = false,
+        .contended = false,
+        .status_changed = status_changed,
+    };
     var total_drained: usize = 0;
     var has_more = false;
     var contended = false;
@@ -1064,7 +1079,12 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
         if (dr.count == 0 or !has_more) break;
     }
     if (total_drained > 0 or wake_reactor) ep.reactor_wake.signal();
-    return .{ .count = total_drained, .has_more = has_more, .contended = contended };
+    return .{
+        .count = total_drained,
+        .has_more = has_more,
+        .contended = contended,
+        .status_changed = status_changed,
+    };
 }
 
 /// Single-pass Reactor-thread scrub of still-undrained `QueuedEvent` entries matching
@@ -1149,8 +1169,8 @@ fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: Pee
 }
 
 pub fn rearmHostWaker(ep: *EndpointState) bool {
-    const as = ep.async_state_atomic.load(.acquire) orelse return true;
-    return as.events.tryRearmOrArmWake(ep.io);
+    const as = ep.async_state_atomic.load(.acquire) orelse return !ep.status_dirty.load(.seq_cst);
+    return as.events.tryRearmOrArmWakeWithStatus(ep.io, &ep.status_dirty);
 }
 
 pub fn releaseEventBuffer(ep: *EndpointState, buf: EventBuffer) void {

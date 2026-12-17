@@ -4787,7 +4787,12 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     try pa_wrong_hint.addDirect(trap_dir4.address, null);
     try pa_wrong_hint.addDirect(trap_dir6.address, null);
     try pa_wrong_hint.setRelayHint(.{ .address = svc_b });
-    const op_wh = try rcli.submitConnectAddress(pa_wrong_hint, alpn, .{ .timeout_ms = 500 });
+    const op_wh = while (true) {
+        if (rcli.submitConnectAddress(pa_wrong_hint, alpn, .{ .timeout_ms = 500 })) |id| break id else |err| {
+            if (err != error.Busy) return err;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    };
     try std.testing.expectError(error.NoRoute, awaitAsyncErr(&rcli, io, op_wh));
     try std.testing.expect(try checkUdpTrapEmpty(io, &trap_dir4));
     try std.testing.expect(try checkUdpTrapEmpty(io, &trap_dir6));
@@ -4796,7 +4801,12 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     // 4b. Pure Relay-hint-only PeerAddress with matching `svc_a` -> routes strictly via Relay queue (0 UDP on trap_logical)!
     var pa_pure_relay = PeerAddress.fromPeerId(srv.peerId());
     try pa_pure_relay.setRelayHint(.{ .address = svc_a });
-    const op_pr = try rcli.submitConnectAddress(pa_pure_relay, alpn, .{ .timeout_ms = 120 });
+    const op_pr = while (true) {
+        if (rcli.submitConnectAddress(pa_pure_relay, alpn, .{ .timeout_ms = 120 })) |id| break id else |err| {
+            if (err != error.Busy) return err;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    };
     try std.testing.expectError(error.DeadlineExceeded, awaitAsyncErr(&rcli, io, op_pr));
     cl_r.mutex.lockUncancelable(io);
     const queued_on_relay = route.pop() != null;
@@ -14512,4 +14522,129 @@ test "0.6.0 async submitOpenDirectPairingWindow canceled before Reactor dispatch
     const next_dl = srv.state.?.direct_windows.nextDeadlineNs();
     srv.state.?.mutex.unlock(io);
     try std.testing.expectEqual(@as(?i96, null), next_dl);
+}
+
+test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersion never block on held SDK locks and coalesce HostWaker reliably" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0x9a));
+    const cli_id = try Identity.fromSeed(@splat(0x9b));
+    const alpn = "octoii.060.status-obs/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    const WakerState = struct {
+        ep: *Endpoint,
+        fires: std.atomic.Value(u32) = .init(0),
+        reentrant_ok: std.atomic.Value(bool) = .init(true),
+        fn wake(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.fires.fetchAdd(1, .acq_rel);
+            // Even if inspected re-entrantly, lock-free observers MUST NEVER deadlock!
+            _ = self.ep.statusVersion();
+            _ = self.ep.tryRelayStatus() catch null;
+        }
+    };
+    var wstate = WakerState{ .ep = &srv };
+    try srv.setHostWaker(.{ .ctx = &wstate, .wake_fn = WakerState.wake });
+    defer srv.setHostWaker(null) catch {};
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = cli_id });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var c_cli = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c_cli.close();
+    var c_srv = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer c_srv.close();
+
+    // Drain initial connection status change and arm HostWaker cleanly.
+    var evs: [8]endpoint.EndpointEvent = undefined;
+    _ = srv.drainEvents(&evs);
+    try std.testing.expect(srv.rearmHostWaker());
+
+    // 1. Hold ALL THREE internal SDK locks simultaneously (`client_init_mutex -> l.mutex -> ep.mutex`)
+    //    on a background task and prove `tryRelayStatus`, `tryPathStatus`, `origin`, and `statusVersion`
+    //    complete immediately in microseconds with ZERO blocking!
+    const st = srv.state.?;
+    const l = st.listener_atomic.load(.acquire).?;
+    var locks_held = std.atomic.Value(bool).init(false);
+    var release_locks = std.atomic.Value(bool).init(false);
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, struct {
+        fn hold(my_io: std.Io, ep_s: *EndpointState, l_s: *@TypeOf(l.*), held: *std.atomic.Value(bool), rel: *std.atomic.Value(bool)) void {
+            ep_s.client_init_mutex.lockUncancelable(my_io);
+            defer ep_s.client_init_mutex.unlock(my_io);
+            l_s.mutex.lockUncancelable(my_io);
+            defer l_s.mutex.unlock(my_io);
+            ep_s.mutex.lockUncancelable(my_io);
+            defer ep_s.mutex.unlock(my_io);
+            held.store(true, .release);
+            while (!rel.load(.acquire)) {
+                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    }.hold, .{ io, st, l, &locks_held, &release_locks });
+
+    while (!locks_held.load(.acquire)) {
+        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const r_st = try srv.tryRelayStatus();
+    try std.testing.expect(r_st == null);
+    const p_st = (try c_srv.tryPathStatus()) orelse return error.MissingPathStatus;
+    try std.testing.expectEqual(path.Kind.direct, p_st.active);
+    try std.testing.expectEqual(ConnectionOrigin{ .direct = {} }, c_srv.origin().?);
+    const v0 = srv.statusVersion();
+    try std.testing.expect(v0 >= 1);
+    const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(elapsed_ms < 50);
+
+    release_locks.store(true, .release);
+    grp.await(io) catch {};
+
+    // 2. Coalesced HostWaker wake + reliable `rearmHostWaker() == false` on pending status change.
+    _ = srv.drainEvents(&evs);
+    try std.testing.expect(srv.rearmHostWaker());
+    const fires_before = wstate.fires.load(.acquire);
+    st.publishRelayStatus(.{ .phase = .connecting, .generation = 0, .attempts = 1 });
+    st.publishRelayStatus(.{ .phase = .online, .generation = 1, .attempts = 1 });
+    st.flushStatusWake();
+    // Both rapid status updates coalesce into ONE wake!
+    try std.testing.expectEqual(fires_before + 1, wstate.fires.load(.acquire));
+    try std.testing.expect(srv.statusVersion() >= v0 + 2);
+    // Before calling `drainEvents`, `rearmHostWaker()` MUST return `false` so host cannot sleep past it!
+    try std.testing.expect(!srv.rearmHostWaker());
+    const dr = srv.drainEvents(&evs);
+    try std.testing.expect(dr.status_changed);
+    const r_online = (try srv.tryRelayStatus()) orelse return error.MissingRelayStatus;
+    try std.testing.expectEqual(@as(u64, 1), r_online.generation);
+    try std.testing.expect(srv.rearmHostWaker());
+
+    // 3. Simulated SeqBox mid-publish odd-sequence contention returns `error.Busy` AND marks
+    //    `status_dirty` so `rearmHostWaker()` returns `false` for automatic recheck!
+    const odd_base = st.published_relay_status.seq.load(.acquire);
+    st.published_relay_status.seq.store(odd_base + 1, .release);
+    try std.testing.expectError(error.Busy, srv.tryRelayStatus());
+    st.published_relay_status.seq.store(odd_base + 2, .release);
+    try std.testing.expect(!srv.rearmHostWaker());
+    const dr2 = srv.drainEvents(&evs);
+    try std.testing.expect(dr2.status_changed);
+    try std.testing.expect(srv.rearmHostWaker());
 }

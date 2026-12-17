@@ -294,6 +294,7 @@ pub fn stepClientLocked(
     res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, nextPortDeadlineNs(&eng.port, now_ns));
 
     if (eng.class_upgrade_wake.swap(false, .acq_rel)) res.did_work = true;
+    for (eng.connections.items) |conn| conn.publishPathStatusLocked();
     _ = control_ready;
     if (res.did_work) {
         eng.io_progress_seq +%= 1;
@@ -662,6 +663,7 @@ pub fn stepListenerLocked(
     }
 
     if (l.class_upgrade_wake.swap(false, .acq_rel)) res.did_work = true;
+    for (l.connections.items) |conn| conn.publishPathStatusLocked();
     _ = control_ready;
     if (res.did_work) {
         l.io_progress_seq +%= 1;
@@ -703,6 +705,8 @@ fn reactorLoop(ep: *EndpointState) void {
                 next_deadline_ns = mergeDeadline(next_deadline_ns, rec_pre.next_deadline_ns);
             }
         }
+        // Flush coalesced status wakeups strictly outside all SDK locks before sleeping.
+        ep.flushStatusWake();
         // Re-load after `stepRelayRecoveryOnReactor` in case a canceled attach detached & freed `rs`.
         const relay_opt = ep.relay_session_atomic.load(.acquire);
 
@@ -957,6 +961,8 @@ fn reactorLoop(ep: *EndpointState) void {
             }
         }
 
+        // Flush coalesced non-blocking status wakeups strictly outside all SDK locks.
+        ep.flushStatusWake();
         next_deadline_ns = if (drained_pre.has_more or drained_post.has_more or drained_post.drained > 0 or async_step.has_more or async_step.did_work or relay_needs_immediate) 0 else merged_dl;
         ep.scheduleDrainIceOffReactor();
 

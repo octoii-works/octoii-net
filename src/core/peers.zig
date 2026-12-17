@@ -203,6 +203,9 @@ pub fn fencePeerRevocationLocked(st: *EndpointState, peer_id: PeerId) RevokeFenc
     // `revokePeer` terminates the repair window immediately and prevents reuse.
     var inv_direct_wids: [invite_window.max_local_invites]u64 = undefined;
     const inv_direct_len = st.direct_windows.invalidateForPeer(peer_id, &inv_direct_wids);
+    if (inv_direct_len > 0) {
+        st.has_direct_windows.store(st.direct_windows.nextDeadlineNs() != null, .release);
+    }
 
     // Mark every pre-revocation live/queued connection revoked synchronously so
     // lock-free host submitters and `drainEvents` observe revocation immediately

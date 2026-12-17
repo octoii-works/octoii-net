@@ -85,10 +85,14 @@ pub const HostWaker = struct {
 /// - `contended`: `true` when the internal event ring lock was held by another thread; an
 ///   unlock wakeup is already armed on `HostWaker`, so the host MUST NOT busy-spin and may
 ///   proceed to other endpoints/tasks and sleep safely in `kqueue`/`epoll` until woken.
+/// - `status_changed`: `true` when `Endpoint` Relay status or any `Connection` path status
+///   changed since the previous `drainEvents` call (coalesced; checked atomically by
+///   `rearmHostWaker` before sleeping so zero status transitions can be missed).
 pub const DrainResult = struct {
     count: usize,
     has_more: bool,
     contended: bool = false,
+    status_changed: bool = false,
 };
 
 /// Handle to a pooled buffer owned by the SDK's bounded `BufferPool`.
@@ -1097,6 +1101,27 @@ pub fn EventRing(comptime EventType: type) type {
             self.invokeWakerWithBarrier(io, w);
         }
 
+        /// Coalesced wakeup for non-blocking status observation (`tryRelayStatus` / `tryPathStatus`).
+        /// Invokes `HostWaker` at most once per armed cycle strictly outside `self.mu`,
+        /// avoiding redundant wakeups and re-entrancy while guaranteeing zero missed rechecks.
+        pub fn triggerStatusWake(self: *Self, io: std.Io) void {
+            var wake_now: ?HostWaker = null;
+            self.mu.inner.lockUncancelable(io);
+            if (self.waker_armed) {
+                if (self.waker) |w| {
+                    self.waker_armed = false;
+                    self.in_flight_wakes += 1;
+                    wake_now = w;
+                }
+            }
+            self.mu.inner.unlock(io);
+
+            if (wake_now) |w| {
+                _ = self.waker_fires.fetchAdd(1, .monotonic);
+                self.invokeWakerWithBarrier(io, w);
+            }
+        }
+
         /// Push an event while the caller ALREADY holds `self.mu`. Returns the `HostWaker`
         /// to invoke via `finishWakerTrigger` strictly AFTER releasing `self.mu`.
         pub fn pushGuaranteedLocked(self: *Self, event: EventType) ?HostWaker {
@@ -1237,21 +1262,28 @@ pub fn EventRing(comptime EventType: type) type {
         pub fn rearm(self: *Self, io: std.Io) bool {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            return self.rearmLocked();
+            return self.rearmLocked(null);
         }
 
         pub fn tryRearmOrArmWake(self: *Self, io: std.Io) bool {
-            if (!self.mu.tryLockOrArmWake()) return true;
-            defer self.mu.unlock(io);
-            return self.rearmLocked();
+            return self.tryRearmOrArmWakeWithStatus(io, null);
         }
 
-        fn rearmLocked(self: *Self) bool {
+        pub fn tryRearmOrArmWakeWithStatus(self: *Self, io: std.Io, status_dirty: ?*const std.atomic.Value(bool)) bool {
+            if (!self.mu.tryLockOrArmWake()) return true;
+            defer self.mu.unlock(io);
+            return self.rearmLocked(status_dirty);
+        }
+
+        fn rearmLocked(self: *Self, status_dirty: ?*const std.atomic.Value(bool)) bool {
             if (self.retry_wake_pending) {
                 self.retry_wake_pending = false;
                 return false;
             }
             if (self.count == 0) {
+                if (status_dirty) |sd| {
+                    if (sd.load(.seq_cst)) return false;
+                }
                 self.waker_armed = true;
                 return true;
             }

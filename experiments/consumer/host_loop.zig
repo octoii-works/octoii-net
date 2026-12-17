@@ -649,12 +649,20 @@ pub fn main() !void {
         else => return error.ExpectedSiblingRead1,
     }
 
+    const srv_origin = srv_b.origin() orelse return error.MissingSrvOrigin;
+    if (srv_origin != .direct) return error.ExpectedDirectOrigin;
+    const cli_b_path = (try conn_b.tryPathStatus()) orelse return error.MissingCliBPath;
+    if (cli_b_path.active != .direct) return error.ExpectedDirectPath;
+    if (try srv.tryRelayStatus() != null) return error.UnexpectedRelayStatus;
+    if (srv.statusVersion() == 0) return error.ExpectedStatusVersionAdvance;
+
     const op_rev = try host.submitRetry(net.Endpoint.submitRevokePeer, .{ &srv, cli_a.peerId() });
     switch (try host.awaitOp(ep_srv, op_rev, 2)) {
         .peer_revoked => |r| try r,
         else => return error.ExpectedPeerRevoked,
     }
     if (!srv_a.isClosed()) return error.RevokedConnStillOpen;
+    if (try srv_a.tryPathStatus() != null) return error.ClosedConnStillHasPathStatus;
 
     _ = try host.awaitOp(ep_b, try host.submitRetry(net.Endpoint.submitWrite, .{ &cli_b, &sb_cli, "sibling-alive-2" }), 2);
     switch (try host.awaitOp(ep_srv, try host.submitRetry(net.Endpoint.submitRead, .{ &srv, &sb_srv, 64 }), 2)) {

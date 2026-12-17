@@ -315,6 +315,27 @@ pub const Endpoint = struct {
         return relay_session.relayStatus(st);
     }
 
+    /// Bounded, non-blocking, lock-free snapshot of current Relay registration & managed
+    /// contact synchronization status for single-loop hosts (`kqueue`/`epoll`).
+    /// Never acquires `ep.mutex`, `client_init_mutex`, or any engine mutex.
+    /// Returns `error.Busy` only under concurrent snapshot publication (arming coalesced
+    /// status recheck automatically).
+    pub fn tryRelayStatus(self: *const Endpoint) error{Busy}!?recovery.Status {
+        const st = self.state orelse return null;
+        return st.published_relay_status.tryRead() catch |err| {
+            st.status_dirty.store(true, .seq_cst);
+            st.status_wake_needed.store(true, .seq_cst);
+            return err;
+        };
+    }
+
+    /// Monotonic lock-free version counter incremented whenever `Endpoint` Relay status
+    /// or any `Connection` path status snapshot changes.
+    pub fn statusVersion(self: *const Endpoint) u64 {
+        const st = self.state orelse return 0;
+        return st.status_seq.load(.acquire);
+    }
+
     pub fn networkChanged(self: *Endpoint) void {
         const st = self.state orelse return;
         relay_session.networkChanged(st);
