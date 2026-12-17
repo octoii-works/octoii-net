@@ -390,6 +390,9 @@ pub fn main(init: std.process.Init) !void {
             s1.late_ack_fenced == 0 or
             s1.reused_lease_fenced == 0 or
             s1.cancel_fenced == 0 or
+            s1.unsent_cancel_discarded == 0 or
+            s1.unsent_timeout_discarded == 0 or
+            s1.applied_canceled_pruned == 0 or
             s1.timeouts == 0 or
             s1.reconciled_after_unknown == 0 or
             s1.quota_rejections == 0 or

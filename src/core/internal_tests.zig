@@ -10049,3 +10049,448 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
         } else |_| {}
     }
 }
+
+test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK prunes removed routes, and write stall reconnects" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const relay_ws = @import("../transport/ws.zig");
+    const relay_control = @import("../transport/relay_control.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pkey = c.EVP_PKEY_Q_keygen(null, null, "ED25519") orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    _ = c.X509_set_version(cert, 2);
+    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 1);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600);
+    _ = c.X509_set_pubkey(cert, pkey);
+    const subj = c.X509_get_subject_name(cert);
+    _ = c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0);
+    _ = c.X509_set_issuer_name(cert, subj);
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, val.ptr) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca_f1_ctrl.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca_f1_ctrl.pem", alloc);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const relay_addr = tcp_srv.socket.address;
+
+    const MiniManagedServer = struct {
+        ts: *std.Io.net.Server,
+        io: std.Io,
+        ctx: *c.SSL_CTX,
+        stop: std.atomic.Value(bool) = .init(false),
+        hold_ack: std.atomic.Value(bool) = .init(false),
+        rx_sync_count: std.atomic.Value(u32) = .init(0),
+        last_rx_rev: std.atomic.Value(u64) = .init(0),
+        sessions_bound: std.atomic.Value(u32) = .init(0),
+
+        fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
+            var off: usize = 0;
+            while (off < data.len) {
+                var nw: usize = 0;
+                if (c.SSL_write_ex(ssl, data.ptr + off, data.len - off, &nw) != 1 or nw == 0) return false;
+                off += nw;
+            }
+            return true;
+        }
+
+        fn sendWsBinary(ssl: *c.SSL, payload: []const u8) bool {
+            var hdr: [4]u8 = undefined;
+            var hlen: usize = 2;
+            hdr[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
+            if (payload.len < 126) {
+                hdr[1] = @intCast(payload.len);
+            } else {
+                hdr[1] = 126;
+                std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+                hlen = 4;
+            }
+            return tlsWriteAll(ssl, hdr[0..hlen]) and tlsWriteAll(ssl, payload);
+        }
+
+        fn tlsReadExact(ssl: *c.SSL, out: []u8) bool {
+            var off: usize = 0;
+            while (off < out.len) {
+                var nr: usize = 0;
+                if (c.SSL_read_ex(ssl, out.ptr + off, out.len - off, &nr) != 1 or nr == 0) return false;
+                off += nr;
+            }
+            return true;
+        }
+
+        fn acceptWs(self: *@This(), expected_proto: []const u8) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+            const conn = self.ts.accept(self.io) catch return null;
+            const ssl = c.SSL_new(self.ctx) orelse {
+                conn.close(self.io);
+                return null;
+            };
+            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            }
+            var req: [4096]u8 = undefined;
+            var req_len: usize = 0;
+            while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
+                var r: usize = 0;
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
+                    c.SSL_free(ssl);
+                    conn.close(self.io);
+                    return null;
+                }
+                req_len += r;
+            }
+            var ws_key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            const accept_key = relay_ws.computeAcceptKey(ws_key);
+            var resp_buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&resp_buf);
+            w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
+                .{ accept_key, expected_proto },
+            ) catch {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            };
+            if (!tlsWriteAll(ssl, w.buffered())) {
+                c.SSL_free(ssl);
+                conn.close(self.io);
+                return null;
+            }
+            return .{ .conn = conn, .ssl = ssl };
+        }
+
+        fn serveOneGeneration(self: *@This(), lease_id: u64) void {
+            const ctrl = self.acceptWs(relay_control.control_subprotocol) orelse return;
+            defer {
+                _ = c.SSL_shutdown(ctrl.ssl);
+                c.SSL_free(ctrl.ssl);
+                ctrl.conn.close(self.io);
+            }
+            var hello_buf: [relay_control.hello_frame_bytes]u8 = undefined;
+            const hello = relay_control.encodeHello(&hello_buf, .{
+                .flags = relay_control.cap_required_f1,
+                .max_contacts = 8,
+                .binding_nonce = @splat(0x42),
+            }) catch return;
+            if (!sendWsBinary(ctrl.ssl, hello)) return;
+
+            const data = self.acceptWs(relay_ws.subprotocol) orelse return;
+            defer {
+                _ = c.SSL_shutdown(data.ssl);
+                c.SSL_free(data.ssl);
+                data.conn.close(self.io);
+            }
+            var reg_buf: [9]u8 = undefined;
+            reg_buf[0] = relay_ws.frame_registered;
+            std.mem.writeInt(u64, reg_buf[1..9], 0, .big);
+            if (!sendWsBinary(data.ssl, &reg_buf)) return;
+
+            var bound_buf: [relay_control.bound_frame_bytes]u8 = undefined;
+            const bound = relay_control.encodeBound(&bound_buf, lease_id) catch return;
+            if (!sendWsBinary(ctrl.ssl, bound)) return;
+            _ = self.sessions_bound.fetchAdd(1, .acq_rel);
+
+            var payload_buf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var hdr2: [2]u8 = undefined;
+                if (!tlsReadExact(ctrl.ssl, &hdr2)) return;
+                const opcode: u4 = @truncate(hdr2[0] & 0x0f);
+                const masked = (hdr2[1] & 0x80) != 0;
+                var plen: usize = hdr2[1] & 0x7f;
+                if (plen == 126) {
+                    var ext: [2]u8 = undefined;
+                    if (!tlsReadExact(ctrl.ssl, &ext)) return;
+                    plen = std.mem.readInt(u16, &ext, .big);
+                } else if (plen == 127) {
+                    var ext8: [8]u8 = undefined;
+                    if (!tlsReadExact(ctrl.ssl, &ext8)) return;
+                    plen = @intCast(std.mem.readInt(u64, &ext8, .big));
+                }
+                var mask: [4]u8 = @splat(0);
+                if (masked and !tlsReadExact(ctrl.ssl, &mask)) return;
+                if (plen > payload_buf.len) return;
+                if (plen > 0 and !tlsReadExact(ctrl.ssl, payload_buf[0..plen])) return;
+                if (masked) {
+                    for (payload_buf[0..plen], 0..) |*b, idx| b.* ^= mask[idx & 3];
+                }
+                if (opcode == relay_ws.opcode_close) return;
+                if (opcode == relay_ws.opcode_ping) {
+                    // Reply with Pong.
+                    var phdr: [2]u8 = .{ 0x80 | @as(u8, relay_ws.opcode_pong), @intCast(plen) };
+                    _ = tlsWriteAll(ctrl.ssl, &phdr);
+                    if (plen > 0) _ = tlsWriteAll(ctrl.ssl, payload_buf[0..plen]);
+                    continue;
+                }
+                if (opcode != relay_ws.opcode_binary) continue;
+                const sc = relay_control.decodeSyncContacts(payload_buf[0..plen]) catch return;
+                self.last_rx_rev.store(sc.revision, .release);
+                _ = self.rx_sync_count.fetchAdd(1, .acq_rel);
+
+                while (self.hold_ack.load(.acquire) and !self.stop.load(.acquire)) {
+                    self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                if (self.stop.load(.acquire)) return;
+
+                var ack_buf: [relay_control.sync_ack_frame_bytes]u8 = undefined;
+                const ack = relay_control.encodeSyncAck(&ack_buf, .{
+                    .request_id = sc.request_id,
+                    .listener_lease_id = sc.listener_lease_id,
+                    .applied_revision = sc.revision,
+                    .contact_count = sc.contact_count,
+                }) catch return;
+                if (!sendWsBinary(ctrl.ssl, ack)) return;
+            }
+        }
+
+        fn run(self: *@This()) void {
+            self.serveOneGeneration(10);
+            if (!self.stop.load(.acquire)) {
+                self.serveOneGeneration(10); // Reuse same lease_id=10 on gen 2!
+            }
+        }
+    };
+
+    var srv = MiniManagedServer{ .ts = &tcp_srv, .io = io, .ctx = sctx };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, MiniManagedServer.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        srv.hold_ack.store(false, .release);
+        srv_grp.cancel(io);
+    }
+
+    const host_id = try Identity.fromSeed(@splat(0xd1));
+    const peer_a = (try Identity.fromSeed(@splat(0xd2))).peerId();
+    const peer_b = (try Identity.fromSeed(@splat(0xd3))).peerId();
+
+    var h1 = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        h1.shutdown();
+        h1.deinit();
+    }
+
+    const awaitOp = struct {
+        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            var evs: [16]endpoint.EndpointEvent = undefined;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| switch (ev) {
+                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
+                };
+                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    }.f;
+
+    try h1.attachRelayHost(.{
+        .address = relay_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .timeout_ms = 140,
+        .reconnect = .{ .initial_ms = 30, .max_ms = 80, .max_attempts = 8 },
+    });
+
+    // Baseline sync rev 1 [A] -> succeeds cleanly.
+    const op1 = try h1.submitSyncRelayContacts(1, &.{peer_a}, .{ .timeout_ms = 2000 });
+    const r1 = try awaitOp(&h1, io, op1, 2500);
+    try std.testing.expectEqual(@as(u64, 1), r1.relay_contacts_synced.applied_revision);
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
+
+    const ep_st = h1.state.?;
+    const rs = ep_st.relay_session_atomic.load(.acquire).?;
+
+    // Helper: run a closure on the Reactor writer to freeze/unfreeze active_control TX and stage a ping.
+    const CtrlTestAction = enum { freeze_and_ping, unfreeze, check_no_pending };
+    const runCtrlAction = struct {
+        fn f(ep: *EndpointState, sess: *RelaySession, act: CtrlTestAction) !bool {
+            const Cmd = struct {
+                node: cmd.CmdNode,
+                sess: *RelaySession,
+                act: CtrlTestAction,
+                ok: bool = false,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @fieldParentPtr("node", n);
+                    const ctrl = self.sess.active_control orelse return;
+                    switch (self.act) {
+                        .freeze_and_ping => {
+                            ctrl.test_tx_byte_budget.store(0, .release);
+                            ctrl.queuePingNonBlock() catch {};
+                            self.ok = ctrl.wantsWrite();
+                        },
+                        .unfreeze => {
+                            ctrl.test_tx_byte_budget.store(-1, .release);
+                            self.ok = true;
+                        },
+                        .check_no_pending => {
+                            self.ok = (self.sess.pending_ctrl_tx == null);
+                        },
+                    }
+                }
+            };
+            var c_op = Cmd{ .node = .{ .exec = Cmd.exec }, .sess = sess, .act = act };
+            if (!ep.submitReactorCmd(&c_op.node)) return error.EndpointClosed;
+            return c_op.ok;
+        }
+    }.f;
+
+    // 1a. Unsent WouldBlock-staged cancel: MUST NOT send on wire and MUST NOT set remote_outcome_unknown!
+    try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
+    const op2_cancel = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
+    // Wait until staged into pending_ctrl_tx on Reactor.
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
+        while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    h1.cancelOp(op2_cancel);
+    const r2_can = try awaitOp(&h1, io, op2_cancel, 2000);
+    try std.testing.expectEqual(@as(anyerror, error.Canceled), r2_can.err);
+    try std.testing.expect(try runCtrlAction(ep_st, rs, .check_no_pending));
+    try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
+    // Unfreeze TX -> server MUST NOT receive rev 2!
+    _ = try runCtrlAction(ep_st, rs, .unfreeze);
+    ep_st.reactor_wake.signal();
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
+
+    // 1b. Unsent WouldBlock-staged timeout (same rev 2 retry!): MUST NOT transmit after deadline!
+    try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
+    const op2_to = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 40 });
+    const r2_to = try awaitOp(&h1, io, op2_to, 2000);
+    try std.testing.expectEqual(@as(anyerror, error.DeadlineExceeded), r2_to.err);
+    try std.testing.expect(try runCtrlAction(ep_st, rs, .check_no_pending));
+    try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
+    _ = try runCtrlAction(ep_st, rs, .unfreeze);
+    ep_st.reactor_wake.signal();
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
+
+    // 1c. Same-revision retry (rev 2 [A, B]) now transmits cleanly and succeeds!
+    const op2_ok = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
+    const r2_ok = try awaitOp(&h1, io, op2_ok, 2500);
+    try std.testing.expectEqual(@as(u64, 2), r2_ok.relay_contacts_synced.applied_revision);
+    try std.testing.expectEqual(@as(u32, 2), srv.rx_sync_count.load(.acquire));
+
+    // 2. Handed-to-transport cancel + late ACK -> MUST prune removed peer_a route while keeping peer_b!
+    const l = ep_st.listener.?;
+    l.mutex.lockUncancelable(io);
+    const r_a = try findOrCreateEphemeralRouteLocked(ep_st, l, peer_a, 11, 1, .{ .ip4 = .loopback(11011) }, std.Io.Clock.awake.now(io).nanoseconds);
+    const r_b = try findOrCreateEphemeralRouteLocked(ep_st, l, peer_b, 22, 1, .{ .ip4 = .loopback(11022) }, std.Io.Clock.awake.now(io).nanoseconds);
+    _ = r_a;
+    _ = r_b;
+    try std.testing.expectEqual(@as(usize, 2), l.ephemeral_routes.items.len);
+    l.mutex.unlock(io);
+
+    srv.hold_ack.store(true, .release);
+    const op3 = try h1.submitSyncRelayContacts(3, &.{peer_b}, .{ .timeout_ms = 2000 });
+    // Wait until server actually received rev 3 on the wire (proving handed_to_transport == true!).
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (srv.last_rx_rev.load(.acquire) < 3) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+    h1.cancelOp(op3);
+    const r3_can = try awaitOp(&h1, io, op3, 2000);
+    try std.testing.expectEqual(@as(anyerror, error.Canceled), r3_can.err);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
+
+    // Release late ACK -> Reactor receives `.applied_canceled`, prunes peer_a, keeps peer_b, zero double-settle!
+    srv.hold_ack.store(false, .release);
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (h1.relayStatus().?.managed_contacts.?.applied_revision < 3) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+    try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.isSynchronized());
+    l.mutex.lockUncancelable(io);
+    try std.testing.expect(findExistingEphemeralRouteLocked(l, peer_a, 11, 1) == null);
+    try std.testing.expect(findExistingEphemeralRouteLocked(l, peer_b, 22, 1) != null);
+    l.mutex.unlock(io);
+    // Verify ZERO stray/double-settlement events arrived for op3!
+    {
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        try std.testing.expectEqual(@as(usize, 0), h1.drainEvents(&evs).count);
+    }
+
+    // 3. Sustained control write stall -> independent `ctrl_tx_stall_deadline_ns` (140ms) fires,
+    //    tears down gen 1, settles active sync with ConnectionLost, and reconnects cleanly to gen 2!
+    try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
+    const op4_stall = try h1.submitSyncRelayContacts(4, &.{}, .{ .timeout_ms = 5000 });
+    const r4_stall = try awaitOp(&h1, io, op4_stall, 3000);
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), r4_stall.err);
+
+    // Wait for automatic reconnect to generation 2 (starting empty with reused lease_id=10!).
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        while (true) {
+            const st = h1.relayStatus().?;
+            if (st.phase == .online and st.generation >= 2) break;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+    const gen2_mc = h1.relayStatus().?.managed_contacts.?;
+    try std.testing.expectEqual(@as(u64, 2), gen2_mc.listener_generation);
+    try std.testing.expectEqual(@as(u64, 0), gen2_mc.applied_revision);
+    try std.testing.expect(!gen2_mc.isSynchronized());
+
+    h1.shutdown();
+    const snap = h1.budgetSnapshot();
+    try std.testing.expectEqual(@as(usize, 0), snap.active_connections);
+    try std.testing.expectEqual(@as(usize, 0), snap.active_streams);
+    try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
+    try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
+    try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+}

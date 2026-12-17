@@ -663,7 +663,7 @@ fn reactorLoop(ep: *EndpointState) void {
                 interests[n_socks] = .{
                     .fd = ctrl.socketHandle(),
                     .want_read = ctrl.wantsRead(),
-                    .want_write = ctrl.wantsWrite() or rs.pending_ctrl_tx_buf != null,
+                    .want_write = ctrl.wantsWrite() or rs.pending_ctrl_tx != null,
                 };
                 n_socks += 1;
                 if (ctrl.hasBufferedInput()) next_deadline_ns = 0;

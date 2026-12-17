@@ -29,6 +29,9 @@ pub const Summary = struct {
     late_ack_fenced: u64 = 0,
     reused_lease_fenced: u64 = 0,
     cancel_fenced: u64 = 0,
+    unsent_cancel_discarded: u64 = 0,
+    unsent_timeout_discarded: u64 = 0,
+    applied_canceled_pruned: u64 = 0,
     timeouts: u64 = 0,
     reconciled_after_unknown: u64 = 0,
     quota_rejections: u64 = 0,
@@ -333,6 +336,14 @@ fn deliverRelayToHost(
                     }
                     observer.observeSettlement(ok.op_token, ev.gen, ack.request_id, true, ok.applied_revision, machine.status());
                 },
+                .applied_canceled => {
+                    // Late ACK matched an already-canceled dispatch and updated applied contacts:
+                    // Host prunes removed routes without double-settling!
+                    summary.applied_canceled_pruned += 1;
+                    if (was_unknown and !machine.status().remote_outcome_unknown) {
+                        summary.reconciled_after_unknown += 1;
+                    }
+                },
                 .complete_err => |ce| {
                     summary.ops_settled_err += 1;
                     observer.observeSettlement(ce.op_token, ev.gen, ack.request_id, false, 0, machine.status());
@@ -359,7 +370,7 @@ fn deliverRelayToHost(
                     }
                     observer.observeSettlement(ce.op_token, ev.gen, ce_frame.request_id, false, 0, machine.status());
                 },
-                .complete_ok => unreachable,
+                .complete_ok, .applied_canceled => unreachable,
             }
         },
         else => return error.UnexpectedFrame,
@@ -406,7 +417,7 @@ fn stepWireQueue(
                         summary.ops_settled_err += 1;
                         observer.observeSettlement(ce.op_token, machine.listener_generation, 0, false, 0, machine.status());
                     },
-                    .none, .complete_ok => {},
+                    .none, .complete_ok, .applied_canceled => {},
                 }
                 observer.checkStatusCoherence(machine.status(), relay.gen, relay.applied_rev);
             },
@@ -455,6 +466,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(sa.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_a, sa.request_id, 1, sa.lease_id, sa.revision);
     var req_a = WireEvent{ .kind = .host_to_relay, .gen = 1, .force_rate_limit = true };
     req_a.len = @intCast((try relay_control.encodeSyncContacts(&req_a.bytes, sa.request_id, sa.lease_id, sa.revision, machine.desiredContacts())).len);
@@ -492,6 +504,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(sb.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_b, sb.request_id, 1, sb.lease_id, sb.revision);
     var req_b = WireEvent{ .kind = .host_to_relay, .gen = 1 };
     req_b.len = @intCast((try relay_control.encodeSyncContacts(&req_b.bytes, sb.request_id, sb.lease_id, sb.revision, machine.desiredContacts())).len);
@@ -514,6 +527,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(sc.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_c, sc.request_id, 1, sc.lease_id, sc.revision);
     _ = try q.push(clock.now_ns + 30 * ns_per_ms, .{ .kind = .timeout_tick });
     // Late rate-limited error for req_id 3 arrives AFTER timeout + retry submission!
@@ -537,6 +551,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(sd.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_d, sd.request_id, 1, sd.lease_id, sd.revision);
     var req_d = WireEvent{ .kind = .host_to_relay, .gen = 1 };
     req_d.len = @intCast((try relay_control.encodeSyncContacts(&req_d.bytes, sd.request_id, sd.lease_id, sd.revision, machine.desiredContacts())).len);
@@ -559,6 +574,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(se.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_e, se.request_id, 1, se.lease_id, se.revision);
 
     // Transport lost before gen-1 reply arrives!
@@ -590,6 +606,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         .send_sync => |s| s,
         else => return error.ExpectedSendSync,
     };
+    if (!machine.markTransmitted(sf.request_id)) return error.MarkTransmittedFailed;
     observer.recordDispatch(tok_f, sf.request_id, 2, sf.lease_id, sf.revision);
 
     var stale_gen1_ack = WireEvent{ .kind = .relay_to_host, .gen = 1 };
@@ -620,6 +637,89 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
     }
 
     // -----------------------------------------------------------------------
+    // Phase 3b: Unsent staged WouldBlock cancel & timeout MUST NOT transmit
+    //           and MUST NOT mark `remote_outcome_unknown = true`, AND late ACK
+    //           for a handed-to-transport canceled removal MUST trigger
+    //           `.applied_canceled` route pruning without double-settling!
+    // -----------------------------------------------------------------------
+    {
+        // 3b.1: Staged unsent cancel at rev 5 [peers[1]] (removes peers[2])
+        const tok_u1 = next_tok;
+        next_tok += 1;
+        summary.ops_submitted += 1;
+        const sub_u1 = try machine.onSubmitSync(tok_u1, 5, &.{peers[1]}, clock.now_ns, 100 * ns_per_ms);
+        const su1 = switch (sub_u1) {
+            .send_sync => |s| s,
+            else => return error.ExpectedSendSync,
+        };
+        observer.recordDispatch(tok_u1, su1.request_id, 2, su1.lease_id, su1.revision);
+        if (!machine.isUnsentInFlight(tok_u1, su1.request_id)) return error.ExpectedUnsentInFlight;
+        switch (machine.onCancel(tok_u1)) {
+            .complete_err => |ce| {
+                summary.unsent_cancel_discarded += 1;
+                summary.ops_settled_err += 1;
+                observer.observeSettlement(ce.op_token, 2, su1.request_id, false, 0, machine.status());
+            },
+            else => return error.ExpectedCancelSettlement,
+        }
+        if (machine.status().remote_outcome_unknown) return error.UnsentCancelMustNotSetUnknown;
+        if (machine.isUnsentInFlight(tok_u1, su1.request_id)) return error.UnsentMustBeCleared;
+
+        // 3b.2: Staged unsent timeout on same-revision retry (rev 5 [peers[1]])
+        const tok_u2 = next_tok;
+        next_tok += 1;
+        summary.ops_submitted += 1;
+        const sub_u2 = try machine.onSubmitSync(tok_u2, 5, &.{peers[1]}, clock.now_ns, 40 * ns_per_ms);
+        const su2 = switch (sub_u2) {
+            .send_sync => |s| s,
+            else => return error.ExpectedSendSync,
+        };
+        observer.recordDispatch(tok_u2, su2.request_id, 2, su2.lease_id, su2.revision);
+        try clock.advanceTo(clock.now_ns + 40 * ns_per_ms);
+        switch (machine.onTick(clock.now_ns)) {
+            .complete_err => |ce| {
+                summary.unsent_timeout_discarded += 1;
+                summary.timeouts += 1;
+                summary.ops_settled_err += 1;
+                observer.observeSettlement(ce.op_token, 2, su2.request_id, false, 0, machine.status());
+            },
+            else => return error.ExpectedTimeoutSettlement,
+        }
+        if (machine.status().remote_outcome_unknown) return error.UnsentTimeoutMustNotSetUnknown;
+        if (machine.isUnsentInFlight(tok_u2, su2.request_id)) return error.UnsentMustBeCleared;
+
+        // 3b.3: Handed-to-transport cancel at rev 5 [peers[1]] + late ACK -> `.applied_canceled`!
+        const tok_u3 = next_tok;
+        next_tok += 1;
+        summary.ops_submitted += 1;
+        const sub_u3 = try machine.onSubmitSync(tok_u3, 5, &.{peers[1]}, clock.now_ns, 200 * ns_per_ms);
+        const su3 = switch (sub_u3) {
+            .send_sync => |s| s,
+            else => return error.ExpectedSendSync,
+        };
+        if (!machine.markTransmitted(su3.request_id)) return error.MarkTransmittedFailed;
+        observer.recordDispatch(tok_u3, su3.request_id, 2, su3.lease_id, su3.revision);
+        var req_u3 = WireEvent{ .kind = .host_to_relay, .gen = 2 };
+        req_u3.len = @intCast((try relay_control.encodeSyncContacts(&req_u3.bytes, su3.request_id, su3.lease_id, su3.revision, machine.desiredContacts())).len);
+        _ = try q.push(clock.now_ns + 20 * ns_per_ms, req_u3);
+
+        try clock.advanceTo(clock.now_ns + 5 * ns_per_ms);
+        switch (machine.onCancel(tok_u3)) {
+            .complete_err => |ce| {
+                summary.cancel_fenced += 1;
+                summary.ops_settled_err += 1;
+                observer.observeSettlement(ce.op_token, 2, su3.request_id, false, 0, machine.status());
+            },
+            else => return error.ExpectedCancelSettlement,
+        }
+        if (!machine.status().remote_outcome_unknown) return error.ExpectedRemoteOutcomeUnknown;
+        try stepWireQueue(&q, &clock, &machine, &relay, &observer, &summary, &hasher, null);
+        // Late ACK arrived -> applied_canceled pruned peers[2], kept peers[1], cleared uncertainty!
+        if (machine.isAppliedContact(peers[2]) or !machine.isAppliedContact(peers[1])) return error.LateAppliedCanceledPruneFailed;
+        if (machine.status().remote_outcome_unknown or !machine.status().isSynchronized()) return error.LateAppliedCanceledNotSynced;
+    }
+
+    // -----------------------------------------------------------------------
     // Phase 4: Structured error coverage (QuotaExceeded, ConflictingRevision,
     //          StaleRevision) + randomized multi-generation fuzz storm with
     //          dial authorization checks.
@@ -629,7 +729,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
         const tok = next_tok;
         next_tok += 1;
         summary.ops_submitted += 1;
-        if (machine.onSubmitSync(tok, 5, &.{ peers[0], peers[1], peers[2], peers[3] }, clock.now_ns, 100 * ns_per_ms)) |s| {
+        if (machine.onSubmitSync(tok, 6, &.{ peers[0], peers[1], peers[2], peers[3] }, clock.now_ns, 100 * ns_per_ms)) |s| {
             _ = s;
             return error.ExpectedQuotaError;
         } else |err| {
@@ -638,12 +738,12 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
             summary.ops_settled_err += 1;
         }
     }
-    // ConflictingRevision (rev 4 with different content [p0]) — rejected locally before dispatch!
+    // ConflictingRevision (rev 5 with different content [p0]) — rejected locally before dispatch!
     {
         const tok = next_tok;
         next_tok += 1;
         summary.ops_submitted += 1;
-        if (machine.onSubmitSync(tok, 4, &.{peers[0]}, clock.now_ns, 100 * ns_per_ms)) |_| {
+        if (machine.onSubmitSync(tok, 5, &.{peers[0]}, clock.now_ns, 100 * ns_per_ms)) |_| {
             return error.ExpectedConflictingRevision;
         } else |err| {
             if (err != error.ConflictingRevision) return err;
@@ -651,7 +751,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
             summary.ops_settled_err += 1;
         }
     }
-    // StaleRevision (rev 2 while applied_rev == 4) — rejected locally before dispatch!
+    // StaleRevision (rev 2 while applied_rev == 5) — rejected locally before dispatch!
     {
         const tok = next_tok;
         next_tok += 1;
@@ -667,7 +767,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
 
     // Randomized 80-round multi-generation storm
     var cur_gen: u64 = 2;
-    var next_rev: u64 = 5;
+    var next_rev: u64 = 6;
     for (0..80) |round| {
         if (round % 20 == 19) {
             // Simulate Relay restart; alternate reusing lease_id=10 vs incrementing lease_id.
@@ -714,6 +814,7 @@ pub fn runCombinedContactSyncReplay(seed: u64) !Summary {
                 observer.observeSettlement(tok, cur_gen, 0, true, aa.applied_revision, machine.status());
             },
             .send_sync => |ss| {
+                if (!machine.markTransmitted(ss.request_id)) return error.MarkTransmittedFailed;
                 observer.recordDispatch(tok, ss.request_id, cur_gen, ss.lease_id, ss.revision);
                 var ev = WireEvent{
                     .kind = .host_to_relay,
@@ -781,6 +882,9 @@ test "contact_sync_sim: bit-identical replay and zero invariant violations" {
     try std.testing.expect(r1.late_ack_fenced > 0);
     try std.testing.expect(r1.reused_lease_fenced > 0);
     try std.testing.expect(r1.cancel_fenced > 0);
+    try std.testing.expect(r1.unsent_cancel_discarded > 0);
+    try std.testing.expect(r1.unsent_timeout_discarded > 0);
+    try std.testing.expect(r1.applied_canceled_pruned > 0);
     try std.testing.expect(r1.timeouts > 0);
     try std.testing.expect(r1.reconciled_after_unknown > 0);
     try std.testing.expect(r1.quota_rejections > 0);

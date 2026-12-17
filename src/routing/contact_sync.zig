@@ -86,6 +86,11 @@ pub const InFlight = struct {
     content_hash: [32]u8,
     contact_count: u16,
     deadline_ns: i96,
+    /// True ONLY once the encoded `0x12 CTRL_SYNC_CONTACTS` frame has actually been handed
+    /// to the TLS/WebSocket transport (`queueControlFrameNonBlock` returned ok, not `WouldBlock`).
+    /// While `false`, cancellation or timeout discards the unsent frame cleanly without setting
+    /// `remote_outcome_unknown = true`.
+    handed_to_transport: bool = false,
     canceled: bool = false,
 };
 
@@ -119,6 +124,15 @@ pub const TransitionOutcome = union(enum) {
     complete_err: struct {
         op_token: u64,
         err: SyncError,
+    },
+    /// A late `CTRL_SYNC_ACK` matched an already-canceled in-flight dispatch and updated
+    /// `applied_*`. Caller was already settled with `Canceled` (must NOT double-settle),
+    /// but the Host MUST still prune removed contacts' ephemeral routes and refresh status.
+    applied_canceled: struct {
+        listener_generation: u64,
+        bound_lease_id: u64,
+        applied_revision: u64,
+        contact_count: u16,
     },
 };
 
@@ -344,10 +358,28 @@ pub const Machine = struct {
         } };
     }
 
+    /// True iff `(op_token, request_id)` is still the active, uncanceled, unsent in-flight
+    /// dispatch awaiting transport handoff. Used before flushing any `WouldBlock`-staged
+    /// control frame so canceled/timed-out/stale frames are NEVER transmitted.
+    pub fn isUnsentInFlight(self: *const Machine, op_token: u64, request_id: u64) bool {
+        const f = self.in_flight orelse return false;
+        return !f.canceled and !f.handed_to_transport and f.op_token == op_token and f.request_id == request_id;
+    }
+
+    /// Record that the active in-flight dispatch for `request_id` has been handed to the
+    /// TLS/WebSocket transport. From this point on, cancellation or timeout marks
+    /// `remote_outcome_unknown = true` because the Relay may still apply the frame.
+    pub fn markTransmitted(self: *Machine, request_id: u64) bool {
+        var f = &(self.in_flight orelse return false);
+        if (f.request_id != request_id or f.canceled) return false;
+        f.handed_to_transport = true;
+        return true;
+    }
+
     /// Process a `0x13 CTRL_SYNC_ACK` frame from the Relay.
     /// Strictly correlates by local `recv_generation`, exact per-dispatch `request_id`,
     /// exact `bound_lease_id`, exact `revision`, and exact `contact_count`. Rejects any
-    /// stale, cross-generation, or prior-attempt ACK without ever mis-settling a newer op.
+    /// stale, cross-generation, unsent, or prior-attempt ACK without ever mis-settling a newer op.
     pub fn onSyncAck(self: *Machine, recv_generation: u64, ack: rc.SyncAck) TransitionOutcome {
         if (self.bound_lease_id == 0 or recv_generation != self.listener_generation) {
             return .none;
@@ -356,13 +388,14 @@ pub const Machine = struct {
             return .none;
         }
         const f = self.in_flight orelse return .none;
-        if (f.generation != recv_generation or
+        if (!f.handed_to_transport or
+            f.generation != recv_generation or
             ack.request_id != f.request_id or
             ack.listener_lease_id != f.lease_id or
             ack.applied_revision != f.revision or
             ack.contact_count != f.contact_count)
         {
-            // Late or mismatched ACK from a prior attempt/generation: ignore cleanly.
+            // Late, unsent, or mismatched ACK from a prior attempt/generation: ignore cleanly.
             return .none;
         }
 
@@ -378,11 +411,17 @@ pub const Machine = struct {
         }
         if (f.canceled) {
             // Caller already received Canceled; do NOT double-complete. Clear uncertainty
-            // only if confirmed applied snapshot matches current desired snapshot.
+            // only if confirmed applied snapshot matches current desired snapshot, and signal
+            // `.applied_canceled` so the Host prunes any removed contacts' routes!
             if (self.desired_revision == self.applied_revision and std.mem.eql(u8, &self.desired_hash, &self.applied_hash)) {
                 self.remote_outcome_unknown = false;
             }
-            return .none;
+            return .{ .applied_canceled = .{
+                .listener_generation = f.generation,
+                .bound_lease_id = f.lease_id,
+                .applied_revision = self.applied_revision,
+                .contact_count = self.applied_count,
+            } };
         }
 
         self.remote_outcome_unknown = false;
@@ -398,14 +437,15 @@ pub const Machine = struct {
 
     /// Process a `0x14 CTRL_ERROR` frame from the Relay.
     /// Zero wildcard matching: strictly requires exact local `recv_generation`, non-zero
-    /// `request_id`, exact `listener_lease_id`, and exact `revision` matching the live
-    /// in-flight dispatch. Preserves `remote_outcome_unknown` if already true from an
+    /// `request_id`, exact `listener_lease_id`, and exact `revision` matching a transmitted
+    /// live in-flight dispatch. Preserves `remote_outcome_unknown` if already true from an
     /// earlier timeout/cancel.
     pub fn onSyncError(self: *Machine, recv_generation: u64, err_frame: rc.ControlErrorFrame) TransitionOutcome {
         if (self.bound_lease_id == 0 or recv_generation != self.listener_generation) return .none;
         if (err_frame.request_id == 0) return .none;
         const f = self.in_flight orelse return .none;
-        if (f.generation != recv_generation or
+        if (!f.handed_to_transport or
+            f.generation != recv_generation or
             err_frame.request_id != f.request_id or
             err_frame.listener_lease_id != f.lease_id or
             err_frame.revision != f.revision)
@@ -425,27 +465,41 @@ pub const Machine = struct {
     }
 
     /// Cancel an active in-flight sync operation by `op_token`.
-    /// Because the frame may already be on the wire, marks `remote_outcome_unknown = true` so
-    /// a subsequent reconciliation must confirm state with the Relay before reporting success.
+    /// - If the frame was NOT yet handed to transport (`WouldBlock`-staged), drops `in_flight`
+    ///   immediately and leaves `remote_outcome_unknown` unchanged (caller MUST also discard
+    ///   the staged buffer so it is never transmitted later).
+    /// - If already handed to transport, marks `remote_outcome_unknown = true` so subsequent
+    ///   reconciliation or a late `.applied_canceled` ACK restores certainty.
     pub fn onCancel(self: *Machine, op_token: u64) TransitionOutcome {
         var f = &(self.in_flight orelse return .none);
         if (f.op_token != op_token or f.canceled) return .none;
+        self.last_failure = .canceled;
+        if (!f.handed_to_transport) {
+            self.in_flight = null;
+            return .{ .complete_err = .{
+                .op_token = op_token,
+                .err = error.Canceled,
+            } };
+        }
         f.canceled = true;
         self.remote_outcome_unknown = true;
-        self.last_failure = .canceled;
         return .{ .complete_err = .{
             .op_token = op_token,
             .err = error.Canceled,
         } };
     }
 
-    /// Advance explicit monotonic time; fires lost-ACK timeout if the in-flight deadline elapsed.
+    /// Advance explicit monotonic time; fires lost-ACK / unsent-staging timeout if elapsed.
+    /// Only marks `remote_outcome_unknown = true` if the frame had actually been handed to
+    /// transport before expiring.
     pub fn onTick(self: *Machine, now_ns: i96) TransitionOutcome {
         const f = self.in_flight orelse return .none;
         if (now_ns < f.deadline_ns) return .none;
         self.in_flight = null;
-        self.remote_outcome_unknown = true;
         self.last_failure = .ack_timeout;
+        if (f.handed_to_transport) {
+            self.remote_outcome_unknown = true;
+        }
         if (f.canceled) return .none;
         return .{ .complete_err = .{
             .op_token = f.op_token,
@@ -521,6 +575,9 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // Submit rev 1 [B, A] (unsorted input -> canonicalized to [A, B]).
     const s1 = try m.onSubmitSync(10, 1, &.{ peer_b, peer_a }, 1000, 500);
     const req1 = s1.send_sync.request_id;
+    try std.testing.expect(m.isUnsentInFlight(10, req1));
+    try std.testing.expect(m.markTransmitted(req1));
+    try std.testing.expect(!m.isUnsentInFlight(10, req1));
     try std.testing.expect(req1 >= 1);
     try std.testing.expectEqual(@as(u64, 10), s1.send_sync.lease_id);
     try std.testing.expectEqual(@as(u64, 1), s1.send_sync.revision);
@@ -556,6 +613,7 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // Lost ACK + same-lease, same-revision, same-content retry + late error & late ACK from attempt 1!
     const s2a = try m.onSubmitSync(20, 2, &.{peer_b}, 1200, 500);
     const req2a = s2a.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req2a));
     try std.testing.expectEqual(@as(i96, 1700), m.nextDeadlineNs().?);
     try std.testing.expectEqual(TransitionOutcome.none, m.onTick(1699));
     const to2 = m.onTick(1700);
@@ -569,6 +627,7 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // Reconcile SAME (lease=10, rev=2, [B]) -> gets distinct req2b!
     const s2b = try m.onSubmitSync(21, 2, &.{peer_b}, 1800, 500);
     const req2b = s2b.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req2b));
     try std.testing.expect(req2b > req2a);
     // Late rate-limited error AND late ACK from attempt 1 (req2a, SAME lease=10 & SAME rev=2!)
     // MUST BOTH be ignored so attempt 2 (op 21) is never mis-settled!
@@ -585,6 +644,7 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // Third attempt (req2c) succeeds cleanly and clears remote_outcome_unknown!
     const s2c = try m.onSubmitSync(22, 2, &.{peer_b}, 1850, 500);
     const req2c = s2c.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req2c));
     const ok2 = m.onSyncAck(1, .{ .request_id = req2c, .listener_lease_id = 10, .applied_revision = 2, .contact_count = 1 });
     try std.testing.expectEqual(@as(u64, 22), ok2.complete_ok.op_token);
     try std.testing.expect(!m.isAppliedContact(peer_a));
@@ -598,12 +658,14 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // MUST NEVER settle req4!
     const s3 = try m.onSubmitSync(30, 3, &.{}, 2000, 500);
     const req3 = s3.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req3));
     const c3 = m.onCancel(30);
     try std.testing.expectEqual(@as(u64, 30), c3.complete_err.op_token);
     try std.testing.expectEqual(error.Canceled, c3.complete_err.err);
     try std.testing.expect(m.status().remote_outcome_unknown);
     const s4 = try m.onSubmitSync(31, 4, &.{peer_b}, 2100, 500);
     const req4 = s4.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req4));
     try std.testing.expectEqual(TransitionOutcome.none, m.onSyncError(1, .{ .request_id = req3, .listener_lease_id = 10, .revision = 3, .code = .rate_limited }));
     try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req3, .listener_lease_id = 10, .applied_revision = 3, .contact_count = 0 }));
     const ok4 = m.onSyncAck(1, .{ .request_id = req4, .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 });
@@ -621,6 +683,7 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     try std.testing.expect(!m.status().isSynchronized());
     const g2 = try m.onSubmitSync(40, 4, &.{peer_b}, 3000, 500);
     const req_g2 = g2.send_sync.request_id;
+    try std.testing.expect(m.markTransmitted(req_g2));
     try std.testing.expectEqual(@as(u64, 10), g2.send_sync.lease_id);
     try std.testing.expect(req_g2 > req4);
     // Stale gen-1 ACK and ERROR carrying the REUSED lease_id=10 are BOTH rejected by gen AND request_id!
@@ -632,4 +695,66 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     try std.testing.expectEqual(@as(u64, 40), ok_g2.complete_ok.op_token);
     try std.testing.expect(m.status().isSynchronized());
     try std.testing.expect(m.isAppliedContact(peer_b));
+}
+
+test "contact_sync distinguishes unsent staged cancel/timeout vs handed-to-transport late applied_canceled" {
+    const host: PeerId = .{ .bytes = @splat(0x02) };
+    const peer_a: PeerId = .{ .bytes = @splat(0xaa) };
+    const peer_b: PeerId = .{ .bytes = @splat(0xbb) };
+
+    var m = Machine.init(host);
+    _ = m.onBound(1, 20, 4);
+
+    // Apply rev 1 [A, B] first.
+    const s1 = try m.onSubmitSync(1, 1, &.{ peer_a, peer_b }, 1000, 500);
+    try std.testing.expect(m.markTransmitted(s1.send_sync.request_id));
+    _ = m.onSyncAck(1, .{ .request_id = s1.send_sync.request_id, .listener_lease_id = 20, .applied_revision = 1, .contact_count = 2 });
+    try std.testing.expect(m.status().isSynchronized());
+    try std.testing.expect(!m.status().remote_outcome_unknown);
+
+    // 1. Staged unsent cancel: submit rev 2 [B], do NOT call markTransmitted, cancel!
+    const s2 = try m.onSubmitSync(2, 2, &.{peer_b}, 1100, 500);
+    try std.testing.expect(m.isUnsentInFlight(2, s2.send_sync.request_id));
+    // Synthetic ACK before transmission MUST be ignored!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{
+        .request_id = s2.send_sync.request_id,
+        .listener_lease_id = 20,
+        .applied_revision = 2,
+        .contact_count = 1,
+    }));
+    const c2 = m.onCancel(2);
+    try std.testing.expectEqual(error.Canceled, c2.complete_err.err);
+    try std.testing.expect(!m.isUnsentInFlight(2, s2.send_sync.request_id));
+    try std.testing.expect(!m.status().remote_outcome_unknown);
+    try std.testing.expect(!m.status().sync_pending);
+    try std.testing.expectEqual(@as(u64, 1), m.status().applied_revision);
+
+    // 2. Staged unsent timeout: retry same rev 2 [B], expire BEFORE markTransmitted!
+    const s2_retry = try m.onSubmitSync(3, 2, &.{peer_b}, 1200, 100);
+    try std.testing.expect(m.isUnsentInFlight(3, s2_retry.send_sync.request_id));
+    const t2 = m.onTick(1300);
+    try std.testing.expectEqual(error.DeadlineExceeded, t2.complete_err.err);
+    try std.testing.expect(!m.isUnsentInFlight(3, s2_retry.send_sync.request_id));
+    try std.testing.expect(!m.status().remote_outcome_unknown);
+    try std.testing.expect(!m.status().sync_pending);
+
+    // 3. Handed-to-transport cancel + late ACK -> returns `.applied_canceled`, updates applied_buf
+    //    (removing peer_a while keeping peer_b) and clears remote_outcome_unknown without double-settle!
+    const s2_tx = try m.onSubmitSync(4, 2, &.{peer_b}, 1400, 500);
+    try std.testing.expect(m.markTransmitted(s2_tx.send_sync.request_id));
+    const c4 = m.onCancel(4);
+    try std.testing.expectEqual(error.Canceled, c4.complete_err.err);
+    try std.testing.expect(m.status().remote_outcome_unknown);
+    const late_ack = m.onSyncAck(1, .{
+        .request_id = s2_tx.send_sync.request_id,
+        .listener_lease_id = 20,
+        .applied_revision = 2,
+        .contact_count = 1,
+    });
+    try std.testing.expectEqual(@as(u64, 2), late_ack.applied_canceled.applied_revision);
+    try std.testing.expectEqual(@as(u16, 1), late_ack.applied_canceled.contact_count);
+    try std.testing.expect(!m.isAppliedContact(peer_a));
+    try std.testing.expect(m.isAppliedContact(peer_b));
+    try std.testing.expect(!m.status().remote_outcome_unknown);
+    try std.testing.expect(m.status().isSynchronized());
 }

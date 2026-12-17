@@ -617,6 +617,14 @@ pub const PendingAttemptResult = union(enum) {
     },
 };
 
+pub const PendingCtrlTx = struct {
+    buf: []u8,
+    op_token: u64,
+    request_id: u64,
+    wss_gen: u64,
+    lease_id: u64,
+};
+
 pub const RelaySession = struct {
     // Protected by client_init_mutex, except for atomics & Reactor-owned steady-state fields.
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
@@ -648,11 +656,12 @@ pub const RelaySession = struct {
     next_sync_token: u64 = 1,
     active_sync_token: u64 = 0,
     active_sync_target: SyncTarget = .none,
-    pending_ctrl_tx_buf: ?[]u8 = null,
+    pending_ctrl_tx: ?PendingCtrlTx = null,
     reactor_wss_gen: u64 = 0,
     reactor_epoch: u64 = 0,
     ping_deadline_ns: i96 = 0,
     tx_stall_deadline_ns: i96 = 0,
+    ctrl_tx_stall_deadline_ns: i96 = 0,
     rr_cursor: usize = 0,
     /// Bounded Reactor-exclusive tracker confirming ephemeral liveness probes ONLY when
     /// their final ciphertext byte has actually been handed to local TCP.
@@ -666,6 +675,13 @@ pub const RelaySession = struct {
             if (slot.peer.eql(peer)) return slot;
         }
         return null;
+    }
+
+    pub fn clearPendingCtrlTx(self: *RelaySession, alloc: std.mem.Allocator) void {
+        if (self.pending_ctrl_tx) |p| {
+            self.pending_ctrl_tx = null;
+            alloc.free(p.buf);
+        }
     }
 
     pub fn settleActiveSync(self: *RelaySession, ep: *EndpointState, res: ?RelayContactsSyncResult, err: ?anyerror) void {
@@ -699,10 +715,8 @@ pub const RelaySession = struct {
             _ = cs.onTransportLost();
         }
         self.settleActiveSync(ep, null, error.EndpointClosed);
-        if (self.pending_ctrl_tx_buf) |b| {
-            self.pending_ctrl_tx_buf = null;
-            alloc.free(b);
-        }
+        self.clearPendingCtrlTx(alloc);
+        self.ctrl_tx_stall_deadline_ns = 0;
         _ = self.recovery_machine.onShutdown();
         self.status = self.recovery_machine.status;
         if (self.contact_sync) |*cs| self.status.managed_contacts = cs.status();
@@ -1589,10 +1603,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                             old_ctrl.close();
                         }
                         if (session.active_client) |old| old.close();
-                        if (session.pending_ctrl_tx_buf) |b| {
-                            session.pending_ctrl_tx_buf = null;
-                            ep.allocator().free(b);
-                        }
+                        session.clearPendingCtrlTx(ep.allocator());
                         if (session.ping_deadline_ns != 0) {
                             session.ping_deadline_ns = 0;
                             ep.tracker.releaseTimer();
@@ -1607,9 +1618,10 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                                         session.settleActiveSync(ep, null, ce.err);
                                     }
                                 },
-                                .complete_ok, .none => {},
+                                .complete_ok, .applied_canceled, .none => {},
                             }
                         }
+                        session.clearPendingCtrlTx(ep.allocator());
                         ep.client_init_mutex.lockUncancelable(io);
                         activateRelay(ep, session, ic.initial, ic.generation);
                         const epoch = session.network_epoch.load(.acquire);
@@ -1621,6 +1633,7 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                         session.reactor_epoch = epoch;
                         session.recovery_network_epoch = epoch;
                         session.tx_stall_deadline_ns = 0;
+                        session.ctrl_tx_stall_deadline_ns = 0;
                         session.pending_liveness_flushes.clear();
                         ep.client_init_mutex.unlock(io);
                         if (res.registration) |reg| reg.finish(ep, null);
@@ -1691,10 +1704,8 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
         session.active_control = null;
         ctrl.close();
     }
-    if (session.pending_ctrl_tx_buf) |b| {
-        session.pending_ctrl_tx_buf = null;
-        ep.allocator().free(b);
-    }
+    session.clearPendingCtrlTx(ep.allocator());
+    session.ctrl_tx_stall_deadline_ns = 0;
     if (session.contact_sync) |*cs| {
         switch (cs.onTransportLost()) {
             .complete_err => |ce| {
@@ -1702,7 +1713,7 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
                     session.settleActiveSync(ep, null, ce.err);
                 }
             },
-            .complete_ok, .none => {},
+            .complete_ok, .applied_canceled, .none => {},
         }
     }
     if (session.active_client) |cli| {
@@ -1738,6 +1749,18 @@ pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySessio
 
     syncRecoveryStatus(ep, session);
     return session.recovery_machine.nextDeadlineNs();
+}
+
+fn updateCtrlTxStallDeadline(session: *RelaySession, ctrl: *const relay.Client, now_ns: i96) error{DeadlineExceeded}!void {
+    if (ctrl.wantsWrite() or session.pending_ctrl_tx != null) {
+        if (session.ctrl_tx_stall_deadline_ns == 0) {
+            session.ctrl_tx_stall_deadline_ns = now_ns + @as(i96, ctrl.io_timeout_ms) * std.time.ns_per_ms;
+        } else if (now_ns >= session.ctrl_tx_stall_deadline_ns) {
+            return error.DeadlineExceeded;
+        }
+    } else {
+        session.ctrl_tx_stall_deadline_ns = 0;
+    }
 }
 
 fn updateTxStallDeadline(session: *RelaySession, client: *const relay.Client, now_ns: i96) error{DeadlineExceeded}!void {
@@ -2705,16 +2728,31 @@ fn submitSyncContactsInternalOnReactor(
                 session.settleActiveSync(ep, null, err);
                 return 0;
             };
-            if (session.pending_ctrl_tx_buf) |old_b| {
-                session.pending_ctrl_tx_buf = null;
-                alloc.free(old_b);
-            }
+            session.clearPendingCtrlTx(alloc);
             if (ctrl.queueControlFrameNonBlock(wire)) |_| {
                 alloc.free(buf);
+                _ = cs.markTransmitted(ss.request_id);
+                syncRecoveryStatus(ep, session);
+                updateCtrlTxStallDeadline(session, ctrl, now_ns) catch |err| {
+                    _ = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+                    return 0;
+                };
             } else |err| switch (err) {
                 error.WouldBlock => {
-                    // Stage bounded 1-slot control frame until `POLLOUT` clears.
-                    session.pending_ctrl_tx_buf = buf;
+                    // Stage bounded 1-slot control frame tagged with exact (op_token, request_id,
+                    // wss_gen, lease_id). `handed_to_transport` stays `false` until flushed, so
+                    // cancel/timeout discards it cleanly without marking `remote_outcome_unknown`.
+                    session.pending_ctrl_tx = .{
+                        .buf = buf,
+                        .op_token = token,
+                        .request_id = ss.request_id,
+                        .wss_gen = session.reactor_wss_gen,
+                        .lease_id = ss.lease_id,
+                    };
+                    updateCtrlTxStallDeadline(session, ctrl, now_ns) catch |stall_err| {
+                        _ = handleRelayLinkFailureOnReactor(ep, session, stall_err, now_ns);
+                        return 0;
+                    };
                 },
                 else => {
                     alloc.free(buf);
@@ -2732,6 +2770,13 @@ pub fn cancelSyncTokenOnReactor(ep: *EndpointState, token: u64) void {
     if (token == 0) return;
     const session = ep.relay_session_atomic.load(.acquire) orelse return;
     const cs = &(session.contact_sync orelse return);
+    // Discard any unsent staged frame belonging to this canceled op immediately so it can
+    // NEVER be transmitted on a future POLLOUT flush.
+    if (session.pending_ctrl_tx) |p| {
+        if (p.op_token == token) {
+            session.clearPendingCtrlTx(ep.allocator());
+        }
+    }
     switch (cs.onCancel(token)) {
         .complete_err => |ce| {
             syncRecoveryStatus(ep, session);
@@ -2739,7 +2784,7 @@ pub fn cancelSyncTokenOnReactor(ep: *EndpointState, token: u64) void {
                 session.settleActiveSync(ep, null, ce.err);
             }
         },
-        .complete_ok, .none => {},
+        .complete_ok, .applied_canceled, .none => {},
     }
 }
 
@@ -2824,14 +2869,39 @@ pub fn stepRelayControlOnReactor(
         };
         if (progressed) {
             out.did_work = true;
+            session.ctrl_tx_stall_deadline_ns = 0;
             if (was_want_write and ctrl.wantsRead()) unblocked_from_write = true;
         }
     }
-    if (session.pending_ctrl_tx_buf) |staged| {
-        if (!ctrl.wantsWrite()) {
-            if (ctrl.queueControlFrameNonBlock(staged)) |_| {
-                session.pending_ctrl_tx_buf = null;
-                ep.allocator().free(staged);
+
+    // Expire due sync deadlines BEFORE attempting to flush any unsent staged frame so a
+    // timed-out operation can NEVER be transmitted for the first time after its deadline!
+    switch (cs.onTick(now_ns)) {
+        .complete_err => |ce| {
+            out.did_work = true;
+            session.clearPendingCtrlTx(ep.allocator());
+            syncRecoveryStatus(ep, session);
+            if (ce.op_token == session.active_sync_token) {
+                session.settleActiveSync(ep, null, ce.err);
+            }
+        },
+        .complete_ok, .applied_canceled, .none => {},
+    }
+
+    if (session.pending_ctrl_tx) |staged| {
+        if (staged.wss_gen != session.reactor_wss_gen or
+            staged.lease_id != cs.bound_lease_id or
+            !cs.isUnsentInFlight(staged.op_token, staged.request_id))
+        {
+            // Stale, canceled, timed-out, or superseded staged frame: discard without sending!
+            session.clearPendingCtrlTx(ep.allocator());
+            out.did_work = true;
+        } else if (!ctrl.wantsWrite()) {
+            if (ctrl.queueControlFrameNonBlock(staged.buf)) |_| {
+                const req_id = staged.request_id;
+                session.clearPendingCtrlTx(ep.allocator());
+                _ = cs.markTransmitted(req_id);
+                syncRecoveryStatus(ep, session);
                 out.did_work = true;
             } else |err| switch (err) {
                 error.WouldBlock => {},
@@ -2843,6 +2913,13 @@ pub fn stepRelayControlOnReactor(
             }
         }
     }
+
+    // Independent bounded write-stall deadline on the control channel (zero busy-spin).
+    updateCtrlTxStallDeadline(session, ctrl, now_ns) catch |err| {
+        out.did_work = true;
+        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+        return out;
+    };
 
     var allow_read = ctrl_readable or unblocked_from_write;
     var rx_count: usize = 0;
@@ -2872,6 +2949,13 @@ pub fn stepRelayControlOnReactor(
                                     }, null);
                                 }
                             },
+                            .applied_canceled => {
+                                // Late ACK matched a canceled dispatch and updated `applied_*`:
+                                // prune removed contacts' ephemeral routes immediately without
+                                // disturbing kept contacts or double-settling the canceled caller!
+                                pruneRemovedContactsOnHost(ep, session, cs);
+                                syncRecoveryStatus(ep, session);
+                            },
                             .none => syncRecoveryStatus(ep, session),
                             .complete_err => unreachable,
                         }
@@ -2885,7 +2969,7 @@ pub fn stepRelayControlOnReactor(
                                 }
                             },
                             .none => syncRecoveryStatus(ep, session),
-                            .complete_ok => unreachable,
+                            .complete_ok, .applied_canceled => unreachable,
                         }
                     },
                     .hello, .bound => {
@@ -2901,16 +2985,17 @@ pub fn stepRelayControlOnReactor(
         }
     }
 
-    // Check exact lost-ACK deadline on the Sans-I/O contact sync machine.
+    // Re-check exact lost-ACK deadline after RX drain.
     switch (cs.onTick(now_ns)) {
         .complete_err => |ce| {
             out.did_work = true;
+            session.clearPendingCtrlTx(ep.allocator());
             syncRecoveryStatus(ep, session);
             if (ce.op_token == session.active_sync_token) {
                 session.settleActiveSync(ep, null, ce.err);
             }
         },
-        .complete_ok, .none => {},
+        .complete_ok, .applied_canceled, .none => {},
     }
 
     if ((rx_count == 8 and !ctrl.isRxBlocked()) or ctrl.hasBufferedInput()) {
@@ -2918,6 +3003,9 @@ pub fn stepRelayControlOnReactor(
     }
     if (cs.nextDeadlineNs()) |dl| {
         out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, dl);
+    }
+    if (session.ctrl_tx_stall_deadline_ns != 0) {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, session.ctrl_tx_stall_deadline_ns);
     }
     return out;
 }
