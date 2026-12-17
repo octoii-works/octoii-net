@@ -765,7 +765,7 @@ import socket, ssl, sys
 port = int(sys.argv[1])
 ca, cli_crt, cli_key = sys.argv[2], sys.argv[3], sys.argv[4]
 
-# 1. Verified TLS 1.3 mTLS handshake + IP SAN hostname check + HTTP 403 for unlisted client key
+# 1. Verified TLS 1.3 mTLS handshake + IP SAN hostname check + HTTP 403 for unlisted peer on octoii-relay.v1
 ctx = ssl.create_default_context(cafile=ca)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.check_hostname = True
@@ -774,9 +774,22 @@ ctx.load_cert_chain(certfile=cli_crt, keyfile=cli_key)
 with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
     with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
         assert tls.version() == "TLSv1.3", f"expected TLSv1.3, got {tls.version()}"
-        tls.sendall(b"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        tls.sendall(
+            b"GET /relay HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Sec-WebSocket-Protocol: octoii-relay.v1\r\n"
+            b"X-Octoii-Relay-Role: listener\r\n"
+            b"Connection: close\r\n\r\n"
+        )
         resp = tls.recv(512)
         assert resp.startswith(b"HTTP/1.1 403"), f"expected HTTP 403 for unlisted peer over verified mTLS, got: {resp!r}"
+
+# 1b. Strict fail-closed subprotocol negotiation: missing Sec-WebSocket-Protocol must return HTTP 400
+with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
+    with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
+        tls.sendall(b"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        resp = tls.recv(512)
+        assert resp.startswith(b"HTTP/1.1 400"), f"expected HTTP 400 for missing subprotocol, got: {resp!r}"
 
 # 2. Negative check: mismatched hostname must be rejected by server cert verification
 bad_host_rejected = False
