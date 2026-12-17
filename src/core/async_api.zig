@@ -1971,8 +1971,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     op.target_seq,
                     op.id,
                     completeAttachRelayAsync,
-                    isAttachOpCanceledOnReactor,
-                    settleAttachAdoptedOnReactor,
+                    isOpCanceledOnReactor,
+                    settleAttachResultOnReactor,
                 ) catch |err| {
                     finishOpOnReactor(ep, as, op, .{ .err = err });
                     return true;
@@ -1996,6 +1996,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     contacts,
                     op.sync_timeout_ns,
                     completeSyncContactsOnReactor,
+                    isOpCanceledOnReactor,
                 );
                 if (op.active and op.id.eql(id)) {
                     op.sync_token = tok;
@@ -2978,20 +2979,22 @@ fn completeAttachRelayAsync(ep: *EndpointState, op_id: OpId, err: ?anyerror) voi
     ep.reactor_wake.signal();
 }
 
-fn isAttachOpCanceledOnReactor(ep: *EndpointState, op_id: OpId) bool {
+fn isOpCanceledOnReactor(ep: *EndpointState, op_id: OpId) bool {
     ep.assertReactorWriter();
     const as = ep.async_state_atomic.load(.acquire) orelse return true;
     return as.slots.isCanceled(op_id);
 }
 
-fn settleAttachAdoptedOnReactor(ep: *EndpointState, op_id: OpId) void {
+fn settleAttachResultOnReactor(ep: *EndpointState, op_id: OpId, err: ?anyerror) void {
     ep.assertReactorWriter();
     const as = ep.async_state_atomic.load(.acquire) orelse return;
     if (op_id.index >= as.ops.len) return;
     const op = &as.ops[op_id.index];
     if (!op.active or !op.id.eql(op_id)) return;
     op.attach_reg = null;
-    const outcome: OpResult = if (op.kind == .relay_host_attach)
+    const outcome: OpResult = if (err) |e|
+        .{ .err = e }
+    else if (op.kind == .relay_host_attach)
         .relay_host_attached
     else
         .relay_dialer_attached;
