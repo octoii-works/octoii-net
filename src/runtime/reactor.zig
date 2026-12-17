@@ -149,17 +149,30 @@ pub fn nextEphemeralRouteDeadlineNs(
         if (r.carrier != null and r.ice_agent == null) {
             next_dl = mergeDeadline(next_dl, now_ns + 5 * std.time.ns_per_ms);
         }
-        const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
-        if (r.active_refs > 0 and r.ever_connected and !r.relay_failed and r.active == .relay) {
-            if (r.nextLivenessDeadlineNs(l)) |dl| {
-                next_dl = mergeDeadline(next_dl, dl);
+        if (r.isInviteRoute()) {
+            // Invite routes stay usable across idle gaps strictly until `invite_expires_ns`
+            // (zero ordinary idle/dial-timeout eviction, zero busy-spin).
+            if (r.invite_expires_ns > 0) {
+                next_dl = mergeDeadline(next_dl, r.invite_expires_ns);
             }
-        } else if (r.active_refs == 0) {
-            if (!r.ever_connected) {
-                const hs_ttl = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
-                next_dl = mergeDeadline(next_dl, r.created_ns +| hs_ttl);
-            } else {
-                next_dl = mergeDeadline(next_dl, r.last_activity_ns +| idle_ttl_ns);
+            if (r.active_refs > 0 and r.ever_connected and !r.relay_failed and r.active == .relay) {
+                if (r.nextLivenessDeadlineNs(l)) |dl| {
+                    next_dl = mergeDeadline(next_dl, dl);
+                }
+            }
+        } else {
+            const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
+            if (r.active_refs > 0 and r.ever_connected and !r.relay_failed and r.active == .relay) {
+                if (r.nextLivenessDeadlineNs(l)) |dl| {
+                    next_dl = mergeDeadline(next_dl, dl);
+                }
+            } else if (r.active_refs == 0) {
+                if (!r.ever_connected) {
+                    const hs_ttl = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
+                    next_dl = mergeDeadline(next_dl, r.created_ns +| hs_ttl);
+                } else {
+                    next_dl = mergeDeadline(next_dl, r.last_activity_ns +| idle_ttl_ns);
+                }
             }
         }
     }
@@ -299,6 +312,13 @@ pub fn stepListenerLocked(
 ) StepResult {
     ep.assertReactorWriter();
     var res: StepResult = .{};
+    var torn_invites: ephemeral.TornInviteList = .{};
+    defer {
+        for (torn_invites.items[0..torn_invites.len]) |r| {
+            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+            r.release();
+        }
+    }
     l.mutex.lockUncancelable(ep.io);
     defer l.mutex.unlock(ep.io);
 
@@ -483,7 +503,7 @@ pub fn stepListenerLocked(
                 const maybe_slot: ?*InboundAdmissionSlot = blk: {
                     ep.mutex.lockUncancelable(ep.io);
                     defer ep.mutex.unlock(ep.io);
-                    if (ep.isClosing() or ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, true)) {
+                    if (ep.isClosing() or ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, true, now_ns)) {
                         break :blk null;
                     }
                     break :blk ep.acquireInboundSlotLocked(l, peer_id);
@@ -573,7 +593,7 @@ pub fn stepListenerLocked(
     if (l.dgram_pair.hasPendingTx()) res.did_work = true;
     const owner = TransportOwner{ .listener = l };
     if (owner.flushOutgoingLocked(ep.io) > 0) res.did_work = true;
-    if (tickEphemeralRoutesLocked(ep, l, now_ns)) res.did_work = true;
+    if (tickEphemeralRoutesLocked(ep, l, now_ns, &torn_invites)) res.did_work = true;
 
     // Exact nearest monotonic deadline across main listener, pending handshakes,
     // all active ephemeral route listeners/liveness timers, and path probes.

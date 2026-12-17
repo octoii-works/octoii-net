@@ -19,6 +19,7 @@
 //      injected pre-confirm forwarding, double-claim, and wrong-target violations.
 const std = @import("std");
 const identity = @import("../identity.zig");
+const ws = @import("../transport/ws.zig");
 const rc = @import("../transport/relay_control.zig");
 const invite_window = @import("../routing/invite_window.zig");
 const engine = @import("engine.zig");
@@ -154,7 +155,7 @@ const SimRelay = struct {
             s.claimed = true;
             s.confirmed = false;
             s.dialer_peer = peer;
-            s.dialer_route_id = self.next_route_id;
+            s.dialer_route_id = ws.route_id_invite_flag | self.next_route_id;
             const wire = try rc.encodeInviteClaimed(out_claimed, .{
                 .listener_lease_id = self.lease_id,
                 .invite_id = s.invite_id,

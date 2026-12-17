@@ -624,7 +624,7 @@ pub fn decodeInviteClosed(frame: []const u8) CodecError!InviteClosed {
 pub fn encodeInviteClaimed(buf: []u8, msg: InviteClaimed) CodecError![]const u8 {
     if (msg.listener_lease_id == 0) return error.InvalidLeaseId;
     if (msg.invite_id == 0) return error.InvalidInviteId;
-    if (msg.dialer_route_id == 0) return error.InvalidFrame;
+    if (!ws.isInviteRouteId(msg.dialer_route_id)) return error.InvalidFrame;
     if (buf.len < invite_claimed_frame_bytes) return error.BufferTooSmall;
     buf[0] = frame_ctrl_invite_claimed;
     std.mem.writeInt(u64, buf[1..9], msg.listener_lease_id, .big);
@@ -641,7 +641,7 @@ pub fn decodeInviteClaimed(frame: []const u8) CodecError!InviteClaimed {
     const route_id = std.mem.readInt(u64, frame[17..25], .big);
     if (lease_id == 0) return error.InvalidLeaseId;
     if (invite_id == 0) return error.InvalidInviteId;
-    if (route_id == 0) return error.InvalidFrame;
+    if (!ws.isInviteRouteId(route_id)) return error.InvalidFrame;
     return .{
         .listener_lease_id = lease_id,
         .invite_id = invite_id,
@@ -654,7 +654,7 @@ pub fn encodeInviteClaimAck(buf: []u8, msg: InviteClaimAck) CodecError![]const u
     if (msg.request_id == 0) return error.InvalidRequestId;
     if (msg.listener_lease_id == 0) return error.InvalidLeaseId;
     if (msg.invite_id == 0) return error.InvalidInviteId;
-    if (msg.dialer_route_id == 0) return error.InvalidFrame;
+    if (!ws.isInviteRouteId(msg.dialer_route_id)) return error.InvalidFrame;
     if (buf.len < invite_claim_ack_frame_bytes) return error.BufferTooSmall;
     buf[0] = frame_ctrl_invite_claim_ack;
     std.mem.writeInt(u64, buf[1..9], msg.request_id, .big);
@@ -675,7 +675,7 @@ pub fn decodeInviteClaimAck(frame: []const u8) CodecError!InviteClaimAck {
     if (request_id == 0) return error.InvalidRequestId;
     if (lease_id == 0) return error.InvalidLeaseId;
     if (invite_id == 0) return error.InvalidInviteId;
-    if (route_id == 0) return error.InvalidFrame;
+    if (!ws.isInviteRouteId(route_id)) return error.InvalidFrame;
     return .{
         .request_id = request_id,
         .listener_lease_id = lease_id,
@@ -1059,11 +1059,12 @@ test "relay_control shared golden vectors match RFC-0004 F2 invite wire layout" 
     const dec_closed = (try decodeServerFrame(closed_wire)).invite_closed;
     try std.testing.expectEqual(InviteCloseReason.host_closed, dec_closed.reason);
 
-    // 6. 0x24 CTRL_INVITE_CLAIMED (57 bytes)
+    // 6. 0x24 CTRL_INVITE_CLAIMED (57 bytes; invite route_id MUST set bit 63 route_id_invite_flag)
+    const golden_invite_route_id: u64 = ws.route_id_invite_flag | 99;
     const claimed_wire = try encodeInviteClaimed(&buf, .{
         .listener_lease_id = 42,
         .invite_id = 5,
-        .dialer_route_id = 99,
+        .dialer_route_id = golden_invite_route_id,
         .dialer_peer = k1,
     });
     try std.testing.expectEqual(@as(usize, 57), claimed_wire.len);
@@ -1073,21 +1074,21 @@ test "relay_control shared golden vectors match RFC-0004 F2 invite wire layout" 
             0x24,
             0, 0, 0, 0, 0, 0, 0, 0x2a,
             0, 0, 0, 0, 0, 0, 0, 0x05,
-            0, 0, 0, 0, 0, 0, 0, 0x63,
+            0x80, 0, 0, 0, 0, 0, 0, 0x63,
         },
         claimed_wire[0..25],
     );
     try std.testing.expectEqualSlices(u8, &k1_bytes, claimed_wire[25..57]);
     const dec_claimed = (try decodeServerFrame(claimed_wire)).invite_claimed;
-    try std.testing.expectEqual(@as(u64, 99), dec_claimed.dialer_route_id);
+    try std.testing.expectEqual(golden_invite_route_id, dec_claimed.dialer_route_id);
     try std.testing.expect(dec_claimed.dialer_peer.eql(k1));
 
-    // 7. 0x25 CTRL_INVITE_CLAIM_ACK (34 bytes)
+    // 7. 0x25 CTRL_INVITE_CLAIM_ACK (34 bytes; invite route_id MUST set bit 63 route_id_invite_flag)
     const cack_wire = try encodeInviteClaimAck(&buf, .{
         .request_id = 14,
         .listener_lease_id = 42,
         .invite_id = 5,
-        .dialer_route_id = 99,
+        .dialer_route_id = golden_invite_route_id,
         .action = .accept,
     });
     try std.testing.expectEqual(@as(usize, 34), cack_wire.len);
@@ -1098,7 +1099,7 @@ test "relay_control shared golden vectors match RFC-0004 F2 invite wire layout" 
             0, 0, 0, 0, 0, 0, 0, 0x0e,
             0, 0, 0, 0, 0, 0, 0, 0x2a,
             0, 0, 0, 0, 0, 0, 0, 0x05,
-            0, 0, 0, 0, 0, 0, 0, 0x63,
+            0x80, 0, 0, 0, 0, 0, 0, 0x63,
             0x01,
         },
         cack_wire,
@@ -1106,6 +1107,35 @@ test "relay_control shared golden vectors match RFC-0004 F2 invite wire layout" 
     const dec_cack = try decodeInviteClaimAck(cack_wire);
     try std.testing.expectEqual(InviteClaimAction.accept, dec_cack.action);
     try std.testing.expectError(error.InvalidFrame, decodeServerFrame(cack_wire));
+
+    // Negative invite route_id namespace checks: ordinary unflagged ID & bare flag (seq=0) rejected.
+    try std.testing.expectError(error.InvalidFrame, encodeInviteClaimed(&buf, .{
+        .listener_lease_id = 42,
+        .invite_id = 5,
+        .dialer_route_id = 99,
+        .dialer_peer = k1,
+    }));
+    try std.testing.expectError(error.InvalidFrame, encodeInviteClaimed(&buf, .{
+        .listener_lease_id = 42,
+        .invite_id = 5,
+        .dialer_route_id = ws.route_id_invite_flag,
+        .dialer_peer = k1,
+    }));
+    try std.testing.expectError(error.InvalidFrame, encodeInviteClaimAck(&buf, .{
+        .request_id = 14,
+        .listener_lease_id = 42,
+        .invite_id = 5,
+        .dialer_route_id = 99,
+        .action = .accept,
+    }));
+    var bad_claimed: [57]u8 = undefined;
+    @memcpy(&bad_claimed, claimed_wire);
+    bad_claimed[17] = 0x00;
+    try std.testing.expectError(error.InvalidFrame, decodeInviteClaimed(&bad_claimed));
+    var bad_cack: [34]u8 = undefined;
+    @memcpy(&bad_cack, cack_wire);
+    bad_cack[25] = 0x00;
+    try std.testing.expectError(error.InvalidFrame, decodeInviteClaimAck(&bad_cack));
 
     // Negative F2 codec checks: zero TTL, > max TTL, zero claim hash, unknown flag bit, invalid claim action.
     try std.testing.expectError(error.InvalidInviteTtl, encodeOpenInvite(&buf, .{

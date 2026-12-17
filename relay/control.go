@@ -470,7 +470,7 @@ func DecodeCtrlInviteClosed(data []byte) (requestID, listenerLeaseID, inviteID u
 
 // EncodeCtrlInviteClaimed encodes a `0x24 CTRL_INVITE_CLAIMED` frame (57 bytes).
 func EncodeCtrlInviteClaimed(listenerLeaseID, inviteID, dialerRouteID uint64, dialerPeer [32]byte) ([]byte, error) {
-	if listenerLeaseID == 0 || inviteID == 0 || dialerRouteID == 0 {
+	if listenerLeaseID == 0 || inviteID == 0 || !IsInviteRouteID(dialerRouteID) {
 		return nil, ErrInvalidControlFrame
 	}
 	frame := make([]byte, CtrlInviteClaimedFrameBytes)
@@ -490,7 +490,7 @@ func DecodeCtrlInviteClaimed(data []byte) (listenerLeaseID, inviteID, dialerRout
 	listenerLeaseID = binary.BigEndian.Uint64(data[1:9])
 	inviteID = binary.BigEndian.Uint64(data[9:17])
 	dialerRouteID = binary.BigEndian.Uint64(data[17:25])
-	if listenerLeaseID == 0 || inviteID == 0 || dialerRouteID == 0 {
+	if listenerLeaseID == 0 || inviteID == 0 || !IsInviteRouteID(dialerRouteID) {
 		return 0, 0, 0, dialerPeer, ErrInvalidControlFrame
 	}
 	copy(dialerPeer[:], data[25:57])
@@ -499,7 +499,7 @@ func DecodeCtrlInviteClaimed(data []byte) (listenerLeaseID, inviteID, dialerRout
 
 // EncodeCtrlInviteClaimAck encodes a `0x25 CTRL_INVITE_CLAIM_ACK` frame (34 bytes).
 func EncodeCtrlInviteClaimAck(requestID, listenerLeaseID, inviteID, dialerRouteID uint64, action byte) ([]byte, error) {
-	if requestID == 0 || listenerLeaseID == 0 || inviteID == 0 || dialerRouteID == 0 || (action != InviteClaimActionAccept && action != InviteClaimActionReject) {
+	if requestID == 0 || listenerLeaseID == 0 || inviteID == 0 || !IsInviteRouteID(dialerRouteID) || (action != InviteClaimActionAccept && action != InviteClaimActionReject) {
 		return nil, ErrInvalidControlFrame
 	}
 	frame := make([]byte, CtrlInviteClaimAckFrameBytes)
@@ -522,7 +522,7 @@ func DecodeCtrlInviteClaimAck(data []byte) (requestID, listenerLeaseID, inviteID
 	inviteID = binary.BigEndian.Uint64(data[17:25])
 	dialerRouteID = binary.BigEndian.Uint64(data[25:33])
 	action = data[33]
-	if requestID == 0 || listenerLeaseID == 0 || inviteID == 0 || dialerRouteID == 0 || (action != InviteClaimActionAccept && action != InviteClaimActionReject) {
+	if requestID == 0 || listenerLeaseID == 0 || inviteID == 0 || !IsInviteRouteID(dialerRouteID) || (action != InviteClaimActionAccept && action != InviteClaimActionReject) {
 		return 0, 0, 0, 0, 0, ErrInvalidControlFrame
 	}
 	return requestID, listenerLeaseID, inviteID, dialerRouteID, action, nil
@@ -1571,7 +1571,14 @@ func (s *Server) reserveInviteDialerLease(sess *peerSession, targetKey [32]byte,
 	s.nextLease++
 	sess.leaseID = s.nextLease
 	s.nextRouteID++
-	sess.routeID = s.nextRouteID
+	if s.nextRouteID == 0 || (s.nextRouteID&RouteIDInviteFlag) != 0 {
+		q.sessions--
+		if q.sessions == 0 {
+			delete(s.quotas, sess.key)
+		}
+		return nil, nil, errLivePeerCap
+	}
+	sess.routeID = RouteIDInviteFlag | s.nextRouteID
 	sess.scopedManaged = true
 	sess.scopedTargetKey = targetKey
 	sess.scopedTargetLeaseID = targetListener.leaseID
@@ -1669,6 +1676,13 @@ func (s *Server) reserveScopedDialerLease(sess *peerSession, targetKey [32]byte)
 	s.nextLease++
 	sess.leaseID = s.nextLease
 	s.nextRouteID++
+	if s.nextRouteID == 0 || (s.nextRouteID&RouteIDInviteFlag) != 0 {
+		q.sessions--
+		if q.sessions == 0 {
+			delete(s.quotas, sess.key)
+		}
+		return errLivePeerCap
+	}
 	sess.routeID = s.nextRouteID
 	sess.scopedManaged = true
 	sess.scopedTargetKey = targetKey

@@ -55,7 +55,7 @@ fn findOrCreateEphemeralRouteLocked(
     wss_gen: u64,
     logical: std.Io.net.IpAddress,
     now_ns: i96,
-) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute {
+) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError, InvalidConfig }!*EphemeralRelayRoute {
     // White-box tests hold `l.mutex` around this helper; drop across `submitReactorCmd` and re-acquire.
     l.mutex.unlock(ep.io);
     defer l.mutex.lockUncancelable(ep.io);
@@ -68,7 +68,7 @@ fn findOrCreateEphemeralRouteLocked(
         wss_gen: u64,
         logical: std.Io.net.IpAddress,
         now_ns: i96,
-        res: error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute = error.OpenSslError,
+        res: error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError, InvalidConfig }!*EphemeralRelayRoute = error.OpenSslError,
         fn exec(node: *cmd.CmdNode) void {
             const op: *@This() = @alignCast(@fieldParentPtr("node", node));
             op.l.mutex.lockUncancelable(op.ep.io);
@@ -12806,10 +12806,11 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
     try std.testing.expect(st.isRepairRevocationGenerationValidLocked(target_peer, rev1));
     try std.testing.expect(!st.isRepairRevocationGenerationValidLocked(other_peer, rev1));
 
+    const ws = @import("../transport/ws.zig");
     var repair_route = ephemeral.EphemeralRelayRoute{
         .endpoint = st,
         .peer = target_peer,
-        .route_id = 77,
+        .route_id = ws.route_id_invite_flag | 77,
         .wss_gen = 1,
         .dgram_pair = undefined,
         .listener_ssl = null,
@@ -12819,17 +12820,20 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
         .invite_id = 9,
         .invite_alpn_len = @intCast("octoii.pair/1".len),
         .invite_repair_rev_seq = rev1,
+        .invite_expires_ns = 10_000 * std.time.ns_per_ms,
     };
     @memcpy(repair_route.invite_alpn_buf[0.."octoii.pair/1".len], "octoii.pair/1");
 
-    // Exact revoked target on exact repair ALPN is ALLOWED without early enrollPeer!
-    try std.testing.expect(!ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false));
+    // Exact revoked target on exact repair ALPN is ALLOWED without early enrollPeer before expiry!
+    try std.testing.expect(!ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
+    // At exact expiry boundary (`now_ns == invite_expires_ns`), invite route is IMMEDIATELY rejected!
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 10_000 * std.time.ns_per_ms));
     // Ordinary service ALPN on the same repair route is STRICTLY REJECTED!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.svc/1", false));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.svc/1", false, 5_000 * std.time.ns_per_ms));
     // Wrong peer on the repair route is STRICTLY REJECTED!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, other_peer, rev1, &repair_route, "octoii.pair/1", false));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, other_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
     // Ordinary non-invite route STILL strictly rejects the revoked peer!
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, null, "octoii.pair/1", false));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, null, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
     st.mutex.unlock(io);
 
     // Second revokePeer bumps revocation generation -> immediately invalidates repair_route!
@@ -12838,7 +12842,7 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
     const rev2 = st.currentRevokeSeqLocked(target_peer).?;
     try std.testing.expect(rev2 > rev1);
     try std.testing.expect(!st.isRepairRevocationGenerationValidLocked(target_peer, rev1));
-    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false, 5_000 * std.time.ns_per_ms));
     st.mutex.unlock(io);
 }
 
@@ -13214,4 +13218,513 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
     const snap = h1.budgetSnapshot();
     try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
     try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
+}
+
+test "F2 invite route lifecycle: immune to ordinary eviction, idle TTL, and contact-route promotion" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const ws = @import("../transport/ws.zig");
+    const contact_sync = @import("../routing/contact_sync.zig");
+    const invite_window_mod = @import("../routing/invite_window.zig");
+    const reactor_mod = @import("../runtime/reactor.zig");
+
+    const host_id = Identity.generate(io);
+    const peer_u = Identity.generate(io).peerId();
+    const peer_b = Identity.generate(io).peerId();
+
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+        .limits = .{
+            .max_connections = 1,
+            .max_connections_per_peer = 1,
+            .max_handshakes = 1, // max_eph = 2
+            .max_handshakes_per_peer = 1,
+            .dial_timeout_ms = 50,
+        },
+    });
+    defer {
+        ep.shutdown();
+        ep.deinit();
+    }
+
+    const st = ep.state.?;
+    const l = st.listener.?;
+    const now0: i96 = 10_000 * std.time.ns_per_ms;
+    const inv_expires_ns: i96 = now0 + 5_000 * std.time.ns_per_ms;
+    const inv_route_id: u64 = ws.route_id_invite_flag | 10;
+    const ord_route_1: u64 = 1;
+    const ord_route_2: u64 = 2;
+    const ord_route_u: u64 = 20;
+
+    const RunOnWriter = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        peer_u: PeerId,
+        peer_b: PeerId,
+        now0: i96,
+        inv_expires_ns: i96,
+        err: ?anyerror = null,
+
+        fn exec(n: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+            self.run() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn run(self: *@This()) !void {
+            const l_eng = self.l;
+            const ep_st = self.ep;
+            const logical_ip = std.Io.net.IpAddress{ .ip4 = .loopback(2) };
+            var torn: ephemeral.TornInviteList = .{};
+            defer {
+                for (torn.items[0..torn.len]) |r| {
+                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r);
+                    r.release();
+                }
+            }
+            {
+                l_eng.mutex.lockUncancelable(ep_st.io);
+                defer l_eng.mutex.unlock(ep_st.io);
+                l_eng.active_relay_gen = 1;
+                l_eng.ephemeral_idle_ttl_ms = 50;
+
+                // 1. Ordinary findOrCreate MUST reject invite-flagged route_ids!
+                try std.testing.expectError(
+                    error.InvalidConfig,
+                    ephemeral.findOrCreateEphemeralRouteLocked(ep_st, l_eng, self.peer_u, inv_route_id, 1, logical_ip, self.now0),
+                );
+                // Invite creation MUST reject unflagged ordinary route_ids!
+                try std.testing.expectError(
+                    error.InvalidConfig,
+                    ephemeral.createInviteEphemeralRouteLocked(ep_st, l_eng, self.peer_u, ord_route_1, 1, 7, "octoii.pair/1", 0, self.inv_expires_ns, logical_ip, self.now0),
+                );
+
+                // 2. Install idle invite route (`active_refs == 0`) + active ordinary route (`active_refs == 1`) filling max_eph=2.
+                const inv_r = try ephemeral.createInviteEphemeralRouteLocked(
+                    ep_st,
+                    l_eng,
+                    self.peer_u,
+                    inv_route_id,
+                    1,
+                    7,
+                    "octoii.pair/1",
+                    0,
+                    self.inv_expires_ns,
+                    logical_ip,
+                    self.now0,
+                );
+                _ = c.SSL_handle_events(inv_r.listener_ssl.?);
+                const ord_r1 = try ephemeral.findOrCreateEphemeralRouteLocked(ep_st, l_eng, self.peer_b, ord_route_1, 1, logical_ip, self.now0);
+                ord_r1.retain();
+                defer ord_r1.release();
+                ord_r1.active_refs = 1; // prevent ord_r1 eviction
+                defer ord_r1.active_refs = 0;
+
+                // Ordinary route pressure MUST fail with CapacityReached rather than evicting the idle invite route!
+                try std.testing.expectError(
+                    error.CapacityReached,
+                    ephemeral.findOrCreateEphemeralRouteLocked(ep_st, l_eng, self.peer_b, ord_route_2, 1, logical_ip, self.now0 + 10 * std.time.ns_per_ms),
+                );
+                try std.testing.expect(!inv_r.detached);
+                try std.testing.expectEqual(@as(usize, 2), l_eng.ephemeral_routes.items.len);
+
+                // 3. Advance 1,000ms (20x past ordinary 50ms idle_ttl & 50ms dial_timeout, still < 5,000ms invite TTL).
+                //    Idle invite route MUST remain alive and report exact `invite_expires_ns` deadline (zero busy-spin)!
+                const mid_ns = self.now0 + 1_000 * std.time.ns_per_ms;
+                _ = ephemeral.tickEphemeralRoutesLocked(ep_st, l_eng, mid_ns, &torn);
+                try std.testing.expectEqual(@as(usize, 0), torn.len);
+                try std.testing.expect(!inv_r.detached);
+                try std.testing.expect(!inv_r.invite_closed_atomic.load(.acquire));
+                const inv_dl = reactor_mod.nextEphemeralRouteDeadlineNs(ep_st, l_eng, inv_r, mid_ns);
+                try std.testing.expectEqual(@as(?i96, self.inv_expires_ns), inv_dl);
+
+                // 4. Advance to EXACT expiry boundary (`now_ns == invite_expires_ns`):
+                //    invite route MUST tear down cleanly!
+                ord_r1.active_refs = 0;
+                _ = ephemeral.tickEphemeralRoutesLocked(ep_st, l_eng, self.inv_expires_ns, &torn);
+                try std.testing.expectEqual(@as(usize, 1), torn.len);
+                try std.testing.expectEqual(inv_r, torn.items[0]);
+                try std.testing.expect(inv_r.detached);
+                try std.testing.expect(inv_r.invite_closed_atomic.load(.acquire));
+            }
+            for (torn.items[0..torn.len]) |r| {
+                ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r);
+                r.release();
+            }
+            torn.len = 0;
+
+            // 5. Simulate managed-host RelaySession where `peer_u` IS ALREADY an applied ordinary contact!
+            //    A late packet carrying the flagged `inv_route_id` MUST BE DROPPED (NEVER auto-create an
+            //    ordinary route), while an ordinary unflagged `ord_route_u` for the SAME `peer_u` SUCCEEDS!
+            var fake_sess = RelaySession{
+                .role = .listener,
+                .mode = .managed_host,
+                .listener = l_eng,
+                .reactor_wss_gen = 1,
+                .contact_sync = contact_sync.Machine.init(ep_st.id.peerId()),
+                .invite_window = invite_window_mod.Machine.init(ep_st.id.peerId()),
+            };
+            _ = fake_sess.contact_sync.?.onBound(1, 55, 64);
+            const sub = try fake_sess.contact_sync.?.onSubmitSync(1, 1, &.{self.peer_u}, self.now0, 5000 * std.time.ns_per_ms);
+            const req_id = sub.send_sync.request_id;
+            _ = fake_sess.contact_sync.?.markTransmitted(req_id);
+            _ = fake_sess.contact_sync.?.onSyncAck(1, .{ .request_id = req_id, .listener_lease_id = 55, .applied_revision = 1, .contact_count = 1 });
+            try std.testing.expect(fake_sess.contact_sync.?.isAppliedContact(self.peer_u));
+
+            // Late packet on flagged invite route_id -> MUST NOT create any route!
+            const dummy_pkt = [_]u8{ 0xc0, 0x00, 0x00, 0x00, 0x01 };
+            relay_session.dispatchRelayEventOnReactor(
+                ep_st,
+                &fake_sess,
+                .{ .packet = .{ .peer = self.peer_u, .route_id = inv_route_id, .data = &dummy_pkt } },
+                1,
+                self.inv_expires_ns + 10 * std.time.ns_per_ms,
+            );
+            {
+                l_eng.mutex.lockUncancelable(ep_st.io);
+                defer l_eng.mutex.unlock(ep_st.io);
+                try std.testing.expect(ephemeral.findExistingEphemeralRouteLocked(l_eng, self.peer_u, inv_route_id, 1) == null);
+            }
+
+            // Independent ordinary unflagged route_id for the SAME peer_u -> MUST create ordinary route!
+            relay_session.dispatchRelayEventOnReactor(
+                ep_st,
+                &fake_sess,
+                .{ .packet = .{ .peer = self.peer_u, .route_id = ord_route_u, .data = &dummy_pkt } },
+                1,
+                self.inv_expires_ns + 20 * std.time.ns_per_ms,
+            );
+            {
+                l_eng.mutex.lockUncancelable(ep_st.io);
+                defer l_eng.mutex.unlock(ep_st.io);
+                const created_ord = ephemeral.findExistingEphemeralRouteLocked(l_eng, self.peer_u, ord_route_u, 1);
+                try std.testing.expect(created_ord != null);
+                try std.testing.expect(!created_ord.?.isInviteRoute());
+                // Clean up ordinary route before leaving.
+                while (l_eng.ephemeral_routes.items.len > 0) {
+                    const rr = l_eng.ephemeral_routes.swapRemove(0);
+                    rr.detached = true;
+                    rr.clearPackets();
+                    rr.releaseControlBudget();
+                    rr.release();
+                }
+            }
+        }
+    };
+
+    var op = RunOnWriter{
+        .node = .{ .exec = RunOnWriter.exec },
+        .ep = st,
+        .l = l,
+        .peer_u = peer_u,
+        .peer_b = peer_b,
+        .now0 = now0,
+        .inv_expires_ns = inv_expires_ns,
+    };
+    try std.testing.expect(st.submitReactorCmd(&op.node));
+    if (op.err) |e| return e;
+}
+
+test "F2 invite teardown purges unclaimed accept_queue connections and rejects slow AdmissionFn completions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const ws = @import("../transport/ws.zig");
+
+    const host_id = Identity.generate(io);
+    const cli_id = Identity.generate(io);
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+
+    const Gate = struct {
+        pause_enabled: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        io: std.Io,
+
+        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.pause_enabled.load(.acquire)) {
+                self.entered.store(true, .release);
+                while (!self.release.load(.acquire)) {
+                    self.io.sleep(.fromMilliseconds(1), .awake) catch {};
+                }
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+    try srv.registerProtocol("octoii.pair/1", .{
+        .admission_ctx = &gate,
+        .admission_fn = Gate.admit,
+    });
+
+    const st_srv = srv.state.?;
+    const l_srv = st_srv.listener.?;
+    const base_workers = srv.budgetSnapshot().active_workers;
+    const cli_peer = cli_id.peerId();
+    const host_peer = host_id.peerId();
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(2) };
+
+    // Helper: pump packets bidirectionally between `cli`'s client route and `srv`'s invite route.
+    const installInvite = struct {
+        fn f(ep: *EndpointState, l: *ListenerEngine, peer: PeerId, route_id: u64, invite_id: u64) !*EphemeralRelayRoute {
+            const Op = struct {
+                node: cmd.CmdNode,
+                ep: *EndpointState,
+                l: *ListenerEngine,
+                peer: PeerId,
+                route_id: u64,
+                invite_id: u64,
+                out: ?*EphemeralRelayRoute = null,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                    const now_ns = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+                    self.l.mutex.lockUncancelable(self.ep.io);
+                    defer self.l.mutex.unlock(self.ep.io);
+                    self.l.active_relay_gen = 1;
+                    self.out = ephemeral.createInviteEphemeralRouteLocked(
+                        self.ep,
+                        self.l,
+                        self.peer,
+                        self.route_id,
+                        1,
+                        self.invite_id,
+                        "octoii.pair/1",
+                        0,
+                        now_ns + 30_000 * std.time.ns_per_ms,
+                        .{ .ip4 = .loopback(2) },
+                        now_ns,
+                    ) catch null;
+                }
+            };
+            var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .l = l, .peer = peer, .route_id = route_id, .invite_id = invite_id };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+            return op.out orelse error.OpenSslError;
+        }
+    }.f;
+
+    const teardownInvite = struct {
+        fn f(ep: *EndpointState, l: *ListenerEngine, invite_id: u64) void {
+            const Op = struct {
+                node: cmd.CmdNode,
+                ep: *EndpointState,
+                l: *ListenerEngine,
+                invite_id: u64,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                    self.l.mutex.lockUncancelable(self.ep.io);
+                    const det = ephemeral.teardownInviteEphemeralRouteLocked(self.ep, self.l, self.invite_id, error.ConnectionLost);
+                    self.l.mutex.unlock(self.ep.io);
+                    if (det) |r| {
+                        ephemeral.purgeUnclaimedInviteConnectionsOnWriter(self.ep, r);
+                        r.release();
+                    }
+                }
+            };
+            var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .l = l, .invite_id = invite_id };
+            _ = ep.submitReactorCmd(&op.node);
+        }
+    }.f;
+
+    // Attach synthetic in-memory client relay route on `cli` targeting `host_peer`.
+    const st_cli = cli.state.?;
+    const c_eng = try ensureClientEngine(st_cli, .ip4);
+    var cr_val = path.Route{
+        .logical = logical,
+        .peer = host_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr_val};
+    var cli_slots = [_]RelayPeerSlot{.{
+        .peer = host_peer,
+        .initial = .relay,
+        .client_route = &cr_val,
+    }};
+    var cli_sess = RelaySession{
+        .role = .dialer,
+        .client = c_eng,
+        .client_routes = &cr_ptrs,
+        .peers = &cli_slots,
+    };
+    c_eng.mutex.lockUncancelable(io);
+    c_eng.port.routes = &cr_ptrs;
+    c_eng.port.strict_routes = true;
+    c_eng.mutex.unlock(io);
+    st_cli.relay_session = &cli_sess;
+    defer {
+        st_cli.relay_session = null;
+        c_eng.mutex.lockUncancelable(io);
+        cr_val.stopProbing();
+        cr_val.clear();
+        c_eng.port.routes = &.{};
+        c_eng.port.strict_routes = false;
+        c_eng.mutex.unlock(io);
+    }
+    try cli.enrollPeer(host_peer, &.{.{ .address = logical }});
+    const cr = &cr_val;
+
+    const pumpBridge = struct {
+        fn run(io_v: std.Io, stop: *std.atomic.Value(bool), srv_ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, cli_ep: *EndpointState, ce: *ClientEngine, c_route: *path.Route) void {
+            while (!stop.load(.acquire)) {
+                var moved = false;
+                ce.mutex.lockUncancelable(io_v);
+                if (c_route.pop()) |p| {
+                    ce.mutex.unlock(io_v);
+                    l.mutex.lockUncancelable(io_v);
+                    if (r.receiveRelay()) {
+                        _ = r.dgram_pair.injectDatagram(p.bytes[0..p.len], r.logical) catch {};
+                        l.io_progress_seq +%= 1;
+                        l.cond.broadcast(io_v);
+                    }
+                    l.mutex.unlock(io_v);
+                    srv_ep.reactor_wake.signal();
+                    moved = true;
+                } else {
+                    ce.mutex.unlock(io_v);
+                }
+                l.mutex.lockUncancelable(io_v);
+                if (r.popPacket()) |p| {
+                    l.mutex.unlock(io_v);
+                    ce.mutex.lockUncancelable(io_v);
+                    if (c_route.receiveRelay()) {
+                        _ = ce.dgram_pair.injectDatagram(p.bytes[0..p.len], c_route.logical) catch {};
+                        ce.io_progress_seq +%= 1;
+                        ce.cond.broadcast(io_v);
+                    }
+                    ce.mutex.unlock(io_v);
+                    cli_ep.reactor_wake.signal();
+                    moved = true;
+                } else {
+                    l.mutex.unlock(io_v);
+                }
+                if (!moved) io_v.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    }.run;
+
+    // --- Part A: Unclaimed connection in `accept_queue` purged immediately on invite teardown ---
+    const inv_r1 = try installInvite(st_srv, l_srv, cli_peer, ws.route_id_invite_flag | 101, 101);
+    inv_r1.retain();
+    defer inv_r1.release();
+    var stop_a: std.atomic.Value(bool) = .init(false);
+    var bridge_a = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop_a, st_srv, l_srv, inv_r1, st_cli, c_eng, cr });
+    var conn_a = try cli.connect(host_peer, "octoii.pair/1");
+    defer conn_a.close();
+
+    // Wait until the admitted connection sits UNCLAIMED in `accept_queue`.
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        while (true) {
+            st_srv.mutex.lockUncancelable(io);
+            const qlen = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
+            st_srv.mutex.unlock(io);
+            if (qlen == 1) break;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+
+    // Tear down invite BEFORE application calls accept -> unclaimed connection MUST vanish immediately!
+    stop_a.store(true, .release);
+    bridge_a.join();
+    teardownInvite(st_srv, l_srv, 101);
+
+    st_srv.mutex.lockUncancelable(io);
+    const qlen_after = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
+    st_srv.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), qlen_after);
+    try std.testing.expectEqual(@as(usize, 0), srv.budgetSnapshot().active_connections);
+    try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 30 }));
+    const async_acc_a = try srv.submitAcceptConnection("octoii.pair/1");
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    srv.cancelOp(async_acc_a);
+    var async_err_a: ?anyerror = null;
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        while (async_err_a == null) {
+            const drained = srv.drainEvents(&evs);
+            for (evs[0..drained.count]) |ev| {
+                const oc = ev.op_completed;
+                if (oc.op_id == async_acc_a) {
+                    switch (oc.result) {
+                        .err => |e| async_err_a = e,
+                        .connection_accepted => |ca| {
+                            var c_drop = ca;
+                            c_drop.close();
+                            return error.UnexpectedDeliveryAfterInviteClose;
+                        },
+                        else => return error.UnexpectedEvent,
+                    }
+                }
+            }
+            if (async_err_a != null) break;
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.Canceled), async_err_a);
+
+    // --- Part B: Slow `AdmissionFn` paused while invite closes MUST reject late `.admit` ---
+    gate.pause_enabled.store(true, .release);
+    const inv_r2 = try installInvite(st_srv, l_srv, cli_peer, ws.route_id_invite_flag | 102, 102);
+    inv_r2.retain();
+    defer inv_r2.release();
+    var stop_b: std.atomic.Value(bool) = .init(false);
+    var bridge_b = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop_b, st_srv, l_srv, inv_r2, st_cli, c_eng, cr });
+    var conn_b = try cli.connect(host_peer, "octoii.pair/1");
+    defer conn_b.close();
+
+    // Wait until slow AdmissionFn has been entered.
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        while (!gate.entered.load(.acquire)) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+
+    // Close the invite while `AdmissionFn` is still blocked!
+    stop_b.store(true, .release);
+    bridge_b.join();
+    teardownInvite(st_srv, l_srv, 102);
+    // Now release the slow AdmissionFn so it returns `.admit` late.
+    gate.release.store(true, .release);
+
+    // Wait for admission worker to finish rejecting and draining.
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        while (srv.budgetSnapshot().active_workers > base_workers) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+    st_srv.mutex.lockUncancelable(io);
+    const qlen_b = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
+    st_srv.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), qlen_b);
+    try std.testing.expectEqual(@as(usize, 0), srv.budgetSnapshot().active_connections);
+    try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 30 }));
 }

@@ -6,6 +6,7 @@
 // lifecycle on the single per-Endpoint Reactor, unit tests, and S3 deterministic replay.
 const std = @import("std");
 const identity = @import("../identity.zig");
+const ws = @import("../transport/ws.zig");
 const rc = @import("../transport/relay_control.zig");
 
 const PeerId = identity.PeerId;
@@ -119,6 +120,7 @@ pub const Action = union(enum) {
         pairing_alpn_buf: [max_pairing_alpn_bytes]u8,
         pairing_alpn_len: u8,
         repair_rev_seq: u64,
+        expires_ns: i96,
     },
     send_claim_reject: struct {
         request_id: u64,
@@ -431,6 +433,15 @@ pub const Machine = struct {
 
             // Single-use claim accepted: transition `.open -> .claimed_active` and instruct
             // Host Reactor to install the isolated pairing-only route BEFORE sending `0x25(accept)`!
+            if (!ws.isInviteRouteId(claim.dialer_route_id)) {
+                step.push(.{ .send_claim_reject = .{
+                    .request_id = ack_request_id,
+                    .lease_id = claim.listener_lease_id,
+                    .invite_id = claim.invite_id,
+                    .dialer_route_id = claim.dialer_route_id,
+                } });
+                return step;
+            }
             s.state = .claimed_active;
             s.claimed_peer = claim.dialer_peer;
             s.claimed_route_id = claim.dialer_route_id;
@@ -443,6 +454,7 @@ pub const Machine = struct {
                 .pairing_alpn_buf = s.pairing_alpn_buf,
                 .pairing_alpn_len = s.pairing_alpn_len,
                 .repair_rev_seq = s.repair_rev_seq,
+                .expires_ns = s.expires_ns,
             } });
             return step;
         }
@@ -808,17 +820,19 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
 
     // Single-use claim by peer_a installs isolated pairing route and emits accept;
     // a second claim on the same invite_id MUST be rejected!
-    const s_claim1 = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = 77, .dialer_peer = peer_a }, 102, 1100 * ns_ms, true);
+    const r77: u64 = ws.route_id_invite_flag | 77;
+    const r78: u64 = ws.route_id_invite_flag | 78;
+    const s_claim1 = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = r77, .dialer_peer = peer_a }, 102, 1100 * ns_ms, true);
     try std.testing.expectEqual(@as(usize, 1), s_claim1.actions().len);
-    try std.testing.expectEqual(@as(u64, 77), s_claim1.actions()[0].install_pairing_route_and_ack.dialer_route_id);
-    const s_claim_dup = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = 78, .dialer_peer = peer_b }, 103, 1105 * ns_ms, true);
+    try std.testing.expectEqual(r77, s_claim1.actions()[0].install_pairing_route_and_ack.dialer_route_id);
+    const s_claim_dup = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv1, .dialer_route_id = r78, .dialer_peer = peer_b }, 103, 1105 * ns_ms, true);
     try std.testing.expectEqual(@as(usize, 1), s_claim_dup.actions().len);
-    try std.testing.expectEqual(@as(u64, 78), s_claim_dup.actions()[0].send_claim_reject.dialer_route_id);
+    try std.testing.expectEqual(r78, s_claim_dup.actions()[0].send_claim_reject.dialer_route_id);
 
     // Explicit close tears down pairing route immediately and sends 0x22.
     const s_close = try m.onCloseInvite(20, 104, inv1, 1200 * ns_ms, 2000 * ns_ms);
     try std.testing.expectEqual(@as(usize, 2), s_close.actions().len);
-    try std.testing.expectEqual(@as(u64, 77), s_close.actions()[0].teardown_pairing_route.dialer_route_id);
+    try std.testing.expectEqual(r77, s_close.actions()[0].teardown_pairing_route.dialer_route_id);
     try std.testing.expectEqual(@as(u64, 104), s_close.actions()[1].send_close_invite.request_id);
     try std.testing.expect(m.markRequestTransmitted(104));
     // Unsolicited request_id=0 closed frame MUST NOT settle explicit close op 20!
@@ -835,8 +849,9 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
     const inv2 = s_rep.actions()[0].send_open_invite.invite_id;
     try std.testing.expect(m.markRequestTransmitted(105));
     _ = m.onInviteAck(1, .{ .request_id = 105, .listener_lease_id = 100, .invite_id = inv2, .effective_ttl_ms = 2_000 }, 2010 * ns_ms, 999);
-    const s_wrong = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv2, .dialer_route_id = 88, .dialer_peer = peer_b }, 106, 2050 * ns_ms, true);
-    try std.testing.expectEqual(@as(u64, 88), s_wrong.actions()[0].send_claim_reject.dialer_route_id);
+    const r88: u64 = ws.route_id_invite_flag | 88;
+    const s_wrong = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv2, .dialer_route_id = r88, .dialer_peer = peer_b }, 106, 2050 * ns_ms, true);
+    try std.testing.expectEqual(r88, s_wrong.actions()[0].send_claim_reject.dialer_route_id);
     try std.testing.expectEqual(@as(usize, 1), m.activeCount()); // invite STILL open for peer_a!
 
     var next_cleanup: u64 = 500;

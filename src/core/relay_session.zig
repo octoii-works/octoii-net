@@ -14,6 +14,7 @@ const cmd = @import("../runtime/cmd.zig");
 const async_ops = @import("../runtime/async_ops.zig");
 const relay = @import("../transport/relay_client.zig");
 const relay_control = @import("../transport/relay_control.zig");
+const ws = @import("../transport/ws.zig");
 const openssl = @import("../transport/openssl.zig");
 const net_if = @import("../transport/net_if.zig");
 const ice = @import("../ice/agent.zig");
@@ -2956,7 +2957,7 @@ pub fn flushRelayEgressOnReactor(ep: *EndpointState, session: *RelaySession, now
 }
 
 /// Dispatch one decoded RFC 0002 event inline on the single per-Endpoint Reactor writer.
-fn dispatchRelayEventOnReactor(
+pub fn dispatchRelayEventOnReactor(
     ep: *EndpointState,
     session: *RelaySession,
     event: relay.Event,
@@ -2969,12 +2970,15 @@ fn dispatchRelayEventOnReactor(
         .packet => |pkt| {
             if (pkt.data.len > 2048) return;
             // Managed Host dynamic ephemeral ingress (`octoii-relay-control.v1` + `octoii-relay.v1`):
-            // 1) If `(pkt.peer, pkt.route_id, wss_gen)` matches an ALREADY-INSTALLED isolated F2
-            //    invite route (`r.isInviteRoute()`), permit delivery ONLY while `invite_window`
-            //    confirms it is `.claimed_active` and non-expired (plus revocation-gen validity for
-            //    targeted repair or non-revoked for untargeted first-contact). Never auto-create
-            //    invite routes from incoming packets!
-            // 2) Otherwise permit ONLY currently applied non-revoked contacts (`cs.isAppliedContact`).
+            // Strict disjoint `route_id` namespace partitioning (`ws.isInviteRouteId`):
+            // 1) Invite-flagged `route_id` (bit 63 set): ONLY delivered to an ALREADY-INSTALLED
+            //    isolated F2 invite route (`existing.isInviteRoute()`) while `invite_window`
+            //    confirms `.claimed_active` and `!existing.isInviteExpired(now_ns)` (plus
+            //    revocation-gen validity for targeted repair or non-revoked for first-contact).
+            //    NEVER falls through to `cs.isAppliedContact` and NEVER auto-creates an ordinary
+            //    route — even if the peer is simultaneously an applied contact!
+            // 2) Ordinary unflagged `route_id` (bit 63 clear, non-zero): ONLY permitted for
+            //    currently applied non-revoked ordinary contacts (`cs.isAppliedContact`).
             // Contact/invite grant permits QUIC handshake delivery only; ALPN & application admission still apply.
             if (session.mode == .managed_host) {
                 if (pkt.route_id == 0 or session.role != .listener) return;
@@ -2983,29 +2987,34 @@ fn dispatchRelayEventOnReactor(
                 defer l.mutex.unlock(io);
                 if (ep.isClosing() or l.active_relay_gen != wss_gen) return;
 
-                if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |existing| {
-                    if (existing.isInviteRoute()) {
-                        const iw = &(session.invite_window orelse return);
-                        if (!iw.isActiveClaimedRoute(existing.invite_id, pkt.peer, pkt.route_id, now_ns)) return;
-                        if (existing.isTargetedRepair()) {
-                            if (!ep.isRepairRevocationGenerationValid(pkt.peer, existing.invite_repair_rev_seq)) return;
-                        } else {
-                            if (ep.isPeerCurrentlyRevoked(pkt.peer)) return;
-                        }
-                        if (probe.isProbe(pkt.data)) {
-                            handleEphemeralProbeLocked(l, existing, pkt.data, now_ns);
-                            return;
-                        }
-                        if (existing.receiveRelay()) {
-                            if (existing.liveness.phase == .idle) existing.last_activity_ns = now_ns;
-                            _ = existing.dgram_pair.injectDatagram(pkt.data, existing.logical) catch {};
-                            l.io_progress_seq +%= 1;
-                            l.cond.broadcast(io);
-                        }
+                if (ws.isInviteRouteId(pkt.route_id)) {
+                    const existing = findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen) orelse return;
+                    if (!existing.isInviteRoute() or existing.isInviteExpired(now_ns)) return;
+                    const iw = &(session.invite_window orelse return);
+                    if (!iw.isActiveClaimedRoute(existing.invite_id, pkt.peer, pkt.route_id, now_ns)) return;
+                    if (existing.isTargetedRepair()) {
+                        if (!ep.isRepairRevocationGenerationValid(pkt.peer, existing.invite_repair_rev_seq)) return;
+                    } else {
+                        if (ep.isPeerCurrentlyRevoked(pkt.peer)) return;
+                    }
+                    if (probe.isProbe(pkt.data)) {
+                        handleEphemeralProbeLocked(l, existing, pkt.data, now_ns);
                         return;
                     }
-                    const cs = &(session.contact_sync orelse return);
-                    if (!cs.isAppliedContact(pkt.peer) or ep.isPeerCurrentlyRevoked(pkt.peer)) return;
+                    if (existing.receiveRelay()) {
+                        if (existing.liveness.phase == .idle) existing.last_activity_ns = now_ns;
+                        _ = existing.dgram_pair.injectDatagram(pkt.data, existing.logical) catch {};
+                        l.io_progress_seq +%= 1;
+                        l.cond.broadcast(io);
+                    }
+                    return;
+                }
+
+                // Ordinary unflagged `route_id` path: strictly ordinary applied contacts only.
+                const cs = &(session.contact_sync orelse return);
+                if (!cs.isAppliedContact(pkt.peer) or ep.isPeerCurrentlyRevoked(pkt.peer)) return;
+                if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |existing| {
+                    if (existing.isInviteRoute()) return;
                     if (probe.isProbe(pkt.data)) {
                         handleEphemeralProbeLocked(l, existing, pkt.data, now_ns);
                         return;
@@ -3020,9 +3029,6 @@ fn dispatchRelayEventOnReactor(
                 }
 
                 // Auto-create ephemeral routes ONLY for applied non-revoked ordinary contacts.
-                const cs = &(session.contact_sync orelse return);
-                if (!cs.isAppliedContact(pkt.peer)) return;
-                if (ep.isPeerCurrentlyRevoked(pkt.peer)) return;
                 if (probe.isProbe(pkt.data)) return;
                 const managed_logical: std.Io.net.IpAddress = if (l.port.family == .ip6)
                     .{ .ip6 = .loopback(2) }
@@ -3042,9 +3048,10 @@ fn dispatchRelayEventOnReactor(
             const slot = session.findPeerSlot(pkt.peer) orelse return;
 
             // Dynamic v1 ephemeral dialer route (`src_route_id != 0`):
-            // isolated per-instance ListenerEngine receive context; never allowed on dialer sessions.
+            // isolated per-instance ListenerEngine receive context; never allowed on dialer sessions
+            // and never accepts invite-flagged route IDs on static/unmanaged listeners.
             if (pkt.route_id != 0) {
-                if (session.role != .listener) return;
+                if (session.role != .listener or ws.isInviteRouteId(pkt.route_id)) return;
                 const lr = slot.listener_route orelse return;
                 const l = session.listener orelse return;
                 l.mutex.lockUncancelable(io);
@@ -3967,6 +3974,7 @@ fn executeInviteActionsOnReactor(
                             inst.invite_id,
                             alpn,
                             inst.repair_rev_seq,
+                            inst.expires_ns,
                             logical,
                             now_ns,
                         )) |_| {
@@ -3986,7 +3994,10 @@ fn executeInviteActionsOnReactor(
                         l.mutex.lockUncancelable(ep.io);
                         const det = teardownInviteEphemeralRouteLocked(ep, l, inst.invite_id, error.ConnectionLost);
                         l.mutex.unlock(ep.io);
-                        if (det) |r| r.release();
+                        if (det) |r| {
+                            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+                            r.release();
+                        }
                     }
                     if (session.invite_window) |*iw| iw.onInstallRouteFailed(inst.invite_id);
                 }
@@ -4023,7 +4034,10 @@ fn executeInviteActionsOnReactor(
                 l.mutex.lockUncancelable(ep.io);
                 const det = teardownInviteEphemeralRouteLocked(ep, l, td.invite_id, teardown_err);
                 l.mutex.unlock(ep.io);
-                if (det) |r| r.release();
+                if (det) |r| {
+                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+                    r.release();
+                }
             }
         },
         .complete_open_ok => |ok| {

@@ -2105,6 +2105,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         },
         .accept_connection => {
             const alpn = op.alpn_buf[0..op.alpn_len];
+            const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
             while (true) {
                 ep.mutex.lockUncancelable(ep.io);
                 const entry = ep.protocols.get(alpn);
@@ -2155,7 +2156,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                         const conn = entry.?.accept_queue.orderedRemove(0);
                         switch (admission_policy.decideDeliverQueued(.{
                             .conn_revoked = conn.revoked_atomic.load(.acquire),
-                            .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false),
+                            .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false, now_ns),
                             .conn_lost = conn.lost.load(.acquire),
                             .conn_closed = conn.closed_atomic.load(.acquire),
                         })) {

@@ -8,6 +8,7 @@ const liveness_mod = @import("../routing/liveness.zig");
 const ice = @import("../ice/agent.zig");
 const cmd = @import("../runtime/cmd.zig");
 const openssl = @import("../transport/openssl.zig");
+const ws = @import("../transport/ws.zig");
 const identity = @import("../identity.zig");
 const engines = @import("engines.zig");
 const endpoint_state = @import("endpoint_state.zig");
@@ -90,6 +91,13 @@ pub const EphemeralRelayRoute = struct {
     /// captured when the repair invite was opened so the revoked peer may reach `inviteAlpn()`
     /// without early `enrollPeer`, while any newer revocation invalidates it immediately.
     invite_repair_rev_seq: u64 = 0,
+    /// Conservative absolute monotonic expiry timestamp for F2 invite routes (`now_ns >= invite_expires_ns`
+    /// is expired). Immutable after creation so admission/accept checks are data-race free.
+    invite_expires_ns: i96 = 0,
+    /// Cross-thread atomic close/detach/revoke fence for F2 invite routes (set with `.release`
+    /// on teardown/expiry so worker admission callbacks and sync/async accept paths fail closed
+    /// immediately without needing `l.mutex`).
+    invite_closed_atomic: std.atomic.Value(bool) = .init(false),
     liveness_pending_pkt: ?path.Packet = null,
     packets: [32]path.Packet = undefined,
     head: usize = 0,
@@ -97,6 +105,14 @@ pub const EphemeralRelayRoute = struct {
 
     pub fn isInviteRoute(self: *const EphemeralRelayRoute) bool {
         return self.invite_id != 0;
+    }
+
+    pub fn isInviteExpired(self: *const EphemeralRelayRoute, now_ns: i96) bool {
+        return self.invite_id != 0 and (self.invite_expires_ns <= 0 or now_ns >= self.invite_expires_ns);
+    }
+
+    pub fn markInviteClosed(self: *EphemeralRelayRoute) void {
+        self.invite_closed_atomic.store(true, .release);
     }
 
     pub fn inviteAlpn(self: *const EphemeralRelayRoute) []const u8 {
@@ -332,10 +348,11 @@ pub fn isInboundConnRevokedLocked(
     ephemeral_route: ?*const EphemeralRelayRoute,
     alpn: []const u8,
     pre_link: bool,
+    now_ns: i96,
 ) bool {
     if (ephemeral_route) |r| {
         if (r.isInviteRoute()) {
-            if (r.revoked or r.failed or r.detached) return true;
+            if (r.invite_closed_atomic.load(.acquire) or r.isInviteExpired(now_ns)) return true;
             if (!peer_id.eql(r.peer) or !std.mem.eql(u8, alpn, r.inviteAlpn())) return true;
             if (r.invite_repair_rev_seq != 0) {
                 return !ep.isRepairRevocationGenerationValidLocked(peer_id, r.invite_repair_rev_seq);
@@ -388,9 +405,13 @@ pub fn findOrCreateEphemeralRouteLocked(
     wss_gen: u64,
     logical: std.Io.net.IpAddress,
     now_ns: i96,
-) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError }!*EphemeralRelayRoute {
+) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError, InvalidConfig }!*EphemeralRelayRoute {
     ep.assertReactorWriter();
+    // F2 invite route_ids live in a strictly disjoint namespace (bit 63 set) and may NEVER
+    // be auto-created or looked up as ordinary contact routes.
+    if (route_id == 0 or ws.isInviteRouteId(route_id)) return error.InvalidConfig;
     if (findExistingEphemeralRouteLocked(l, peer, route_id, wss_gen)) |existing| {
+        if (existing.isInviteRoute()) return error.InvalidConfig;
         return existing;
     }
 
@@ -399,11 +420,12 @@ pub fn findOrCreateEphemeralRouteLocked(
         max_ephemeral_routes_cap,
     );
     if (l.ephemeral_routes.items.len >= max_eph) {
-        // Reclaim the oldest idle route (`active_refs == 0`) before rejecting new dialers.
+        // Reclaim the oldest idle ORDINARY route (`!isInviteRoute()`, `active_refs == 0`)
+        // before rejecting new dialers; active invite routes are governed solely by invite TTL/close.
         var oldest_idx: ?usize = null;
         var oldest_ns: i96 = std.math.maxInt(i96);
         for (l.ephemeral_routes.items, 0..) |cand, idx| {
-            if (cand.active_refs == 0 and !cand.ice_negotiating and cand.last_activity_ns < oldest_ns) {
+            if (!cand.isInviteRoute() and cand.active_refs == 0 and !cand.ice_negotiating and cand.last_activity_ns < oldest_ns) {
                 oldest_ns = cand.last_activity_ns;
                 oldest_idx = idx;
             }
@@ -477,11 +499,12 @@ pub fn createInviteEphemeralRouteLocked(
     invite_id: u64,
     pairing_alpn: []const u8,
     repair_rev_seq: u64,
+    invite_expires_ns: i96,
     logical: std.Io.net.IpAddress,
     now_ns: i96,
 ) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError, InvalidConfig }!*EphemeralRelayRoute {
     ep.assertReactorWriter();
-    if (invite_id == 0 or route_id == 0 or wss_gen == 0 or pairing_alpn.len == 0 or pairing_alpn.len > 64) {
+    if (invite_id == 0 or !ws.isInviteRouteId(route_id) or wss_gen == 0 or pairing_alpn.len == 0 or pairing_alpn.len > 64 or invite_expires_ns <= now_ns) {
         return error.InvalidConfig;
     }
     for (l.ephemeral_routes.items) |existing| {
@@ -552,6 +575,7 @@ pub fn createInviteEphemeralRouteLocked(
         .invite_id = invite_id,
         .invite_alpn_len = @intCast(pairing_alpn.len),
         .invite_repair_rev_seq = repair_rev_seq,
+        .invite_expires_ns = invite_expires_ns,
     };
     @memcpy(r.invite_alpn_buf[0..pairing_alpn.len], pairing_alpn);
 
@@ -575,6 +599,7 @@ pub fn teardownInviteEphemeralRouteLocked(
         if (r.invite_id != invite_id) continue;
         _ = l.ephemeral_routes.swapRemove(idx);
         r.stopProbing();
+        r.markInviteClosed();
         r.detached = true;
         r.failed = true;
         if (term_err == error.PeerRevoked) r.revoked = true;
@@ -582,13 +607,86 @@ pub fn teardownInviteEphemeralRouteLocked(
         r.releaseControlBudget();
         closePendingForEphemeralLocked(ep, l, r);
         for (l.connections.items) |conn| {
-            if (conn.ephemeral_route == r) conn.closeLocked(term_err, false);
+            if (conn.ephemeral_route == r) {
+                conn.lost.store(true, .release);
+                if (term_err == error.PeerRevoked) conn.revoked_atomic.store(true, .release);
+                conn.closeLocked(term_err, false);
+            }
         }
         l.io_progress_seq +%= 1;
         l.cond.broadcast(ep.io);
+        ep.reactor_wake.signal();
         return r;
     }
     return null;
+}
+
+/// Bounded list of expired/torn-down F2 invite routes collected under `l.mutex` so
+/// `stepListenerLocked` can purge unclaimed `accept_queue` connections and drop the final
+/// route reference strictly AFTER unlocking `l.mutex` (preserving `l.mutex -> ep.mutex` order).
+pub const TornInviteList = struct {
+    items: [16]*EphemeralRelayRoute = undefined,
+    len: usize = 0,
+
+    pub fn push(self: *TornInviteList, r: *EphemeralRelayRoute) bool {
+        if (self.len >= self.items.len) return false;
+        self.items[self.len] = r;
+        self.len += 1;
+        return true;
+    }
+};
+
+/// Immediately purge any unpublished connections bound to a closed/expired F2 invite route
+/// from all protocol `accept_queue`s and `ep.all_connections` (called on the Reactor writer
+/// strictly outside `l.mutex`). Guarantees zero post-close/post-expiry delivery and prompt
+/// reclamation of `ConnectionState` + `EphemeralRelayRoute` even when the application never
+/// calls `acceptConnection` again.
+pub fn purgeUnclaimedInviteConnectionsOnWriter(ep: *EndpointState, r: *EphemeralRelayRoute) void {
+    ep.assertReactorWriter();
+    while (true) {
+        var batch: [16]*ConnectionState = undefined;
+        var drops: [16]u8 = undefined;
+        var batch_len: usize = 0;
+
+        ep.mutex.lockUncancelable(ep.io);
+        var proto_it = ep.protocols.valueIterator();
+        outer: while (proto_it.next()) |pptr| {
+            const p = pptr.*;
+            var i: usize = 0;
+            while (i < p.accept_queue.items.len) {
+                const queued = p.accept_queue.items[i];
+                if (queued.ephemeral_route == r) {
+                    const dropped = p.accept_queue.orderedRemove(i);
+                    dropped.lost.store(true, .release);
+                    var ref_drops: u8 = 1; // accept_queue ref
+                    for (ep.all_connections.items, 0..) |ac, ai| {
+                        if (ac == dropped) {
+                            _ = ep.all_connections.swapRemove(ai);
+                            ref_drops += 1; // all_connections ref
+                            break;
+                        }
+                    }
+                    batch[batch_len] = dropped;
+                    drops[batch_len] = ref_drops;
+                    batch_len += 1;
+                    if (batch_len == batch.len) break :outer;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if (batch_len > 0) ep.cond.broadcast(ep.io);
+        ep.mutex.unlock(ep.io);
+
+        if (batch_len == 0) break;
+        for (batch[0..batch_len], drops[0..batch_len]) |conn, ref_drops| {
+            if (!conn.closed_atomic.load(.acquire)) {
+                connection_mod.closeStateOnWriter(ep, conn);
+            }
+            var d: u8 = 0;
+            while (d < ref_drops) : (d += 1) conn.release();
+        }
+    }
 }
 
 pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {
@@ -609,7 +707,12 @@ pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, d
 ///   and `ephemeral_liveness_timeout_ms` (decoupled from `dial_timeout_ms`), starting the
 ///   reply timeout ONLY after `runRelayLink` confirms actual WSS transmission so local
 ///   budget pressure or queue expiry never causes false disconnects of healthy idle streams.
-pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns: i96) bool {
+pub fn tickEphemeralRoutesLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    now_ns: i96,
+    torn_invites: ?*TornInviteList,
+) bool {
     const idle_ttl_ns: i96 = @as(i96, l.ephemeral_idle_ttl_ms) * std.time.ns_per_ms;
     const max_unconnected_ns: i96 = @as(i96, ep.limits.dial_timeout_ms) * std.time.ns_per_ms;
     const liveness_cfg = EphemeralRelayRoute.livenessConfig(l);
@@ -618,9 +721,12 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
     var i: usize = 0;
     while (i < l.ephemeral_routes.items.len) {
         const r = l.ephemeral_routes.items[i];
-        var stale_or_bad = !r.isAliveForGen(l.active_relay_gen);
-        const idle_expired = r.active_refs == 0 and !r.ice_negotiating and (now_ns - r.last_activity_ns) >= idle_ttl_ns;
-        const unconnected_expired = r.active_refs == 0 and !r.ice_negotiating and !r.ever_connected and (now_ns - r.created_ns) >= max_unconnected_ns;
+        const is_inv = r.isInviteRoute();
+        var stale_or_bad = !r.isAliveForGen(l.active_relay_gen) or (is_inv and r.isInviteExpired(now_ns));
+        // F2 invite routes are governed solely by their explicit invite TTL / close lifecycle —
+        // NEVER evicted early by ordinary idle TTL (`2s`) or unconnected handshake timeout.
+        const idle_expired = !is_inv and r.active_refs == 0 and !r.ice_negotiating and (now_ns - r.last_activity_ns) >= idle_ttl_ns;
+        const unconnected_expired = !is_inv and r.active_refs == 0 and !r.ice_negotiating and !r.ever_connected and (now_ns - r.created_ns) >= max_unconnected_ns;
 
         // Relay liveness probes ONLY run while this ephemeral route's active path is `.relay`
         // and Relay is healthy. When `.direct` is active, direct ICE path probes monitor liveness
@@ -698,6 +804,7 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
                 detachEphemeralIceLocked(ep, r, .address_changed);
             }
             r.stopProbing();
+            if (is_inv) r.markInviteClosed();
             r.detached = true;
             if (stale_or_bad) {
                 r.failed = true;
@@ -706,13 +813,24 @@ pub fn tickEphemeralRoutesLocked(ep: *EndpointState, l: *ListenerEngine, now_ns:
                 closePendingForEphemeralLocked(ep, l, r);
                 const err_code: anyerror = if (r.revoked) error.PeerRevoked else error.ConnectionLost;
                 for (l.connections.items) |conn| {
-                    if (conn.ephemeral_route == r) conn.closeLocked(err_code, false);
+                    if (conn.ephemeral_route == r) {
+                        if (is_inv) conn.lost.store(true, .release);
+                        conn.closeLocked(err_code, false);
+                    }
                 }
             } else {
                 r.clearPackets();
                 r.releaseControlBudget();
             }
-            r.release();
+            if (is_inv) {
+                if (torn_invites) |tl| {
+                    if (!tl.push(r)) r.release();
+                } else {
+                    r.release();
+                }
+            } else {
+                r.release();
+            }
         } else {
             i += 1;
         }

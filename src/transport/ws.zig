@@ -7,6 +7,15 @@ pub const role_header = "X-Octoii-Relay-Role";
 pub const max_frame_bytes: usize = 65536;
 pub const peer_key_bytes: usize = 32;
 pub const route_id_bytes: usize = 8;
+/// Bit 63 partitions the 64-bit `route_id` namespace so F2 single-use invite routes
+/// (`isInviteRouteId(id) == true`) can NEVER collide with or be promoted into ordinary/static
+/// dialer routes (`bit 63 == 0`) or stable listener leases (`0`).
+pub const route_id_invite_flag: u64 = @as(u64, 1) << 63;
+
+pub fn isInviteRouteId(route_id: u64) bool {
+    return (route_id & route_id_invite_flag) != 0 and (route_id & ~route_id_invite_flag) != 0;
+}
+
 pub const min_send_frame_bytes: usize = 1 + peer_key_bytes + route_id_bytes + 1; // 42
 pub const max_payload_bytes: usize = max_frame_bytes - 1 - peer_key_bytes - route_id_bytes; // 65495
 pub const max_tx_ws_frame_bytes: usize = 14 + max_frame_bytes;

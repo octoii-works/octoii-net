@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -1217,8 +1218,9 @@ func TestControlGoldenVectorsF2(t *testing.T) {
 		t.Fatalf("DecodeCtrlInviteClosed failed: %v", err)
 	}
 
-	// 6. 0x24 CTRL_INVITE_CLAIMED (57 bytes)
-	claimedWire, err := EncodeCtrlInviteClaimed(42, 5, 99, k1)
+	// 6. 0x24 CTRL_INVITE_CLAIMED (57 bytes; invite route_id MUST set bit 63 RouteIDInviteFlag)
+	const goldenInviteRouteID uint64 = RouteIDInviteFlag | 99
+	claimedWire, err := EncodeCtrlInviteClaimed(42, 5, goldenInviteRouteID, k1)
 	if err != nil {
 		t.Fatalf("EncodeCtrlInviteClaimed: %v", err)
 	}
@@ -1226,17 +1228,17 @@ func TestControlGoldenVectorsF2(t *testing.T) {
 		0x24,
 		0, 0, 0, 0, 0, 0, 0, 0x2a,
 		0, 0, 0, 0, 0, 0, 0, 0x05,
-		0, 0, 0, 0, 0, 0, 0, 0x63,
+		0x80, 0, 0, 0, 0, 0, 0, 0x63,
 	}
 	if len(claimedWire) != 57 || !bytes.Equal(claimedWire[:25], expClaimedHdr) || !bytes.Equal(claimedWire[25:57], k1[:]) {
 		t.Fatalf("0x24 mismatch: len=%d got=%x", len(claimedWire), claimedWire)
 	}
-	if l, invID, rid, dp, err := DecodeCtrlInviteClaimed(claimedWire); err != nil || l != 42 || invID != 5 || rid != 99 || dp != k1 {
+	if l, invID, rid, dp, err := DecodeCtrlInviteClaimed(claimedWire); err != nil || l != 42 || invID != 5 || rid != goldenInviteRouteID || dp != k1 {
 		t.Fatalf("DecodeCtrlInviteClaimed failed: %v", err)
 	}
 
-	// 7. 0x25 CTRL_INVITE_CLAIM_ACK (34 bytes)
-	cackWire, err := EncodeCtrlInviteClaimAck(14, 42, 5, 99, InviteClaimActionAccept)
+	// 7. 0x25 CTRL_INVITE_CLAIM_ACK (34 bytes; invite route_id MUST set bit 63 RouteIDInviteFlag)
+	cackWire, err := EncodeCtrlInviteClaimAck(14, 42, 5, goldenInviteRouteID, InviteClaimActionAccept)
 	if err != nil {
 		t.Fatalf("EncodeCtrlInviteClaimAck: %v", err)
 	}
@@ -1245,14 +1247,35 @@ func TestControlGoldenVectorsF2(t *testing.T) {
 		0, 0, 0, 0, 0, 0, 0, 0x0e,
 		0, 0, 0, 0, 0, 0, 0, 0x2a,
 		0, 0, 0, 0, 0, 0, 0, 0x05,
-		0, 0, 0, 0, 0, 0, 0, 0x63,
+		0x80, 0, 0, 0, 0, 0, 0, 0x63,
 		0x01,
 	}
 	if !bytes.Equal(cackWire, expCack) {
 		t.Fatalf("0x25 mismatch: got=%x want=%x", cackWire, expCack)
 	}
-	if q, l, invID, rid, act, err := DecodeCtrlInviteClaimAck(cackWire); err != nil || q != 14 || l != 42 || invID != 5 || rid != 99 || act != InviteClaimActionAccept {
+	if q, l, invID, rid, act, err := DecodeCtrlInviteClaimAck(cackWire); err != nil || q != 14 || l != 42 || invID != 5 || rid != goldenInviteRouteID || act != InviteClaimActionAccept {
 		t.Fatalf("DecodeCtrlInviteClaimAck failed: %v", err)
+	}
+
+	// Negative invite route_id namespace checks: ordinary unflagged ID and bare flag (seq=0) rejected.
+	if _, err := EncodeCtrlInviteClaimed(42, 5, 99, k1); err == nil {
+		t.Fatal("expected unflagged dialerRouteID=99 to fail EncodeCtrlInviteClaimed")
+	}
+	if _, err := EncodeCtrlInviteClaimed(42, 5, RouteIDInviteFlag, k1); err == nil {
+		t.Fatal("expected bare RouteIDInviteFlag (seq=0) to fail EncodeCtrlInviteClaimed")
+	}
+	if _, err := EncodeCtrlInviteClaimAck(14, 42, 5, 99, InviteClaimActionAccept); err == nil {
+		t.Fatal("expected unflagged dialerRouteID=99 to fail EncodeCtrlInviteClaimAck")
+	}
+	badClaimed := append([]byte(nil), claimedWire...)
+	badClaimed[17] = 0x00 // clear RouteIDInviteFlag
+	if _, _, _, _, err := DecodeCtrlInviteClaimed(badClaimed); err == nil {
+		t.Fatal("expected unflagged dialerRouteID in 0x24 decode to fail")
+	}
+	badCack := append([]byte(nil), cackWire...)
+	badCack[25] = 0x00 // clear RouteIDInviteFlag
+	if _, _, _, _, _, err := DecodeCtrlInviteClaimAck(badCack); err == nil {
+		t.Fatal("expected unflagged dialerRouteID in 0x25 decode to fail")
 	}
 
 	// Negative checks: zero TTL, > max TTL, zero claim hash, unknown flags, invalid claim action.
@@ -2144,5 +2167,167 @@ func TestManagedInviteStaleExpireCallbackCannotDeleteReopenedSameID(t *testing.T
 	}
 	if _, _, err := invConn.Read(ctx); err != nil {
 		t.Fatalf("invConn read 0x01 for reopened 500: %v", err)
+	}
+}
+
+func TestInviteRouteIDPartitionAndContactIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host := newTestPeer(t)
+	client := newTestPeer(t)
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts: [][32]byte{host.key},
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctrl, list, leaseID, _ := connectManagedHost(t, ctx, ts.URL, host)
+	defer ctrl.CloseNow()
+	defer list.CloseNow()
+
+	// Grant `client` as an ordinary contact BEFORE opening an invite so `client` is simultaneously
+	// an applied ordinary contact and claims an invite route.
+	syncFrame, err := EncodeCtrlSyncContacts(1, leaseID, 1, [][32]byte{client.key})
+	if err != nil {
+		t.Fatalf("encode sync: %v", err)
+	}
+	if err := ctrl.Write(ctx, websocket.MessageBinary, syncFrame); err != nil {
+		t.Fatalf("write sync: %v", err)
+	}
+	if _, ackB, err := ctrl.Read(ctx); err != nil {
+		t.Fatalf("read sync ack: %v", err)
+	} else if _, _, rev, cnt, err := DecodeCtrlSyncAck(ackB); err != nil || rev != 1 || cnt != 1 {
+		t.Fatalf("bad sync ack: rev=%d cnt=%d err=%v", rev, cnt, err)
+	}
+
+	// Ordinary scoped dialer MUST receive an unflagged route_id (`!IsInviteRouteID`).
+	ordHdr := make(http.Header)
+	ordHdr.Set(TargetHeader, formatHex32Lower(host.key))
+	ordConn, _, err := dialManagedWithHeaders(t, ctx, ts.URL, client, RoleDialer, ordHdr)
+	if err != nil {
+		t.Fatalf("dialScoped: %v", err)
+	}
+	defer ordConn.CloseNow()
+	_, ordReg, err := ordConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ordConn read 0x01: %v", err)
+	}
+	if len(ordReg) != 9 || ordReg[0] != FrameRegistered {
+		t.Fatalf("bad ordReg: %x", ordReg)
+	}
+	ordRouteID := binary.BigEndian.Uint64(ordReg[1:9])
+	if ordRouteID == 0 || IsInviteRouteID(ordRouteID) {
+		t.Fatalf("ordinary scoped dialer must receive unflagged non-zero route_id, got 0x%x", ordRouteID)
+	}
+
+	// Open and claim an invite by the SAME `client` peer.
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(0xa0 + i)
+	}
+	openInviteExpectAck(t, ctx, ctrl, 2, leaseID, 600, 30_000, secret, false, [32]byte{})
+	invConn, _, err := dialInviteRaw(t, ctx, ts.URL, client, host, secret)
+	if err != nil {
+		t.Fatalf("dialInviteRaw: %v", err)
+	}
+	defer invConn.CloseNow()
+
+	_, claimB, err := ctrl.Read(ctx)
+	if err != nil {
+		t.Fatalf("read 0x24: %v", err)
+	}
+	cLease, cInv, invRouteID, cPeer, err := DecodeCtrlInviteClaimed(claimB)
+	if err != nil || cLease != leaseID || cInv != 600 || cPeer != client.key {
+		t.Fatalf("bad 0x24: err=%v", err)
+	}
+	if !IsInviteRouteID(invRouteID) {
+		t.Fatalf("invite dialer must receive flagged route_id (bit 63 set), got 0x%x", invRouteID)
+	}
+	if invRouteID == ordRouteID {
+		t.Fatalf("invite route_id must never collide with ordinary route_id")
+	}
+
+	cack, err := EncodeCtrlInviteClaimAck(3, leaseID, 600, invRouteID, InviteClaimActionAccept)
+	if err != nil {
+		t.Fatalf("encode 0x25: %v", err)
+	}
+	if err := ctrl.Write(ctx, websocket.MessageBinary, cack); err != nil {
+		t.Fatalf("write 0x25: %v", err)
+	}
+	_, invReg, err := invConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("invConn read 0x01: %v", err)
+	}
+	if len(invReg) != 9 || invReg[0] != FrameRegistered || binary.BigEndian.Uint64(invReg[1:9]) != invRouteID {
+		t.Fatalf("bad invReg: %x want route=0x%x", invReg, invRouteID)
+	}
+
+	// Host closes the invite while `client` REMAINS an applied ordinary contact!
+	closeFrame, _ := EncodeCtrlCloseInvite(4, leaseID, 600)
+	if err := ctrl.Write(ctx, websocket.MessageBinary, closeFrame); err != nil {
+		t.Fatalf("write close 600: %v", err)
+	}
+	if _, closedB, err := ctrl.Read(ctx); err != nil {
+		t.Fatalf("read closed 600: %v", err)
+	} else if _, _, invID, reason, err := DecodeCtrlInviteClosed(closedB); err != nil || invID != 600 || reason != InviteCloseHostClosed {
+		t.Fatalf("bad closed 600: inv=%d reason=%d err=%v", invID, reason, err)
+	}
+
+	// Invite dialer MUST be torn down despite `client` being in appliedContacts.
+	rctx, rcan := context.WithTimeout(ctx, 2*time.Second)
+	_, _, rerr := invConn.Read(rctx)
+	rcan()
+	if rerr == nil {
+		t.Fatal("invite dialer must close after CTRL_CLOSE_INVITE even when peer is an ordinary contact")
+	}
+
+	// Host attempting to send to the closed flagged invite route_id MUST receive 0x04 UNAVAILABLE.
+	badSend, err := EncodeSend(client.key, invRouteID, []byte("late-on-invite"))
+	if err != nil {
+		t.Fatalf("encode badSend: %v", err)
+	}
+	if err := list.Write(ctx, websocket.MessageBinary, badSend); err != nil {
+		t.Fatalf("write badSend: %v", err)
+	}
+	_, unavailB, err := list.Read(ctx)
+	if err != nil {
+		t.Fatalf("read unavail: %v", err)
+	}
+	if len(unavailB) != 41 || unavailB[0] != FrameUnavailable || binary.BigEndian.Uint64(unavailB[33:41]) != invRouteID {
+		t.Fatalf("expected 0x04 for closed invite route 0x%x, got %x", invRouteID, unavailB)
+	}
+
+	// Meanwhile the SAME peer's independent ordinary scoped dialer (`ordRouteID`) MUST still
+	// forward cleanly in both directions!
+	ordPing, _ := EncodeSend(host.key, 0, []byte("ord-ping"))
+	if err := ordConn.Write(ctx, websocket.MessageBinary, ordPing); err != nil {
+		t.Fatalf("ordConn write: %v", err)
+	}
+	_, delivB, err := list.Read(ctx)
+	if err != nil {
+		t.Fatalf("list read ord-ping: %v", err)
+	}
+	if len(delivB) < 42 || delivB[0] != FrameDeliver || binary.BigEndian.Uint64(delivB[33:41]) != ordRouteID || string(delivB[41:]) != "ord-ping" {
+		t.Fatalf("bad ordinary deliver: %x", delivB)
+	}
+	ordPong, _ := EncodeSend(client.key, ordRouteID, []byte("ord-pong"))
+	if err := list.Write(ctx, websocket.MessageBinary, ordPong); err != nil {
+		t.Fatalf("list write ord-pong: %v", err)
+	}
+	_, pongB, err := ordConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ordConn read ord-pong: %v", err)
+	}
+	if len(pongB) < 42 || pongB[0] != FrameDeliver || string(pongB[41:]) != "ord-pong" {
+		t.Fatalf("bad ordinary return: %x", pongB)
 	}
 }

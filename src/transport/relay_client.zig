@@ -1124,7 +1124,10 @@ pub const Client = struct {
                         .registered => |rid| {
                             switch (self.role) {
                                 .listener => if (rid != 0) return error.ProtocolError,
-                                .dialer => if (rid == 0) return error.ProtocolError,
+                                .dialer => switch (self.mode) {
+                                    .invite_dialer => if (!ws.isInviteRouteId(rid)) return error.ProtocolError,
+                                    else => if (rid == 0 or ws.isInviteRouteId(rid)) return error.ProtocolError,
+                                },
                             }
                             self.assigned_route_id = rid;
                             return;

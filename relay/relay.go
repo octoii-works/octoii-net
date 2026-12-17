@@ -33,6 +33,10 @@ const (
 	PeerKeyBytes = 32
 	// RouteIDBytes is the 8-byte big-endian Relay-assigned route identifier length.
 	RouteIDBytes = 8
+	// RouteIDInviteFlag partitions the 64-bit `route_id` namespace so F2 single-use invite
+	// routes (bit 63 == 1, non-zero low 63 bits) can NEVER collide with or be promoted into
+	// ordinary/static dialer routes (bit 63 == 0, non-zero) or stable listeners (`0`).
+	RouteIDInviteFlag uint64 = 1 << 63
 	// MinSendFrameBytes is 1 (type) + 32 (peer key) + 8 (route_id) + 1 (min payload byte) = 42.
 	MinSendFrameBytes = 1 + PeerKeyBytes + RouteIDBytes + 1
 	// MaxPayloadBytes is the maximum opaque UDP payload length carried in 0x02/0x03 frames (65,495).
@@ -49,6 +53,12 @@ var (
 	// ErrInvalidFrame indicates a malformed, oversized, empty-payload, or wrong-direction v1 frame.
 	ErrInvalidFrame = errors.New("relay: invalid v1 wire frame")
 )
+
+// IsInviteRouteID returns true iff `routeID` belongs to the disjoint F2 single-use
+// invite route namespace (bit 63 set and low 63-bit sequence non-zero).
+func IsInviteRouteID(routeID uint64) bool {
+	return (routeID&RouteIDInviteFlag) != 0 && (routeID&^RouteIDInviteFlag) != 0
+}
 
 // EncodeRegistered encodes an `octoii-relay.v1` 0x01 REGISTERED frame (9 bytes).
 func EncodeRegistered(routeID uint64) []byte {
@@ -721,6 +731,13 @@ func (s *Server) reserveLease(sess *peerSession) error {
 		s.listeners[sess.key] = sess
 	} else {
 		s.nextRouteID++
+		if s.nextRouteID == 0 || (s.nextRouteID&RouteIDInviteFlag) != 0 {
+			q.sessions--
+			if q.sessions == 0 {
+				delete(s.quotas, sess.key)
+			}
+			return errLivePeerCap
+		}
 		sess.routeID = s.nextRouteID
 		s.ephemeral[sess.routeID] = sess
 	}
@@ -845,7 +862,7 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	if dstRouteID == 0 {
 		dst = s.listeners[dstKey]
 	} else {
-		if cand := s.ephemeral[dstRouteID]; cand != nil && cand.key == dstKey {
+		if cand := s.ephemeral[dstRouteID]; cand != nil && cand.key == dstKey && IsInviteRouteID(dstRouteID) == cand.inviteManaged {
 			dst = cand
 		}
 	}
@@ -895,9 +912,13 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 	}
 	if dst.managedListener {
 		// EVERY forward to a managed listener (even from a statically registered peer) MUST
-		// be explicitly permitted by either that Host's active bound contact table OR an exact
-		// Host-confirmed, non-expired F2 invite route.
-		allowedByContact := dst.boundControl != nil && dst.boundControl.boundLeaseID == dst.leaseID && dst.boundControl.hasContactLocked(src.key)
+		// be explicitly permitted by either that Host's active bound contact table (strictly for
+		// non-invite routes) OR an exact Host-confirmed, non-expired F2 invite route.
+		allowedByContact := !src.inviteManaged &&
+			!IsInviteRouteID(src.routeID) &&
+			dst.boundControl != nil &&
+			dst.boundControl.boundLeaseID == dst.leaseID &&
+			dst.boundControl.hasContactLocked(src.key)
 		allowedByInvite := src.inviteManaged &&
 			src.inviteHostConfirmed.Load() &&
 			!isExpiredAt(now, src.inviteExpiresAt) &&
