@@ -4,6 +4,18 @@
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
+## 0.6.0 · Application integration and Relay deployment
+
+**Planning only.** Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) defines the proposed sequencing and tests.
+
+| Priority | Target | Exit condition |
+| --- | --- | --- |
+| P0 | 0.6.0 admission and observation | Re-pair a revoked identity on the existing Direct port without restoring service access. Enforce the selected entry path before delivery. Observe connection origin, current path and current Relay synchronization from one nonblocking host loop. |
+| P0 | 0.6.0 standalone distribution | Publish verified Linux amd64 and arm64 Relay binaries with checksums. Leave deployment to the operator. |
+| P0 study | 0.6.0 Cloudflare feasibility | Assess service terms, authentication and slow readers first. Prove a complete Host-scoped relay locally using Workers and Durable Objects without an upstream Relay. An authorized remote trial depends on eligibility and a separate deployment decision. |
+| P1 | 0.6.x operations | Reload certificate and Host policy safely. Validate key rotation, optional ACME and a domain-free trust path. |
+| Conditional | 0.6.x or later | Qualify the Workers backend and consider UDP Relay only after independent measurements. Neither should delay the application admission fixes. |
+
 ## 0.5.0 · Self-hosted Relay contacts and pairing
 
 An operator provisions a Host once. The application on that Host manages subsequent device changes without editing a Relay allowlist or restarting the service. The [contact protocol](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions) defines the trust boundary.
