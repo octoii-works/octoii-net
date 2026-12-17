@@ -3851,7 +3851,7 @@ fn sendOrStageControlFrameOnReactor(
         if (ctrl.queueControlFrameNonBlock(buf)) |_| {
             alloc.free(buf);
             if (kind == .invite_open or kind == .invite_close) {
-                if (session.invite_window) |*iw| _ = iw.markRequestTransmitted(request_id);
+                if (session.invite_window) |*iw| _ = iw.markRequestTransmitted(request_id, now_ns);
             }
             updateCtrlTxStallDeadline(session, ctrl, now_ns) catch |err| {
                 _ = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
@@ -4112,7 +4112,7 @@ pub fn stepRelayControlOnReactor(
         .complete_ok, .applied_canceled, .none => {},
     }
     if (session.invite_window) |*iw| {
-        const tick_step = iw.onTick(now_ns);
+        const tick_step = iw.onTick(now_ns, &session.next_invite_req_id);
         if (tick_step.actions().len > 0) {
             out.did_work = true;
             executeInviteActionsOnReactor(ep, session, &tick_step, now_ns, error.ConnectionLost);
@@ -4226,7 +4226,7 @@ pub fn stepRelayControlOnReactor(
                         continue;
                     }
                     const send_now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
-                    const tstep = iw.onTick(send_now_ns);
+                    const tstep = iw.onTick(send_now_ns, &session.next_invite_req_id);
                     if (tstep.actions().len > 0) {
                         executeInviteActionsOnReactor(ep, session, &tstep, send_now_ns, error.ConnectionLost);
                         out.did_work = true;
@@ -4250,7 +4250,7 @@ pub fn stepRelayControlOnReactor(
                 if (ctrl.queueControlFrameNonBlock(staged.buf)) |_| {
                     _ = session.pending_ctrl_tx.pop();
                     alloc.free(staged.buf);
-                    if (staged.op_token != 0) _ = iw.markRequestTransmitted(staged.request_id);
+                    if (staged.op_token != 0) _ = iw.markRequestTransmitted(staged.request_id, std.Io.Clock.awake.now(ep.io).nanoseconds);
                     out.did_work = true;
                 } else |err| switch (err) {
                     error.WouldBlock => break,
@@ -4401,7 +4401,7 @@ pub fn stepRelayControlOnReactor(
         .complete_ok, .applied_canceled, .none => {},
     }
     if (session.invite_window) |*iw| {
-        const tick_step = iw.onTick(now_ns);
+        const tick_step = iw.onTick(now_ns, &session.next_invite_req_id);
         if (tick_step.actions().len > 0) {
             out.did_work = true;
             executeInviteActionsOnReactor(ep, session, &tick_step, now_ns, error.ConnectionLost);

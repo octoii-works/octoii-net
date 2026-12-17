@@ -392,7 +392,7 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
         .claim_hash = so1.claim_hash,
         .target_peer = null,
     });
-    if (!m.markRequestTransmitted(so1.request_id)) return error.MarkTxFailed;
+    if (!m.markRequestTransmitted(so1.request_id, clock.now_ns)) return error.MarkTxFailed;
     const ack1_wire = try relay.openInvite(wire1, clock.now_ns, &rbuf);
     const ack1 = (try rc.decodeServerFrame(ack1_wire)).invite_ack;
     const ack1_step = m.onInviteAck(1, ack1, clock.now_ns, allocReq(&next_req));
@@ -454,7 +454,7 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
         .listener_lease_id = sc1.lease_id,
         .invite_id = sc1.invite_id,
     });
-    _ = m.markRequestTransmitted(sc1.request_id);
+    _ = m.markRequestTransmitted(sc1.request_id, clock.now_ns);
     const closed1_wire = try relay.closeInvite(cl1_wire, &rbuf);
     const closed1_step = m.onInviteClosed(1, (try rc.decodeServerFrame(closed1_wire)).invite_closed);
     obs.recordSettlement(closed1_step.actions()[0].complete_close_ok.op_token);
@@ -479,7 +479,7 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
         .claim_hash = so2.claim_hash,
         .target_peer = so2.target_peer,
     });
-    _ = m.markRequestTransmitted(so2.request_id);
+    _ = m.markRequestTransmitted(so2.request_id, clock.now_ns);
     const ack2_wire = try relay.openInvite(wire2, clock.now_ns, &rbuf);
     const ack2_step = m.onInviteAck(1, (try rc.decodeServerFrame(ack2_wire)).invite_ack, clock.now_ns, allocReq(&next_req));
     const opened2 = ack2_step.actions()[0].complete_open_ok;
@@ -547,21 +547,25 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
         .claim_hash = so3.claim_hash,
         .target_peer = null,
     });
-    _ = m.markRequestTransmitted(so3.request_id);
+    _ = m.markRequestTransmitted(so3.request_id, clock.now_ns);
+    const tx3_ns = clock.now_ns;
     const ack3_wire = try relay.openInvite(wire3, clock.now_ns, &rbuf);
+    // Simulate 250ms ACK latency: conservative expiry MUST stay `tx3_ns + 1000ms` (never extended to `tx3_ns + 1250ms`)!
+    try clock.advanceTo(tx3_ns + 250 * std.time.ns_per_ms);
     const ack3_step = m.onInviteAck(1, (try rc.decodeServerFrame(ack3_wire)).invite_ack, clock.now_ns, allocReq(&next_req));
     const opened3 = ack3_step.actions()[0].complete_open_ok;
     obs.recordSettlement(opened3.op_token);
-    const exact_exp = clock.now_ns + 1000 * std.time.ns_per_ms;
+    const exact_exp = tx3_ns + 1000 * std.time.ns_per_ms;
+    if (m.nextDeadlineNs() != exact_exp) return error.NonConservativeInviteExpiry;
     obs.recordInviteOpened(opened3.invite_id, null, exact_exp);
     summary.invites_opened += 1;
 
-    // Advance virtual clock to EXACT `exact_exp` (1000ms): BOTH Relay claim AND Host onTick expire!
+    // Advance virtual clock to EXACT `exact_exp` (1000ms from TX): BOTH Relay claim AND Host onTick expire!
     try clock.advanceTo(exact_exp);
     if ((try relay.attemptClaim(peer_u, sec3, clock.now_ns, &cbuf)) != .rejected_other) {
         return error.ExpectedExactBoundaryExpiryOnRelay;
     }
-    const tick_exp = m.onTick(clock.now_ns);
+    const tick_exp = m.onTick(clock.now_ns, &next_req);
     _ = tick_exp;
     if (m.activeCount() != 0) return error.ExpectedExactBoundaryExpiryOnHost;
     summary.exact_boundary_expiries += 1;
@@ -590,7 +594,7 @@ pub fn runCombinedInviteReplay(seed: u64) !InviteSimSummary {
     obs.registerOp(tok5);
     const open5_step = try m.onOpenInvite(tok5, allocReq(&next_req), "octoii.pair/1", 5000, null, 0, rc.hashInviteClaimSecret(sec5), clock.now_ns, 5 * std.time.ns_per_s);
     const so5 = open5_step.actions()[0].send_open_invite;
-    _ = m.markRequestTransmitted(so5.request_id);
+    _ = m.markRequestTransmitted(so5.request_id, clock.now_ns);
     const cancel5 = m.onCancelOp(tok5);
     obs.recordSettlement(cancel5.actions()[0].complete_open_err.op_token);
     const late_ack5 = m.onInviteAck(1, .{

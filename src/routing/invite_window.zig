@@ -71,6 +71,11 @@ pub const InviteSlot = struct {
     // Pending `open` op correlation (`open_op_token != 0` while unsettled).
     open_op_token: u64 = 0,
     open_request_id: u64 = 0,
+    /// Monotonic timestamp when `0x20 CTRL_OPEN_INVITE` was handed to transport (initialized
+    /// at submit time and updated in `markRequestTransmitted`). Used to compute a strictly
+    /// conservative local expiry (`open_tx_ns + min(req_ttl, effective_ttl)`) so delayed ACKs
+    /// NEVER extend an invite past Relay's true expiry.
+    open_tx_ns: i96 = 0,
     open_deadline_ns: i96 = 0,
     open_handed_to_transport: bool = false,
     open_canceled: bool = false,
@@ -274,6 +279,7 @@ pub const Machine = struct {
             .pairing_alpn_len = @intCast(pairing_alpn.len),
             .open_op_token = op_token,
             .open_request_id = request_id,
+            .open_tx_ns = now_ns,
             .open_deadline_ns = now_ns + effective_timeout,
         };
         @memcpy(slot.pairing_alpn_buf[0..pairing_alpn.len], pairing_alpn);
@@ -292,12 +298,13 @@ pub const Machine = struct {
         return step;
     }
 
-    pub fn markRequestTransmitted(self: *Machine, request_id: u64) bool {
+    pub fn markRequestTransmitted(self: *Machine, request_id: u64, tx_now_ns: i96) bool {
         if (request_id == 0) return false;
         for (&self.slots) |*s| {
             if (s.state == .empty) continue;
             if (s.open_request_id == request_id and !s.open_canceled) {
                 s.open_handed_to_transport = true;
+                if (tx_now_ns >= s.open_tx_ns) s.open_tx_ns = tx_now_ns;
                 return true;
             }
             if (s.close_request_id == request_id and !s.close_canceled) {
@@ -359,9 +366,30 @@ pub const Machine = struct {
             }
 
             const tok = s.open_op_token;
+            const effective_ttl_ms = @min(s.ttl_ms, ack.effective_ttl_ms);
+            // Strictly conservative expiry anchored to actual transmit time (`open_tx_ns <= Relay_recv_time`):
+            // delayed `0x21 CTRL_INVITE_ACK` NEVER extends the invite window past Relay's true expiry,
+            // and any operator-tightened `effective_ttl_ms` is honored immediately.
+            const conservative_expires_ns = s.open_tx_ns + @as(i96, effective_ttl_ms) * std.time.ns_per_ms;
+            if (now_ns >= conservative_expires_ns) {
+                const iid = s.invite_id;
+                const lid = s.lease_id;
+                s.* = .{};
+                step.push(.{ .complete_open_err = .{ .op_token = tok, .err = error.InviteExpired } });
+                if (cleanup_req_id != 0) {
+                    step.push(.{ .send_close_invite = .{
+                        .op_token = 0,
+                        .request_id = cleanup_req_id,
+                        .lease_id = lid,
+                        .invite_id = iid,
+                    } });
+                }
+                return step;
+            }
+
             s.state = .open;
-            s.ttl_ms = ack.effective_ttl_ms;
-            s.expires_ns = now_ns + @as(i96, ack.effective_ttl_ms) * std.time.ns_per_ms;
+            s.ttl_ms = effective_ttl_ms;
+            s.expires_ns = conservative_expires_ns;
             s.open_op_token = 0;
             s.open_request_id = 0;
             s.open_deadline_ns = 0;
@@ -372,7 +400,7 @@ pub const Machine = struct {
                 .invite_id = s.invite_id,
                 .listener_generation = s.generation,
                 .bound_lease_id = s.lease_id,
-                .effective_ttl_ms = ack.effective_ttl_ms,
+                .effective_ttl_ms = effective_ttl_ms,
             } });
             return step;
         }
@@ -712,16 +740,34 @@ pub const Machine = struct {
     }
 
     /// Advance explicit monotonic time: expires pending open/close op timeouts AND active invite TTLs.
-    pub fn onTick(self: *Machine, now_ns: i96) Step {
+    /// If a transmitted `0x20 CTRL_OPEN_INVITE` timed out (lost ACK) and `cleanup_req_id_base` is
+    /// provided, proactively emits `0x22 CTRL_CLOSE_INVITE` (`op_token = 0`) so Relay frees the slot.
+    pub fn onTick(self: *Machine, now_ns: i96, cleanup_req_id_base: ?*u64) Step {
         var step: Step = .{};
         for (&self.slots) |*s| {
             if (s.state == .empty) continue;
             if (s.state == .opening and s.open_deadline_ns != 0 and now_ns >= s.open_deadline_ns) {
                 const tok = s.open_op_token;
                 const canceled = s.open_canceled;
+                const was_sent = s.open_handed_to_transport;
+                const iid = s.invite_id;
+                const lid = s.lease_id;
                 s.* = .{};
                 if (tok != 0 and !canceled) {
                     step.push(.{ .complete_open_err = .{ .op_token = tok, .err = error.DeadlineExceeded } });
+                }
+                if (was_sent and self.bound_lease_id != 0 and lid == self.bound_lease_id) {
+                    if (cleanup_req_id_base) |base| {
+                        const req_id = base.*;
+                        const next_low = (base.* & ~request_id_flag) +% 1;
+                        base.* = request_id_flag | (if (next_low == 0) 1 else next_low);
+                        step.push(.{ .send_close_invite = .{
+                            .op_token = 0,
+                            .request_id = req_id,
+                            .lease_id = lid,
+                            .invite_id = iid,
+                        } });
+                    }
                 }
                 continue;
             }
@@ -806,7 +852,7 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
     try std.testing.expectEqual(@as(usize, 1), s_open.actions().len);
     const inv1 = s_open.actions()[0].send_open_invite.invite_id;
     try std.testing.expect(m.isUnsentRequest(10, 101));
-    try std.testing.expect(m.markRequestTransmitted(101));
+    try std.testing.expect(m.markRequestTransmitted(101, 1000 * ns_ms));
     try std.testing.expect(!m.isUnsentRequest(10, 101));
 
     // Wrong-gen or wrong-request_id ACK is ignored cleanly.
@@ -834,7 +880,7 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
     try std.testing.expectEqual(@as(usize, 2), s_close.actions().len);
     try std.testing.expectEqual(r77, s_close.actions()[0].teardown_pairing_route.dialer_route_id);
     try std.testing.expectEqual(@as(u64, 104), s_close.actions()[1].send_close_invite.request_id);
-    try std.testing.expect(m.markRequestTransmitted(104));
+    try std.testing.expect(m.markRequestTransmitted(104, 1200 * ns_ms));
     // Unsolicited request_id=0 closed frame MUST NOT settle explicit close op 20!
     try std.testing.expectEqual(@as(usize, 0), m.onInviteClosed(1, .{ .request_id = 0, .listener_lease_id = 100, .invite_id = inv1, .reason = .expired }).actions().len);
     // Exact request_id=104 ACK settles close op 20 and frees slot.
@@ -847,7 +893,7 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
     // - new revocation seq 4 invalidates the targeted repair invite immediately!
     const s_rep = try m.onOpenInvite(30, 105, "repair/1", 2_000, peer_a, 3, hash2, 2000 * ns_ms, 2000 * ns_ms);
     const inv2 = s_rep.actions()[0].send_open_invite.invite_id;
-    try std.testing.expect(m.markRequestTransmitted(105));
+    try std.testing.expect(m.markRequestTransmitted(105, 2000 * ns_ms));
     _ = m.onInviteAck(1, .{ .request_id = 105, .listener_lease_id = 100, .invite_id = inv2, .effective_ttl_ms = 2_000 }, 2010 * ns_ms, 999);
     const r88: u64 = ws.route_id_invite_flag | 88;
     const s_wrong = m.onInviteClaimed(1, .{ .listener_lease_id = 100, .invite_id = inv2, .dialer_route_id = r88, .dialer_peer = peer_b }, 106, 2050 * ns_ms, true);
@@ -863,11 +909,136 @@ test "F2 invite_window.Machine: open, ack, single-use claim, targeted repair, TT
     // Canceled after transmission -> late ACK triggers automatic cleanup close without double-settling!
     const s_copen = try m.onOpenInvite(40, 107, "pair/1", 5_000, null, 0, hash1, 3000 * ns_ms, 2000 * ns_ms);
     const inv3 = s_copen.actions()[0].send_open_invite.invite_id;
-    try std.testing.expect(m.markRequestTransmitted(107));
+    try std.testing.expect(m.markRequestTransmitted(107, 3000 * ns_ms));
     const s_cancel = m.onCancelOp(40);
     try std.testing.expectEqual(error.Canceled, s_cancel.actions()[0].complete_open_err.err);
     const s_late = m.onInviteAck(1, .{ .request_id = 107, .listener_lease_id = 100, .invite_id = inv3, .effective_ttl_ms = 5_000 }, 3050 * ns_ms, 600);
     try std.testing.expectEqual(@as(usize, 1), s_late.actions().len);
     try std.testing.expectEqual(@as(u64, 600), s_late.actions()[0].send_close_invite.request_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+}
+
+test "F2 invite_window.Machine: conservative expiry from TX time, expired ACK rejection, congestion, lost ACK, and transport loss" {
+    const host = PeerId{ .bytes = @splat(0x71) };
+    const peer_a = PeerId{ .bytes = @splat(0x72) };
+    const hash1 = rc.hashInviteClaimSecret(@splat(0x11));
+    const hash2 = rc.hashInviteClaimSecret(@splat(0x22));
+    const hash3 = rc.hashInviteClaimSecret(@splat(0x33));
+    const hash4 = rc.hashInviteClaimSecret(@splat(0x44));
+    const ns_ms: i96 = std.time.ns_per_ms;
+
+    var m = Machine.init(host);
+    _ = m.onBound(1, 200, true);
+    var cleanup_seq: u64 = request_id_flag | 900;
+
+    // 1. Delayed ACK: transmitted at t=1000ms with ttl=1000ms, ACK arrives at t=1400ms.
+    //    Expiry MUST stay anchored at 1000+1000=2000ms (NEVER 1400+1000=2400ms!).
+    const s1 = try m.onOpenInvite(1, request_id_flag | 1, "pair/1", 1_000, null, 0, hash1, 1000 * ns_ms, 5000 * ns_ms);
+    const inv1 = s1.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 1, 1000 * ns_ms));
+    const ack1 = m.onInviteAck(1, .{
+        .request_id = request_id_flag | 1,
+        .listener_lease_id = 200,
+        .invite_id = inv1,
+        .effective_ttl_ms = 1_000,
+    }, 1400 * ns_ms, request_id_flag | 800);
+    try std.testing.expectEqual(@as(usize, 1), ack1.actions().len);
+    try std.testing.expectEqual(@as(u64, 1), ack1.actions()[0].complete_open_ok.op_token);
+    try std.testing.expectEqual(@as(?i96, 2000 * ns_ms), m.nextDeadlineNs());
+
+    // Claim at t=1999ms succeeds with exact `expires_ns == 2000ms`; exact boundary t=2000ms tears down!
+    const r1: u64 = ws.route_id_invite_flag | 1;
+    const c1 = m.onInviteClaimed(1, .{ .listener_lease_id = 200, .invite_id = inv1, .dialer_route_id = r1, .dialer_peer = peer_a }, request_id_flag | 2, 1999 * ns_ms, true);
+    try std.testing.expectEqual(@as(i96, 2000 * ns_ms), c1.actions()[0].install_pairing_route_and_ack.expires_ns);
+    try std.testing.expect(m.isActiveClaimedRoute(inv1, peer_a, r1, 1999 * ns_ms));
+    try std.testing.expect(!m.isActiveClaimedRoute(inv1, peer_a, r1, 2000 * ns_ms));
+    const t1 = m.onTick(2000 * ns_ms, &cleanup_seq);
+    try std.testing.expectEqual(@as(usize, 1), t1.actions().len);
+    try std.testing.expectEqual(inv1, t1.actions()[0].teardown_pairing_route.invite_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // 2. Operator-tightened TTL + control congestion pre-TX wait:
+    //    Submitted at t=3000ms, staged due to WouldBlock until TX at t=3300ms, Relay tightens
+    //    effective_ttl_ms from 5000ms to 400ms, ACK arrives at t=3450ms -> expires_ns = 3300+400 = 3700ms!
+    const s2 = try m.onOpenInvite(2, request_id_flag | 3, "pair/1", 5_000, null, 0, hash2, 3000 * ns_ms, 5000 * ns_ms);
+    const inv2 = s2.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 3, 3300 * ns_ms));
+    const ack2 = m.onInviteAck(1, .{
+        .request_id = request_id_flag | 3,
+        .listener_lease_id = 200,
+        .invite_id = inv2,
+        .effective_ttl_ms = 400,
+    }, 3450 * ns_ms, request_id_flag | 801);
+    try std.testing.expectEqual(@as(u32, 400), ack2.actions()[0].complete_open_ok.effective_ttl_ms);
+    try std.testing.expectEqual(@as(?i96, 3700 * ns_ms), m.nextDeadlineNs());
+    // Claim at exact conservative boundary t=3700ms MUST be rejected!
+    const r2: u64 = ws.route_id_invite_flag | 2;
+    const c2 = m.onInviteClaimed(1, .{ .listener_lease_id = 200, .invite_id = inv2, .dialer_route_id = r2, .dialer_peer = peer_a }, request_id_flag | 4, 3700 * ns_ms, true);
+    try std.testing.expectEqual(r2, c2.actions()[0].send_claim_reject.dialer_route_id);
+    _ = m.onTick(3700 * ns_ms, &cleanup_seq);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // 3. Expired ACK at exact `now_ns == open_tx_ns + effective_ttl_ms` AND strictly after:
+    //    MUST NOT report available; MUST fail with error.InviteExpired + emit cleanup 0x22 + clear slot!
+    const s3 = try m.onOpenInvite(3, request_id_flag | 5, "pair/1", 1_000, null, 0, hash3, 4000 * ns_ms, 5000 * ns_ms);
+    const inv3 = s3.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 5, 4000 * ns_ms));
+    const ack3 = m.onInviteAck(1, .{
+        .request_id = request_id_flag | 5,
+        .listener_lease_id = 200,
+        .invite_id = inv3,
+        .effective_ttl_ms = 500, // tightened to 500ms -> conservative expiry = 4500ms
+    }, 4500 * ns_ms, request_id_flag | 802); // arrives at exact 4500ms!
+    try std.testing.expectEqual(@as(usize, 2), ack3.actions().len);
+    try std.testing.expectEqual(error.InviteExpired, ack3.actions()[0].complete_open_err.err);
+    try std.testing.expectEqual(inv3, ack3.actions()[1].send_close_invite.invite_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // 4. Lost ACK -> open timeout after TX emits DeadlineExceeded + cleanup 0x22 + late 0x24 rejected!
+    const s4 = try m.onOpenInvite(4, request_id_flag | 6, "pair/1", 5_000, null, 0, hash4, 5000 * ns_ms, 1000 * ns_ms);
+    const inv4 = s4.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 6, 5000 * ns_ms));
+    const t4 = m.onTick(6000 * ns_ms, &cleanup_seq);
+    try std.testing.expectEqual(@as(usize, 2), t4.actions().len);
+    try std.testing.expectEqual(error.DeadlineExceeded, t4.actions()[0].complete_open_err.err);
+    try std.testing.expectEqual(inv4, t4.actions()[1].send_close_invite.invite_id);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+    const late_c4 = m.onInviteClaimed(1, .{ .listener_lease_id = 200, .invite_id = inv4, .dialer_route_id = ws.route_id_invite_flag | 4, .dialer_peer = peer_a }, request_id_flag | 7, 6010 * ns_ms, true);
+    try std.testing.expectEqual(ws.route_id_invite_flag | 4, late_c4.actions()[0].send_claim_reject.dialer_route_id);
+
+    // 5. Close cancel before TX vs after TX, close timeout, and control disconnect (`onTransportLost`).
+    const s5 = try m.onOpenInvite(5, request_id_flag | 8, "pair/1", 5_000, null, 0, hash1, 7000 * ns_ms, 2000 * ns_ms);
+    const inv5 = s5.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 8, 7000 * ns_ms));
+    _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 8, .listener_lease_id = 200, .invite_id = inv5, .effective_ttl_ms = 5_000 }, 7010 * ns_ms, 0);
+    const sc5 = try m.onCloseInvite(50, request_id_flag | 9, inv5, 7100 * ns_ms, 1000 * ns_ms);
+    try std.testing.expectEqual(@as(usize, 1), sc5.actions().len);
+    // Cancel close BEFORE TX -> slot freed immediately, Canceled delivered once.
+    const sc5_can = m.onCancelOp(50);
+    try std.testing.expectEqual(error.Canceled, sc5_can.actions()[0].complete_close_err.err);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // Open + claim + close timeout -> DeadlineExceeded and zero leftover slots.
+    const s6 = try m.onOpenInvite(6, request_id_flag | 10, "pair/1", 5_000, null, 0, hash2, 8000 * ns_ms, 2000 * ns_ms);
+    const inv6 = s6.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 10, 8000 * ns_ms));
+    _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 10, .listener_lease_id = 200, .invite_id = inv6, .effective_ttl_ms = 5_000 }, 8010 * ns_ms, 0);
+    _ = try m.onCloseInvite(60, request_id_flag | 11, inv6, 8100 * ns_ms, 500 * ns_ms);
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 11, 8100 * ns_ms));
+    const tc6 = m.onTick(8600 * ns_ms, &cleanup_seq);
+    try std.testing.expectEqual(error.DeadlineExceeded, tc6.actions()[0].complete_close_err.err);
+    try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+
+    // Open + claim + control disconnect (`onTransportLost`) -> tears down active route & fails pending open!
+    const s7 = try m.onOpenInvite(7, request_id_flag | 12, "pair/1", 5_000, null, 0, hash3, 9000 * ns_ms, 2000 * ns_ms);
+    const inv7 = s7.actions()[0].send_open_invite.invite_id;
+    try std.testing.expect(m.markRequestTransmitted(request_id_flag | 12, 9000 * ns_ms));
+    _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 12, .listener_lease_id = 200, .invite_id = inv7, .effective_ttl_ms = 5_000 }, 9010 * ns_ms, 0);
+    _ = m.onInviteClaimed(1, .{ .listener_lease_id = 200, .invite_id = inv7, .dialer_route_id = ws.route_id_invite_flag | 7, .dialer_peer = peer_a }, request_id_flag | 13, 9020 * ns_ms, true);
+    _ = try m.onOpenInvite(8, request_id_flag | 14, "pair/1", 5_000, null, 0, hash4, 9030 * ns_ms, 2000 * ns_ms);
+    const lost = m.onTransportLost();
+    try std.testing.expectEqual(@as(usize, 2), lost.actions().len);
+    try std.testing.expectEqual(inv7, lost.actions()[0].teardown_pairing_route.invite_id);
+    try std.testing.expectEqual(error.ConnectionLost, lost.actions()[1].complete_open_err.err);
     try std.testing.expectEqual(@as(usize, 0), m.activeCount());
 }
