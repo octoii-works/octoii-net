@@ -124,7 +124,7 @@ Usage: experiments/linux/vz_arm64.sh [options]
                           multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race;
                           path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery;
                           e4 runs 0.4.0 E4 cross-interface acceptance rehearsal + multi-interface octoii0/octoii1 + minimal consumer + unit tests;
-                          managed-relay runs 0.5.0 F1/F2 standalone Go Relay + exp-relay-managed + exp-relay-invite + exp-sim + epoll host-loop + ReleaseSafe unit tests + out-of-tree consumers)
+                          managed-relay runs 0.5.0/0.6.0 F1/F2 + origin/direct-repair/status standalone Go Relay + exp-relay-managed + exp-relay-invite + exp-origin-repair + exp-sim + epoll host-loop + ReleaseSafe unit tests + out-of-tree consumers)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -1032,6 +1032,9 @@ if [[ "${MODE}" == "managed-relay" ]]; then
     echo "=== [F1F2-VM.3] Real standalone Go Relay + zig build exp-relay-invite (ReleaseSafe) ==="
     run_f1f2_step "exp-relay-invite" "PASS_ALL_F2_INVITE" zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
 
+    echo "=== [F1F2-VM.3b] Real standalone Go Relay + zig build exp-origin-repair (0.6.0 Checkpoints 1-3, ReleaseSafe) ==="
+    run_f1f2_step "exp-origin-repair" "PASS_ALL_060_ORIGIN_REPAIR" zig build exp-origin-repair -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
+
     echo "=== [F1F2-VM.4] Deterministic S3 replay (all 6 scenarios incl. contact-sync + invite, ReleaseSafe) ==="
     run_f1f2_step "exp-sim" "=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===" zig build exp-sim -j2 -Doptimize=ReleaseSafe -Dopenssl-prefix="\$OSSL_CACHE"
 
@@ -1058,7 +1061,7 @@ if [[ "${MODE}" == "managed-relay" ]]; then
         if [[ -n "\$cmd" && -r "\$p/environ" ]]; then
             env_data="\$({ tr '\0' '\n' < "\$p/environ"; } 2>/dev/null || true)"
         fi
-        if [[ "\$cmd" == *octoii-relay* || "\$cmd" == *exp-relay-* || "\$cmd" == *exp-host-loop* || "\$cmd" == *octoii-consumer* || "\$env_data" == *"OCTOII_LINUX_RUN_TOKEN=\${F1F2_RUN_TOKEN}"* ]]; then
+        if [[ "\$cmd" == *octoii-relay* || "\$cmd" == *exp-relay-* || "\$cmd" == *exp-origin-repair* || "\$cmd" == *exp-host-loop* || "\$cmd" == *octoii-consumer* || "\$env_data" == *"OCTOII_LINUX_RUN_TOKEN=\${F1F2_RUN_TOKEN}"* ]]; then
             ppid="\$(awk '/^PPid:/{print \$2; exit}' "\$p/status" 2>/dev/null || true)"
             if [[ "\$ppid" == "\$SELF_PID" && "\$cmd" == *"/bin/bash"* ]]; then
                 continue

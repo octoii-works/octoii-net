@@ -66,7 +66,7 @@ Usage: experiments/linux/run.sh [options]
   --libjuice-prefix PATH     Prebuilt native libjuice prefix (implies --with-ice)
   --with-soak / --skip-soak  Explicitly enable or skip Stage 5B short lifecycle soak
   --with-multi-process       Run Stage 5F true multi-process E2E suites (zero-ICE + ICE, plus weak-net/stress if present)
-  --with-managed-relay       Run 0.5.0 F1/F2 standalone Relay E2E suites (exp-relay-managed + exp-relay-invite)
+  --with-managed-relay       Run 0.5.0/0.6.0 standalone Relay E2E suites (exp-relay-managed + exp-relay-invite + exp-origin-repair)
   --skip-relay               Skip Go Relay / Stage 5D rehearsal check
   --source-cache DIR         Offline cache directory containing verified upstream tarballs
                              (openssl-<ver>.tar.gz, libjuice-<ver>.tar.gz); SHA-256 still enforced
@@ -925,13 +925,15 @@ fi
 # 4e. 0.5.0 F1/F2 Managed Relay Contacts & Single-Use Invites (ReleaseSafe)
 # ---------------------------------------------------------------------------
 if [[ "$WITH_MANAGED_RELAY" == "true" ]]; then
-    echo ">>> [4e/5] 0.5.0 F1/F2 managed Relay contacts & single-use invite E2E (ReleaseSafe)"
+    echo ">>> [4e/5] 0.5.0/0.6.0 managed Relay, single-use invite, origin & Direct repair E2E (ReleaseSafe)"
     if [[ "$STATIC_ONLY" == "true" ]]; then
         zig build exp-relay-managed -j2 -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
         zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
+        zig build exp-origin-repair -j2 -Doptimize=ReleaseSafe -Dstatic-openssl=true "${ZIG_SSL_ARGS[@]}"
     else
         zig build exp-relay-managed -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
         zig build exp-relay-invite -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
+        zig build exp-origin-repair -j2 -Doptimize=ReleaseSafe "${ZIG_SSL_ARGS[@]}"
     fi
 fi
 
