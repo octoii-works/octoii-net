@@ -91,6 +91,8 @@ fn verifyCompileTimeApiContract() void {
         if (@hasDecl(net, "identity")) @compileError("internal identity submodule must not be publicly exported");
         if (@hasDecl(net, "relay_client")) @compileError("internal relay_client submodule must not be publicly exported");
         if (@hasDecl(net, "peer_address")) @compileError("internal peer_address submodule must not be publicly exported");
+        if (@hasDecl(net, "relay_control")) @compileError("internal relay_control submodule must not be publicly exported");
+        if (@hasDecl(net, "contact_sync")) @compileError("internal contact_sync submodule must not be publicly exported");
         if (@hasField(net.Config, "cert_spec")) @compileError("test-only cert_spec must not exist on public Config");
         if (@hasField(net.AsyncConnectOptions, "cancel")) @compileError("AsyncConnectOptions must not accept CancelToken pointer");
         if (@hasField(net.AsyncConnectAddressOptions, "cancel")) @compileError("AsyncConnectAddressOptions must not accept CancelToken pointer");
@@ -113,6 +115,10 @@ fn verifyCompileTimeApiContract() void {
         if (@hasField(net.RelayConfig, "protocol")) @compileError("RelayConfig must not expose a draft protocol selector");
         if (!@hasField(net.RelayConfig, "role")) @compileError("RelayConfig must expose role");
         _ = net.RelayStatus;
+        _ = net.ManagedContactStatus;
+        _ = net.RelayContactFailure;
+        _ = net.RelayContactsSyncResult;
+        _ = net.AsyncRelayOpOptions;
         _ = net.ReconnectPolicy;
         _ = net.RelayRole;
         _ = net.RelayConfig;
@@ -1524,6 +1530,78 @@ fn checkS21SaturationAndWatchContract(io: std.Io, rt: net.Runtime) !void {
     std.debug.print("[ok] S2.1 saturation progress, CapacityUnavailable capacity wakes, accept isolation, and non-consuming Watch verified\n", .{});
 }
 
+fn checkF1ManagedRelayLocalContract(io: std.Io, rt: net.Runtime) !void {
+    const host_id = try net.Identity.fromSeed(@splat(0xe1));
+    const peer_a = (try net.Identity.fromSeed(@splat(0xe2))).peerId();
+
+    var ep = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        ep.shutdown();
+        ep.deinit();
+    }
+
+    // 1. Sync & async `syncRelayContacts` reject revision 0 immediately with InvalidRevision.
+    try expectErr(error.InvalidRevision, ep.syncRelayContacts(0, &.{peer_a}, .{}));
+    try expectErr(error.InvalidRevision, ep.submitSyncRelayContacts(0, &.{peer_a}, .{}));
+
+    // 2. Calling sync `syncRelayContacts` before attachRelayHost fails cleanly with RelayNotAttached.
+    try expectErr(error.RelayNotAttached, ep.syncRelayContacts(1, &.{peer_a}, .{ .timeout_ms = 500 }));
+
+    // 3. Self-target on `attachRelayDialer` fails closed with InvalidRoute.
+    const loopback_ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+    try expectErr(error.InvalidRoute, ep.attachRelayDialer(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+        host_id.peerId(),
+    ));
+
+    // 4. Local revocation fences `attachRelayDialer` BEFORE opening any socket.
+    try ep.revokePeer(peer_a);
+    try expectErr(error.PeerRevoked, ep.attachRelayDialer(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+        peer_a,
+    ));
+
+    // 5. `allow_relay = false` policy denies both `attachRelayHost` and `attachRelayDialer`.
+    var direct_only = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = true, .allow_relay = false },
+    });
+    defer {
+        direct_only.shutdown();
+        direct_only.deinit();
+    }
+    try expectErr(error.PathPolicyDenied, direct_only.attachRelayHost(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+    ));
+    try expectErr(error.PathPolicyDenied, direct_only.attachRelayDialer(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+        peer_a,
+    ));
+
+    // 6. Async `submitSyncRelayContacts` on unattached endpoint settles cleanly on Reactor with RelayNotAttached.
+    const op = try ep.submitSyncRelayContacts(1, &.{}, .{ .timeout_ms = 500 });
+    var evs: [8]net.EndpointEvent = undefined;
+    var settled = false;
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (!settled and std.Io.Clock.awake.now(io).nanoseconds < dl) {
+        const dr = ep.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const done = ev.op_completed;
+            if (done.op_id.eql(op)) {
+                try check(done.result == .err and done.result.err == error.RelayNotAttached, "expected RelayNotAttached");
+                settled = true;
+            }
+        }
+        if (!settled) try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try check(settled, "submitSyncRelayContacts did not settle");
+
+    std.debug.print("[ok] F1 managed Relay public API surface, hygiene, and local fail-closed contracts verified\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     verifyCompileTimeApiContract();
     std.debug.print("[ok] compile-time public API & error-set contract verified\n", .{});
@@ -1541,6 +1619,7 @@ pub fn main(init: std.process.Init) !void {
     try checkPeerAddressContract(init.io, rt);
     try checkAdmissionReadinessContract(init.io, rt);
     try checkS21SaturationAndWatchContract(init.io, rt);
+    try checkF1ManagedRelayLocalContract(init.io, rt);
 
     try check(counting.live_bytes.load(.acquire) == 0, "borrowed host allocator leaked bytes");
     try check(counting.live_allocs.load(.acquire) == 0, "borrowed host allocator leaked allocations");

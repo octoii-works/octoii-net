@@ -11,6 +11,7 @@ const recovery_sim = @import("sim/recovery_sim.zig");
 const capacity_sim = @import("sim/capacity_sim.zig");
 const dial_sim = @import("sim/dial_sim.zig");
 const admission_probe_sim = @import("sim/admission_probe_sim.zig");
+const contact_sync_sim = @import("sim/contact_sync_sim.zig");
 
 const Scenario = enum {
     all,
@@ -18,6 +19,7 @@ const Scenario = enum {
     capacity,
     dial,
     admission_probe,
+    contact_sync,
 };
 
 fn formatDigestHex(digest: [32]u8, out: *[64]u8) []const u8 {
@@ -61,6 +63,8 @@ pub fn main(init: std.process.Init) !void {
                 scenario = .dial;
             } else if (std.mem.eql(u8, args[i], "admission-probe")) {
                 scenario = .admission_probe;
+            } else if (std.mem.eql(u8, args[i], "contact-sync")) {
+                scenario = .contact_sync;
             } else {
                 return error.InvalidScenario;
             }
@@ -76,8 +80,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, path_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
-        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver
+        \\production_layer: recovery.Machine, contact_sync.Machine, relay_control(octoii-relay-control.v1), adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, path_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver, ContactSyncObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
     , .{
@@ -368,6 +372,82 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    if (scenario == .all or scenario == .contact_sync) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const s1 = try contact_sync_sim.runCombinedContactSyncReplay(seed);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (s1.stale_or_unattributed_settlements != 0 or
+            s1.double_settlements != 0 or
+            s1.false_sync_claims != 0 or
+            s1.unauthorized_contact_accepts != 0 or
+            s1.non_monotonic_applied_within_gen != 0 or
+            s1.final_pending)
+        {
+            return error.SecurityInvariantViolation;
+        }
+        if (s1.late_err_fenced == 0 or
+            s1.late_ack_fenced == 0 or
+            s1.reused_lease_fenced == 0 or
+            s1.cancel_fenced == 0 or
+            s1.timeouts == 0 or
+            s1.reconciled_after_unknown == 0 or
+            s1.quota_rejections == 0 or
+            s1.conflict_rejections == 0 or
+            s1.stale_rejections == 0 or
+            s1.unauthorized_dials_blocked == 0 or
+            s1.authorized_dials_allowed == 0)
+        {
+            return error.InsufficientCoverage;
+        }
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(s1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const s2 = try contact_sync_sim.runCombinedContactSyncReplay(seed);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &s1.digest, &s2.digest)) return error.ReplayDigestMismatch;
+            if (s1.trace_records != s2.trace_records or s1.ops_submitted != s2.ops_submitted) {
+                return error.ReplayCounterMismatch;
+            }
+        }
+
+        std.debug.print(
+            "[CONTACT-SYNC] PASS wall_ms={d} replay_wall_ms={d} turns={d} trace={d} gens={d} reused_lease_restarts={d} ops_sub/ok/err={d}/{d}/{d} fence_err/ack/reused/cancel={d}/{d}/{d}/{d} to/rec={d}/{d} rej_q/c/s={d}/{d}/{d} dial_ok/blk={d}/{d} viol={d}/{d}/{d}/{d}/{d} sha256={s}\n",
+            .{
+                wall1_ms,
+                replay_wall_ms,
+                s1.total_turns,
+                s1.trace_records,
+                s1.generations_bound,
+                s1.restarts_with_reused_lease,
+                s1.ops_submitted,
+                s1.ops_settled_ok,
+                s1.ops_settled_err,
+                s1.late_err_fenced,
+                s1.late_ack_fenced,
+                s1.reused_lease_fenced,
+                s1.cancel_fenced,
+                s1.timeouts,
+                s1.reconciled_after_unknown,
+                s1.quota_rejections,
+                s1.conflict_rejections,
+                s1.stale_rejections,
+                s1.authorized_dials_allowed,
+                s1.unauthorized_dials_blocked,
+                s1.stale_or_unattributed_settlements,
+                s1.double_settlements,
+                s1.false_sync_claims,
+                s1.unauthorized_contact_accepts,
+                s1.non_monotonic_applied_within_gen,
+                hex,
+            },
+        );
+    }
+
     std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
 }
 
@@ -377,4 +457,5 @@ test {
     _ = capacity_sim;
     _ = dial_sim;
     _ = admission_probe_sim;
+    _ = contact_sync_sim;
 }

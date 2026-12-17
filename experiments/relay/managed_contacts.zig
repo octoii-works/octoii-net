@@ -947,6 +947,9 @@ pub fn main(init: std.process.Init) !void {
             h2.deinit();
         }
         try h2.attachRelayHost(managed_dialer_cfg);
+        // Exercise synchronous `syncRelayContacts` on H2 granting only C (NOT B!).
+        const h2_sync = try h2.syncRelayContacts(1, &.{c_id.peerId()}, io_opts);
+        if (h2_sync.applied_revision != 1 or h2_sync.contact_count != 1) return error.InvalidSyncResult;
         // B is granted on H1, NOT H2 -> MUST fail Unauthorized on H2!
         try expectDialerAttachError(alloc, io, b_id, managed_dialer_cfg, h2_id.peerId(), error.Unauthorized, "b-cannot-dial-h2");
         // Static peer S is in Relay -allow-file, NOT in H1's contacts -> MUST fail Unauthorized on H1!

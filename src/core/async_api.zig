@@ -3041,6 +3041,24 @@ pub fn submitSyncRelayContacts(
     const id = try as.tryAllocateNormalSlot(ep.io);
     errdefer as.slots.releaseSlot(id);
 
+    // If the Reactor has not started yet, no Relay session can be attached; settle
+    // immediately without waiting for a non-existent Reactor thread.
+    if (!ep.reactor_started_atomic.load(.acquire)) {
+        if (!as.events.mu.tryLockOrArmWake()) return error.Busy;
+        as.slots.markCompleted(id);
+        const wake_now = as.events.pushGuaranteedLocked(.{
+            .event = .{
+                .op_completed = .{
+                    .op_id = id,
+                    .result = .{ .err = error.RelayNotAttached },
+                },
+            },
+        });
+        as.events.mu.unlock(ep.io);
+        if (wake_now) |w| as.events.finishWakerTrigger(ep.io, w);
+        return id;
+    }
+
     const contacts_copy: ?[]PeerId = if (contacts.len > 0)
         try ep.allocator().dupe(PeerId, contacts)
     else

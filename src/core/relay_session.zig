@@ -2528,6 +2528,9 @@ pub fn syncRelayContacts(
     if (opts.cancel) |tok| {
         if (tok.isCanceled()) return error.Canceled;
     }
+    if (revision == 0) return error.InvalidRevision;
+    if (contacts.len > contact_sync.max_local_contacts) return error.QuotaExceeded;
+    if (st.relay_session_atomic.load(.acquire) == null) return error.RelayNotAttached;
     const timeout_ns: i96 = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms;
 
     var waiter = SyncWaiter{};
@@ -2540,7 +2543,7 @@ pub fn syncRelayContacts(
         waiter: *SyncWaiter,
         token_out: u64 = 0,
         fn exec(node: *cmd.CmdNode) void {
-            const op: *@This() = @fieldParentPtr("node", node);
+            const op: *@This() = @alignCast(@fieldParentPtr("node", node));
             op.token_out = submitSyncContactsInternalOnReactor(
                 op.ep,
                 op.revision,
@@ -2582,7 +2585,7 @@ pub fn syncRelayContacts(
                 break;
             }
         }
-        waiter.ready.waitTimeout(st.io, .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
+        waiter.ready.waitTimeout(st.io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch |err| switch (err) {
             error.Timeout => continue,
             error.Canceled => {
                 const CancelSyncCmd = struct {
