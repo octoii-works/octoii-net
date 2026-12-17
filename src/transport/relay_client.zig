@@ -130,6 +130,8 @@ pub const Client = struct {
     assigned_route_id: u64 = 0,
     control_hello: ?relay_control.Hello = null,
     closing: ?*const std.atomic.Value(bool),
+    /// Handshake-only per-attempt cancel flag (always cleared to `null` before returning `Client`).
+    attempt_cancel: ?*const std.atomic.Value(bool) = null,
     wake_sig: ?*wake.WakeSignal = null,
 
     tcp: std.Io.net.Stream,
@@ -200,22 +202,26 @@ pub const Client = struct {
         closing: ?*const std.atomic.Value(bool),
         required_interface: ?[]const u8,
     ) !*Client {
-        return openWithModeCancelablePinned(allocator, io, config, bundle, closing, required_interface, .{ .static = {} }, null);
+        return openWithModeCancelablePinned(allocator, io, config, bundle, closing, null, required_interface, .{ .static = {} }, null);
     }
 
     /// Open a Relay WSS client in an explicit F1 mode (`static`, `managed_listener`,
     /// `scoped_dialer`, or `control`) sharing a single TLS 1.3 + WS + OS-pinning path.
+    /// `attempt_cancel` is honored strictly during initial connect/TLS/WS/handshake and is
+    /// cleared to `null` before returning `Client` so it never outlives the attach attempt.
     pub fn openWithModeCancelablePinned(
         allocator: std.mem.Allocator,
         io: std.Io,
         config: Config,
         bundle: *const CertBundle,
         closing: ?*const std.atomic.Value(bool),
+        attempt_cancel: ?*const std.atomic.Value(bool),
         required_interface: ?[]const u8,
         mode: OpenMode,
         explicit_deadline_ns: ?i96,
     ) !*Client {
         if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
+        if (attempt_cancel) |ac| if (ac.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
         const role: Role = switch (mode) {
             .static => config.role orelse return error.InvalidConfig,
@@ -232,10 +238,10 @@ pub const Client = struct {
 
         var bound_ifindex: u32 = 0;
         const tcp = if (required_interface) |iface| blk: {
-            const pinned = try net_if.connectTcpPinnedWithDeadline(io, config.address, iface, deadline_ns, closing);
+            const pinned = try net_if.connectTcpPinnedWithDeadline(io, config.address, iface, deadline_ns, closing, attempt_cancel);
             bound_ifindex = pinned.bound_ifindex;
             break :blk pinned.stream;
-        } else try connectTcpWithDeadline(io, config.address, deadline_ns, closing);
+        } else try connectTcpWithDeadline(io, config.address, deadline_ns, closing, attempt_cancel);
         errdefer tcp.close(io);
         configureTcpSocket(tcp.socket.handle);
 
@@ -278,6 +284,7 @@ pub const Client = struct {
             .role = role,
             .mode = mode,
             .closing = closing,
+            .attempt_cancel = attempt_cancel,
             .tcp = tcp,
             .ssl_ctx = ssl_ctx,
             .ssl = ssl,
@@ -298,6 +305,7 @@ pub const Client = struct {
             .static, .managed_listener, .scoped_dialer => try self.waitForRegistration(deadline_ns),
         }
 
+        self.attempt_cancel = null;
         return self;
     }
 
@@ -310,6 +318,7 @@ pub const Client = struct {
         config: Config,
         bundle: *const CertBundle,
         closing: ?*const std.atomic.Value(bool),
+        attempt_cancel: ?*const std.atomic.Value(bool),
         required_interface: ?[]const u8,
     ) !ManagedHostPair {
         if (config.timeout_ms == 0) return error.InvalidConfig;
@@ -322,6 +331,7 @@ pub const Client = struct {
             config,
             bundle,
             closing,
+            attempt_cancel,
             required_interface,
             .{ .control = {} },
             deadline_ns,
@@ -335,12 +345,15 @@ pub const Client = struct {
             config,
             bundle,
             closing,
+            attempt_cancel,
             required_interface,
             .{ .managed_listener = hello.binding_nonce },
             deadline_ns,
         );
         errdefer data.close();
 
+        ctrl.attempt_cancel = attempt_cancel;
+        defer ctrl.attempt_cancel = null;
         const bound = try ctrl.waitForControlBound(deadline_ns);
         return .{
             .control = ctrl,
@@ -356,6 +369,7 @@ pub const Client = struct {
 
     fn checkCanceled(self: *Client) error{Canceled}!void {
         if (self.closing) |stop| if (stop.load(.acquire)) return error.Canceled;
+        if (self.attempt_cancel) |ac| if (ac.load(.acquire)) return error.Canceled;
         try self.io.checkCancel();
     }
 
@@ -1275,7 +1289,13 @@ fn configureTcpSocket(sock_fd: std.Io.net.Socket.Handle) void {
 /// paired with `std.Io.Event.waitTimeout`. Never falls back to an unbounded
 /// connect if concurrency is unavailable (returns `error.ConcurrencyUnavailable`),
 /// and always closes any socket that succeeded concurrently with timeout/cancel.
-fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns: i96, closing: ?*const std.atomic.Value(bool)) !std.Io.net.Stream {
+fn connectTcpWithDeadline(
+    io: std.Io,
+    address: std.Io.net.IpAddress,
+    deadline_ns: i96,
+    closing: ?*const std.atomic.Value(bool),
+    attempt_cancel: ?*const std.atomic.Value(bool),
+) !std.Io.net.Stream {
     var done: std.Io.Event = .unset;
     var fut = try io.concurrent(struct {
         fn run(
@@ -1294,7 +1314,8 @@ fn connectTcpWithDeadline(io: std.Io, address: std.Io.net.IpAddress, deadline_ns
 
     while (true) {
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        const stopping = if (closing) |flag| flag.load(.acquire) else false;
+        const stopping = (if (closing) |flag| flag.load(.acquire) else false) or
+            (if (attempt_cancel) |flag| flag.load(.acquire) else false);
         if (stopping or now >= deadline_ns) {
             if (fut.cancel(io)) |sock| sock.close(io) else |_| {}
             return if (stopping) error.Canceled else error.DeadlineExceeded;

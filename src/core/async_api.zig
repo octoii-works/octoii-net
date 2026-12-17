@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const admission_policy = @import("../routing/admission_policy.zig");
 const contact_sync = @import("../routing/contact_sync.zig");
+const path_policy = @import("../routing/path_policy.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
@@ -191,9 +192,10 @@ const AsyncOpRecord = struct {
     sync_timeout_ns: i96 = 0,
     sync_token: u64 = 0,
     sync_dispatched: bool = false,
-    /// Stashed completion when an off-Reactor attach worker completes before `inbox` pops the op.
-    attach_done_ready: bool = false,
-    attach_done_err: ?anyerror = null,
+    /// Non-blocking async Relay attach state (owned by op until started/canceled/adopted).
+    attach_cfg: ?relay_session.SavedRelay = null,
+    attach_started: bool = false,
+    attach_reg: ?*relay_session.RelayRegistration = null,
 };
 
 const AttachDoneEntry = struct {
@@ -1595,6 +1597,16 @@ fn stepLaneRange(
                 if (op.active and op.id.index == idx) {
                     finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
                 }
+            } else if (op.kind == .relay_host_attach or op.kind == .relay_dialer_attach) {
+                if (op.attach_reg) |reg| {
+                    op.attach_reg = null;
+                    switch (relay_session.cancelAsyncAttachOnReactor(ep, reg)) {
+                        .canceled => finishOpOnReactor(ep, as, op, .{ .err = error.Canceled }),
+                        .already_adopted_ok => {},
+                    }
+                } else {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+                }
             } else {
                 finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
             }
@@ -1701,27 +1713,27 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     }
     if (drained_in == max_batch) res.has_more = true;
 
-    // 1b. Drain completed off-Reactor managed Relay attach handshakes (`submitAttachRelayHost` /
+    // 1b. Drain failed off-Reactor managed Relay attach handshakes (`submitAttachRelayHost` /
     //     `submitAttachRelayDialer`), settling strictly matching live `OpId`s on the Reactor.
+    //     (Successful adoptions settle inline inside `stepRelayRecoveryOnReactor`.)
     var drained_att: usize = 0;
     while (drained_att < max_batch) : (drained_att += 1) {
         const item = as.popAttachDone(ep.io) orelse break;
         res.did_work = true;
         if (item.op_id.index < as.ops.len) {
             const op = &as.ops[item.op_id.index];
-            if (op.id.eql(item.op_id)) {
-                if (op.active) {
-                    const outcome: OpResult = if (item.err) |e|
-                        .{ .err = e }
-                    else if (op.kind == .relay_host_attach)
-                        .relay_host_attached
-                    else
-                        .relay_dialer_attached;
-                    finishOpOnReactor(ep, as, op, outcome);
-                } else {
-                    op.attach_done_ready = true;
-                    op.attach_done_err = item.err;
+            if (op.active and op.id.eql(item.op_id)) {
+                if (op.attach_reg) |reg| {
+                    op.attach_reg = null;
+                    relay_session.releaseAsyncRegistrationOnReactor(ep, reg);
                 }
+                const outcome: OpResult = if (item.err) |e|
+                    .{ .err = e }
+                else if (op.kind == .relay_host_attach)
+                    .relay_host_attached
+                else
+                    .relay_dialer_attached;
+                finishOpOnReactor(ep, as, op, outcome);
             }
         }
     }
@@ -1790,6 +1802,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     const counted_prot_conn = op.counted_protected_conn;
     const counted_as_conn = op.counted_accept_stream_conn;
     const sync_contacts_opt = op.sync_contacts;
+    const attach_cfg_opt = op.attach_cfg;
     const result_conn: ?*ConnectionState = switch (result_in) {
         .connected, .connection_accepted => |c_val| c_val.state,
         else => null,
@@ -1799,6 +1812,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     op.* = .{};
     as.slots.markCompleted(id);
     if (sync_contacts_opt) |sc| ep.allocator().free(sc);
+    if (attach_cfg_opt) |ac| ac.deinit(ep.allocator());
 
     if (was_initial_read) {
         if (st_ref) |st| {
@@ -1942,14 +1956,28 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
     switch (op.kind) {
         .none, .revoke_peer => return false,
         .relay_host_attach, .relay_dialer_attach => {
-            if (op.attach_done_ready) {
-                const outcome: OpResult = if (op.attach_done_err) |e|
-                    .{ .err = e }
-                else if (op.kind == .relay_host_attach)
-                    .relay_host_attached
-                else
-                    .relay_dialer_attached;
-                finishOpOnReactor(ep, as, op, outcome);
+            if (!op.attach_started) {
+                op.attach_started = true;
+                const owned_cfg = op.attach_cfg orelse {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.InvalidConfig });
+                    return true;
+                };
+                op.attach_cfg = null;
+                const reg = relay_session.startAsyncAttachOnReactor(
+                    ep,
+                    op.kind == .relay_host_attach,
+                    owned_cfg,
+                    op.peer_id,
+                    op.target_seq,
+                    op.id,
+                    completeAttachRelayAsync,
+                    isAttachOpCanceledOnReactor,
+                    settleAttachAdoptedOnReactor,
+                ) catch |err| {
+                    finishOpOnReactor(ep, as, op, .{ .err = err });
+                    return true;
+                };
+                op.attach_reg = reg;
                 return true;
             }
             return false;
@@ -2789,6 +2817,7 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
     while (as.popInbox(ep.io)) |idx| {
         as.ops[idx].active = true;
     }
+    while (as.popAttachDone(ep.io)) |_| {}
     for (as.ops) |*op| {
         if (!op.active) continue;
         const id = op.id;
@@ -2803,9 +2832,13 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
         const counted_prot_conn = op.counted_protected_conn;
         const counted_as_conn = op.counted_accept_stream_conn;
         const sync_contacts_opt = op.sync_contacts;
+        const attach_cfg_opt = op.attach_cfg;
+        const attach_reg_opt = op.attach_reg;
         op.* = .{};
         as.slots.markCompleted(id);
         if (sync_contacts_opt) |sc| ep.allocator().free(sc);
+        if (attach_cfg_opt) |ac| ac.deinit(ep.allocator());
+        if (attach_reg_opt) |reg| relay_session.releaseAsyncRegistrationOnReactor(ep, reg);
         if (was_initial_read) {
             if (st_ref) |st| st.initial_read_active.store(false, .release);
         }
@@ -2945,6 +2978,26 @@ fn completeAttachRelayAsync(ep: *EndpointState, op_id: OpId, err: ?anyerror) voi
     ep.reactor_wake.signal();
 }
 
+fn isAttachOpCanceledOnReactor(ep: *EndpointState, op_id: OpId) bool {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return true;
+    return as.slots.isCanceled(op_id);
+}
+
+fn settleAttachAdoptedOnReactor(ep: *EndpointState, op_id: OpId) void {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    if (op_id.index >= as.ops.len) return;
+    const op = &as.ops[op_id.index];
+    if (!op.active or !op.id.eql(op_id)) return;
+    op.attach_reg = null;
+    const outcome: OpResult = if (op.kind == .relay_host_attach)
+        .relay_host_attached
+    else
+        .relay_dialer_attached;
+    finishOpOnReactor(ep, as, op, outcome);
+}
+
 fn completeSyncContactsOnReactor(
     ep: *EndpointState,
     op_id: OpId,
@@ -2965,60 +3018,99 @@ fn completeSyncContactsOnReactor(
     finishOpOnReactor(ep, as, op, outcome);
 }
 
-/// Non-blocking host-loop submission to attach a managed Host (`octoii-relay-control.v1` +
-/// bound `octoii-relay.v1` listener, zero initial contacts). Settles once via
-/// `.relay_host_attached` or `.err`.
+/// Strictly non-blocking M2 host-loop submission to attach a managed Host
+/// (`octoii-relay-control.v1` + bound `octoii-relay.v1` listener, zero initial contacts).
+/// Never acquires blocking locks, creates engines, or spawns handshakes on the host thread:
+/// clones `config`, pre-reserves a bounded op slot, enqueues via `tryPushInbox`, and returns
+/// `error.Busy` / `error.CapacityUnavailable` with zero partial state and unlock/capacity wake armed.
+/// Cancellable via O(1) `cancelOp(op_id)`; settles exactly once via `.relay_host_attached` or `.err`.
 pub fn submitAttachRelayHost(ep: *EndpointState, config: relay.Config) !OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .listener) return error.InvalidConfig;
+    }
+    relay_cfg.role = .listener;
+    try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
+    if (relay_cfg.reconnect) |policy| try policy.validate();
+
     const as = try tryEnsureAsyncState(ep);
+    try dial.tryEnsureReactorStarted(ep);
+
+    const alloc = ep.allocator();
+    const owned_cfg = try relay_session.SavedRelay.init(alloc, relay_cfg);
+    errdefer owned_cfg.deinit(alloc);
+
     const id = try as.tryAllocateNormalSlot(ep.io);
     errdefer {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+        as.slots.releaseSlotWithWake(id, ep.io);
     }
 
     as.ops[id.index] = .{
         .active = false,
         .id = id,
         .kind = .relay_host_attach,
+        .attach_cfg = owned_cfg,
     };
-    try relay_session.startAttachRelayHostAsync(ep, config, id, completeAttachRelayAsync);
-    as.inbox_mu.lockUncancelable(ep.io);
-    const tail = (as.inbox_head + as.inbox_count) % as.inbox.len;
-    as.inbox[tail] = id.index;
-    as.inbox_count += 1;
-    as.inbox_mu.unlock(ep.io);
+    try as.tryPushInbox(ep.io, id.index);
     ep.reactor_wake.signal();
     return id;
 }
 
-/// Non-blocking host-loop submission to attach a scoped managed dialer targeting one Host
-/// (`X-Octoii-Relay-Target` + mandatory `X-Octoii-Relay-Scope` echo). Settles once via
-/// `.relay_dialer_attached` or `.err`.
+/// Strictly non-blocking M2 host-loop submission to attach a scoped managed dialer targeting
+/// one Host (`X-Octoii-Relay-Target` + mandatory `X-Octoii-Relay-Scope` echo).
+/// Never acquires blocking locks, creates engines, or spawns handshakes on the host thread:
+/// snapshots revocation generation non-blockingly, clones `config`, pre-reserves a bounded op slot,
+/// enqueues via `tryPushInbox`, and returns `error.Busy` / `error.CapacityUnavailable` with zero
+/// partial state and unlock/capacity wake armed.
 pub fn submitAttachRelayDialer(ep: *EndpointState, config: relay.Config, target: PeerId) !OpId {
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
 
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .dialer) return error.InvalidConfig;
+    }
+    relay_cfg.role = .dialer;
+    try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
+    if (relay_cfg.reconnect) |policy| try policy.validate();
+    if (target.eql(ep.id.peerId())) return error.InvalidRoute;
+
     const as = try tryEnsureAsyncState(ep);
+    try dial.tryEnsureReactorStarted(ep);
+
+    const start_rev_seq: u64 = blk: {
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.peers.get(target.bytes)) |entry| {
+            if (entry.revoked) return error.PeerRevoked;
+        }
+        break :blk ep.revocation_seq.load(.acquire);
+    };
+
+    const alloc = ep.allocator();
+    const owned_cfg = try relay_session.SavedRelay.init(alloc, relay_cfg);
+    errdefer owned_cfg.deinit(alloc);
+
     const id = try as.tryAllocateNormalSlot(ep.io);
     errdefer {
         as.ops[id.index] = .{};
-        as.slots.releaseSlot(id);
+        as.slots.releaseSlotWithWake(id, ep.io);
     }
 
     as.ops[id.index] = .{
         .active = false,
         .id = id,
         .kind = .relay_dialer_attach,
+        .peer_id = target,
+        .target_seq = start_rev_seq,
+        .attach_cfg = owned_cfg,
     };
-    try relay_session.startAttachRelayDialerAsync(ep, config, target, id, completeAttachRelayAsync);
-    as.inbox_mu.lockUncancelable(ep.io);
-    const tail = (as.inbox_head + as.inbox_count) % as.inbox.len;
-    as.inbox[tail] = id.index;
-    as.inbox_count += 1;
-    as.inbox_mu.unlock(ep.io);
+    try as.tryPushInbox(ep.io, id.index);
     ep.reactor_wake.signal();
     return id;
 }

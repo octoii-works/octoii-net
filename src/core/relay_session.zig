@@ -179,6 +179,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
         }
 
         try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
+        session.ports_installed = true;
         st.relay_session = session;
         owner.wakeSignal().signal();
     }
@@ -371,6 +372,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
         errdefer st.relay_wake_sig.store(null, .release);
 
         try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, &registration });
+        session.ports_installed = true;
         st.relay_session = session;
         st.reactor_wake.signal();
     }
@@ -634,6 +636,7 @@ pub const RelaySession = struct {
     role: relay.Role = .listener,
     listener: ?*ListenerEngine = null,
     client: ?*ClientEngine = null,
+    ports_installed: bool = false,
     strict_routes: bool = false,
     listener_routes: []*path.Route = &.{},
     client_routes: []*path.Route = &.{},
@@ -699,54 +702,16 @@ pub const RelaySession = struct {
         }
     }
 
-    pub fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
-        const alloc = ep.allocator();
-        ep.relay_session_atomic.store(null, .release);
+    /// Detach this session from `ep.relay_session_atomic`, `ep.relay_wake_sig`, and its
+    /// listener/client ports ONLY if `self.ports_installed == true`. Idempotent so a canceled
+    /// unwinding worker can NEVER clobber a newly retried `RelaySession` on the same `Endpoint`.
+    pub fn uninstallPortsLocked(self: *RelaySession, ep: *EndpointState) void {
+        if (!self.ports_installed) return;
+        self.ports_installed = false;
+        if (ep.relay_session_atomic.load(.acquire) == self) {
+            ep.relay_session_atomic.store(null, .release);
+        }
         ep.relay_wake_sig.store(null, .release);
-        if (self.ping_deadline_ns != 0) {
-            self.ping_deadline_ns = 0;
-            ep.tracker.releaseTimer();
-        }
-        if (self.backoff_timer_reserved) {
-            self.backoff_timer_reserved = false;
-            ep.tracker.releaseTimer();
-        }
-        if (self.contact_sync) |*cs| {
-            _ = cs.onTransportLost();
-        }
-        self.settleActiveSync(ep, null, error.EndpointClosed);
-        self.clearPendingCtrlTx(alloc);
-        self.ctrl_tx_stall_deadline_ns = 0;
-        _ = self.recovery_machine.onShutdown();
-        self.status = self.recovery_machine.status;
-        if (self.contact_sync) |*cs| self.status.managed_contacts = cs.status();
-        self.pending_liveness_flushes.clear();
-        if (self.active_control) |ctrl| {
-            self.active_control = null;
-            ctrl.close();
-        }
-        if (self.active_client) |cli| {
-            self.active_client = null;
-            cli.close();
-        }
-        switch (self.pending_result) {
-            .succeeded => |res| {
-                self.pending_result = .none;
-                self.has_pending_recovery_event.store(false, .release);
-                if (res.control) |ctrl| ctrl.close();
-                res.client.close();
-                if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
-            },
-            .failed => {
-                self.pending_result = .none;
-                self.has_pending_recovery_event.store(false, .release);
-            },
-            .none => {},
-        }
-        if (self.saved) |copy| {
-            self.saved = null;
-            copy.deinit(alloc);
-        }
         if (self.listener) |l| {
             var detached_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
             var detached_len: usize = 0;
@@ -795,6 +760,62 @@ pub const RelaySession = struct {
             cl.port.strict_routes = !ep.path_policy.allow_direct;
             cl.mutex.unlock(ep.io);
         }
+    }
+
+    pub fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
+        const alloc = ep.allocator();
+        self.uninstallPortsLocked(ep);
+        if (self.ping_deadline_ns != 0) {
+            self.ping_deadline_ns = 0;
+            ep.tracker.releaseTimer();
+        }
+        if (self.backoff_timer_reserved) {
+            self.backoff_timer_reserved = false;
+            ep.tracker.releaseTimer();
+        }
+        if (self.contact_sync) |*cs| {
+            _ = cs.onTransportLost();
+        }
+        self.settleActiveSync(ep, null, error.EndpointClosed);
+        self.clearPendingCtrlTx(alloc);
+        self.ctrl_tx_stall_deadline_ns = 0;
+        _ = self.recovery_machine.onShutdown();
+        self.status = self.recovery_machine.status;
+        if (self.contact_sync) |*cs| self.status.managed_contacts = cs.status();
+        self.pending_liveness_flushes.clear();
+        if (self.active_control) |ctrl| {
+            self.active_control = null;
+            ctrl.close();
+        }
+        if (self.active_client) |cli| {
+            self.active_client = null;
+            cli.close();
+        }
+        switch (self.pending_result) {
+            .succeeded => |res| {
+                self.pending_result = .none;
+                self.has_pending_recovery_event.store(false, .release);
+                if (res.control) |ctrl| ctrl.close();
+                res.client.close();
+                if (res.registration) |reg| {
+                    if (reg.async_op_id == null) reg.finishSync(ep, error.EndpointClosed);
+                }
+            },
+            .failed => {
+                self.pending_result = .none;
+                self.has_pending_recovery_event.store(false, .release);
+            },
+            .none => {},
+        }
+        if (self.saved) |copy| {
+            self.saved = null;
+            copy.deinit(alloc);
+        }
+        // Always release route control budgets even if ports were already uninstalled.
+        for (self.route_storage) |*r| {
+            r.clear();
+            r.releaseControlBudget();
+        }
         ep.drainIce();
         if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
         if (self.client_routes.len > 0) alloc.free(self.client_routes);
@@ -829,26 +850,46 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
 /// - reclaims routes that never established a connection after `Limits.dial_timeout_ms`,
 /// - probes quiet established routes (`active_refs > 0`) using `ephemeral_liveness_quiet_ms`
 pub const RelayAttachDoneFn = *const fn (*EndpointState, async_ops.OpId, ?anyerror) void;
+pub const RelayAttachIsCanceledFn = *const fn (*EndpointState, async_ops.OpId) bool;
+pub const RelayAttachAdoptedFn = *const fn (*EndpointState, async_ops.OpId) void;
+
+pub const RegistrationState = enum {
+    pending,
+    adopted_ok,
+    canceled_or_failed,
+};
+
+pub const CancelAttachResult = enum {
+    canceled,
+    already_adopted_ok,
+};
 
 pub const RelayRegistration = struct {
     config: relay.Config,
     ready: std.Io.Event = .unset,
     failure: ?anyerror = null,
+    /// Per-attempt cancel flag checked during connect/TLS/WS/hello/bound handshakes.
+    cancel_flag: std.atomic.Value(bool) = .init(false),
+    // Async-only lifecycle fields (synchronized under `ep.client_init_mutex`):
     async_op_id: ?async_ops.OpId = null,
     async_done: ?RelayAttachDoneFn = null,
+    async_is_canceled: ?RelayAttachIsCanceledFn = null,
+    async_adopted: ?RelayAttachAdoptedFn = null,
     owned_config: ?SavedRelay = null,
+    state: RegistrationState = .pending,
+    session: ?*RelaySession = null,
+    worker_done: bool = false,
+    reactor_done: bool = false,
 
-    pub fn finish(self: *RelayRegistration, ep: *EndpointState, err: ?anyerror) void {
-        if (self.async_op_id) |op_id| {
-            const cb = self.async_done.?;
-            const alloc = ep.allocator();
-            if (self.owned_config) |oc| oc.deinit(alloc);
-            alloc.destroy(self);
-            cb(ep, op_id, err);
-        } else {
-            self.failure = err;
-            self.ready.set(ep.io);
-        }
+    pub fn finishSync(self: *RelayRegistration, ep: *EndpointState, err: ?anyerror) void {
+        std.debug.assert(self.async_op_id == null);
+        self.failure = err;
+        self.ready.set(ep.io);
+    }
+
+    pub fn destroyOwned(self: *RelayRegistration, alloc: std.mem.Allocator) void {
+        if (self.owned_config) |oc| oc.deinit(alloc);
+        alloc.destroy(self);
     }
 };
 
@@ -1086,14 +1127,19 @@ const OpenedAttempt = struct {
     max_contacts: u32 = 0,
 };
 
-fn openAttemptForMode(ep: *EndpointState, mode: SessionMode, config: relay.Config) !OpenedAttempt {
+fn openAttemptForMode(
+    ep: *EndpointState,
+    mode: SessionMode,
+    config: relay.Config,
+    attempt_cancel: ?*const std.atomic.Value(bool),
+) !OpenedAttempt {
     const req_if = ep.path_policy.requiredInterface();
     return switch (mode) {
         .static => .{
-            .client = try relay.Client.openCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if),
+            .client = try relay.Client.openWithModeCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, attempt_cancel, req_if, .{ .static = {} }, null),
         },
         .managed_host => blk: {
-            const pair = try relay.Client.openManagedHostPairCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if);
+            const pair = try relay.Client.openManagedHostPairCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, attempt_cancel, req_if);
             break :blk .{
                 .client = pair.data,
                 .control = pair.control,
@@ -1102,18 +1148,24 @@ fn openAttemptForMode(ep: *EndpointState, mode: SessionMode, config: relay.Confi
             };
         },
         .scoped_dialer => |target| .{
-            .client = try relay.Client.openWithModeCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if, .{ .scoped_dialer = target }, null),
+            .client = try relay.Client.openWithModeCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, attempt_cancel, req_if, .{ .scoped_dialer = target }, null),
         },
     };
 }
 
 // The first registration borrows its caller's strings only until ready.
 // Retries own a budgeted copy and execute serially on the original worker.
-fn openFirstRelayForMode(ep: *EndpointState, mode: SessionMode, config: relay.Config, saved: *?SavedRelay) !OpenedAttempt {
+fn openFirstRelayForMode(
+    ep: *EndpointState,
+    mode: SessionMode,
+    config: relay.Config,
+    attempt_cancel: ?*const std.atomic.Value(bool),
+    saved: *?SavedRelay,
+) !OpenedAttempt {
     defer ep.tracker.releaseTimer();
     defer ep.tracker.releaseWorker();
     if (config.reconnect != null) saved.* = try SavedRelay.init(ep.allocator(), config);
-    return openAttemptForMode(ep, mode, config);
+    return openAttemptForMode(ep, mode, config, attempt_cancel);
 }
 
 /// Wake any caller blocked in `attachRelay`/`attachRelayPeers`/`attachRelayHost`/`attachRelayDialer`
@@ -1140,7 +1192,15 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
             session.has_pending_recovery_event.store(false, .release);
             if (res.control) |ctrl| ctrl.close();
             res.client.close();
-            if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
+            if (res.registration) |reg| {
+                reg.state = .canceled_or_failed;
+                reg.session = null;
+                if (reg.async_op_id == null) {
+                    reg.finishSync(ep, error.EndpointClosed);
+                }
+                // For async ops, `async_api.abortAllOnShutdown` releases `reg` and settles
+                // the op exactly once with `error.EndpointClosed`.
+            }
         },
         .failed => {
             session.pending_result = .none;
@@ -1160,25 +1220,69 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
     defer ep.tracker.releaseWorker();
 
     var saved: ?SavedRelay = null;
-    const opened = openFirstRelayForMode(ep, session.mode, registration.config, &saved) catch |err| {
+    const opened = openFirstRelayForMode(ep, session.mode, registration.config, &registration.cancel_flag, &saved) catch |err| {
+        if (registration.async_op_id) |op_id| {
+            const done_cb = registration.async_done.?;
+            ep.client_init_mutex.lockUncancelable(io);
+            registration.worker_done = true;
+            const was_pending = (registration.state == .pending);
+            if (was_pending) {
+                if (ep.relay_session == session) ep.relay_session = null;
+                session.uninstallPortsLocked(ep);
+                registration.state = .canceled_or_failed;
+                registration.session = null;
+            } else {
+                registration.session = null;
+            }
+            const free_reg = registration.reactor_done;
+            const notify_reactor = was_pending and !registration.reactor_done;
+            ep.client_init_mutex.unlock(io);
+
+            session.detachAndFree(ep);
+            if (saved) |copy| copy.deinit(ep.allocator());
+            if (free_reg) registration.destroyOwned(ep.allocator());
+            if (notify_reactor) done_cb(ep, op_id, err);
+            return;
+        }
+
         ep.client_init_mutex.lockUncancelable(io);
         if (ep.relay_session == session) ep.relay_session = null;
         session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
         if (saved) |copy| copy.deinit(ep.allocator());
-        registration.finish(ep, err);
+        registration.finishSync(ep, err);
         return;
     };
 
     ep.client_init_mutex.lockUncancelable(io);
-    if (ep.isClosing()) {
+    registration.worker_done = true;
+    const canceled_or_closing = ep.isClosing() or
+        registration.state != .pending or
+        registration.cancel_flag.load(.acquire);
+    if (canceled_or_closing) {
+        const was_pending = (registration.state == .pending);
         if (ep.relay_session == session) ep.relay_session = null;
-        session.detachAndFree(ep);
+        session.uninstallPortsLocked(ep);
+        registration.state = .canceled_or_failed;
+        registration.session = null;
+        const async_op = registration.async_op_id;
+        const done_cb = registration.async_done;
+        const free_reg = (async_op != null) and registration.reactor_done;
+        const notify_reactor = (async_op != null) and was_pending and !registration.reactor_done;
         ep.client_init_mutex.unlock(io);
+
         if (opened.control) |ctrl| ctrl.close();
         opened.client.close();
+        session.detachAndFree(ep);
         if (saved) |copy| copy.deinit(ep.allocator());
-        registration.finish(ep, error.EndpointClosed);
+        if (async_op) |op_id| {
+            if (free_reg) registration.destroyOwned(ep.allocator());
+            if (notify_reactor) {
+                done_cb.?(ep, op_id, if (ep.isClosing()) error.EndpointClosed else error.Canceled);
+            }
+        } else {
+            registration.finishSync(ep, error.EndpointClosed);
+        }
         return;
     }
     session.saved = saved;
@@ -1208,7 +1312,7 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
     defer ep.tracker.releaseWorker(); // TCP connect helper budget
     defer ep.tracker.releaseWorker(); // this worker task budget
 
-    const opened = openAttemptForMode(ep, session.mode, cfg) catch |err| {
+    const opened = openAttemptForMode(ep, session.mode, cfg, null) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (!ep.isClosing()) {
             switch (session.pending_result) {
@@ -1592,6 +1696,30 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
             .none => {},
             .succeeded => |res| {
                 out.did_work = true;
+                // Check atomic cancel BEFORE adopting an async initial registration so a
+                // canceled attach can NEVER silently mount a listener/control/dialer lease!
+                if (res.registration) |reg| {
+                    if (reg.async_op_id) |op_id| {
+                        const canceled_now = (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or
+                            reg.cancel_flag.load(.acquire);
+                        ep.client_init_mutex.lockUncancelable(io);
+                        const still_pending = (reg.state == .pending) and !canceled_now and !ep.isClosing();
+                        if (!still_pending) {
+                            if (ep.relay_session == session) ep.relay_session = null;
+                            session.uninstallPortsLocked(ep);
+                            reg.state = .canceled_or_failed;
+                            reg.session = null;
+                            const free_reg = reg.reactor_done and reg.worker_done;
+                            ep.client_init_mutex.unlock(io);
+                            if (res.control) |ctrl| ctrl.close();
+                            res.client.close();
+                            session.detachAndFree(ep);
+                            if (free_reg) reg.destroyOwned(ep.allocator());
+                            return out;
+                        }
+                        ep.client_init_mutex.unlock(io);
+                    }
+                }
                 const step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
                 var installed = false;
                 for (step.actions()) |act| switch (act) {
@@ -1635,13 +1763,46 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                         session.tx_stall_deadline_ns = 0;
                         session.ctrl_tx_stall_deadline_ns = 0;
                         session.pending_liveness_flushes.clear();
+                        var adopted_async: ?struct { op_id: async_ops.OpId, cb: RelayAttachAdoptedFn, free_reg: bool, reg: *RelayRegistration } = null;
+                        if (res.registration) |reg| {
+                            if (reg.async_op_id) |op_id| {
+                                reg.state = .adopted_ok;
+                                reg.reactor_done = true;
+                                reg.session = null;
+                                adopted_async = .{
+                                    .op_id = op_id,
+                                    .cb = reg.async_adopted.?,
+                                    .free_reg = reg.worker_done,
+                                    .reg = reg,
+                                };
+                            }
+                        }
                         ep.client_init_mutex.unlock(io);
-                        if (res.registration) |reg| reg.finish(ep, null);
+                        if (adopted_async) |aa| {
+                            if (aa.free_reg) aa.reg.destroyOwned(ep.allocator());
+                            // Settle IMMEDIATELY on the Reactor thread before `stepLaneRange`
+                            // so any subsequent `cancelOp` sees a completed slot and NEVER
+                            // overrides an adopted attach with `Canceled`!
+                            aa.cb(ep, aa.op_id);
+                        } else if (res.registration) |reg| {
+                            reg.finishSync(ep, null);
+                        }
                     },
                     .discard_client => {
                         if (res.control) |ctrl| ctrl.close();
                         res.client.close();
-                        if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
+                        if (res.registration) |reg| {
+                            if (reg.async_op_id) |op_id| {
+                                const done_cb = reg.async_done.?;
+                                ep.client_init_mutex.lockUncancelable(io);
+                                reg.state = .canceled_or_failed;
+                                reg.session = null;
+                                ep.client_init_mutex.unlock(io);
+                                done_cb(ep, op_id, error.EndpointClosed);
+                            } else {
+                                reg.finishSync(ep, error.EndpointClosed);
+                            }
+                        }
                     },
                     .mark_link_lost, .start_attempt => unreachable,
                 };
@@ -2310,34 +2471,103 @@ pub fn attachRelayHost(st: *EndpointState, config: relay.Config) !void {
     if (registration.failure) |err| return err;
 }
 
-/// Non-blocking start for `submitAttachRelayHost` (allocates owned `RelayRegistration` +
-/// `SavedRelay` so caller's config strings need not outlive submission).
-pub fn startAttachRelayHostAsync(
-    st: *EndpointState,
-    config: relay.Config,
+/// Reactor-thread start for non-blocking `submitAttachRelayHost` / `submitAttachRelayDialer`.
+/// Takes ownership of `owned_cfg` (frees it on error); never blocks on network I/O (TCP/TLS/WS
+/// handshake executes off-Reactor in `relayConnectInitialWorker`).
+pub fn startAsyncAttachOnReactor(
+    ep: *EndpointState,
+    is_host: bool,
+    owned_cfg: SavedRelay,
+    target: PeerId,
+    start_rev_seq: u64,
     op_id: async_ops.OpId,
     done_fn: RelayAttachDoneFn,
-) !void {
-    if (!st.beginOp()) return error.EndpointClosed;
-    defer st.endOp();
-    var relay_cfg = config;
-    if (relay_cfg.role) |r| {
-        if (r != .listener) return error.InvalidConfig;
-    }
-    relay_cfg.role = .listener;
-
-    const alloc = st.allocator();
-    const owned_cfg = try SavedRelay.init(alloc, relay_cfg);
+    is_canceled_fn: RelayAttachIsCanceledFn,
+    adopted_fn: RelayAttachAdoptedFn,
+) !*RelayRegistration {
+    ep.assertReactorWriter();
+    const alloc = ep.allocator();
     errdefer owned_cfg.deinit(alloc);
+
+    if (!is_host) {
+        if (ep.isPeerOpRevoked(target, start_rev_seq, null)) return error.PeerRevoked;
+    }
+
     const reg = try alloc.create(RelayRegistration);
     errdefer alloc.destroy(reg);
     reg.* = .{
         .config = owned_cfg.config,
         .async_op_id = op_id,
         .async_done = done_fn,
+        .async_is_canceled = is_canceled_fn,
+        .async_adopted = adopted_fn,
         .owned_config = owned_cfg,
     };
-    try startManagedHostSession(st, owned_cfg.config, reg);
+    if (is_host) {
+        try startManagedHostSession(ep, owned_cfg.config, reg);
+    } else {
+        try startScopedDialerSession(ep, owned_cfg.config, target, reg);
+    }
+    return reg;
+}
+
+/// Atomically cancel an in-flight async Relay attach on the Reactor thread.
+/// Guarantees zero late mount, zero residual listener/control lease, and immediate
+/// same-Endpoint retry eligibility when cancel wins; returns `.already_adopted_ok` if
+/// adoption already published success.
+pub fn cancelAsyncAttachOnReactor(ep: *EndpointState, reg: *RelayRegistration) CancelAttachResult {
+    ep.assertReactorWriter();
+    const io = ep.io;
+    ep.client_init_mutex.lockUncancelable(io);
+    if (reg.state == .adopted_ok) {
+        reg.reactor_done = true;
+        const free_reg = reg.worker_done;
+        ep.client_init_mutex.unlock(io);
+        if (free_reg) reg.destroyOwned(ep.allocator());
+        return .already_adopted_ok;
+    }
+
+    reg.cancel_flag.store(true, .release);
+    reg.state = .canceled_or_failed;
+    reg.reactor_done = true;
+
+    const sess_opt = reg.session;
+    reg.session = null;
+    var pending_to_close: PendingAttemptResult = .none;
+    var free_sess: ?*RelaySession = null;
+    if (sess_opt) |sess| {
+        if (ep.relay_session == sess) ep.relay_session = null;
+        sess.uninstallPortsLocked(ep);
+        pending_to_close = sess.pending_result;
+        sess.pending_result = .none;
+        sess.has_pending_recovery_event.store(false, .release);
+        if (reg.worker_done) {
+            free_sess = sess;
+        }
+    }
+    const free_reg = reg.worker_done;
+    ep.client_init_mutex.unlock(io);
+
+    switch (pending_to_close) {
+        .succeeded => |res| {
+            if (res.control) |ctrl| ctrl.close();
+            res.client.close();
+        },
+        .failed, .none => {},
+    }
+    if (free_sess) |sess| sess.detachAndFree(ep);
+    if (free_reg) reg.destroyOwned(ep.allocator());
+    return .canceled;
+}
+
+/// Release Reactor ownership of an async `RelayRegistration` after receiving a worker failure
+/// (or during shutdown teardown after all workers have joined).
+pub fn releaseAsyncRegistrationOnReactor(ep: *EndpointState, reg: *RelayRegistration) void {
+    ep.client_init_mutex.lockUncancelable(ep.io);
+    reg.reactor_done = true;
+    const free_reg = reg.worker_done;
+    ep.client_init_mutex.unlock(ep.io);
+    if (free_reg) reg.destroyOwned(ep.allocator());
 }
 
 fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registration: *RelayRegistration) !void {
@@ -2393,6 +2623,8 @@ fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registra
     }
 
     try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, registration });
+    session.ports_installed = true;
+    registration.session = session;
     st.relay_session = session;
     st.reactor_wake.signal();
 }
@@ -2412,36 +2644,6 @@ pub fn attachRelayDialer(st: *EndpointState, config: relay.Config, target: PeerI
     registration.ready.waitUncancelable(st.io);
     if (st.isClosing()) return error.EndpointClosed;
     if (registration.failure) |err| return err;
-}
-
-/// Non-blocking start for `submitAttachRelayDialer`.
-pub fn startAttachRelayDialerAsync(
-    st: *EndpointState,
-    config: relay.Config,
-    target: PeerId,
-    op_id: async_ops.OpId,
-    done_fn: RelayAttachDoneFn,
-) !void {
-    if (!st.beginOp()) return error.EndpointClosed;
-    defer st.endOp();
-    var relay_cfg = config;
-    if (relay_cfg.role) |r| {
-        if (r != .dialer) return error.InvalidConfig;
-    }
-    relay_cfg.role = .dialer;
-
-    const alloc = st.allocator();
-    const owned_cfg = try SavedRelay.init(alloc, relay_cfg);
-    errdefer owned_cfg.deinit(alloc);
-    const reg = try alloc.create(RelayRegistration);
-    errdefer alloc.destroy(reg);
-    reg.* = .{
-        .config = owned_cfg.config,
-        .async_op_id = op_id,
-        .async_done = done_fn,
-        .owned_config = owned_cfg,
-    };
-    try startScopedDialerSession(st, owned_cfg.config, target, reg);
 }
 
 fn startScopedDialerSession(
@@ -2534,6 +2736,8 @@ fn startScopedDialerSession(
     }
 
     try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, registration });
+    session.ports_installed = true;
+    registration.session = session;
     st.relay_session = session;
     st.reactor_wake.signal();
 }

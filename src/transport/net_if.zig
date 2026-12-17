@@ -372,9 +372,11 @@ pub fn connectTcpPinnedWithDeadline(
     iface: []const u8,
     deadline_ns: i96,
     closing: ?*const std.atomic.Value(bool),
+    attempt_cancel: ?*const std.atomic.Value(bool),
 ) ConnectPinnedError!PinnedStream {
     if (!supports_interface_pinning) return error.UnsupportedPathPolicy;
     if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
+    if (attempt_cancel) |ac| if (ac.load(.acquire)) return error.Canceled;
     io.checkCancel() catch return error.Canceled;
 
     const family = std.meta.activeTag(addr);
@@ -409,6 +411,7 @@ pub fn connectTcpPinnedWithDeadline(
         // Bounded cancelable poll wait for TCP connect completion.
         while (true) {
             if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
+            if (attempt_cancel) |ac| if (ac.load(.acquire)) return error.Canceled;
             io.checkCancel() catch return error.Canceled;
             const now = std.Io.Clock.awake.now(io).nanoseconds;
             if (now >= deadline_ns) return error.DeadlineExceeded;
@@ -516,14 +519,14 @@ test "net_if: real OS UDP IPv4/IPv6 + TCP pinning on loopback and nonexistent in
     try std.testing.expectError(error.InterfaceNotFound, bindUdpPinned(io, .{ .ip4 = .loopback(0) }, false, "no_such_if99"));
     try std.testing.expectError(error.InterfaceNotFound, bindUdpPinned(io, .{ .ip6 = .loopback(0) }, true, "no_such_if99"));
     const dl = std.Io.Clock.awake.now(io).nanoseconds + 500 * std.time.ns_per_ms;
-    try std.testing.expectError(error.InterfaceNotFound, connectTcpPinnedWithDeadline(io, .{ .ip4 = .loopback(1) }, "no_such_if99", dl, null));
+    try std.testing.expectError(error.InterfaceNotFound, connectTcpPinnedWithDeadline(io, .{ .ip4 = .loopback(1) }, "no_such_if99", dl, null, null));
 
     // 5. TCP IPv4 + IPv6 pinned to loopback: connects cleanly and verifies kernel bound index.
     for ([_]std.Io.net.IpAddress{ .{ .ip4 = .loopback(0) }, .{ .ip6 = .loopback(0) } }) |bind_a| {
         var srv = try bind_a.listen(io, .{ .reuse_address = true });
         defer srv.deinit(io);
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        const pinned = try connectTcpPinnedWithDeadline(io, srv.socket.address, lo_name, now + 2000 * std.time.ns_per_ms, null);
+        const pinned = try connectTcpPinnedWithDeadline(io, srv.socket.address, lo_name, now + 2000 * std.time.ns_per_ms, null, null);
         defer pinned.stream.close(io);
         try std.testing.expectEqual(lo_idx, pinned.bound_ifindex);
         if (is_darwin) {
@@ -541,7 +544,7 @@ test "net_if: real OS UDP IPv4/IPv6 + TCP pinning on loopback and nonexistent in
     if (is_darwin) {
         const test_net = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 192, 0, 2, 1 }, .port = 9999 } };
         const dl_ext = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
-        if (connectTcpPinnedWithDeadline(io, test_net, lo_name, dl_ext, null)) |unexpected| {
+        if (connectTcpPinnedWithDeadline(io, test_net, lo_name, dl_ext, null, null)) |unexpected| {
             unexpected.stream.close(io);
             return error.UnexpectedCrossInterfaceSuccess;
         } else |_| {}
@@ -550,7 +553,7 @@ test "net_if: real OS UDP IPv4/IPv6 + TCP pinning on loopback and nonexistent in
             var lo_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
             defer lo_srv.deinit(io);
             const dl_gif = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
-            if (connectTcpPinnedWithDeadline(io, lo_srv.socket.address, "gif0", dl_gif, null)) |unexpected| {
+            if (connectTcpPinnedWithDeadline(io, lo_srv.socket.address, "gif0", dl_gif, null, null)) |unexpected| {
                 unexpected.stream.close(io);
                 return error.UnexpectedGif0LoopbackSuccess;
             } else |_| {}
@@ -564,5 +567,5 @@ test "net_if: unsupported platform fails explicitly with UnsupportedPathPolicy" 
     try std.testing.expectError(error.UnsupportedPathPolicy, resolveInterfaceIndex("eth0"));
     try std.testing.expectError(error.UnsupportedPathPolicy, bindUdpPinned(io, .{ .ip4 = .loopback(0) }, false, "eth0"));
     const dl = std.Io.Clock.awake.now(io).nanoseconds + 100 * std.time.ns_per_ms;
-    try std.testing.expectError(error.UnsupportedPathPolicy, connectTcpPinnedWithDeadline(io, .{ .ip4 = .loopback(1) }, "eth0", dl, null));
+    try std.testing.expectError(error.UnsupportedPathPolicy, connectTcpPinnedWithDeadline(io, .{ .ip4 = .loopback(1) }, "eth0", dl, null, null));
 }
