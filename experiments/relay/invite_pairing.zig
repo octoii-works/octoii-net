@@ -891,8 +891,11 @@ pub fn main(init: std.process.Init) !void {
                 var buf: [64]u8 = undefined;
                 const n = st.readWithOptions(&buf, .{ .timeout_ms = 3000 }) catch return;
                 if (!(n == self.expected_proof.len and std.mem.eql(u8, buf[0..n], self.expected_proof) and peer.eql(self.expected_peer))) {
-                    st.writeAllWithOptions("PAIR_DENY", .{ .timeout_ms = 3000 }) catch {};
                     _ = self.bad_proofs.fetchAdd(1, .acq_rel);
+                    st.writeAllWithOptions("PAIR_DENY", .{ .timeout_ms = 3000 }) catch {};
+                    st.finishWrite() catch {};
+                    var sink: [1]u8 = undefined;
+                    _ = st.readWithOptions(&sink, .{ .timeout_ms = 2000 }) catch {};
                     continue;
                 }
                 self.approvals.approve(peer) catch |err| {
@@ -909,12 +912,23 @@ pub fn main(init: std.process.Init) !void {
                             st.writeAllWithOptions("PAIR_ERR", .{ .timeout_ms = 3000 }) catch {};
                         },
                     }
+                    st.finishWrite() catch {};
+                    var sink: [1]u8 = undefined;
+                    _ = st.readWithOptions(&sink, .{ .timeout_ms = 2000 }) catch {};
                     continue;
                 };
                 // Durably committed on disk ONLY! Deliberately defer `enrollPeer` + `syncRelayContacts`
                 // to the caller so we can explicitly verify disk-durable != Relay-synchronized!
-                st.writeAllWithOptions("PAIR_DISK_OK", .{ .timeout_ms = 3000 }) catch return;
+                // Hold the pairing connection open until the caller closes `inv1` so `conn.close()`
+                // never races with the client reading "PAIR_DISK_OK" and closing `inv1` genuinely
+                // tears down the live pairing stream.
                 self.disk_committed.store(true, .release);
+                st.writeAllWithOptions("PAIR_DISK_OK", .{ .timeout_ms = 3000 }) catch return;
+                var sink: [1]u8 = undefined;
+                while (true) {
+                    const m = st.readWithOptions(&sink, .{ .timeout_ms = 5000 }) catch break;
+                    if (m == 0) break;
+                }
             }
         }
     };
@@ -990,7 +1004,6 @@ pub fn main(init: std.process.Init) !void {
         const rn = try ps_live.readWithOptions(&rb, io_opts);
         if (!std.mem.eql(u8, rb[0..rn], "PAIR_DISK_OK")) return error.ExpectedPairDiskOk;
     }
-    pair_grp.await(io) catch {};
     if (pair_ctx.bad_proofs.load(.acquire) != 1 or
         pair_ctx.persist_errs.load(.acquire) != 1 or
         pair_ctx.store_fulls.load(.acquire) != 1 or
@@ -1044,6 +1057,7 @@ pub fn main(init: std.process.Init) !void {
     }
     ps_live.close();
     pc_live.close();
+    pair_grp.await(io) catch {};
     cli_u_pair.shutdown();
     try checkZeroLeaks(&cli_u_pair, "cli_u_pair");
 
@@ -1580,8 +1594,16 @@ pub fn main(init: std.process.Init) !void {
             .err => |e| return e,
             else => return error.UnexpectedResult,
         }
+        const ok_fop = try h1.submitFinishWrite(&rep_st);
+        switch (try awaitOp(&h1, &h1_wp, io, ok_fop, 5000)) {
+            .stream_finished => {},
+            .err => |e| return e,
+            else => return error.UnexpectedResult,
+        }
+        // Wait for the client to finish reading "REPAIR_OK" BEFORE closing `rep_conn`
+        // so QUIC CONNECTION_CLOSE never races with stream delivery.
+        rep_grp.await(io) catch {};
     }
-    rep_grp.await(io) catch {};
     if (rep_cli_ctx.err) |e| return e;
     if ((try awaitOp(&h1, &h1_wp, io, try h1.submitCloseRelayInvite(rep1.invite_id, .{ .timeout_ms = 5000 }), 5000)) != .relay_invite_closed) {
         return error.CloseInviteFailed;
@@ -1641,7 +1663,10 @@ pub fn main(init: std.process.Init) !void {
             var st = conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 }) catch return;
             defer st.close();
             var b: [16]u8 = undefined;
-            _ = st.readWithOptions(&b, .{ .timeout_ms = 3000 }) catch {};
+            while (true) {
+                const n = st.readWithOptions(&b, .{ .timeout_ms = 3000 }) catch break;
+                if (n == 0) break;
+            }
         }
     };
     var hr_ctx = HoldRepairCtx{ .ep = &h1, .ready = &rep2_srv_conn_ready };
