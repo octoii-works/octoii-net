@@ -4,6 +4,24 @@
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
+## 0.5.0 · Self-hosted Relay contacts and pairing
+
+An operator provisions a Host once. The application on that Host manages subsequent device changes without editing a Relay allowlist or restarting the service. The [contact proposal](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions) defines the trust boundary. The following stages describe work in progress.
+
+### F1 · Manage known contacts on a running Host
+
+1. Specify negotiation and bounded control messages independently of the existing Relay v1 data frames. Keep static deployments working. Require an explicit capability for managed mode and reject unsupported configurations before forwarding.
+2. Start a single stable listener with zero contacts. Apply a versioned snapshot, add a second device and remove the first while the second keeps its stream. Test two Host identities on one Relay and concurrent dialers sharing a device identity. Verify that operator limits and target scope apply to every route.
+3. Expose desired and applied revisions separately from transport connectivity. Exercise a lost acknowledgement, conflicting revisions, cancellation and restarts. Start each listener generation empty and restore it from the application's durable contacts. Reject stale results. Verify these transitions in replay and with an independent Relay process.
+
+### F2 · Pair a previously unknown device
+
+Block direct UDP, ICE and STUN. Require an invitation scoped to one Host, an authenticated pairing exchange and durable local approval before opening a fresh service connection. Verify expiry, cancellation, concurrent claims, denial and revocation. Permit targeted repair through the same listener while ordinary access stays closed. Repeat after restarting the Host, client and Relay without reusing the invitation.
+
+### Release evidence
+
+Run both slices through a public-API consumer on a single event loop. Measure latency and resource recovery during churn, stalled transfers and control loss. Record the actual network used and distinguish controlled tests from physical cross-network trials. The application owns service approval and persistence. Self-hosting requires no external account or directory.
+
 ## 0.4.0 scope and verification
 
 ### E1 · Share network decisions across execution modes
