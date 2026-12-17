@@ -86,6 +86,7 @@ test {
     _ = @import("transport/openssl.zig");
     _ = @import("transport/net_if.zig");
     _ = @import("transport/ws.zig");
+    _ = @import("transport/relay_control.zig");
     _ = @import("transport/relay_client.zig");
     _ = @import("routing/path.zig");
     _ = @import("routing/path_policy.zig");
@@ -94,6 +95,7 @@ test {
     _ = @import("routing/adaptive.zig");
     _ = @import("routing/liveness.zig");
     _ = @import("routing/recovery.zig");
+    _ = @import("routing/contact_sync.zig");
     _ = @import("routing/dial_machine.zig");
     _ = @import("routing/admission_policy.zig");
     _ = @import("ice/agent.zig");

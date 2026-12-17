@@ -1,0 +1,588 @@
+// Pure Sans-I/O Host-managed Relay contact synchronization state machine (RFC-0004 F1).
+//
+// Zero sockets, zero syscalls, zero heap allocations, explicit monotonic clock (`now_ns`),
+// finite bounded storage, and exact-once operation settlement. Shared identically by the
+// production per-Endpoint Reactor and deterministic virtual-clock replay.
+const std = @import("std");
+const identity = @import("../identity.zig");
+const rc = @import("../transport/relay_control.zig");
+
+const PeerId = identity.PeerId;
+
+/// Bounded local storage cap for desired/applied contact snapshots per managed Host.
+pub const max_local_contacts: usize = 256;
+
+pub const SyncError = error{
+    NotBound,
+    InvalidRevision,
+    StaleRevision,
+    ConflictingRevision,
+    QuotaExceeded,
+    InvalidContact,
+    SyncInProgress,
+    RateLimited,
+    LeaseMismatch,
+    DeadlineExceeded,
+    ConnectionLost,
+    Canceled,
+};
+
+pub const LastSyncFailure = enum(u8) {
+    none,
+    not_bound,
+    lease_mismatch,
+    stale_revision,
+    conflicting_revision,
+    quota_exceeded,
+    invalid_contact,
+    rate_limited,
+    ack_timeout,
+    transport_lost,
+    canceled,
+};
+
+/// Publicly inspectable managed-contact synchronization status (separate from transport online).
+/// Online transport alone NEVER implies `applied_revision == desired_revision`.
+pub const Status = struct {
+    /// Local monotonic Relay WSS generation (`0` until first listener lease binds).
+    listener_generation: u64 = 0,
+    /// Server-assigned listener lease ID on the current generation (`0` when unbound/offline).
+    bound_lease_id: u64 = 0,
+    /// Operator-advertised contact cap from `CTRL_HELLO` (`0` before first hello).
+    max_contacts: u32 = 0,
+    /// Latest desired snapshot revision submitted by the local Host application (`0` if none).
+    desired_revision: u64 = 0,
+    /// Number of contacts in the local desired snapshot.
+    desired_count: u16 = 0,
+    /// Latest revision confirmed by `CTRL_SYNC_ACK` on the CURRENT `bound_lease_id`.
+    /// Always resets to `0` on control/transport loss or a new listener generation, even
+    /// when `desired_revision` is unchanged.
+    applied_revision: u64 = 0,
+    /// Number of contacts currently confirmed active on the Relay for this lease.
+    applied_count: u16 = 0,
+    /// True while a `CTRL_SYNC_CONTACTS` frame is awaiting `CTRL_SYNC_ACK` on the wire.
+    sync_pending: bool = false,
+    /// True when an in-flight sync timed out or was canceled after dispatch, leaving the
+    /// remote Relay state uncertain until a subsequent reconciliation succeeds.
+    remote_outcome_unknown: bool = false,
+    /// Most recent synchronization failure reason (cleared on next confirmed `CTRL_SYNC_ACK`).
+    last_failure: LastSyncFailure = .none,
+
+    pub fn isSynchronized(self: Status) bool {
+        return self.bound_lease_id != 0 and
+            !self.sync_pending and
+            !self.remote_outcome_unknown and
+            self.desired_revision != 0 and
+            self.applied_revision == self.desired_revision;
+    }
+};
+
+pub const InFlight = struct {
+    op_token: u64,
+    lease_id: u64,
+    generation: u64,
+    revision: u64,
+    content_hash: [32]u8,
+    contact_count: u16,
+    deadline_ns: i96,
+    canceled: bool = false,
+};
+
+pub const SubmitOutcome = union(enum) {
+    /// Caller must encode and transmit `0x12 CTRL_SYNC_CONTACTS` for `(lease_id, revision)`
+    /// using the machine's current canonical `desiredContacts()`.
+    send_sync: struct {
+        lease_id: u64,
+        revision: u64,
+    },
+    /// The exact `(revision, contacts)` snapshot is already confirmed active on the
+    /// current `bound_lease_id` with no uncertainty; caller may settle immediately.
+    already_applied: struct {
+        listener_generation: u64,
+        bound_lease_id: u64,
+        applied_revision: u64,
+        contact_count: u16,
+    },
+};
+
+pub const TransitionOutcome = union(enum) {
+    none,
+    complete_ok: struct {
+        op_token: u64,
+        listener_generation: u64,
+        bound_lease_id: u64,
+        applied_revision: u64,
+        contact_count: u16,
+    },
+    complete_err: struct {
+        op_token: u64,
+        err: SyncError,
+    },
+};
+
+pub const Machine = struct {
+    host_peer: PeerId,
+    listener_generation: u64 = 0,
+    bound_lease_id: u64 = 0,
+    max_contacts: u32 = 0,
+
+    desired_revision: u64 = 0,
+    desired_count: u16 = 0,
+    desired_hash: [32]u8 = @splat(0),
+    desired_buf: [max_local_contacts]PeerId = undefined,
+
+    applied_revision: u64 = 0,
+    applied_count: u16 = 0,
+    applied_hash: [32]u8 = @splat(0),
+    applied_buf: [max_local_contacts]PeerId = undefined,
+
+    in_flight: ?InFlight = null,
+    remote_outcome_unknown: bool = false,
+    last_failure: LastSyncFailure = .none,
+
+    pub fn init(host_peer: PeerId) Machine {
+        return .{ .host_peer = host_peer };
+    }
+
+    pub fn status(self: *const Machine) Status {
+        return .{
+            .listener_generation = self.listener_generation,
+            .bound_lease_id = self.bound_lease_id,
+            .max_contacts = self.max_contacts,
+            .desired_revision = self.desired_revision,
+            .desired_count = self.desired_count,
+            .applied_revision = self.applied_revision,
+            .applied_count = self.applied_count,
+            .sync_pending = if (self.in_flight) |f| !f.canceled else false,
+            .remote_outcome_unknown = self.remote_outcome_unknown,
+            .last_failure = self.last_failure,
+        };
+    }
+
+    pub fn desiredContacts(self: *const Machine) []const PeerId {
+        return self.desired_buf[0..self.desired_count];
+    }
+
+    pub fn appliedContacts(self: *const Machine) []const PeerId {
+        return self.applied_buf[0..self.applied_count];
+    }
+
+    /// True iff `peer` is in the currently confirmed Relay contact set on the live lease.
+    pub fn isAppliedContact(self: *const Machine, peer: PeerId) bool {
+        if (self.bound_lease_id == 0) return false;
+        return containsSorted(self.appliedContacts(), peer);
+    }
+
+    /// True iff `peer` is in the local application's desired contact set.
+    pub fn isDesiredContact(self: *const Machine, peer: PeerId) bool {
+        if (self.desired_revision == 0) return false;
+        return containsSorted(self.desiredContacts(), peer);
+    }
+
+    /// Next monotonic deadline (`ns`) that the Reactor must wake for, or `null` if idle.
+    pub fn nextDeadlineNs(self: *const Machine) ?i96 {
+        const f = self.in_flight orelse return null;
+        return f.deadline_ns;
+    }
+
+    /// Called when a new control+listener pair binds (`0x11 CTRL_BOUND`).
+    /// Starts the new generation strictly UNSYNCHRONIZED (`applied_revision = 0`, 0 applied
+    /// contacts) even if `desired_revision` is already non-zero from a previous generation.
+    /// Any unsettled in-flight op from an older generation is failed with `ConnectionLost`.
+    pub fn onBound(self: *Machine, generation: u64, lease_id: u64, max_contacts: u32) TransitionOutcome {
+        var out: TransitionOutcome = .none;
+        if (self.in_flight) |old| {
+            if (!old.canceled) {
+                out = .{ .complete_err = .{ .op_token = old.op_token, .err = error.ConnectionLost } };
+            }
+            self.in_flight = null;
+        }
+        self.listener_generation = generation;
+        self.bound_lease_id = lease_id;
+        self.max_contacts = @min(max_contacts, @as(u32, max_local_contacts));
+        // RFC-0004: every new listener generation starts with an empty Relay grant table.
+        self.applied_revision = 0;
+        self.applied_count = 0;
+        self.applied_hash = @splat(0);
+        self.remote_outcome_unknown = false;
+        return out;
+    }
+
+    /// Called when either the control channel or the bound listener drops.
+    /// Immediately clears applied state (Relay expires grants on control/lease loss) while
+    /// preserving `desired_revision` and `desired_contacts` so the application knows it must
+    /// reconcile once the next generation binds.
+    pub fn onTransportLost(self: *Machine) TransitionOutcome {
+        var out: TransitionOutcome = .none;
+        if (self.in_flight) |old| {
+            if (!old.canceled) {
+                out = .{ .complete_err = .{ .op_token = old.op_token, .err = error.ConnectionLost } };
+            }
+            self.in_flight = null;
+        }
+        self.bound_lease_id = 0;
+        self.applied_revision = 0;
+        self.applied_count = 0;
+        self.applied_hash = @splat(0);
+        self.remote_outcome_unknown = false;
+        self.last_failure = .transport_lost;
+        return out;
+    }
+
+    /// Submit a bounded desired contact snapshot `(revision, contacts)` for reconciliation.
+    /// Contacts may be passed in any order; this method canonicalizes them into a local
+    /// temporary buffer and rejects duplicates, self-entries, over-quota sets, stale revisions,
+    /// and conflicting same-revision payloads BEFORE mutating desired state.
+    pub fn onSubmitSync(
+        self: *Machine,
+        op_token: u64,
+        revision: u64,
+        contacts: []const PeerId,
+        now_ns: i96,
+        timeout_ns: i96,
+    ) SyncError!SubmitOutcome {
+        if (revision == 0) return error.InvalidRevision;
+        if (self.bound_lease_id == 0) {
+            self.last_failure = .not_bound;
+            return error.NotBound;
+        }
+        if (self.in_flight) |cur| {
+            if (!cur.canceled) return error.SyncInProgress;
+        }
+
+        const effective_cap: usize = @min(@as(usize, self.max_contacts), max_local_contacts);
+        if (contacts.len > effective_cap) {
+            self.last_failure = .quota_exceeded;
+            return error.QuotaExceeded;
+        }
+
+        var tmp: [max_local_contacts]PeerId = undefined;
+        @memcpy(tmp[0..contacts.len], contacts);
+        rc.canonicalizeContactsInPlace(tmp[0..contacts.len], self.host_peer) catch |err| switch (err) {
+            error.TooManyContacts => {
+                self.last_failure = .quota_exceeded;
+                return error.QuotaExceeded;
+            },
+            error.UnsortedOrDuplicateContacts, error.SelfContactForbidden => {
+                self.last_failure = .invalid_contact;
+                return error.InvalidContact;
+            },
+            else => return error.InvalidContact,
+        };
+        const new_hash = rc.hashCanonicalContacts(tmp[0..contacts.len]);
+
+        // Enforce monotonic desired revisions and reject conflicting same-revision content.
+        if (self.desired_revision != 0) {
+            if (revision < self.desired_revision) {
+                self.last_failure = .stale_revision;
+                return error.StaleRevision;
+            }
+            if (revision == self.desired_revision and !std.mem.eql(u8, &new_hash, &self.desired_hash)) {
+                self.last_failure = .conflicting_revision;
+                return error.ConflictingRevision;
+            }
+        }
+        // Also fence against already-applied revision on this lease.
+        if (self.applied_revision != 0) {
+            if (revision < self.applied_revision) {
+                self.last_failure = .stale_revision;
+                return error.StaleRevision;
+            }
+            if (revision == self.applied_revision and !std.mem.eql(u8, &new_hash, &self.applied_hash)) {
+                self.last_failure = .conflicting_revision;
+                return error.ConflictingRevision;
+            }
+        }
+
+        // Commit desired snapshot locally.
+        self.desired_revision = revision;
+        self.desired_count = @intCast(contacts.len);
+        self.desired_hash = new_hash;
+        @memcpy(self.desired_buf[0..contacts.len], tmp[0..contacts.len]);
+
+        // If already confirmed on this exact lease with no remote uncertainty, idempotent fast-path.
+        if (!self.remote_outcome_unknown and
+            self.applied_revision == revision and
+            std.mem.eql(u8, &self.applied_hash, &new_hash) and
+            self.in_flight == null)
+        {
+            self.last_failure = .none;
+            return .{ .already_applied = .{
+                .listener_generation = self.listener_generation,
+                .bound_lease_id = self.bound_lease_id,
+                .applied_revision = self.applied_revision,
+                .contact_count = self.applied_count,
+            } };
+        }
+
+        // Supersede any previously canceled in-flight slot and arm the new dispatch.
+        const effective_timeout: i96 = if (timeout_ns > 0) timeout_ns else 5 * std.time.ns_per_s;
+        self.in_flight = .{
+            .op_token = op_token,
+            .lease_id = self.bound_lease_id,
+            .generation = self.listener_generation,
+            .revision = revision,
+            .content_hash = new_hash,
+            .contact_count = @intCast(contacts.len),
+            .deadline_ns = now_ns + effective_timeout,
+            .canceled = false,
+        };
+        return .{ .send_sync = .{
+            .lease_id = self.bound_lease_id,
+            .revision = revision,
+        } };
+    }
+
+    /// Process a `0x13 CTRL_SYNC_ACK` frame from the Relay.
+    /// Strictly fences by exact current `bound_lease_id` and in-flight revision; ignores stale
+    /// or cross-generation ACKs cleanly.
+    pub fn onSyncAck(self: *Machine, ack: rc.SyncAck) TransitionOutcome {
+        if (self.bound_lease_id == 0 or ack.listener_lease_id != self.bound_lease_id) {
+            return .none;
+        }
+        const f = self.in_flight orelse return .none;
+        if (ack.listener_lease_id != f.lease_id or ack.applied_revision != f.revision) {
+            // Late ACK from a superseded/stale dispatch: ignore without corrupting current state.
+            return .none;
+        }
+        if (ack.contact_count != f.contact_count) {
+            return .none;
+        }
+
+        // Confirm applied snapshot on this exact lease.
+        self.in_flight = null;
+        if (ack.applied_revision >= self.applied_revision) {
+            self.applied_revision = ack.applied_revision;
+            self.applied_count = f.contact_count;
+            self.applied_hash = f.content_hash;
+            if (self.desired_revision == f.revision and std.mem.eql(u8, &self.desired_hash, &f.content_hash)) {
+                @memcpy(self.applied_buf[0..f.contact_count], self.desired_buf[0..f.contact_count]);
+            }
+        }
+        if (f.canceled) {
+            // Caller already received Canceled; do NOT double-complete. Remote state is now
+            // known for this revision, so clear uncertainty only if desired matches applied.
+            if (self.desired_revision == self.applied_revision and std.mem.eql(u8, &self.desired_hash, &self.applied_hash)) {
+                self.remote_outcome_unknown = false;
+            }
+            return .none;
+        }
+
+        self.remote_outcome_unknown = false;
+        self.last_failure = .none;
+        return .{ .complete_ok = .{
+            .op_token = f.op_token,
+            .listener_generation = f.generation,
+            .bound_lease_id = f.lease_id,
+            .applied_revision = self.applied_revision,
+            .contact_count = self.applied_count,
+        } };
+    }
+
+    /// Process a `0x14 CTRL_ERROR` frame from the Relay.
+    pub fn onSyncError(self: *Machine, err_frame: rc.ControlErrorFrame) TransitionOutcome {
+        if (self.bound_lease_id == 0) return .none;
+        const f = self.in_flight orelse return .none;
+        if (err_frame.listener_lease_id != 0 and err_frame.listener_lease_id != f.lease_id) {
+            return .none;
+        }
+        if (err_frame.revision != 0 and err_frame.revision != f.revision) {
+            return .none;
+        }
+
+        self.in_flight = null;
+        const mapped = mapControlError(err_frame.code);
+        self.last_failure = mapFailureReason(err_frame.code);
+
+        if (f.canceled) return .none;
+        return .{ .complete_err = .{
+            .op_token = f.op_token,
+            .err = mapped,
+        } };
+    }
+
+    /// Cancel an active in-flight sync operation by `op_token`.
+    /// Because the frame may already be on the wire, marks `remote_outcome_unknown = true` so
+    /// a subsequent reconciliation must confirm state with the Relay before reporting success.
+    pub fn onCancel(self: *Machine, op_token: u64) TransitionOutcome {
+        var f = &(self.in_flight orelse return .none);
+        if (f.op_token != op_token or f.canceled) return .none;
+        f.canceled = true;
+        self.remote_outcome_unknown = true;
+        self.last_failure = .canceled;
+        return .{ .complete_err = .{
+            .op_token = op_token,
+            .err = error.Canceled,
+        } };
+    }
+
+    /// Advance explicit monotonic time; fires lost-ACK timeout if the in-flight deadline elapsed.
+    pub fn onTick(self: *Machine, now_ns: i96) TransitionOutcome {
+        const f = self.in_flight orelse return .none;
+        if (now_ns < f.deadline_ns) return .none;
+        self.in_flight = null;
+        self.remote_outcome_unknown = true;
+        self.last_failure = .ack_timeout;
+        if (f.canceled) return .none;
+        return .{ .complete_err = .{
+            .op_token = f.op_token,
+            .err = error.DeadlineExceeded,
+        } };
+    }
+};
+
+fn containsSorted(haystack: []const PeerId, needle: PeerId) bool {
+    var lo: usize = 0;
+    var hi: usize = haystack.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (rc.comparePeerId(haystack[mid], needle)) {
+            .eq => return true,
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+        }
+    }
+    return false;
+}
+
+fn mapControlError(code: rc.ControlErrorCode) SyncError {
+    return switch (code) {
+        .not_bound => error.NotBound,
+        .lease_mismatch => error.LeaseMismatch,
+        .stale_revision => error.StaleRevision,
+        .conflicting_revision => error.ConflictingRevision,
+        .quota_exceeded => error.QuotaExceeded,
+        .invalid_contact => error.InvalidContact,
+        .rate_limited => error.RateLimited,
+    };
+}
+
+fn mapFailureReason(code: rc.ControlErrorCode) LastSyncFailure {
+    return switch (code) {
+        .not_bound => .not_bound,
+        .lease_mismatch => .lease_mismatch,
+        .stale_revision => .stale_revision,
+        .conflicting_revision => .conflicting_revision,
+        .quota_exceeded => .quota_exceeded,
+        .invalid_contact => .invalid_contact,
+        .rate_limited => .rate_limited,
+    };
+}
+
+// ===========================================================================
+// Deterministic Sans-I/O Unit Tests
+// ===========================================================================
+
+test "contact_sync separates desired vs applied across generations, lost ACK, conflicts, cancel, and late ACKs" {
+    const host: PeerId = .{ .bytes = @splat(0x01) };
+    const peer_a: PeerId = .{ .bytes = @splat(0xaa) };
+    const peer_b: PeerId = .{ .bytes = @splat(0xbb) };
+    const peer_c: PeerId = .{ .bytes = @splat(0xcc) };
+
+    var m = Machine.init(host);
+    // Unbound Host cannot sync yet.
+    try std.testing.expectError(error.NotBound, m.onSubmitSync(1, 1, &.{peer_a}, 100, 1000));
+
+    // Generation 1 binds with lease=10, max=2: starts EMPTY (applied_revision=0).
+    try std.testing.expectEqual(TransitionOutcome.none, m.onBound(1, 10, 2));
+    try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
+    try std.testing.expect(!m.status().isSynchronized());
+    try std.testing.expect(!m.isAppliedContact(peer_a));
+
+    // Quota > 2 and self-contact and duplicate rejected cleanly before mutating desired.
+    try std.testing.expectError(error.QuotaExceeded, m.onSubmitSync(2, 1, &.{ peer_a, peer_b, peer_c }, 100, 1000));
+    try std.testing.expectError(error.InvalidContact, m.onSubmitSync(2, 1, &.{host}, 100, 1000));
+    try std.testing.expectError(error.InvalidContact, m.onSubmitSync(2, 1, &.{ peer_a, peer_a }, 100, 1000));
+    try std.testing.expectEqual(@as(u64, 0), m.status().desired_revision);
+
+    // Submit rev 1 [B, A] (unsorted input -> canonicalized to [A, B]).
+    const s1 = try m.onSubmitSync(10, 1, &.{ peer_b, peer_a }, 1000, 500);
+    try std.testing.expectEqual(@as(u64, 10), s1.send_sync.lease_id);
+    try std.testing.expectEqual(@as(u64, 1), s1.send_sync.revision);
+    try std.testing.expectEqual(@as(u64, 1), m.status().desired_revision);
+    try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
+    try std.testing.expect(m.status().sync_pending);
+    try std.testing.expect(m.desiredContacts()[0].eql(peer_a));
+    try std.testing.expect(m.desiredContacts()[1].eql(peer_b));
+
+    // Concurrent second sync while in-flight rejected cleanly.
+    try std.testing.expectError(error.SyncInProgress, m.onSubmitSync(11, 2, &.{peer_b}, 1100, 500));
+
+    // Wrong-lease or wrong-revision ACK ignored!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 99, .applied_revision = 1, .contact_count = 2 }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 2, .contact_count = 2 }));
+    try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
+
+    // Exact ACK confirms applied_revision=1!
+    const ok1 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 1, .contact_count = 2 });
+    try std.testing.expectEqual(@as(u64, 10), ok1.complete_ok.op_token);
+    try std.testing.expectEqual(@as(u64, 1), ok1.complete_ok.applied_revision);
+    try std.testing.expect(m.status().isSynchronized());
+    try std.testing.expect(m.isAppliedContact(peer_a));
+    try std.testing.expect(m.isAppliedContact(peer_b));
+
+    // Conflicting same revision rejected; identical same revision is idempotent!
+    try std.testing.expectError(error.ConflictingRevision, m.onSubmitSync(12, 1, &.{peer_b}, 1200, 500));
+    const idem = try m.onSubmitSync(13, 1, &.{ peer_a, peer_b }, 1200, 500);
+    try std.testing.expectEqual(@as(u64, 1), idem.already_applied.applied_revision);
+
+    // Lost ACK scenario: submit rev 2 [B] -> timeout at 1700ms!
+    _ = try m.onSubmitSync(20, 2, &.{peer_b}, 1200, 500);
+    try std.testing.expectEqual(@as(i96, 1700), m.nextDeadlineNs().?);
+    try std.testing.expectEqual(TransitionOutcome.none, m.onTick(1699));
+    const to2 = m.onTick(1700);
+    try std.testing.expectEqual(@as(u64, 20), to2.complete_err.op_token);
+    try std.testing.expectEqual(error.DeadlineExceeded, to2.complete_err.err);
+    // Remote outcome is unknown; applied_revision did NOT advance!
+    try std.testing.expectEqual(@as(u64, 1), m.status().applied_revision);
+    try std.testing.expectEqual(@as(u64, 2), m.status().desired_revision);
+    try std.testing.expect(m.status().remote_outcome_unknown);
+    try std.testing.expect(!m.status().isSynchronized());
+
+    // Reconcile same rev 2 [B] MUST re-send (not fast-path!) because remote_outcome_unknown=true.
+    const retry2 = try m.onSubmitSync(21, 2, &.{peer_b}, 1800, 500);
+    try std.testing.expectEqual(@as(u64, 2), retry2.send_sync.revision);
+    const ok2 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 2, .contact_count = 1 });
+    try std.testing.expectEqual(@as(u64, 21), ok2.complete_ok.op_token);
+    try std.testing.expect(!m.isAppliedContact(peer_a));
+    try std.testing.expect(m.isAppliedContact(peer_b));
+    try std.testing.expect(m.status().isSynchronized());
+
+    // Stale revision rejected!
+    try std.testing.expectError(error.StaleRevision, m.onSubmitSync(22, 1, &.{peer_b}, 1900, 500));
+
+    // Cancel after dispatch + late ACK fencing + supersede with rev 4!
+    _ = try m.onSubmitSync(30, 3, &.{}, 2000, 500);
+    const c3 = m.onCancel(30);
+    try std.testing.expectEqual(@as(u64, 30), c3.complete_err.op_token);
+    try std.testing.expectEqual(error.Canceled, c3.complete_err.err);
+    try std.testing.expect(m.status().remote_outcome_unknown);
+    // Superseding with rev 4 [B] is allowed while canceled rev 3 is still on wire.
+    _ = try m.onSubmitSync(31, 4, &.{peer_b}, 2100, 500);
+    // Late ACK for canceled rev 3 MUST be ignored (no double-complete, doesn't settle op 31!).
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 3, .contact_count = 0 }));
+    // ACK for rev 4 settles op 31 cleanly!
+    const ok4 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 });
+    try std.testing.expectEqual(@as(u64, 31), ok4.complete_ok.op_token);
+    try std.testing.expect(m.status().isSynchronized());
+
+    // Transport loss + Generation 2 bind: starts UNSYNCHRONIZED even though desired_revision=4!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onTransportLost());
+    try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
+    try std.testing.expectEqual(@as(u64, 4), m.status().desired_revision);
+    try std.testing.expect(!m.isAppliedContact(peer_b));
+
+    try std.testing.expectEqual(TransitionOutcome.none, m.onBound(2, 20, 2));
+    try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
+    try std.testing.expect(!m.status().isSynchronized());
+    // Re-submitting SAME desired_revision=4 on gen 2 MUST send on wire (new empty lease 20!).
+    const g2 = try m.onSubmitSync(40, 4, &.{peer_b}, 3000, 500);
+    try std.testing.expectEqual(@as(u64, 20), g2.send_sync.lease_id);
+    try std.testing.expectEqual(@as(u64, 4), g2.send_sync.revision);
+    // Stale gen-1 ACK (lease 10) ignored; gen-2 ACK (lease 20) confirms!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 }));
+    const ok_g2 = m.onSyncAck(.{ .listener_lease_id = 20, .applied_revision = 4, .contact_count = 1 });
+    try std.testing.expectEqual(@as(u64, 40), ok_g2.complete_ok.op_token);
+    try std.testing.expect(m.status().isSynchronized());
+    try std.testing.expect(m.isAppliedContact(peer_b));
+}

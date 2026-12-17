@@ -144,10 +144,15 @@ const (
 
 // Config defines local admission policy and finite operational bounds for a relay instance.
 type Config struct {
-	// AllowedPeers lists the 32-byte Ed25519 peer keys permitted to register in this domain.
+	// AllowedPeers lists the 32-byte Ed25519 peer keys permitted to register in static mode.
 	AllowedPeers [][32]byte
+	// ManagedHosts lists the 32-byte Ed25519 Host keys authorized by the operator to use
+	// `octoii-relay-control.v1` and manage per-Host contacts dynamically on this Relay.
+	// When empty, the Relay operates in static-only mode and explicitly rejects managed
+	// control and scoped dialer upgrades with HTTP 501 Not Implemented.
+	ManagedHosts [][32]byte
 	// AllowRoute optionally restricts forwarding between admitted peers.
-	// When nil, any two admitted peers in the domain may forward to each other.
+	// When nil, any two permitted peers may forward according to static or managed grants.
 	AllowRoute func(src, dst [32]byte) bool
 
 	// Limits (zero values fall back to finite defaults).
@@ -155,6 +160,8 @@ type Config struct {
 	MaxLivePeers               int
 	MaxSessionsPerPeer         int
 	MaxReturnRoutesPerDialer   int
+	MaxManagedContactsPerHost  int
+	MaxControlMsgRatePerHost   float64
 	MaxQueuedBytesPerPeer      int
 	MaxQueuedBytesTotal        int
 	MaxQueueAge                time.Duration
@@ -168,6 +175,7 @@ type Config struct {
 
 	// Deadlines (zero values fall back to finite defaults).
 	RegistrationTimeout time.Duration
+	ControlBindTimeout  time.Duration
 	PingInterval        time.Duration
 	PongTimeout         time.Duration
 	WriteTimeout        time.Duration
@@ -188,6 +196,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxReturnRoutesPerDialer <= 0 {
 		c.MaxReturnRoutesPerDialer = 32
+	}
+	if c.MaxManagedContactsPerHost <= 0 {
+		c.MaxManagedContactsPerHost = DefaultMaxManagedContactsPerHost
+	}
+	if c.MaxManagedContactsPerHost > MaxWireContacts {
+		c.MaxManagedContactsPerHost = MaxWireContacts
+	}
+	if c.MaxControlMsgRatePerHost <= 0 {
+		c.MaxControlMsgRatePerHost = 20
 	}
 	if c.MaxQueuedBytesPerPeer <= 0 {
 		c.MaxQueuedBytesPerPeer = 256 * 1024
@@ -224,6 +241,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RegistrationTimeout <= 0 {
 		c.RegistrationTimeout = 5 * time.Second
+	}
+	if c.ControlBindTimeout <= 0 {
+		c.ControlBindTimeout = 10 * time.Second
 	}
 	if c.PingInterval <= 0 {
 		c.PingInterval = 15 * time.Second
@@ -277,21 +297,25 @@ func (q *peerQuota) releaseQueuedBytes(n int) {
 
 // Server is an embeddable, standalone RFC 0002 relay handler with explicit lifecycle control.
 type Server struct {
-	cfg     Config
-	allowed map[[32]byte]struct{}
+	cfg            Config
+	allowed        map[[32]byte]struct{}
+	managedEnabled bool
 
 	upgradeSem chan struct{}
 
-	mu          sync.RWMutex
-	closed      bool
-	nextLease   uint64
-	nextRouteID uint64
-	listeners   map[[32]byte]*peerSession
-	ephemeral   map[uint64]*peerSession
-	quotas      map[[32]byte]*peerQuota
-	sessionWG   sync.WaitGroup
-	rootCtx     context.Context
-	rootCancel  context.CancelFunc
+	mu            sync.RWMutex
+	closed        bool
+	nextLease     uint64
+	nextRouteID   uint64
+	nextControlID uint64
+	managedHosts  map[[32]byte]struct{}
+	controls      map[[32]byte]*controlSession
+	listeners     map[[32]byte]*peerSession
+	ephemeral     map[uint64]*peerSession
+	quotas        map[[32]byte]*peerQuota
+	sessionWG     sync.WaitGroup
+	rootCtx       context.Context
+	rootCancel    context.CancelFunc
 
 	totalQueuedBytes atomic.Int64
 	egressLimiter    *tokenBucket
@@ -304,17 +328,24 @@ func NewWithConfig(cfg Config) (*Server, error) {
 	for _, k := range cfg.AllowedPeers {
 		allowed[k] = struct{}{}
 	}
+	managedHosts := make(map[[32]byte]struct{}, len(cfg.ManagedHosts))
+	for _, k := range cfg.ManagedHosts {
+		managedHosts[k] = struct{}{}
+	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Server{
-		cfg:           cfg,
-		allowed:       allowed,
-		upgradeSem:    make(chan struct{}, cfg.MaxPendingUpgrades),
-		listeners:     make(map[[32]byte]*peerSession),
-		ephemeral:     make(map[uint64]*peerSession),
-		quotas:        make(map[[32]byte]*peerQuota),
-		rootCtx:       rootCtx,
-		rootCancel:    rootCancel,
-		egressLimiter: newTokenBucket(cfg.MaxEgressBytesPerSec, cfg.MaxEgressBurstBytes, cfg.Now()),
+		cfg:            cfg,
+		allowed:        allowed,
+		managedEnabled: len(managedHosts) > 0,
+		managedHosts:   managedHosts,
+		controls:       make(map[[32]byte]*controlSession),
+		upgradeSem:     make(chan struct{}, cfg.MaxPendingUpgrades),
+		listeners:      make(map[[32]byte]*peerSession),
+		ephemeral:      make(map[uint64]*peerSession),
+		quotas:         make(map[[32]byte]*peerQuota),
+		rootCtx:        rootCtx,
+		rootCancel:     rootCancel,
+		egressLimiter:  newTokenBucket(cfg.MaxEgressBytesPerSec, cfg.MaxEgressBurstBytes, cfg.Now()),
 	}, nil
 }
 
@@ -394,23 +425,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer releaseUpgrade()
 
+	// Reject reserved F2 invite-claim headers explicitly in F1 deployments.
+	if len(r.Header.Values(InviteClaimHeader)) > 0 {
+		http.Error(w, "invite claims not supported in F1", http.StatusNotImplemented)
+		return
+	}
+
 	// Reject unauthorized clients before WebSocket upgrade or registration.
 	peerKey, err := ValidateClientCert(r.TLS, s.cfg.Now())
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if _, ok := s.allowed[peerKey]; !ok {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
 
-	// Strict unambiguous subprotocol negotiation: require sole `octoii-relay.v1`
-	// with zero draft, unknown, duplicate, or mixed offers.
-	if !validateSubprotocolOffer(r.Header) {
+	// Strict unambiguous subprotocol negotiation: require sole `octoii-relay.v1` or
+	// `octoii-relay-control.v1` with zero draft, unknown, duplicate, or mixed offers.
+	proto, ok := parseSoleSubprotocol(r.Header)
+	if !ok {
 		http.Error(w, "unsupported or ambiguous subprotocol", http.StatusBadRequest)
 		return
 	}
+	if proto == ControlSubprotocol {
+		s.serveControl(w, r, peerKey, releaseUpgrade)
+		return
+	}
+	if proto != Subprotocol {
+		http.Error(w, "unsupported or ambiguous subprotocol", http.StatusBadRequest)
+		return
+	}
+
 	roleVals := r.Header.Values(RoleHeader)
 	if len(roleVals) != 1 {
 		http.Error(w, "missing or duplicate relay role", http.StatusBadRequest)
@@ -427,15 +470,67 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomically check shutdown, live session/peer caps, duplicate listener lease,
-	// per-PeerId quota acquisition, and sessionWG.Add(1) under `s.mu`.
+	bindVals := r.Header.Values(ControlBindHeader)
+	targetVals := r.Header.Values(TargetHeader)
+	if len(bindVals) > 1 || len(targetVals) > 1 || (len(bindVals) > 0 && len(targetVals) > 0) {
+		http.Error(w, "conflicting or duplicate managed relay headers", http.StatusBadRequest)
+		return
+	}
+
+	// Atomically validate authorization, shutdown, live session/peer caps, duplicate
+	// listener lease, per-PeerId quota acquisition, and sessionWG.Add(1) under `s.mu`.
 	sessCtx, sessCancel := context.WithCancel(s.rootCtx)
 	sess := newPeerSession(s, peerKey, role, sessCtx, sessCancel)
 
-	regErr := s.reserveLease(sess)
+	var boundCtrl *controlSession
+	var scopeEchoHex string
+	var regErr error
+	switch {
+	case len(bindVals) == 1:
+		if role != roleListener {
+			sessCancel()
+			http.Error(w, "control bind requires listener role", http.StatusBadRequest)
+			return
+		}
+		nonce, validNonce := parseHex32Lower(strings.TrimSpace(bindVals[0]))
+		if !validNonce {
+			sessCancel()
+			http.Error(w, "invalid control bind nonce", http.StatusBadRequest)
+			return
+		}
+		boundCtrl, regErr = s.reserveManagedListenerLease(sess, nonce)
+	case len(targetVals) == 1:
+		if role != roleDialer {
+			sessCancel()
+			http.Error(w, "scoped target requires dialer role", http.StatusBadRequest)
+			return
+		}
+		targetKey, validTarget := parseHex32Lower(strings.TrimSpace(targetVals[0]))
+		if !validTarget || targetKey == peerKey {
+			sessCancel()
+			http.Error(w, "invalid target host key", http.StatusBadRequest)
+			return
+		}
+		regErr = s.reserveScopedDialerLease(sess, targetKey)
+		if regErr == nil {
+			scopeEchoHex = formatHex32Lower(targetKey)
+		}
+	default:
+		if _, allowedStatic := s.allowed[peerKey]; !allowedStatic {
+			sessCancel()
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		regErr = s.reserveLease(sess)
+	}
+
 	if regErr != nil {
 		sessCancel()
 		switch {
+		case errors.Is(regErr, errManagedUnsupported):
+			http.Error(w, "managed contact control not supported", http.StatusNotImplemented)
+		case errors.Is(regErr, errInvalidBindNonce):
+			http.Error(w, "invalid or expired control bind nonce", http.StatusForbidden)
 		case errors.Is(regErr, errServerClosed):
 			http.Error(w, "relay unavailable", http.StatusServiceUnavailable)
 		case errors.Is(regErr, errDuplicateLease):
@@ -454,6 +549,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.sessionWG.Done()
 	}()
 
+	if scopeEchoHex != "" {
+		w.Header().Set(ScopeResponseHeader, scopeEchoHex)
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		Subprotocols:    []string{Subprotocol},
 		CompressionMode: websocket.CompressionDisabled,
@@ -481,6 +579,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Only accept forwarded payloads after 0x01 has been delivered to the peer.
 	sess.ready.Store(true)
+
+	// For a managed Host listener, send 0x11 CTRL_BOUND(listener_lease_id) on the bound
+	// control channel so the Host knows its exact server lease ID before syncing contacts.
+	if boundCtrl != nil {
+		boundFrame, encErr := EncodeCtrlBound(sess.leaseID)
+		if encErr != nil || boundCtrl.writeFrame(boundFrame) != nil {
+			_ = conn.Close(websocket.StatusGoingAway, "control bind notification failed")
+			return
+		}
+	}
 
 	// Run writer, keepalive pinger, and reader loops concurrently; any failure tears down the session.
 	var loopWG sync.WaitGroup
@@ -555,8 +663,10 @@ func (s *Server) reserveLease(sess *peerSession) error {
 // When an active listener lease exits, any ephemeral dialer return-route permissions
 // bound to that exact (listenerKey, listenerLeaseID) are released immediately.
 func (s *Server) releaseLease(sess *peerSession) {
+	var boundCtrl *controlSession
+	var scopedToClose []*peerSession
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	removed := false
 	if sess.role == roleListener {
 		if cur, ok := s.listeners[sess.key]; ok && cur.leaseID == sess.leaseID {
@@ -573,6 +683,16 @@ func (s *Server) releaseLease(sess *peerSession) {
 		if sess.role == roleListener {
 			for _, dialer := range s.ephemeral {
 				dialer.revokeReturnLease(sess.key, sess.leaseID)
+				if sess.managedListener && dialer.scopedManaged && dialer.scopedTargetKey == sess.key && dialer.scopedTargetLeaseID == sess.leaseID {
+					scopedToClose = append(scopedToClose, dialer)
+				}
+			}
+			if sess.boundControl != nil && sess.boundControl.boundLeaseID == sess.leaseID {
+				boundCtrl = sess.boundControl
+				boundCtrl.appliedContacts = nil
+				boundCtrl.appliedRevision = 0
+				boundCtrl.boundLeaseID = 0
+				boundCtrl.boundListener = nil
 			}
 		}
 		if q, ok := s.quotas[sess.key]; ok && q == sess.quota {
@@ -581,6 +701,14 @@ func (s *Server) releaseLease(sess *peerSession) {
 				delete(s.quotas, sess.key)
 			}
 		}
+	}
+	s.mu.Unlock()
+
+	for _, d := range scopedToClose {
+		d.terminate(websocket.StatusGoingAway, "host listener closed")
+	}
+	if boundCtrl != nil {
+		boundCtrl.terminate(websocket.StatusGoingAway, "host listener closed")
 	}
 }
 
@@ -637,6 +765,63 @@ func (s *Server) routePayload(src *peerSession, dstKey [32]byte, dstRouteID uint
 		s.mu.RUnlock()
 		s.sendUnavailable(src, dstKey, dstRouteID)
 		return
+	}
+
+	// Enforce strict managed-Host and scoped-dialer destination checks on EVERY forward,
+	// including traffic initiated by statically registered peers (RFC-0004 F1).
+	if src.scopedManaged {
+		// Scoped managed dialer can ONLY send to its exact bound Host listener lease while granted.
+		if dstRouteID != 0 ||
+			!dst.managedListener ||
+			dst.key != src.scopedTargetKey ||
+			dst.leaseID != src.scopedTargetLeaseID ||
+			dst.boundControl == nil ||
+			dst.boundControl.boundLeaseID != dst.leaseID ||
+			!dst.boundControl.hasContactLocked(src.key) {
+			s.mu.RUnlock()
+			s.sendUnavailable(src, dstKey, dstRouteID)
+			return
+		}
+	}
+	if dst.managedListener {
+		// EVERY forward to a managed listener (even from a statically registered peer) MUST
+		// be explicitly permitted by that Host's active bound contact table.
+		if dst.boundControl == nil || dst.boundControl.boundLeaseID != dst.leaseID || !dst.boundControl.hasContactLocked(src.key) {
+			s.mu.RUnlock()
+			s.sendUnavailable(src, dstKey, dstRouteID)
+			return
+		}
+	}
+	if dst.scopedManaged {
+		// Scoped managed dialers can ONLY receive return frames from their exact bound Host lease
+		// while still granted in that Host's active contact table.
+		if !src.managedListener ||
+			src.key != dst.scopedTargetKey ||
+			src.leaseID != dst.scopedTargetLeaseID ||
+			src.boundControl == nil ||
+			src.boundControl.boundLeaseID != src.leaseID ||
+			!src.boundControl.hasContactLocked(dst.key) {
+			s.mu.RUnlock()
+			s.sendUnavailable(src, dstKey, dstRouteID)
+			return
+		}
+	}
+	if src.managedListener {
+		if dstRouteID == 0 {
+			// A managed-only Host receives no global permission to initiate traffic to other Hosts.
+			if _, isStatic := s.allowed[src.key]; !isStatic {
+				s.mu.RUnlock()
+				s.sendUnavailable(src, dstKey, dstRouteID)
+				return
+			}
+		} else {
+			// Managed Host returning to any ephemeral dialer MUST still have that dialer granted.
+			if src.boundControl == nil || src.boundControl.boundLeaseID != src.leaseID || !src.boundControl.hasContactLocked(dst.key) {
+				s.mu.RUnlock()
+				s.sendUnavailable(src, dstKey, dstRouteID)
+				return
+			}
+		}
 	}
 
 	// `route_id` is location only, never authorization.
@@ -708,6 +893,13 @@ type peerSession struct {
 	routeID uint64
 	quota   *peerQuota
 	ready   atomic.Bool
+
+	// Managed Host / scoped dialer binding fields (immutable once registered under s.mu).
+	managedListener     bool
+	boundControl        *controlSession
+	scopedManaged       bool
+	scopedTargetKey     [32]byte
+	scopedTargetLeaseID uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc

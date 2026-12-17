@@ -33,8 +33,11 @@ func main() {
 		wsPath     = flag.String("path", "/relay", "HTTP URL path to mount the WebSocket relay handler")
 		tlsCert    = flag.String("tls-cert", "", "Path to server TLS certificate PEM file (required)")
 		tlsKey     = flag.String("tls-key", "", "Path to server TLS private key PEM file (required)")
-		allowFile  = flag.String("allow-file", "", "Optional path to file containing allowed 64-hex Ed25519 peer keys (one per line)")
-		allowKeys  multiFlag
+		allowFile            = flag.String("allow-file", "", "Optional path to file containing allowed 64-hex Ed25519 peer keys (one per line)")
+		allowKeys            multiFlag
+		managedHostFile      = flag.String("managed-host-file", "", "Optional path to file containing operator-authorized managed Host 64-hex Ed25519 keys (one per line)")
+		managedHostKeys      multiFlag
+		maxManagedContacts   = flag.Int("max-managed-contacts-per-host", relay.DefaultMaxManagedContactsPerHost, "Maximum managed contacts permitted per Host")
 
 		maxPendingUpgrades = flag.Int("max-pending-upgrades", 64, "Maximum concurrent pending WebSocket upgrades")
 		maxLivePeers       = flag.Int("max-live-peers", 1024, "Maximum concurrent live sessions")
@@ -49,6 +52,7 @@ func main() {
 		pongTimeout        = flag.Duration("pong-timeout", 5*time.Second, "WebSocket pong timeout before expiring lease")
 	)
 	flag.Var(&allowKeys, "allow", "Allowed 64-hex Ed25519 peer public key (repeatable)")
+	flag.Var(&managedHostKeys, "managed-host", "Operator-authorized managed Host 64-hex Ed25519 public key (repeatable)")
 	flag.Parse()
 
 	if *tlsCert == "" || *tlsKey == "" {
@@ -61,8 +65,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(2)
 	}
-	if len(allowed) == 0 {
-		fmt.Fprintln(os.Stderr, "error: at least one allowed peer key must be configured via -allow or -allow-file")
+	managedHosts, err := loadAllowedPeers(managedHostKeys, *managedHostFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(2)
+	}
+	if len(allowed) == 0 && len(managedHosts) == 0 {
+		fmt.Fprintln(os.Stderr, "error: at least one peer key must be configured via -allow/-allow-file or -managed-host/-managed-host-file")
 		os.Exit(2)
 	}
 
@@ -73,18 +82,20 @@ func main() {
 	}
 
 	srv, err := relay.NewWithConfig(relay.Config{
-		AllowedPeers:             allowed,
-		MaxPendingUpgrades:       *maxPendingUpgrades,
-		MaxLivePeers:             *maxLivePeers,
-		MaxSessionsPerPeer:       *maxSessionsPerPeer,
-		MaxReturnRoutesPerDialer: *maxReturnRoutes,
-		MaxQueuedBytesPerPeer:    *maxQueuedPerPeer,
-		MaxQueuedBytesTotal:      *maxQueuedTotal,
-		MaxQueueAge:              *maxQueueAge,
-		MaxMessagesPerSecPerPeer: *maxMsgRate,
-		MaxEgressBytesPerSec:     *maxEgressBps,
-		PingInterval:             *pingInterval,
-		PongTimeout:              *pongTimeout,
+		AllowedPeers:              allowed,
+		ManagedHosts:              managedHosts,
+		MaxManagedContactsPerHost: *maxManagedContacts,
+		MaxPendingUpgrades:        *maxPendingUpgrades,
+		MaxLivePeers:              *maxLivePeers,
+		MaxSessionsPerPeer:        *maxSessionsPerPeer,
+		MaxReturnRoutesPerDialer:  *maxReturnRoutes,
+		MaxQueuedBytesPerPeer:     *maxQueuedPerPeer,
+		MaxQueuedBytesTotal:       *maxQueuedTotal,
+		MaxQueueAge:               *maxQueueAge,
+		MaxMessagesPerSecPerPeer:  *maxMsgRate,
+		MaxEgressBytesPerSec:      *maxEgressBps,
+		PingInterval:              *pingInterval,
+		PongTimeout:               *pongTimeout,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: initializing relay: %v\n", err)
@@ -115,7 +126,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("octoii-relay listening on %s (path=%s subprotocol=%s allowed_peers=%d)", *listenAddr, *wsPath, relay.Subprotocol, len(allowed))
+		log.Printf("octoii-relay listening on %s (path=%s subprotocol=%s allowed_peers=%d managed_hosts=%d)", *listenAddr, *wsPath, relay.Subprotocol, len(allowed), len(managedHosts))
 		errCh <- httpSrv.ListenAndServeTLS("", "")
 	}()
 
