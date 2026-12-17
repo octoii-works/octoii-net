@@ -9,6 +9,7 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const connection_mod = @import("connection.zig");
+const relay_session = @import("relay_session.zig");
 const PeerId = identity.PeerId;
 const AddressCandidate = identity.AddressCandidate;
 const PeerAddress = peer_address.PeerAddress;
@@ -127,7 +128,7 @@ pub fn enrollPeer(st: *EndpointState, peer_id: PeerId, candidates: []const Addre
                     _ = session.reenroll_epoch.fetchAdd(1, .release);
                     st.reactor_wake.signal();
                 },
-                .static, .managed_host => {},
+                .static, .managed_host, .invite_dialer => {},
             }
         }
     }
@@ -285,7 +286,8 @@ pub fn teardownRevokedPeerOnWriter(st: *EndpointState, peer_id: PeerId, target_s
         }
     }
 
-    revokeRelayRoutesOnWriter(st, peer_id, persist_failed);
+    revokeRelayRoutesOnWriter(st, peer_id, target_seq, persist_failed);
+    relay_session.onPeerRevokedOnWriter(st, peer_id, target_seq);
     st.scheduleDrainIceOffReactor();
 
     for (st.clientEngines()) |maybe_cl| {
@@ -413,22 +415,25 @@ pub fn revokePeerReturningSeq(st: *EndpointState, peer_id: PeerId) error{OutOfMe
             node: cmd.CmdNode,
             st: *EndpointState,
             peer_id: PeerId,
+            target_seq: u64,
             persist_failed: bool,
             fn exec(node: *cmd.CmdNode) void {
                 const op: *@This() = @fieldParentPtr("node", node);
                 op.st.assertReactorWriter();
-                revokeRelayRoutesOnWriter(op.st, op.peer_id, op.persist_failed);
+                revokeRelayRoutesOnWriter(op.st, op.peer_id, op.target_seq, op.persist_failed);
+                relay_session.onPeerRevokedOnWriter(op.st, op.peer_id, op.target_seq);
             }
         };
         var routes_op = RevokeRoutesOp{
             .node = .{ .exec = RevokeRoutesOp.exec },
             .st = st,
             .peer_id = peer_id,
+            .target_seq = target_seq,
             .persist_failed = (persist_err != null),
         };
         if (!st.submitReactorCmd(&routes_op.node)) {
             if (!st.writer_guard.isActive()) {
-                revokeRelayRoutesOnWriter(st, peer_id, persist_err != null);
+                revokeRelayRoutesOnWriter(st, peer_id, target_seq, persist_err != null);
             }
         }
     }
@@ -451,7 +456,7 @@ pub fn revokePeerReturningSeq(st: *EndpointState, peer_id: PeerId) error{OutOfMe
     return target_seq;
 }
 
-fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed: bool) void {
+fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, target_seq: u64, persist_failed: bool) void {
     st.assertReactorWriter();
     st.client_init_mutex.lockUncancelable(st.io);
     defer st.client_init_mutex.unlock(st.io);
@@ -479,7 +484,8 @@ fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed
                 var ei: usize = 0;
                 while (ei < l.ephemeral_routes.items.len) {
                     const r = l.ephemeral_routes.items[ei];
-                    if (r.peer.eql(peer_id)) {
+                    const revoke_this = r.peer.eql(peer_id) and (!r.isTargetedRepair() or target_seq > r.invite_repair_rev_seq);
+                    if (revoke_this) {
                         if (r.ice_checks != null) {
                             r.ice_epoch +%= 1;
                             detachEphemeralIceLocked(st, r, .address_changed);
@@ -541,6 +547,9 @@ fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed
                     cl.cond.broadcast(st.io);
                     switch (session.mode) {
                         .scoped_dialer => |target| if (target.eql(peer_id)) {
+                            st.reactor_wake.signal();
+                        },
+                        .invite_dialer => |ic| if (ic.target.eql(peer_id)) {
                             st.reactor_wake.signal();
                         },
                         .static, .managed_host => {},

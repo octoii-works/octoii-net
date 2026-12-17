@@ -10367,7 +10367,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
                             self.ok = true;
                         },
                         .check_no_pending => {
-                            self.ok = (self.sess.pending_ctrl_tx == null);
+                            self.ok = self.sess.pending_ctrl_tx.isEmpty();
                         },
                     }
                 }
@@ -12734,4 +12734,484 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     }
+}
+
+test "F2 invite API validation, non-blocking submit, and targeted repair revocation gate" {
+    const alloc = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const host_id = try Identity.fromSeed(@splat(0xe1));
+    const target_id = try Identity.fromSeed(@splat(0xe2));
+    const other_id = try Identity.fromSeed(@splat(0xe3));
+    const target_peer = target_id.peerId();
+    const other_peer = other_id.peerId();
+
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        ep.shutdown();
+        ep.deinit();
+    }
+
+    const relay_client = @import("../transport/relay_client.zig");
+    const dummy_cfg = relay_client.Config{
+        .address = .{ .ip4 = .loopback(1) },
+        .server_name = "localhost",
+        .timeout_ms = 200,
+    };
+    const secret: [32]u8 = @splat(0xab);
+
+    // 1. Invite dialer rejects reconnect != null, all-zero claim secret, and self-target.
+    var bad_reconn = dummy_cfg;
+    bad_reconn.reconnect = .{ .initial_ms = 50, .max_ms = 100 };
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayDialerInvite(bad_reconn, target_peer, secret));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(bad_reconn, target_peer, secret));
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayDialerInvite(dummy_cfg, target_peer, @splat(0)));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(dummy_cfg, target_peer, @splat(0)));
+    try std.testing.expectError(error.InvalidRoute, ep.submitAttachRelayDialerInvite(dummy_cfg, host_id.peerId(), secret));
+
+    // 2. Host invite open/close validation: unregistered ALPN, invalid TTL, self-target, non-revoked target_peer, zero invite_id.
+    try std.testing.expectError(error.ProtocolNotRegistered, ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1" }));
+    try ep.registerProtocol("octoii.pair/1", .{
+        .admission_fn = struct {
+            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .admit;
+            }
+        }.f,
+    });
+    try std.testing.expectError(error.InvalidInviteTtl, ep.openRelayInvite(.{ .alpn = "octoii.pair/1", .ttl_ms = 10 }));
+    try std.testing.expectError(error.InvalidInviteTtl, ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1", .ttl_ms = 999_999 }));
+    try std.testing.expectError(error.InvalidRoute, ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1", .target_peer = host_id.peerId() }));
+    try std.testing.expectError(error.PeerNotRevoked, ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1", .target_peer = target_peer }));
+    try std.testing.expectError(error.InvalidInviteId, ep.closeRelayInvite(0, .{}));
+    try std.testing.expectError(error.InvalidInviteId, ep.submitCloseRelayInvite(0, .{}));
+    try std.testing.expectError(error.RelayNotAttached, ep.openRelayInvite(.{ .alpn = "octoii.pair/1" }));
+
+    // 3. Non-blocking Busy when ep.mutex is held (zero host blocking).
+    const st = ep.state.?;
+    st.mutex.lockUncancelable(io);
+    const busy_open = ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1" });
+    st.mutex.unlock(io);
+    try std.testing.expectError(error.Busy, busy_open);
+
+    // 4. Targeted repair revocation-generation isolation (no early enrollPeer!).
+    try ep.enrollPeer(target_peer, &.{});
+    try ep.revokePeer(target_peer);
+    st.mutex.lockUncancelable(io);
+    const rev1 = st.currentRevokeSeqLocked(target_peer) orelse return error.ExpectedRevokeSeq;
+    try std.testing.expect(st.isRepairRevocationGenerationValidLocked(target_peer, rev1));
+    try std.testing.expect(!st.isRepairRevocationGenerationValidLocked(other_peer, rev1));
+
+    var repair_route = ephemeral.EphemeralRelayRoute{
+        .endpoint = st,
+        .peer = target_peer,
+        .route_id = 77,
+        .wss_gen = 1,
+        .dgram_pair = undefined,
+        .listener_ssl = null,
+        .logical = .{ .ip4 = .loopback(2) },
+        .created_ns = 0,
+        .last_activity_ns = 0,
+        .invite_id = 9,
+        .invite_alpn_len = @intCast("octoii.pair/1".len),
+        .invite_repair_rev_seq = rev1,
+    };
+    @memcpy(repair_route.invite_alpn_buf[0.."octoii.pair/1".len], "octoii.pair/1");
+
+    // Exact revoked target on exact repair ALPN is ALLOWED without early enrollPeer!
+    try std.testing.expect(!ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false));
+    // Ordinary service ALPN on the same repair route is STRICTLY REJECTED!
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.svc/1", false));
+    // Wrong peer on the repair route is STRICTLY REJECTED!
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, other_peer, rev1, &repair_route, "octoii.pair/1", false));
+    // Ordinary non-invite route STILL strictly rejects the revoked peer!
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, null, "octoii.pair/1", false));
+    st.mutex.unlock(io);
+
+    // Second revokePeer bumps revocation generation -> immediately invalidates repair_route!
+    try ep.revokePeer(target_peer);
+    st.mutex.lockUncancelable(io);
+    const rev2 = st.currentRevokeSeqLocked(target_peer).?;
+    try std.testing.expect(rev2 > rev1);
+    try std.testing.expect(!st.isRepairRevocationGenerationValidLocked(target_peer, rev1));
+    try std.testing.expect(ephemeral.isInboundConnRevokedLocked(st, target_peer, rev1, &repair_route, "octoii.pair/1", false));
+    st.mutex.unlock(io);
+}
+
+test "F2 production adapter: unsent staged invite cancel never transmits and second revoke closes repair invite" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const ws = @import("../transport/ws.zig");
+    const relay_control = @import("../transport/relay_control.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pkey = c.EVP_PKEY_Q_keygen(null, null, "ED25519") orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    _ = c.X509_set_version(cert, 2);
+    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 1);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600);
+    _ = c.X509_set_pubkey(cert, pkey);
+    const subj = c.X509_get_subject_name(cert);
+    _ = c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0);
+    _ = c.X509_set_issuer_name(cert, subj);
+    var v3ctx: c.X509V3_CTX = std.mem.zeroes(c.X509V3_CTX);
+    c.X509V3_set_ctx(&v3ctx, cert, cert, null, null, 0);
+    const addExt = struct {
+        fn f(x: *c.X509, ctx: *c.X509V3_CTX, nid: c_int, val: [:0]const u8) !void {
+            const ext = c.X509V3_EXT_conf_nid(null, ctx, nid, val.ptr) orelse return error.OpenSslError;
+            defer c.X509_EXTENSION_free(ext);
+            if (c.X509_add_ext(x, ext, -1) != 1) return error.OpenSslError;
+        }
+    }.f;
+    try addExt(cert, &v3ctx, c.NID_basic_constraints, "critical,CA:TRUE");
+    try addExt(cert, &v3ctx, c.NID_key_usage, "critical,digitalSignature,keyCertSign");
+    try addExt(cert, &v3ctx, c.NID_ext_key_usage, "serverAuth");
+    try addExt(cert, &v3ctx, c.NID_subject_alt_name, "DNS:localhost");
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const ca_bio = c.BIO_new(c.BIO_s_mem()) orelse return error.OpenSslError;
+    defer _ = c.BIO_free(ca_bio);
+    if (c.PEM_write_bio_X509(ca_bio, cert) != 1) return error.OpenSslError;
+    var ca_ptr: [*c]u8 = null;
+    const ca_len: usize = @intCast(c.BIO_get_mem_data(ca_bio, &ca_ptr));
+    try tmp.dir.writeFile(io, .{ .sub_path = "ca_f2_ctrl.pem", .data = ca_ptr[0..ca_len] });
+    const ca_path_z = try tmp.dir.realPathFileAlloc(io, "ca_f2_ctrl.pem", alloc);
+    defer alloc.free(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const relay_addr = tcp_srv.socket.address;
+
+    const MiniF2Server = struct {
+        ts: *std.Io.net.Server,
+        io: std.Io,
+        ctx: *c.SSL_CTX,
+        stop: std.atomic.Value(bool) = .init(false),
+        rx_open_count: std.atomic.Value(u32) = .init(0),
+        rx_close_count: std.atomic.Value(u32) = .init(0),
+        last_closed_invite: std.atomic.Value(u64) = .init(0),
+
+        fn acceptTls(self: *@This()) ?struct { stream: std.Io.net.Stream, ssl: *c.SSL } {
+            const stream = self.ts.accept(self.io) catch return null;
+            const ssl = c.SSL_new(self.ctx) orelse {
+                stream.close(self.io);
+                return null;
+            };
+            _ = c.SSL_set_fd(ssl, stream.socket.handle);
+            if (c.SSL_accept(ssl) != 1) {
+                c.SSL_free(ssl);
+                stream.close(self.io);
+                return null;
+            }
+            return .{ .stream = stream, .ssl = ssl };
+        }
+
+        fn sendWsBinary(ssl: *c.SSL, payload: []const u8) bool {
+            var out: [512]u8 = undefined;
+            var pos: usize = 0;
+            out[0] = 0x82;
+            if (payload.len <= 125) {
+                out[1] = @intCast(payload.len);
+                pos = 2;
+            } else {
+                out[1] = 126;
+                std.mem.writeInt(u16, out[2..4], @intCast(payload.len), .big);
+                pos = 4;
+            }
+            @memcpy(out[pos .. pos + payload.len], payload);
+            return c.SSL_write(ssl, &out, @intCast(pos + payload.len)) > 0;
+        }
+
+        fn tlsReadExact(ssl: *c.SSL, out: []u8) bool {
+            var off: usize = 0;
+            while (off < out.len) {
+                var nr: usize = 0;
+                if (c.SSL_read_ex(ssl, out.ptr + off, out.len - off, &nr) != 1 or nr == 0) return false;
+                off += nr;
+            }
+            return true;
+        }
+
+        fn run(self: *@This()) void {
+            const ctrl = self.acceptTls() orelse return;
+            defer {
+                c.SSL_free(ctrl.ssl);
+                ctrl.stream.close(self.io);
+            }
+            var req: [4096]u8 = undefined;
+            var rlen: usize = 0;
+            while (rlen < req.len) {
+                const n = c.SSL_read(ctrl.ssl, &req[rlen], @intCast(req.len - rlen));
+                if (n <= 0) return;
+                rlen += @intCast(n);
+                if (std.mem.indexOf(u8, req[0..rlen], "\r\n\r\n") != null) break;
+            }
+            const kpos = std.mem.indexOf(u8, req[0..rlen], "Sec-WebSocket-Key: ") orelse return;
+            const kstart = kpos + "Sec-WebSocket-Key: ".len;
+            const kend = std.mem.indexOfPos(u8, req[0..rlen], kstart, "\r\n") orelse return;
+            const acc = ws.computeAcceptKey(req[kstart..kend]);
+            var rbuf: [512]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &rbuf,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: octoii-relay-control.v1\r\n\r\n",
+                .{acc},
+            ) catch return;
+            if (c.SSL_write(ctrl.ssl, resp.ptr, @intCast(resp.len)) <= 0) return;
+
+            var hbuf: [64]u8 = undefined;
+            const hwire = relay_control.encodeHello(&hbuf, .{
+                .flags = relay_control.cap_required_f2,
+                .max_contacts = 4,
+                .binding_nonce = @splat(0x55),
+            }) catch return;
+            if (!sendWsBinary(ctrl.ssl, hwire)) return;
+
+            const data = self.acceptTls() orelse return;
+            defer {
+                c.SSL_free(data.ssl);
+                data.stream.close(self.io);
+            }
+            var dreq: [4096]u8 = undefined;
+            var drlen: usize = 0;
+            while (drlen < dreq.len) {
+                const n = c.SSL_read(data.ssl, &dreq[drlen], @intCast(dreq.len - drlen));
+                if (n <= 0) return;
+                drlen += @intCast(n);
+                if (std.mem.indexOf(u8, dreq[0..drlen], "\r\n\r\n") != null) break;
+            }
+            const dkpos = std.mem.indexOf(u8, dreq[0..drlen], "Sec-WebSocket-Key: ") orelse return;
+            const dkstart = dkpos + "Sec-WebSocket-Key: ".len;
+            const dkend = std.mem.indexOfPos(u8, dreq[0..drlen], dkstart, "\r\n") orelse return;
+            const dacc = ws.computeAcceptKey(dreq[dkstart..dkend]);
+            const dresp = std.fmt.bufPrint(
+                &rbuf,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: octoii-relay.v1\r\n\r\n",
+                .{dacc},
+            ) catch return;
+            if (c.SSL_write(data.ssl, dresp.ptr, @intCast(dresp.len)) <= 0) return;
+            const reg_frame = [_]u8{ 0x01, 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (!sendWsBinary(data.ssl, &reg_frame)) return;
+            var bbuf: [16]u8 = undefined;
+            const bwire = relay_control.encodeBound(&bbuf, 42) catch return;
+            if (!sendWsBinary(ctrl.ssl, bwire)) return;
+
+            var payload_buf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var hdr2: [2]u8 = undefined;
+                if (!tlsReadExact(ctrl.ssl, &hdr2)) return;
+                const opcode: u4 = @truncate(hdr2[0] & 0x0f);
+                const masked = (hdr2[1] & 0x80) != 0;
+                var plen: usize = hdr2[1] & 0x7f;
+                if (plen == 126) {
+                    var ext: [2]u8 = undefined;
+                    if (!tlsReadExact(ctrl.ssl, &ext)) return;
+                    plen = std.mem.readInt(u16, &ext, .big);
+                } else if (plen == 127) {
+                    var ext8: [8]u8 = undefined;
+                    if (!tlsReadExact(ctrl.ssl, &ext8)) return;
+                    plen = @intCast(std.mem.readInt(u64, &ext8, .big));
+                }
+                var mask: [4]u8 = @splat(0);
+                if (masked and !tlsReadExact(ctrl.ssl, &mask)) return;
+                if (plen > payload_buf.len) return;
+                if (plen > 0 and !tlsReadExact(ctrl.ssl, payload_buf[0..plen])) return;
+                if (masked) {
+                    for (payload_buf[0..plen], 0..) |*b, idx| b.* ^= mask[idx & 3];
+                }
+                if (opcode == ws.opcode_close) return;
+                if (opcode == ws.opcode_ping) {
+                    var pbuf: [140]u8 = undefined;
+                    pbuf[0] = 0x8A;
+                    pbuf[1] = @intCast(plen);
+                    @memcpy(pbuf[2 .. 2 + plen], payload_buf[0..plen]);
+                    if (c.SSL_write(ctrl.ssl, &pbuf, @intCast(2 + plen)) <= 0) return;
+                    continue;
+                }
+                if (opcode != ws.opcode_binary or plen == 0) continue;
+                const payload = payload_buf[0..plen];
+                switch (payload[0]) {
+                    relay_control.frame_ctrl_open_invite => {
+                        const oi = relay_control.decodeOpenInvite(payload) catch return;
+                        _ = self.rx_open_count.fetchAdd(1, .acq_rel);
+                        var abuf: [64]u8 = undefined;
+                        const ack = relay_control.encodeInviteAck(&abuf, .{
+                            .request_id = oi.request_id,
+                            .listener_lease_id = oi.listener_lease_id,
+                            .invite_id = oi.invite_id,
+                            .effective_ttl_ms = oi.ttl_ms,
+                        }) catch return;
+                        if (!sendWsBinary(ctrl.ssl, ack)) return;
+                    },
+                    relay_control.frame_ctrl_close_invite => {
+                        const ci = relay_control.decodeCloseInvite(payload) catch return;
+                        _ = self.rx_close_count.fetchAdd(1, .acq_rel);
+                        self.last_closed_invite.store(ci.invite_id, .release);
+                        var cbuf: [64]u8 = undefined;
+                        const closed = relay_control.encodeInviteClosed(&cbuf, .{
+                            .request_id = ci.request_id,
+                            .listener_lease_id = ci.listener_lease_id,
+                            .invite_id = ci.invite_id,
+                            .reason = .host_closed,
+                        }) catch return;
+                        if (!sendWsBinary(ctrl.ssl, closed)) return;
+                    },
+                    else => {},
+                }
+            }
+        }
+    };
+
+    var srv = MiniF2Server{ .ts = &tcp_srv, .io = io, .ctx = sctx };
+    var srv_grp: std.Io.Group = .init;
+    try srv_grp.concurrent(io, MiniF2Server.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        srv_grp.cancel(io);
+    }
+
+    const host_id = try Identity.fromSeed(@splat(0xe5));
+    const peer_r = (try Identity.fromSeed(@splat(0xe6))).peerId();
+
+    var h1 = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        h1.shutdown();
+        h1.deinit();
+    }
+    try h1.registerProtocol("octoii.pair/1", .{
+        .admission_fn = struct {
+            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+                return .admit;
+            }
+        }.f,
+    });
+
+    try h1.attachRelayHost(.{
+        .address = relay_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .timeout_ms = 2000,
+    });
+
+    const awaitOp = struct {
+        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
+            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            var evs: [16]endpoint.EndpointEvent = undefined;
+            while (true) {
+                const dr = ep.drainEvents(&evs);
+                for (evs[0..dr.count]) |ev| switch (ev) {
+                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
+                };
+                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
+                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    }.f;
+
+    // 1. Revoke peer_r and open a targeted repair invite via M2 async API.
+    try h1.enrollPeer(peer_r, &.{});
+    try h1.revokePeer(peer_r);
+    const open_op = try h1.submitOpenRelayInvite(.{
+        .alpn = "octoii.pair/1",
+        .ttl_ms = 20_000,
+        .target_peer = peer_r,
+        .timeout_ms = 2000,
+    });
+    const open_res = try awaitOp(&h1, io, open_op, 2500);
+    const inv1 = open_res.relay_invite_opened;
+    try std.testing.expectEqual(@as(u64, 42), inv1.bound_lease_id);
+    try std.testing.expect(!relay_control.isAllZero32(inv1.claim_secret));
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_open_count.load(.acquire));
+
+    // 2. Freeze active_control TX, stage a second open invite, cancel it BEFORE first handoff,
+    //    unfreeze TX, and prove the mock server NEVER receives that canceled 0x20!
+    const ep_st = h1.state.?;
+    const rs = ep_st.relay_session_atomic.load(.acquire).?;
+    const CtrlAct = enum { freeze_and_ping, unfreeze, has_pending };
+    const runCtrl = struct {
+        fn f(ep: *EndpointState, sess: *RelaySession, act: CtrlAct) !bool {
+            const Cmd = struct {
+                node: cmd.CmdNode,
+                sess: *RelaySession,
+                act: CtrlAct,
+                ok: bool = false,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @fieldParentPtr("node", n);
+                    const ctrl = self.sess.active_control orelse return;
+                    switch (self.act) {
+                        .freeze_and_ping => {
+                            ctrl.test_tx_byte_budget.store(0, .release);
+                            ctrl.queuePingNonBlock() catch {};
+                            self.ok = ctrl.wantsWrite();
+                        },
+                        .unfreeze => {
+                            ctrl.test_tx_byte_budget.store(-1, .release);
+                            self.ok = true;
+                        },
+                        .has_pending => {
+                            self.ok = !self.sess.pending_ctrl_tx.isEmpty();
+                        },
+                    }
+                }
+            };
+            var op = Cmd{ .node = .{ .exec = Cmd.exec }, .sess = sess, .act = act };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+            return op.ok;
+        }
+    }.f;
+
+    try std.testing.expect(try runCtrl(ep_st, rs, .freeze_and_ping));
+    const canceled_op = try h1.submitOpenRelayInvite(.{
+        .alpn = "octoii.pair/1",
+        .ttl_ms = 10_000,
+        .timeout_ms = 2000,
+    });
+    // Wait until staged into pending_ctrl_tx.
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
+        while (!(try runCtrl(ep_st, rs, .has_pending))) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    h1.cancelOp(canceled_op);
+    try std.testing.expect(try runCtrl(ep_st, rs, .unfreeze));
+    const canceled_res = try awaitOp(&h1, io, canceled_op, 2500);
+    try std.testing.expectEqual(@as(anyerror, error.Canceled), canceled_res.err);
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    // Server MUST still have rx_open_count == 1 (unsent canceled 0x20 NEVER transmitted!).
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_open_count.load(.acquire));
+
+    // 3. Second revokePeer(peer_r) invalidates the open targeted repair invite and transmits 0x22!
+    try h1.revokePeer(peer_r);
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (srv.rx_close_count.load(.acquire) == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+    try std.testing.expectEqual(inv1.invite_id, srv.last_closed_invite.load(.acquire));
+
+    h1.shutdown();
+    const snap = h1.budgetSnapshot();
+    try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
+    try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
 }

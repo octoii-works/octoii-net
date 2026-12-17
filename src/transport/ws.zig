@@ -55,6 +55,10 @@ pub const UpgradeExtraHeader = union(enum) {
     none,
     control_bind: [32]u8,
     scoped_target: PeerId,
+    invite_claim: struct {
+        target: PeerId,
+        claim_secret: [32]u8,
+    },
 };
 
 pub fn computeAcceptKey(ws_key: []const u8) [28]u8 {
@@ -150,6 +154,23 @@ pub fn formatUpgradeRequestWithExtra(
                 hex_buf[i * 2 + 1] = digits[b & 0x0f];
             }
             w.print("X-Octoii-Relay-Target: {s}\r\n", .{hex_buf[0..64]}) catch return error.BufferTooSmall;
+        },
+        .invite_claim => |ic| {
+            var target_hex: [64]u8 = undefined;
+            var claim_hex: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &claim_hex);
+            for (ic.target.bytes, 0..) |b, i| {
+                target_hex[i * 2] = digits[b >> 4];
+                target_hex[i * 2 + 1] = digits[b & 0x0f];
+            }
+            for (ic.claim_secret, 0..) |b, i| {
+                claim_hex[i * 2] = digits[b >> 4];
+                claim_hex[i * 2 + 1] = digits[b & 0x0f];
+            }
+            w.print(
+                "X-Octoii-Relay-Target: {s}\r\nX-Octoii-Relay-Invite-Claim: {s}\r\n",
+                .{ target_hex[0..64], claim_hex[0..64] },
+            ) catch return error.BufferTooSmall;
         },
     }
     w.writeAll("\r\n") catch return error.BufferTooSmall;

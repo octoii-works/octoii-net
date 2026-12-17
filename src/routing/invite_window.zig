@@ -12,6 +12,13 @@ const PeerId = identity.PeerId;
 
 pub const max_local_invites: usize = 8;
 pub const max_pairing_alpn_bytes: usize = 64;
+/// High bit partitioning invite control `request_id`s cleanly from F1 `contact_sync` IDs
+/// on the shared `octoii-relay-control.v1` channel (`contact_sync`: bit 63 == 0; `invite_window`: bit 63 == 1).
+pub const request_id_flag: u64 = @as(u64, 1) << 63;
+
+pub fn isInviteRequestId(request_id: u64) bool {
+    return (request_id & request_id_flag) != 0;
+}
 
 pub const InviteError = error{
     UnsupportedCapability,
@@ -505,15 +512,58 @@ pub const Machine = struct {
         return error.InviteNotFound;
     }
 
+    /// Returns true iff `(invite_id, peer, route_id)` currently corresponds to an active,
+    /// Host-confirmed, non-expired invite on this bound lease.
+    pub fn isActiveClaimedRoute(self: *const Machine, invite_id: u64, peer: PeerId, route_id: u64, now_ns: i96) bool {
+        if (self.bound_lease_id == 0 or invite_id == 0 or route_id == 0) return false;
+        for (self.slots) |s| {
+            if (s.state != .claimed_active) continue;
+            if (s.invite_id == invite_id and
+                s.lease_id == self.bound_lease_id and
+                s.claimed_route_id == route_id and
+                s.claimed_peer != null and
+                s.claimed_peer.?.eql(peer) and
+                now_ns < s.expires_ns)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Roll back a `.claimed_active` slot cleanly if Host failed to install its local isolated
+    /// pairing route (e.g. OOM, route cap reached, or pairing ALPN unregistered) right before
+    /// sending `0x25 CTRL_INVITE_CLAIM_ACK(reject)`.
+    pub fn onInstallRouteFailed(self: *Machine, invite_id: u64) void {
+        for (&self.slots) |*s| {
+            if (s.state == .claimed_active and s.invite_id == invite_id) {
+                s.* = .{};
+                return;
+            }
+        }
+    }
+
+    /// Look up the targeted-repair revocation generation for `invite_id` (0 if untargeted or unknown).
+    pub fn repairRevSeqForInvite(self: *const Machine, invite_id: u64) u64 {
+        for (self.slots) |s| {
+            if (s.state != .empty and s.invite_id == invite_id) {
+                return s.repair_rev_seq;
+            }
+        }
+        return 0;
+    }
+
     /// Immediately invalidate any targeted-repair invite whose target peer was revoked AGAIN
-    /// (new revocation sequence > `repair_rev_seq`), tearing down its isolated pairing route
-    /// and sending `0x22 CTRL_CLOSE_INVITE` to the Relay so the stale window cannot be reused!
+    /// (new revocation sequence > `repair_rev_seq`), OR any active untargeted invite claimed
+    /// by the newly revoked peer, tearing down its isolated pairing route and sending
+    /// `0x22 CTRL_CLOSE_INVITE` to the Relay so the stale window cannot be reused!
     pub fn onPeerRevoked(self: *Machine, peer: PeerId, new_rev_seq: u64, cleanup_req_id_base: *u64) Step {
         var step: Step = .{};
         for (&self.slots) |*s| {
             if (s.state == .empty) continue;
-            const tp = s.target_peer orelse continue;
-            if (!tp.eql(peer) or new_rev_seq <= s.repair_rev_seq) continue;
+            const matches_targeted = if (s.target_peer) |tp| (tp.eql(peer) and new_rev_seq > s.repair_rev_seq) else false;
+            const matches_claimed_untargeted = (s.target_peer == null and s.state == .claimed_active and s.claimed_peer != null and s.claimed_peer.?.eql(peer));
+            if (!matches_targeted and !matches_claimed_untargeted) continue;
 
             if (s.claimed_route_id != 0) {
                 step.push(.{ .teardown_pairing_route = .{
@@ -532,8 +582,8 @@ pub const Machine = struct {
             s.* = .{};
             if (self.bound_lease_id != 0 and lid == self.bound_lease_id) {
                 const req_id = cleanup_req_id_base.*;
-                cleanup_req_id_base.* +%= 1;
-                if (cleanup_req_id_base.* == 0) cleanup_req_id_base.* = 1;
+                const next_low = (cleanup_req_id_base.* & ~request_id_flag) +% 1;
+                cleanup_req_id_base.* = request_id_flag | (if (next_low == 0) 1 else next_low);
                 step.push(.{ .send_close_invite = .{
                     .op_token = 0,
                     .request_id = req_id,

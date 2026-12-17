@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const admission_policy = @import("../routing/admission_policy.zig");
 const contact_sync = @import("../routing/contact_sync.zig");
+const invite_window = @import("../routing/invite_window.zig");
 const path_policy = @import("../routing/path_policy.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
@@ -12,8 +13,10 @@ const sync = @import("../runtime/sync.zig");
 const async_ops = @import("../runtime/async_ops.zig");
 const openssl = @import("../transport/openssl.zig");
 const relay = @import("../transport/relay_client.zig");
+const relay_control = @import("../transport/relay_control.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
+const ephemeral = @import("ephemeral.zig");
 const stream_mod = @import("stream.zig");
 const connection_mod = @import("connection.zig");
 const endpoint_state = @import("endpoint_state.zig");
@@ -114,6 +117,8 @@ pub const OpResult = union(enum) {
     relay_host_attached: void,
     relay_contacts_synced: RelayContactsSyncResult,
     relay_dialer_attached: void,
+    relay_invite_opened: relay_session.RelayInviteOpened,
+    relay_invite_closed: void,
     shutdown_complete: void,
     err: anyerror,
 };
@@ -151,7 +156,10 @@ const OpKind = enum(u8) {
     revoke_peer,
     relay_host_attach,
     relay_dialer_attach,
+    relay_invite_dialer_attach,
     relay_contacts_sync,
+    relay_invite_open,
+    relay_invite_close,
 };
 
 const AsyncOpRecord = struct {
@@ -196,6 +204,12 @@ const AsyncOpRecord = struct {
     attach_cfg: ?relay_session.SavedRelay = null,
     attach_started: bool = false,
     attach_reg: ?*relay_session.RelayRegistration = null,
+    /// F2 single-use invite / targeted-repair op state (secrets wiped immediately on dispatch/finish).
+    invite_claim_secret: [relay_control.invite_secret_bytes]u8 = @splat(0),
+    invite_id: u64 = 0,
+    invite_ttl_ms: u32 = 0,
+    invite_target_peer: ?PeerId = null,
+    invite_repair_rev_seq: ?u64 = null,
 };
 
 const AttachDoneEntry = struct {
@@ -1597,7 +1611,21 @@ fn stepLaneRange(
                 if (op.active and op.id.index == idx) {
                     finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
                 }
-            } else if (op.kind == .relay_host_attach or op.kind == .relay_dialer_attach) {
+            } else if (op.kind == .relay_invite_open and op.sync_token != 0) {
+                const tok = op.sync_token;
+                op.sync_token = 0;
+                relay_session.cancelInviteOpenTokenOnReactor(ep, tok);
+                if (op.active and op.id.index == idx) {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+                }
+            } else if (op.kind == .relay_invite_close and op.sync_token != 0) {
+                const tok = op.sync_token;
+                op.sync_token = 0;
+                relay_session.cancelInviteCloseTokenOnReactor(ep, tok);
+                if (op.active and op.id.index == idx) {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+                }
+            } else if (op.kind == .relay_host_attach or op.kind == .relay_dialer_attach or op.kind == .relay_invite_dialer_attach) {
                 if (op.attach_reg) |reg| {
                     op.attach_reg = null;
                     switch (relay_session.cancelAsyncAttachOnReactor(ep, reg)) {
@@ -1809,6 +1837,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     };
     const ev_conn: ?*ConnectionState = result_conn orelse conn_ref orelse (if (st_ref) |st| st.conn else null);
 
+    std.crypto.secureZero(u8, &op.invite_claim_secret);
     op.* = .{};
     as.slots.markCompleted(id);
     if (sync_contacts_opt) |sc| ep.allocator().free(sc);
@@ -1955,7 +1984,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
 
     switch (op.kind) {
         .none, .revoke_peer => return false,
-        .relay_host_attach, .relay_dialer_attach => {
+        .relay_host_attach, .relay_dialer_attach, .relay_invite_dialer_attach => {
             if (!op.attach_started) {
                 op.attach_started = true;
                 const owned_cfg = op.attach_cfg orelse {
@@ -1963,11 +1992,20 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     return true;
                 };
                 op.attach_cfg = null;
+                const attach_kind: relay_session.AttachKind = switch (op.kind) {
+                    .relay_host_attach => .{ .managed_host = {} },
+                    .relay_dialer_attach => .{ .scoped_dialer = op.peer_id },
+                    .relay_invite_dialer_attach => blk: {
+                        const sec = op.invite_claim_secret;
+                        std.crypto.secureZero(u8, &op.invite_claim_secret);
+                        break :blk .{ .invite_dialer = .{ .target = op.peer_id, .claim_secret = sec } };
+                    },
+                    else => unreachable,
+                };
                 const reg = relay_session.startAsyncAttachOnReactor(
                     ep,
-                    op.kind == .relay_host_attach,
+                    attach_kind,
                     owned_cfg,
-                    op.peer_id,
                     op.target_seq,
                     op.id,
                     completeAttachRelayAsync,
@@ -1978,6 +2016,48 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                     return true;
                 };
                 op.attach_reg = reg;
+                return true;
+            }
+            return false;
+        },
+        .relay_invite_open => {
+            if (!op.sync_dispatched) {
+                op.sync_dispatched = true;
+                const id = op.id;
+                const alpn = op.alpn_buf[0..op.alpn_len];
+                const tok = relay_session.submitOpenInviteOnReactor(
+                    ep,
+                    id,
+                    alpn,
+                    op.invite_ttl_ms,
+                    op.invite_target_peer,
+                    op.invite_repair_rev_seq,
+                    op.sync_timeout_ns,
+                    completeInviteOpenOnReactor,
+                    isOpCanceledOnReactor,
+                );
+                if (op.active and op.id.eql(id)) {
+                    op.sync_token = tok;
+                }
+                return true;
+            }
+            return false;
+        },
+        .relay_invite_close => {
+            if (!op.sync_dispatched) {
+                op.sync_dispatched = true;
+                const id = op.id;
+                const tok = relay_session.submitCloseInviteOnReactor(
+                    ep,
+                    id,
+                    op.invite_id,
+                    op.sync_timeout_ns,
+                    completeInviteCloseOnReactor,
+                    isOpCanceledOnReactor,
+                );
+                if (op.active and op.id.eql(id)) {
+                    op.sync_token = tok;
+                }
                 return true;
             }
             return false;
@@ -2075,7 +2155,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                         const conn = entry.?.accept_queue.orderedRemove(0);
                         switch (admission_policy.decideDeliverQueued(.{
                             .conn_revoked = conn.revoked_atomic.load(.acquire),
-                            .peer_op_revoked = ep.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq),
+                            .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false),
                             .conn_lost = conn.lost.load(.acquire),
                             .conn_closed = conn.closed_atomic.load(.acquire),
                         })) {
@@ -3166,6 +3246,223 @@ pub fn submitSyncRelayContacts(
         .kind = .relay_contacts_sync,
         .sync_revision = revision,
         .sync_contacts = contacts_copy,
+        .sync_timeout_ns = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms,
+    };
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+fn completeInviteOpenOnReactor(
+    ep: *EndpointState,
+    op_id: OpId,
+    res: ?relay_session.RelayInviteOpened,
+    err: ?anyerror,
+) void {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    if (op_id.index >= as.ops.len) return;
+    const op = &as.ops[op_id.index];
+    if (!op.active or !op.id.eql(op_id)) return;
+    const outcome: OpResult = if (err) |e|
+        .{ .err = e }
+    else if (res) |r|
+        .{ .relay_invite_opened = r }
+    else
+        .{ .err = error.ConnectionLost };
+    finishOpOnReactor(ep, as, op, outcome);
+}
+
+fn completeInviteCloseOnReactor(
+    ep: *EndpointState,
+    op_id: OpId,
+    err: ?anyerror,
+) void {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    if (op_id.index >= as.ops.len) return;
+    const op = &as.ops[op_id.index];
+    if (!op.active or !op.id.eql(op_id)) return;
+    const outcome: OpResult = if (err) |e|
+        .{ .err = e }
+    else
+        .relay_invite_closed;
+    finishOpOnReactor(ep, as, op, outcome);
+}
+
+/// Strictly non-blocking M2 host-loop submission to attach a single-use F2 invite dialer
+/// (`X-Octoii-Relay-Target` + `X-Octoii-Relay-Invite-Claim` + mandatory `X-Octoii-Relay-Scope`).
+/// Forbids `config.reconnect != null` (`error.InvalidConfig`) so single-use claim secrets are
+/// never replayed. Cancellable via O(1) `cancelOp(op_id)`; settles via `.relay_dialer_attached` or `.err`.
+pub fn submitAttachRelayDialerInvite(
+    ep: *EndpointState,
+    config: relay.Config,
+    target: PeerId,
+    claim_secret: [relay_control.invite_secret_bytes]u8,
+) !OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .dialer) return error.InvalidConfig;
+    }
+    if (relay_cfg.reconnect != null) return error.InvalidConfig;
+    if (relay_control.isAllZero32(claim_secret)) return error.InvalidConfig;
+    relay_cfg.role = .dialer;
+    try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
+    if (target.eql(ep.id.peerId())) return error.InvalidRoute;
+
+    const as = try tryEnsureAsyncState(ep);
+    try dial.tryEnsureReactorStarted(ep);
+
+    const start_rev_seq: u64 = blk: {
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        if (ep.peers.get(target.bytes)) |entry| {
+            if (entry.revoked) return error.PeerRevoked;
+        }
+        break :blk ep.revocation_seq.load(.acquire);
+    };
+
+    const alloc = ep.allocator();
+    const owned_cfg = try relay_session.SavedRelay.init(alloc, relay_cfg);
+    errdefer owned_cfg.deinit(alloc);
+
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        std.crypto.secureZero(u8, &as.ops[id.index].invite_claim_secret);
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+    }
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .relay_invite_dialer_attach,
+        .peer_id = target,
+        .target_seq = start_rev_seq,
+        .attach_cfg = owned_cfg,
+        .invite_claim_secret = claim_secret,
+    };
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Strictly non-blocking M2 host-loop submission to open a single-use Relay invitation
+/// (or targeted revocation repair window when `opts.target_peer != null`) on the managed Host.
+/// Cancellable via O(1) `cancelOp(op_id)`; settles via `.relay_invite_opened` or `.err`.
+pub fn submitOpenRelayInvite(
+    ep: *EndpointState,
+    opts: relay_session.RelayInviteOptions,
+) !OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+
+    try identity.validateAlpn(opts.alpn);
+    if (opts.alpn.len > invite_window.max_pairing_alpn_bytes) return error.InvalidAlpn;
+    if (opts.ttl_ms < relay_control.min_invite_ttl_ms or opts.ttl_ms > relay_control.max_invite_ttl_ms) {
+        return error.InvalidInviteTtl;
+    }
+    if (opts.target_peer) |tp| {
+        if (tp.eql(ep.id.peerId())) return error.InvalidRoute;
+    }
+
+    const as = try tryEnsureAsyncState(ep);
+
+    // Non-blocking snapshot of protocol registration & targeted-repair revocation generation.
+    var expected_repair_seq: ?u64 = null;
+    {
+        if (!ep.mutex.tryLockOrArmWake()) return error.Busy;
+        defer ep.mutex.unlock(ep.io);
+        if (ep.isClosing()) return error.EndpointClosed;
+        const pentry = ep.protocols.get(opts.alpn);
+        if (pentry == null or pentry.?.removed) return error.ProtocolNotRegistered;
+        if (opts.target_peer) |tp| {
+            expected_repair_seq = ep.currentRevokeSeqLocked(tp) orelse return error.PeerNotRevoked;
+        }
+    }
+
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+    }
+
+    if (!ep.reactor_started_atomic.load(.acquire)) {
+        if (!as.events.mu.tryLockOrArmWake()) return error.Busy;
+        as.slots.markCompleted(id);
+        const wake_now = as.events.pushGuaranteedLocked(.{
+            .event = .{
+                .op_completed = .{
+                    .op_id = id,
+                    .result = .{ .err = error.RelayNotAttached },
+                },
+            },
+        });
+        as.events.mu.unlock(ep.io);
+        if (wake_now) |w| as.events.finishWakerTrigger(ep.io, w);
+        return id;
+    }
+
+    var rec = AsyncOpRecord{
+        .active = false,
+        .id = id,
+        .kind = .relay_invite_open,
+        .alpn_len = @intCast(opts.alpn.len),
+        .invite_ttl_ms = opts.ttl_ms,
+        .invite_target_peer = opts.target_peer,
+        .invite_repair_rev_seq = expected_repair_seq,
+        .sync_timeout_ns = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms,
+    };
+    @memcpy(rec.alpn_buf[0..opts.alpn.len], opts.alpn);
+    as.ops[id.index] = rec;
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Strictly non-blocking M2 host-loop submission to close an open or active single-use Relay
+/// invite on the managed Host. Cancellable via O(1) `cancelOp(op_id)`; settles via `.relay_invite_closed` or `.err`.
+pub fn submitCloseRelayInvite(
+    ep: *EndpointState,
+    invite_id: u64,
+    opts: AsyncRelayOpOptions,
+) (SubmitError || error{InvalidInviteId})!OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+    if (invite_id == 0) return error.InvalidInviteId;
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlotWithWake(id, ep.io);
+    }
+
+    if (!ep.reactor_started_atomic.load(.acquire)) {
+        if (!as.events.mu.tryLockOrArmWake()) return error.Busy;
+        as.slots.markCompleted(id);
+        const wake_now = as.events.pushGuaranteedLocked(.{
+            .event = .{
+                .op_completed = .{
+                    .op_id = id,
+                    .result = .{ .err = error.RelayNotAttached },
+                },
+            },
+        });
+        as.events.mu.unlock(ep.io);
+        if (wake_now) |w| as.events.finishWakerTrigger(ep.io, w);
+        return id;
+    }
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .relay_invite_close,
+        .invite_id = invite_id,
         .sync_timeout_ns = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms,
     };
     try as.tryPushInbox(ep.io, id.index);

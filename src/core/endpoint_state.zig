@@ -356,6 +356,43 @@ pub const EndpointState = struct {
         return self.hasOomRevokeSinceLocked(peer_id, 0);
     }
 
+    /// Returns the exact current `last_revoke_seq` if `peer_id` is currently revoked, or `null`
+    /// if not currently revoked. Used to bind F2 targeted revocation repair invites to the exact
+    /// revocation generation without calling `enrollPeer` early.
+    pub fn currentRevokeSeqLocked(self: *const EndpointState, peer_id: PeerId) ?u64 {
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            if (entry.revoked and entry.last_revoke_seq != 0) return entry.last_revoke_seq;
+            return null;
+        }
+        var latest: u64 = 0;
+        for (self.oom_revoked) |mark| {
+            if (mark.peer_id.eql(peer_id) and mark.seq > latest) latest = mark.seq;
+        }
+        return if (latest != 0) latest else null;
+    }
+
+    /// Returns true iff `peer_id` has NOT been revoked again since `repair_rev_seq`
+    /// (its latest revocation sequence is still exactly `repair_rev_seq`).
+    /// Permits ONLY the exact F2 targeted-repair route & pairing ALPN while the peer remains
+    /// revoked for all ordinary service ALPNs, and invalidates immediately on any newer revocation.
+    pub fn isRepairRevocationGenerationValidLocked(self: *const EndpointState, peer_id: PeerId, repair_rev_seq: u64) bool {
+        if (repair_rev_seq == 0) return false;
+        if (self.hasOomRevokeSinceLocked(peer_id, repair_rev_seq)) return false;
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            return entry.last_revoke_seq == repair_rev_seq;
+        }
+        for (self.oom_revoked) |mark| {
+            if (mark.peer_id.eql(peer_id) and mark.seq == repair_rev_seq) return true;
+        }
+        return false;
+    }
+
+    pub fn isRepairRevocationGenerationValid(self: *EndpointState, peer_id: PeerId, repair_rev_seq: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.isRepairRevocationGenerationValidLocked(peer_id, repair_rev_seq);
+    }
+
     pub fn isPeerCurrentlyRevoked(self: *EndpointState, peer_id: PeerId) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

@@ -80,10 +80,32 @@ pub const EphemeralRelayRoute = struct {
     /// while this ephemeral route is attached so normal data saturation cannot starve
     /// liveness probes. Released immediately on detach / release.
     control_reserved_bytes: usize = 0,
+    /// Non-zero when this ephemeral route was explicitly installed for an F2 single-use
+    /// Relay invite (`0x24 CTRL_INVITE_CLAIMED`) prior to sending `0x25(accept)`.
+    /// Strictly isolated to `inviteAlpn()`, zero ICE/direct UDP, never auto-created by packets.
+    invite_id: u64 = 0,
+    invite_alpn_buf: [64]u8 = undefined,
+    invite_alpn_len: u8 = 0,
+    /// Non-zero ONLY for targeted revocation repair invites: records the exact `last_revoke_seq`
+    /// captured when the repair invite was opened so the revoked peer may reach `inviteAlpn()`
+    /// without early `enrollPeer`, while any newer revocation invalidates it immediately.
+    invite_repair_rev_seq: u64 = 0,
     liveness_pending_pkt: ?path.Packet = null,
     packets: [32]path.Packet = undefined,
     head: usize = 0,
     count: usize = 0,
+
+    pub fn isInviteRoute(self: *const EphemeralRelayRoute) bool {
+        return self.invite_id != 0;
+    }
+
+    pub fn inviteAlpn(self: *const EphemeralRelayRoute) []const u8 {
+        return self.invite_alpn_buf[0..self.invite_alpn_len];
+    }
+
+    pub fn isTargetedRepair(self: *const EphemeralRelayRoute) bool {
+        return self.invite_id != 0 and self.invite_repair_rev_seq != 0;
+    }
 
     pub fn retain(self: *EphemeralRelayRoute) void {
         _ = self.refs.fetchAdd(1, .monotonic);
@@ -294,6 +316,38 @@ pub const EphemeralRelayRoute = struct {
     }
 };
 
+/// Authoritative inbound revocation + invite ALPN isolation predicate (caller holds `ep.mutex`).
+/// - Ordinary routes (`ephemeral_route == null` or `invite_id == 0`): standard strict revocation check.
+/// - Untargeted first-contact invites (`invite_id != 0`, `invite_repair_rev_seq == 0`):
+///   strictly requires `peer_id == r.peer` and `alpn == r.inviteAlpn()`, plus non-revoked peer.
+/// - Targeted revocation repair invites (`invite_id != 0`, `invite_repair_rev_seq != 0`):
+///   strictly requires `peer_id == r.peer`, `alpn == r.inviteAlpn()`, and unchanged revocation
+///   generation (`ep.isRepairRevocationGenerationValidLocked(peer_id, r.invite_repair_rev_seq)`),
+///   permitting ONLY the repair ALPN without early `enrollPeer` while keeping all ordinary service
+///   ALPNs strictly blocked and failing closed immediately on any subsequent `revokePeer`.
+pub fn isInboundConnRevokedLocked(
+    ep: *const EndpointState,
+    peer_id: PeerId,
+    started_rev_seq: u64,
+    ephemeral_route: ?*const EphemeralRelayRoute,
+    alpn: []const u8,
+    pre_link: bool,
+) bool {
+    if (ephemeral_route) |r| {
+        if (r.isInviteRoute()) {
+            if (r.revoked or r.failed or r.detached) return true;
+            if (!peer_id.eql(r.peer) or !std.mem.eql(u8, alpn, r.inviteAlpn())) return true;
+            if (r.invite_repair_rev_seq != 0) {
+                return !ep.isRepairRevocationGenerationValidLocked(peer_id, r.invite_repair_rev_seq);
+            }
+        }
+    }
+    return if (pre_link)
+        ep.isPreLinkInboundRevokedLocked(peer_id, started_rev_seq)
+    else
+        ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
+}
+
 pub fn closePendingForEphemeralLocked(ep: *EndpointState, l: *ListenerEngine, target: *EphemeralRelayRoute) void {
     ep.assertReactorWriter();
     var pi: usize = 0;
@@ -408,6 +462,133 @@ pub fn findOrCreateEphemeralRouteLocked(
 
     try l.ephemeral_routes.append(alloc, r);
     return r;
+}
+
+/// Explicitly install an isolated F2 single-use invite pairing/repair route on the Host's
+/// single stable `ListenerEngine` BEFORE transmitting `0x25 CTRL_INVITE_CLAIM_ACK(accept)`.
+/// Never auto-created by incoming packets, never inherits ordinary contact routes or ICE/UDP,
+/// and strictly fences inbound handshakes to `pairing_alpn` only.
+pub fn createInviteEphemeralRouteLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    peer: PeerId,
+    route_id: u64,
+    wss_gen: u64,
+    invite_id: u64,
+    pairing_alpn: []const u8,
+    repair_rev_seq: u64,
+    logical: std.Io.net.IpAddress,
+    now_ns: i96,
+) error{ CapacityReached, ResourceExhausted, OutOfMemory, OpenSslError, InvalidConfig }!*EphemeralRelayRoute {
+    ep.assertReactorWriter();
+    if (invite_id == 0 or route_id == 0 or wss_gen == 0 or pairing_alpn.len == 0 or pairing_alpn.len > 64) {
+        return error.InvalidConfig;
+    }
+    for (l.ephemeral_routes.items) |existing| {
+        if (existing.invite_id == invite_id) return error.InvalidConfig;
+        if (existing.route_id == route_id and existing.peer.eql(peer) and existing.wss_gen == wss_gen and !existing.detached) {
+            return error.InvalidConfig;
+        }
+    }
+
+    const max_eph = @min(
+        @as(usize, ep.limits.max_connections) + @as(usize, ep.limits.max_handshakes),
+        max_ephemeral_routes_cap,
+    );
+    if (l.ephemeral_routes.items.len >= max_eph) {
+        var oldest_idx: ?usize = null;
+        var oldest_ns: i96 = std.math.maxInt(i96);
+        for (l.ephemeral_routes.items, 0..) |cand, idx| {
+            if (!cand.isInviteRoute() and cand.active_refs == 0 and !cand.ice_negotiating and cand.last_activity_ns < oldest_ns) {
+                oldest_ns = cand.last_activity_ns;
+                oldest_idx = idx;
+            }
+        }
+        if (oldest_idx) |idx| {
+            const victim = l.ephemeral_routes.swapRemove(idx);
+            if (victim.ice_checks != null) detachEphemeralIceLocked(ep, victim, .address_changed);
+            victim.stopProbing();
+            victim.detached = true;
+            victim.clearPackets();
+            victim.releaseControlBudget();
+            victim.release();
+        } else {
+            return error.CapacityReached;
+        }
+    }
+
+    if (!ep.tracker.tryReservePacket(probe.size)) return error.ResourceExhausted;
+    errdefer ep.tracker.releasePacket(probe.size);
+
+    const alloc = ep.allocator();
+    const r = try alloc.create(EphemeralRelayRoute);
+    errdefer alloc.destroy(r);
+
+    var dgram_pair = try openssl.DgramPair.init(64 * 1024);
+    errdefer dgram_pair.deinit();
+
+    const lssl = c.SSL_new_listener(l.server_ctx, 0) orelse return error.OpenSslError;
+    errdefer c.SSL_free(lssl);
+
+    dgram_pair.attachToSsl(lssl);
+    if (c.SSL_set_blocking_mode(lssl, 0) != 1) return error.OpenSslError;
+    if (c.SSL_listen(lssl) != 1) return error.OpenSslError;
+
+    r.* = .{
+        .refs = .init(1),
+        .endpoint = ep,
+        .peer = peer,
+        .route_id = route_id,
+        .wss_gen = wss_gen,
+        .dgram_pair = dgram_pair,
+        .listener_ssl = lssl,
+        .logical = logical,
+        .created_ns = now_ns,
+        .last_activity_ns = now_ns,
+        .ice_checks = null,
+        .auto = null,
+        .active = .relay,
+        .control_reserved_bytes = probe.size,
+        .invite_id = invite_id,
+        .invite_alpn_len = @intCast(pairing_alpn.len),
+        .invite_repair_rev_seq = repair_rev_seq,
+    };
+    @memcpy(r.invite_alpn_buf[0..pairing_alpn.len], pairing_alpn);
+
+    try l.ephemeral_routes.append(alloc, r);
+    return r;
+}
+
+/// Immediately detach and close ONLY the ephemeral invite route matching `invite_id`,
+/// closing its pending handshakes and established pairing connections with `term_err` while
+/// leaving all ordinary contact routes and sibling invites completely untouched.
+/// Caller MUST release the returned `*EphemeralRelayRoute` (if non-null) after unlocking `l.mutex`.
+pub fn teardownInviteEphemeralRouteLocked(
+    ep: *EndpointState,
+    l: *ListenerEngine,
+    invite_id: u64,
+    term_err: anyerror,
+) ?*EphemeralRelayRoute {
+    ep.assertReactorWriter();
+    if (invite_id == 0) return null;
+    for (l.ephemeral_routes.items, 0..) |r, idx| {
+        if (r.invite_id != invite_id) continue;
+        _ = l.ephemeral_routes.swapRemove(idx);
+        r.stopProbing();
+        r.detached = true;
+        r.failed = true;
+        if (term_err == error.PeerRevoked) r.revoked = true;
+        r.clearPackets();
+        r.releaseControlBudget();
+        closePendingForEphemeralLocked(ep, l, r);
+        for (l.connections.items) |conn| {
+            if (conn.ephemeral_route == r) conn.closeLocked(term_err, false);
+        }
+        l.io_progress_seq +%= 1;
+        l.cond.broadcast(ep.io);
+        return r;
+    }
+    return null;
 }
 
 pub fn handleEphemeralProbeLocked(l: *ListenerEngine, r: *EphemeralRelayRoute, data: []const u8, now_ns: i96) void {

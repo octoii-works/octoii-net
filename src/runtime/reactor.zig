@@ -469,11 +469,21 @@ pub fn stepListenerLocked(
                 continue;
             };
 
+            // F2 invite routes strictly restrict accepted ALPNs to the invite's dedicated
+            // pairing/repair ALPN — ordinary service ALPNs are rejected immediately before admission!
+            if (p.ephemeral_route) |r| {
+                if (r.isInviteRoute() and !std.mem.eql(u8, sel_alpn, r.inviteAlpn())) {
+                    ep.tracker.releaseHandshake(null);
+                    closeAndFreeQuicSsl(p.ssl, .{ .listener = l }, ep.io);
+                    continue;
+                }
+            }
+
             if (newly_ready_count.* < newly_ready.len) {
                 const maybe_slot: ?*InboundAdmissionSlot = blk: {
                     ep.mutex.lockUncancelable(ep.io);
                     defer ep.mutex.unlock(ep.io);
-                    if (ep.isClosing() or ep.isPreLinkInboundRevokedLocked(peer_id, p.started_rev_seq)) {
+                    if (ep.isClosing() or ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, true)) {
                         break :blk null;
                     }
                     break :blk ep.acquireInboundSlotLocked(l, peer_id);
@@ -664,7 +674,7 @@ fn reactorLoop(ep: *EndpointState) void {
                 interests[n_socks] = .{
                     .fd = ctrl.socketHandle(),
                     .want_read = ctrl.wantsRead(),
-                    .want_write = ctrl.wantsWrite() or rs.pending_ctrl_tx != null,
+                    .want_write = ctrl.wantsWrite() or !rs.pending_ctrl_tx.isEmpty(),
                 };
                 n_socks += 1;
                 if (ctrl.hasBufferedInput()) next_deadline_ns = 0;

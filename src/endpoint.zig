@@ -75,6 +75,8 @@ pub const StreamWatchEvent = async_api.StreamWatchEvent;
 pub const OpResult = async_api.OpResult;
 pub const SubmitError = async_api.SubmitError;
 pub const RelayContactsSyncResult = async_api.RelayContactsSyncResult;
+pub const RelayInviteOptions = relay_session.RelayInviteOptions;
+pub const RelayInviteOpened = relay_session.RelayInviteOpened;
 pub const AsyncRelayOpOptions = async_api.AsyncRelayOpOptions;
 pub const ManagedContactStatus = contact_sync.Status;
 pub const RelayContactFailure = contact_sync.LastSyncFailure;
@@ -268,6 +270,21 @@ pub const Endpoint = struct {
         return relay_session.attachRelayDialer(st, config, target);
     }
 
+    pub fn attachRelayDialerInvite(self: *Endpoint, config: relay.Config, target: PeerId, claim_secret: [32]u8) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.attachRelayDialerInvite(st, config, target, claim_secret);
+    }
+
+    pub fn openRelayInvite(self: *Endpoint, opts: RelayInviteOptions) !RelayInviteOpened {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.openRelayInvite(st, opts);
+    }
+
+    pub fn closeRelayInvite(self: *Endpoint, invite_id: u64, opts: IoOptions) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.closeRelayInvite(st, invite_id, opts);
+    }
+
     pub fn selectPeerPath(self: *Endpoint, peer: PeerId, kind: path.Kind) !void {
         const st = self.state orelse return error.EndpointClosed;
         return relay_session.selectPeerPath(st, peer, kind);
@@ -418,6 +435,25 @@ pub const Endpoint = struct {
     pub fn submitAttachRelayDialer(self: *Endpoint, config: relay.Config, target: PeerId) !OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitAttachRelayDialer(st, config, target);
+    }
+
+    pub fn submitAttachRelayDialerInvite(self: *Endpoint, config: relay.Config, target: PeerId, claim_secret: [32]u8) !OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitAttachRelayDialerInvite(st, config, target, claim_secret);
+    }
+
+    pub fn submitOpenRelayInvite(self: *Endpoint, opts: RelayInviteOptions) !OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitOpenRelayInvite(st, opts);
+    }
+
+    pub fn submitCloseRelayInvite(
+        self: *Endpoint,
+        invite_id: u64,
+        opts: AsyncRelayOpOptions,
+    ) (SubmitError || error{InvalidInviteId})!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitCloseRelayInvite(st, invite_id, opts);
     }
 
     pub fn submitShutdown(self: *Endpoint) SubmitError!OpId {

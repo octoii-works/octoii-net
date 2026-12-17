@@ -68,6 +68,10 @@ pub const OpenMode = union(enum) {
     static: void,
     managed_listener: [relay_control.binding_nonce_bytes]u8,
     scoped_dialer: PeerId,
+    invite_dialer: struct {
+        target: PeerId,
+        claim_secret: [relay_control.invite_secret_bytes]u8,
+    },
     control: void,
 };
 
@@ -76,6 +80,7 @@ pub const ManagedHostPair = struct {
     data: *Client,
     bound_lease_id: u64,
     max_contacts: u32,
+    supports_invites: bool,
 };
 
 pub const OpenError = ws.WsError || net_if.PinError || error{
@@ -226,7 +231,7 @@ pub const Client = struct {
         const role: Role = switch (mode) {
             .static => config.role orelse return error.InvalidConfig,
             .managed_listener => .listener,
-            .scoped_dialer => .dialer,
+            .scoped_dialer, .invite_dialer => .dialer,
             .control => .listener,
         };
         try ws.validateHost(config.server_name);
@@ -302,9 +307,14 @@ pub const Client = struct {
         // 3. Complete initial protocol handshake (`0x10 CTRL_HELLO` or `0x01 REGISTERED`).
         switch (mode) {
             .control => try self.waitForControlHello(deadline_ns),
-            .static, .managed_listener, .scoped_dialer => try self.waitForRegistration(deadline_ns),
+            .static, .managed_listener, .scoped_dialer, .invite_dialer => try self.waitForRegistration(deadline_ns),
         }
 
+        // Wipe single-use invite claim secret from Client memory immediately once handshake completes.
+        switch (self.mode) {
+            .invite_dialer => |*id| std.crypto.secureZero(u8, &id.claim_secret),
+            else => {},
+        }
         self.attempt_cancel = null;
         return self;
     }
@@ -360,6 +370,7 @@ pub const Client = struct {
             .data = data,
             .bound_lease_id = bound.listener_lease_id,
             .max_contacts = hello.max_contacts,
+            .supports_invites = hello.supportsF2(),
         };
     }
 
@@ -1012,11 +1023,16 @@ pub const Client = struct {
         const expected_accept = ws.computeAcceptKey(&ws_key);
 
         var req_buf: [4096]u8 = undefined;
+        defer if (self.mode == .invite_dialer) std.crypto.secureZero(u8, &req_buf);
         const req_bytes = switch (self.mode) {
             .control => try relay_control.formatControlUpgradeRequest(&req_buf, path, host, port, &ws_key),
             .static => try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key, self.role),
             .managed_listener => |bind_nonce| try ws.formatUpgradeRequestWithExtra(&req_buf, path, host, port, &ws_key, .listener, .{ .control_bind = bind_nonce }),
             .scoped_dialer => |target| try ws.formatUpgradeRequestWithExtra(&req_buf, path, host, port, &ws_key, .dialer, .{ .scoped_target = target }),
+            .invite_dialer => |ic| try ws.formatUpgradeRequestWithExtra(&req_buf, path, host, port, &ws_key, .dialer, .{ .invite_claim = .{
+                .target = ic.target,
+                .claim_secret = ic.claim_secret,
+            } }),
         };
         try self.tlsWriteAll(req_bytes, deadline_ns);
 
@@ -1037,6 +1053,7 @@ pub const Client = struct {
             .static => try ws.validateUpgradeResponse(resp_buf[0..header_end], &expected_accept),
             .managed_listener => try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, null),
             .scoped_dialer => |target| try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, target),
+            .invite_dialer => |ic| try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, ic.target),
         }
 
         // Preserve any WebSocket bytes (such as 0x01 or 0x10) coalesced into the same TLS record.

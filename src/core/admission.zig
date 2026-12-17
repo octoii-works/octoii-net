@@ -355,7 +355,7 @@ pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: I
                 // publish an old pre-revocation or already-closed connection from the accept queue.
                 switch (admission_policy.decideDeliverQueued(.{
                     .conn_revoked = conn.revoked_atomic.load(.acquire),
-                    .peer_op_revoked = st.isPeerOpRevokedLocked(conn.peer_id, conn.started_rev_seq),
+                    .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(st, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false),
                     .conn_lost = conn.lost.load(.acquire),
                     .conn_closed = conn.closed_atomic.load(.acquire),
                 })) {
@@ -469,7 +469,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         const entry = ep.protocols.get(alpn);
         const pre = admission_policy.decideInboundPreCheck(
             ep.isClosing(),
-            slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq),
+            slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false),
             protocolSnapshot(entry),
         );
         switch (pre) {
@@ -490,13 +490,18 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     const finish_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
 
     // Fail closed on denial, timeout, shutdown, or revocation race (RFC 0001 §2, §4).
+    const post_cb_revoked = blk: {
+        ep.mutex.lockUncancelable(ep.io);
+        defer ep.mutex.unlock(ep.io);
+        break :blk slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false);
+    };
     if (admission_policy.decideInboundAfterCallback(.{
         .admitted = decision == .admit,
         .started_ns = start_ns,
         .finished_ns = finish_ns,
         .timeout_ms = ep.limits.admission_timeout_ms,
         .closing = ep.isClosing(),
-        .peer_op_revoked = ep.isPeerOpRevoked(peer_id, started_rev_seq, &slot.op),
+        .peer_op_revoked = post_cb_revoked,
     }) != .proceed) {
         closeRawSslViaReactor(ep, l, ssl);
         return;
@@ -601,7 +606,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
     };
 
     ep.mutex.lockUncancelable(ep.io);
-    const fence_rev = slot.op.revoked or ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
+    const fence_rev = slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false);
     const pentry = ep.protocols.get(alpn);
     const publish_decision = admission_policy.decideInboundPublish(.{
         .closing = ep.isClosing(),
