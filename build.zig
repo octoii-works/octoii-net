@@ -192,6 +192,27 @@ pub fn build(b: *std.Build) void {
         b.step(experiment.name, experiment.description).dependOn(&relay.step);
     }
 
+    const managed_contacts_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/managed_contacts.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const managed_contacts_exe = b.addExecutable(.{
+        .name = "exp-relay-managed",
+        .root_module = managed_contacts_mod,
+    });
+    const managed_contacts_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestManagedContactsStandalone$", ".", "-args", "-managed-probe",
+    });
+    managed_contacts_run.setCwd(b.path("experiments/relay"));
+    managed_contacts_run.addArtifactArg(managed_contacts_exe);
+    b.step(
+        "exp-relay-managed",
+        "Verify F1 Host-managed contact permissions end-to-end against standalone octoii-relay",
+    ).dependOn(&managed_contacts_run.step);
+
     const if_disappear_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/if_disappear.zig"),
         .target = target,

@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const openssl = @import("openssl.zig");
 const net_if = @import("net_if.zig");
 const ws = @import("ws.zig");
+const relay_control = @import("relay_control.zig");
 const wake = @import("../runtime/wake.zig");
 const c = openssl.c;
 
@@ -56,6 +57,27 @@ pub const StepRecvOutcome = union(enum) {
     need_more,
 };
 
+pub const StepControlRecvOutcome = union(enum) {
+    frame: relay_control.ServerFrame,
+    pong,
+    control,
+    need_more,
+};
+
+pub const OpenMode = union(enum) {
+    static: void,
+    managed_listener: [relay_control.binding_nonce_bytes]u8,
+    scoped_dialer: PeerId,
+    control: void,
+};
+
+pub const ManagedHostPair = struct {
+    control: *Client,
+    data: *Client,
+    bound_lease_id: u64,
+    max_contacts: u32,
+};
+
 pub const OpenError = ws.WsError || net_if.PinError || error{
     OutOfMemory,
     OpenSslError,
@@ -104,7 +126,9 @@ pub const Client = struct {
     io: std.Io,
     io_timeout_ms: u32,
     role: Role,
+    mode: OpenMode = .{ .static = {} },
     assigned_route_id: u64 = 0,
+    control_hello: ?relay_control.Hello = null,
     closing: ?*const std.atomic.Value(bool),
     wake_sig: ?*wake.WakeSignal = null,
 
@@ -176,15 +200,35 @@ pub const Client = struct {
         closing: ?*const std.atomic.Value(bool),
         required_interface: ?[]const u8,
     ) !*Client {
+        return openWithModeCancelablePinned(allocator, io, config, bundle, closing, required_interface, .{ .static = {} }, null);
+    }
+
+    /// Open a Relay WSS client in an explicit F1 mode (`static`, `managed_listener`,
+    /// `scoped_dialer`, or `control`) sharing a single TLS 1.3 + WS + OS-pinning path.
+    pub fn openWithModeCancelablePinned(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        config: Config,
+        bundle: *const CertBundle,
+        closing: ?*const std.atomic.Value(bool),
+        required_interface: ?[]const u8,
+        mode: OpenMode,
+        explicit_deadline_ns: ?i96,
+    ) !*Client {
         if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
-        const role = config.role orelse return error.InvalidConfig;
+        const role: Role = switch (mode) {
+            .static => config.role orelse return error.InvalidConfig,
+            .managed_listener => .listener,
+            .scoped_dialer => .dialer,
+            .control => .listener,
+        };
         try ws.validateHost(config.server_name);
         try ws.validatePath(config.path);
         io.checkCancel() catch return error.Canceled;
 
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-        const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
+        const deadline_ns = explicit_deadline_ns orelse (now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms);
 
         var bound_ifindex: u32 = 0;
         const tcp = if (required_interface) |iface| blk: {
@@ -232,6 +276,7 @@ pub const Client = struct {
             .io_timeout_ms = config.timeout_ms,
             .bound_ifindex = bound_ifindex,
             .role = role,
+            .mode = mode,
             .closing = closing,
             .tcp = tcp,
             .ssl_ctx = ssl_ctx,
@@ -244,13 +289,65 @@ pub const Client = struct {
         // 1. Drive TLS 1.3 mTLS handshake to completion.
         try self.driveTlsHandshake(deadline_ns);
 
-        // 2. Perform RFC 6455 HTTP/1.1 WebSocket upgrade (no compression, explicit subprotocol).
+        // 2. Perform strict RFC 6455 HTTP/1.1 WebSocket upgrade (explicit capability check).
         try self.performWsUpgrade(config.path, config.server_name, config.address.getPort(), deadline_ns);
 
-        // 3. Wait for RFC 0002 `0x01` registration confirmation within remaining deadline.
-        try self.waitForRegistration(deadline_ns);
+        // 3. Complete initial protocol handshake (`0x10 CTRL_HELLO` or `0x01 REGISTERED`).
+        switch (mode) {
+            .control => try self.waitForControlHello(deadline_ns),
+            .static, .managed_listener, .scoped_dialer => try self.waitForRegistration(deadline_ns),
+        }
 
         return self;
+    }
+
+    /// Open and atomically bind a managed Host `(octoii-relay-control.v1, octoii-relay.v1 listener)`
+    /// pair within a single shared `config.timeout_ms` deadline. Fails explicitly with
+    /// `error.UnsupportedCapability` against static-only Relays without silent fallback.
+    pub fn openManagedHostPairCancelablePinned(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        config: Config,
+        bundle: *const CertBundle,
+        closing: ?*const std.atomic.Value(bool),
+        required_interface: ?[]const u8,
+    ) !ManagedHostPair {
+        if (config.timeout_ms == 0) return error.InvalidConfig;
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
+
+        const ctrl = try openWithModeCancelablePinned(
+            allocator,
+            io,
+            config,
+            bundle,
+            closing,
+            required_interface,
+            .{ .control = {} },
+            deadline_ns,
+        );
+        errdefer ctrl.close();
+        const hello = ctrl.control_hello orelse return error.ProtocolError;
+
+        const data = try openWithModeCancelablePinned(
+            allocator,
+            io,
+            config,
+            bundle,
+            closing,
+            required_interface,
+            .{ .managed_listener = hello.binding_nonce },
+            deadline_ns,
+        );
+        errdefer data.close();
+
+        const bound = try ctrl.waitForControlBound(deadline_ns);
+        return .{
+            .control = ctrl,
+            .data = data,
+            .bound_lease_id = bound.listener_lease_id,
+            .max_contacts = hello.max_contacts,
+        };
     }
 
     pub fn routeId(self: *const Client) u64 {
@@ -431,16 +528,29 @@ pub const Client = struct {
         self.ping_token = token;
     }
 
-    /// Single non-blocking Reactor RX step: drains at most ONE WebSocket item (data event,
-    /// matching Pong, or control frame) so control bursts share the caller's per-turn fairness
-    /// budget. Parks cleanly with `rx_blocked != .none` (`hasBufferedInput() == false`) when
-    /// only an incomplete header/payload/TLS record remains (`WANT_READ`) or TCP TX is full
-    /// (`WANT_WRITE`), guaranteeing zero Reactor busy-spin.
-    pub fn stepRecvNonBlock(self: *Client, sock_readable: bool) !StepRecvOutcome {
+    /// Encode one raw `octoii-relay-control.v1` binary payload into OpenSSL `wbio` and flush
+    /// non-blockingly on the Reactor thread. Rejects with `error.WouldBlock` while prior TX
+    /// is pending so in-memory `wbio` stays bounded.
+    pub fn queueControlFrameNonBlock(self: *Client, payload: []const u8) !void {
+        try self.checkCanceled();
+        if (self.wantsWrite()) return error.WouldBlock;
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        const frame = try ws.encodeClientFrame(&self.tx_buf, ws.opcode_binary, payload, mask);
+        try self.tlsWriteNonBlock(frame);
+        _ = try self.flushTxNonBlock();
+    }
+
+    const RawStepOutcome = union(enum) {
+        binary_message: []const u8,
+        pong,
+        control,
+        need_more,
+    };
+
+    fn stepNextItemNonBlock(self: *Client, sock_readable: bool) !RawStepOutcome {
         try self.checkCanceled();
 
-        // If a prior server Ping reply is still waiting for TCP TX headroom, try flushing
-        // before reading any more frames so `wbio` can never grow past `max_tx_pending_bytes`.
         if (self.pending_pong_len != null) {
             _ = try self.flushTxNonBlock();
             if (self.pending_pong_len != null) {
@@ -459,17 +569,7 @@ pub const Client = struct {
         var net_reads: usize = 0;
         while (true) {
             switch (try self.parser.nextItem()) {
-                .binary_message => |msg| {
-                    const rf = try ws.decodeRelayMessage(msg);
-                    return .{ .event = switch (rf) {
-                        .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
-                        .unavailable => |u| if (u.route_id == 0)
-                            .{ .unavailable = u.peer }
-                        else
-                            .{ .unavailable_route = .{ .peer = u.peer, .route_id = u.route_id } },
-                        .registered => return error.ProtocolError,
-                    } };
-                },
+                .binary_message => |msg| return .{ .binary_message = msg },
                 .ping => |ping_payload| {
                     var payload_copy: [125]u8 = undefined;
                     @memcpy(payload_copy[0..ping_payload.len], ping_payload);
@@ -488,7 +588,6 @@ pub const Client = struct {
                         self.pending_pong_len = @intCast(ping_payload.len);
                         self.rx_blocked = .want_write;
                     }
-                    // Yield 1 item to caller so server Ping bursts obey per-turn fairness budget.
                     return .control;
                 },
                 .pong => |payload| {
@@ -498,7 +597,6 @@ pub const Client = struct {
                             return .pong;
                         }
                     }
-                    // Yield 1 item to caller so unmatched Pong bursts obey per-turn fairness budget.
                     return .control;
                 },
                 .close => return error.RelayClosed,
@@ -541,13 +639,45 @@ pub const Client = struct {
                     },
                 }
             }
-            // If `sock_readable` hit `max_rx_net_reads_per_step` while TCP still yielded data,
-            // leave `rx_blocked = .none` for fair next-turn continuation; otherwise park on POLLIN.
             if (!sock_readable) {
                 self.rx_blocked = .want_read;
             }
             return .need_more;
         }
+    }
+
+    /// Single non-blocking Reactor RX step for `octoii-relay-control.v1`.
+    pub fn stepControlRecvNonBlock(self: *Client, sock_readable: bool) !StepControlRecvOutcome {
+        return switch (try self.stepNextItemNonBlock(sock_readable)) {
+            .binary_message => |msg| .{ .frame = relay_control.decodeServerFrame(msg) catch return error.ProtocolError },
+            .pong => .pong,
+            .control => .control,
+            .need_more => .need_more,
+        };
+    }
+
+    /// Single non-blocking Reactor RX step: drains at most ONE WebSocket item (data event,
+    /// matching Pong, or control frame) so control bursts share the caller's per-turn fairness
+    /// budget. Parks cleanly with `rx_blocked != .none` (`hasBufferedInput() == false`) when
+    /// only an incomplete header/payload/TLS record remains (`WANT_READ`) or TCP TX is full
+    /// (`WANT_WRITE`), guaranteeing zero Reactor busy-spin.
+    pub fn stepRecvNonBlock(self: *Client, sock_readable: bool) !StepRecvOutcome {
+        return switch (try self.stepNextItemNonBlock(sock_readable)) {
+            .binary_message => |msg| blk: {
+                const rf = try ws.decodeRelayMessage(msg);
+                break :blk .{ .event = switch (rf) {
+                    .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
+                    .unavailable => |u| if (u.route_id == 0)
+                        .{ .unavailable = u.peer }
+                    else
+                        .{ .unavailable_route = .{ .peer = u.peer, .route_id = u.route_id } },
+                    .registered => return error.ProtocolError,
+                } };
+            },
+            .pong => .pong,
+            .control => .control,
+            .need_more => .need_more,
+        };
     }
 
     /// Poll for the next RFC 0002 relay event (`packet`, `unavailable`, or `unavailable_route`)
@@ -868,7 +998,12 @@ pub const Client = struct {
         const expected_accept = ws.computeAcceptKey(&ws_key);
 
         var req_buf: [4096]u8 = undefined;
-        const req_bytes = try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key, self.role);
+        const req_bytes = switch (self.mode) {
+            .control => try relay_control.formatControlUpgradeRequest(&req_buf, path, host, port, &ws_key),
+            .static => try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key, self.role),
+            .managed_listener => |bind_nonce| try ws.formatUpgradeRequestWithExtra(&req_buf, path, host, port, &ws_key, .listener, .{ .control_bind = bind_nonce }),
+            .scoped_dialer => |target| try ws.formatUpgradeRequestWithExtra(&req_buf, path, host, port, &ws_key, .dialer, .{ .scoped_target = target }),
+        };
         try self.tlsWriteAll(req_bytes, deadline_ns);
 
         var resp_buf: [8192]u8 = undefined;
@@ -883,12 +1018,65 @@ pub const Client = struct {
             resp_len += n;
         };
 
-        try ws.validateUpgradeResponse(resp_buf[0..header_end], &expected_accept);
+        switch (self.mode) {
+            .control => try relay_control.validateControlUpgradeResponse(resp_buf[0..header_end], &expected_accept),
+            .static => try ws.validateUpgradeResponse(resp_buf[0..header_end], &expected_accept),
+            .managed_listener => try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, null),
+            .scoped_dialer => |target| try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, target),
+        }
 
-        // Preserve any WebSocket bytes (such as 0x01) coalesced into the same TLS record.
+        // Preserve any WebSocket bytes (such as 0x01 or 0x10) coalesced into the same TLS record.
         const trailing = resp_buf[header_end + 4 .. resp_len];
         if (trailing.len > 0) {
             self.parser.feed(trailing) catch return error.ProtocolError;
+        }
+    }
+
+    fn waitForControlHello(self: *Client, deadline_ns: i96) !void {
+        const frame = try self.readNextControlServerFrame(deadline_ns);
+        switch (frame) {
+            .hello => |h| {
+                if (!h.supportsF1()) return error.UnsupportedCapability;
+                self.control_hello = h;
+            },
+            else => return error.ProtocolError,
+        }
+    }
+
+    fn waitForControlBound(self: *Client, deadline_ns: i96) !relay_control.Bound {
+        const frame = try self.readNextControlServerFrame(deadline_ns);
+        return switch (frame) {
+            .bound => |b| b,
+            else => error.ProtocolError,
+        };
+    }
+
+    fn readNextControlServerFrame(self: *Client, deadline_ns: i96) !relay_control.ServerFrame {
+        while (true) {
+            try self.checkCanceled();
+            const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+
+            switch (try self.parser.nextItem()) {
+                .binary_message => |msg| {
+                    return relay_control.decodeServerFrame(msg) catch return error.ProtocolError;
+                },
+                .ping => |ping_payload| {
+                    var payload_copy: [125]u8 = undefined;
+                    @memcpy(payload_copy[0..ping_payload.len], ping_payload);
+                    try self.sendControl(ws.opcode_pong, payload_copy[0..ping_payload.len]);
+                    continue;
+                },
+                .pong => continue,
+                .close => return error.RelayClosed,
+                .need_more => {},
+            }
+
+            const dst = self.parser.writableSlice();
+            if (dst.len == 0) return error.ProtocolError;
+            const n = try self.tlsReadSome(dst, deadline_ns);
+            if (n == 0) return error.RelayClosed;
+            self.parser.advanceWrite(n);
         }
     }
 

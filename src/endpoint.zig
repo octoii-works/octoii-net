@@ -8,6 +8,7 @@ const reactor = @import("runtime/reactor.zig");
 const path = @import("routing/path.zig");
 const path_policy = @import("routing/path_policy.zig");
 const recovery = @import("routing/recovery.zig");
+const contact_sync = @import("routing/contact_sync.zig");
 const relay = @import("transport/relay_client.zig");
 const net_if = @import("transport/net_if.zig");
 const openssl = @import("transport/openssl.zig");
@@ -73,6 +74,10 @@ pub const ConnectionWatchEvent = async_api.ConnectionWatchEvent;
 pub const StreamWatchEvent = async_api.StreamWatchEvent;
 pub const OpResult = async_api.OpResult;
 pub const SubmitError = async_api.SubmitError;
+pub const RelayContactsSyncResult = async_api.RelayContactsSyncResult;
+pub const AsyncRelayOpOptions = async_api.AsyncRelayOpOptions;
+pub const ManagedContactStatus = contact_sync.Status;
+pub const RelayContactFailure = contact_sync.LastSyncFailure;
 
 const EndpointState = endpoint_state.EndpointState;
 const OwnedRuntime = sync.OwnedRuntime;
@@ -248,6 +253,21 @@ pub const Endpoint = struct {
         return relay_session.attachRelayPeers(st, config, peer_list);
     }
 
+    pub fn attachRelayHost(self: *Endpoint, config: relay.Config) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.attachRelayHost(st, config);
+    }
+
+    pub fn syncRelayContacts(self: *Endpoint, revision: u64, contact_list: []const PeerId, opts: IoOptions) !RelayContactsSyncResult {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.syncRelayContacts(st, revision, contact_list, opts);
+    }
+
+    pub fn attachRelayDialer(self: *Endpoint, config: relay.Config, target: PeerId) !void {
+        const st = self.state orelse return error.EndpointClosed;
+        return relay_session.attachRelayDialer(st, config, target);
+    }
+
     pub fn selectPeerPath(self: *Endpoint, peer: PeerId, kind: path.Kind) !void {
         const st = self.state orelse return error.EndpointClosed;
         return relay_session.selectPeerPath(st, peer, kind);
@@ -378,6 +398,26 @@ pub const Endpoint = struct {
     pub fn submitRevokePeer(self: *Endpoint, peer_id: PeerId) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitRevokePeer(st, peer_id);
+    }
+
+    pub fn submitAttachRelayHost(self: *Endpoint, config: relay.Config) !OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitAttachRelayHost(st, config);
+    }
+
+    pub fn submitSyncRelayContacts(
+        self: *Endpoint,
+        revision: u64,
+        contact_list: []const PeerId,
+        opts: AsyncRelayOpOptions,
+    ) (SubmitError || error{ InvalidRevision, QuotaExceeded })!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitSyncRelayContacts(st, revision, contact_list, opts);
+    }
+
+    pub fn submitAttachRelayDialer(self: *Endpoint, config: relay.Config, target: PeerId) !OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitAttachRelayDialer(st, config, target);
     }
 
     pub fn submitShutdown(self: *Endpoint) SubmitError!OpId {

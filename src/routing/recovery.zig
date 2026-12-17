@@ -1,4 +1,5 @@
 const std = @import("std");
+const contact_sync = @import("contact_sync.zig");
 
 /// Retry an established relay registration, never the application operation.
 pub const Policy = struct {
@@ -24,6 +25,10 @@ pub const Status = struct {
     generation: u64 = 0,
     attempts: u32 = 0,
     last_error: ?anyerror = null,
+    /// Present for managed Host sessions (`attachRelayHost` / `submitAttachRelayHost`).
+    /// Exposes desired vs. applied contact revisions separately from transport connectivity:
+    /// `phase == .online` alone NEVER implies `applied_revision == desired_revision`.
+    managed_contacts: ?contact_sync.Status = null,
 };
 
 pub fn retryable(err: anyerror) bool {

@@ -4,16 +4,19 @@ const std = @import("std");
 const builtin = @import("builtin");
 const identity = @import("../identity.zig");
 const admission_policy = @import("../routing/admission_policy.zig");
+const contact_sync = @import("../routing/contact_sync.zig");
 const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
 const async_ops = @import("../runtime/async_ops.zig");
 const openssl = @import("../transport/openssl.zig");
+const relay = @import("../transport/relay_client.zig");
 const types = @import("types.zig");
 const engines = @import("engines.zig");
 const stream_mod = @import("stream.zig");
 const connection_mod = @import("connection.zig");
 const endpoint_state = @import("endpoint_state.zig");
+const relay_session = @import("relay_session.zig");
 const peers = @import("peers.zig");
 const dial = @import("dial.zig");
 
@@ -82,6 +85,13 @@ pub const StreamWatchEvent = enum {
     endpoint_closed,
 };
 
+pub const RelayContactsSyncResult = relay_session.RelayContactsSyncResult;
+
+pub const AsyncRelayOpOptions = struct {
+    /// Optional synchronization acknowledgement timeout in milliseconds (default: 5,000 ms).
+    timeout_ms: ?u32 = null,
+};
+
 pub const OpResult = union(enum) {
     connected: Connection,
     connection_accepted: Connection,
@@ -100,6 +110,9 @@ pub const OpResult = union(enum) {
     connection_watch: ConnectionWatchEvent,
     stream_watch: StreamWatchEvent,
     peer_revoked: error{OutOfMemory}!void,
+    relay_host_attached: void,
+    relay_contacts_synced: RelayContactsSyncResult,
+    relay_dialer_attached: void,
     shutdown_complete: void,
     err: anyerror,
 };
@@ -135,6 +148,9 @@ const OpKind = enum(u8) {
     watch_connection,
     watch_stream,
     revoke_peer,
+    relay_host_attach,
+    relay_dialer_attach,
+    relay_contacts_sync,
 };
 
 const AsyncOpRecord = struct {
@@ -169,6 +185,20 @@ const AsyncOpRecord = struct {
     counted_protected_conn: ?*ConnectionState = null,
     /// Non-null when this op incremented `cs.active_accept_stream_ops` (decremented on finish/abort).
     counted_accept_stream_conn: ?*ConnectionState = null,
+    /// Managed Relay contact sync payload (owned by op until dispatched/canceled/aborted).
+    sync_revision: u64 = 0,
+    sync_contacts: ?[]PeerId = null,
+    sync_timeout_ns: i96 = 0,
+    sync_token: u64 = 0,
+    sync_dispatched: bool = false,
+    /// Stashed completion when an off-Reactor attach worker completes before `inbox` pops the op.
+    attach_done_ready: bool = false,
+    attach_done_err: ?anyerror = null,
+};
+
+const AttachDoneEntry = struct {
+    op_id: OpId,
+    err: ?anyerror,
 };
 
 const LaneInbox = struct {
@@ -235,6 +265,13 @@ pub const AsyncState = struct {
     revoke_inbox: []u16,
     revoke_inbox_head: usize = 0,
     revoke_inbox_count: usize = 0,
+
+    /// Bounded ABA-safe completion queue for off-Reactor `submitAttachRelayHost` /
+    /// `submitAttachRelayDialer` workers (matches exact `OpId` on Reactor before settling).
+    attach_done_mu: sync.WakeableMutex = .{},
+    attach_done: [16]AttachDoneEntry = undefined,
+    attach_done_head: usize = 0,
+    attach_done_count: usize = 0,
 
     /// Intrusive lock-free Treiber stacks handed off from host `drainEvents` (scrubbed
     /// handles and final `ConnectionState` reference drops) to the single-writer Reactor.
@@ -590,6 +627,26 @@ pub const AsyncState = struct {
         self.revoke_inbox_head = (self.revoke_inbox_head + 1) % self.revoke_inbox.len;
         self.revoke_inbox_count -= 1;
         return idx;
+    }
+
+    pub fn pushAttachDone(self: *AsyncState, io: std.Io, op_id: OpId, err: ?anyerror) void {
+        self.attach_done_mu.lockUncancelable(io);
+        if (self.attach_done_count < self.attach_done.len) {
+            const tail = (self.attach_done_head + self.attach_done_count) % self.attach_done.len;
+            self.attach_done[tail] = .{ .op_id = op_id, .err = err };
+            self.attach_done_count += 1;
+        }
+        self.attach_done_mu.unlock(io);
+    }
+
+    pub fn popAttachDone(self: *AsyncState, io: std.Io) ?AttachDoneEntry {
+        self.attach_done_mu.lockUncancelable(io);
+        defer self.attach_done_mu.unlock(io);
+        if (self.attach_done_count == 0) return null;
+        const item = self.attach_done[self.attach_done_head];
+        self.attach_done_head = (self.attach_done_head + 1) % self.attach_done.len;
+        self.attach_done_count -= 1;
+        return item;
     }
 
     /// Infallible O(1) lock-free intrusive push for scrubbed stream handles (zero mutex, never full).
@@ -1531,7 +1588,16 @@ fn stepLaneRange(
 
         // Check O(1) lock-free cancel flag FIRST (except ownership-taking close ops which always finish closing).
         if (op.kind != .close_stream and op.kind != .close_connection and as.slots.isCanceled(op.id)) {
-            finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+            if (op.kind == .relay_contacts_sync and op.sync_token != 0) {
+                const tok = op.sync_token;
+                op.sync_token = 0;
+                relay_session.cancelSyncTokenOnReactor(ep, tok);
+                if (op.active and op.id.index == idx) {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+                }
+            } else {
+                finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
+            }
             res.did_work = true;
             stepped += 1;
             continue;
@@ -1635,6 +1701,31 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
     }
     if (drained_in == max_batch) res.has_more = true;
 
+    // 1b. Drain completed off-Reactor managed Relay attach handshakes (`submitAttachRelayHost` /
+    //     `submitAttachRelayDialer`), settling strictly matching live `OpId`s on the Reactor.
+    var drained_att: usize = 0;
+    while (drained_att < max_batch) : (drained_att += 1) {
+        const item = as.popAttachDone(ep.io) orelse break;
+        res.did_work = true;
+        if (item.op_id.index < as.ops.len) {
+            const op = &as.ops[item.op_id.index];
+            if (op.id.eql(item.op_id)) {
+                if (op.active) {
+                    const outcome: OpResult = if (item.err) |e|
+                        .{ .err = e }
+                    else if (op.kind == .relay_host_attach)
+                        .relay_host_attached
+                    else
+                        .relay_dialer_attached;
+                    finishOpOnReactor(ep, as, op, outcome);
+                } else {
+                    op.attach_done_ready = true;
+                    op.attach_done_err = item.err;
+                }
+            }
+        }
+    }
+
     // 2. Weighted fair stepping across disjoint lanes (reserving at least 25% of `max_batch`
     //    for `ordinary` so sustained protected traffic cannot starve ordinary ops/watches, while
     //    rolling any unused quota to remaining lanes).
@@ -1698,6 +1789,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     const was_initial_read = op.is_initial_read;
     const counted_prot_conn = op.counted_protected_conn;
     const counted_as_conn = op.counted_accept_stream_conn;
+    const sync_contacts_opt = op.sync_contacts;
     const result_conn: ?*ConnectionState = switch (result_in) {
         .connected, .connection_accepted => |c_val| c_val.state,
         else => null,
@@ -1706,6 +1798,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
 
     op.* = .{};
     as.slots.markCompleted(id);
+    if (sync_contacts_opt) |sc| ep.allocator().free(sc);
 
     if (was_initial_read) {
         if (st_ref) |st| {
@@ -1848,6 +1941,41 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
 
     switch (op.kind) {
         .none, .revoke_peer => return false,
+        .relay_host_attach, .relay_dialer_attach => {
+            if (op.attach_done_ready) {
+                const outcome: OpResult = if (op.attach_done_err) |e|
+                    .{ .err = e }
+                else if (op.kind == .relay_host_attach)
+                    .relay_host_attached
+                else
+                    .relay_dialer_attached;
+                finishOpOnReactor(ep, as, op, outcome);
+                return true;
+            }
+            return false;
+        },
+        .relay_contacts_sync => {
+            if (!op.sync_dispatched) {
+                op.sync_dispatched = true;
+                const contacts = op.sync_contacts orelse &.{};
+                op.sync_contacts = null;
+                defer if (contacts.len > 0) ep.allocator().free(contacts);
+                const id = op.id;
+                const tok = relay_session.submitSyncContactsOnReactor(
+                    ep,
+                    id,
+                    op.sync_revision,
+                    contacts,
+                    op.sync_timeout_ns,
+                    completeSyncContactsOnReactor,
+                );
+                if (op.active and op.id.eql(id)) {
+                    op.sync_token = tok;
+                }
+                return true;
+            }
+            return false;
+        },
         .connect => {
             const dm = op.dial_machine orelse {
                 finishOpOnReactor(ep, as, op, .{ .err = error.ConnectionLost });
@@ -2674,8 +2802,10 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
         const was_initial_read = op.is_initial_read;
         const counted_prot_conn = op.counted_protected_conn;
         const counted_as_conn = op.counted_accept_stream_conn;
+        const sync_contacts_opt = op.sync_contacts;
         op.* = .{};
         as.slots.markCompleted(id);
+        if (sync_contacts_opt) |sc| ep.allocator().free(sc);
         if (was_initial_read) {
             if (st_ref) |st| st.initial_read_active.store(false, .release);
         }
@@ -2745,6 +2875,7 @@ pub fn deinit(ep: *EndpointState) void {
     as.accept_stream_inbox.mu.setRetryWake(null, null);
     as.close_inbox.mu.setRetryWake(null, null);
     as.revoke_inbox_mu.setRetryWake(null, null);
+    as.attach_done_mu.setRetryWake(null, null);
     as.shutdown_mu.setRetryWake(null, null);
 
     // Drain any deferred closes or final releases pushed from host `drainEvents` after shutdown.
@@ -2802,4 +2933,129 @@ pub fn deinit(ep: *EndpointState) void {
     alloc.free(as.ops);
     as.slots.deinit(alloc);
     alloc.destroy(as);
+}
+
+// ===========================================================================
+// RFC-0004 F1 Non-Blocking Host-Loop Managed Relay Operations
+// ===========================================================================
+
+fn completeAttachRelayAsync(ep: *EndpointState, op_id: OpId, err: ?anyerror) void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    as.pushAttachDone(ep.io, op_id, err);
+    ep.reactor_wake.signal();
+}
+
+fn completeSyncContactsOnReactor(
+    ep: *EndpointState,
+    op_id: OpId,
+    res: ?RelayContactsSyncResult,
+    err: ?anyerror,
+) void {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    if (op_id.index >= as.ops.len) return;
+    const op = &as.ops[op_id.index];
+    if (!op.active or !op.id.eql(op_id)) return;
+    const outcome: OpResult = if (err) |e|
+        .{ .err = e }
+    else if (res) |r|
+        .{ .relay_contacts_synced = r }
+    else
+        .{ .err = error.ConnectionLost };
+    finishOpOnReactor(ep, as, op, outcome);
+}
+
+/// Non-blocking host-loop submission to attach a managed Host (`octoii-relay-control.v1` +
+/// bound `octoii-relay.v1` listener, zero initial contacts). Settles once via
+/// `.relay_host_attached` or `.err`.
+pub fn submitAttachRelayHost(ep: *EndpointState, config: relay.Config) !OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlot(id);
+    }
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .relay_host_attach,
+    };
+    try relay_session.startAttachRelayHostAsync(ep, config, id, completeAttachRelayAsync);
+    as.inbox_mu.lockUncancelable(ep.io);
+    const tail = (as.inbox_head + as.inbox_count) % as.inbox.len;
+    as.inbox[tail] = id.index;
+    as.inbox_count += 1;
+    as.inbox_mu.unlock(ep.io);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Non-blocking host-loop submission to attach a scoped managed dialer targeting one Host
+/// (`X-Octoii-Relay-Target` + mandatory `X-Octoii-Relay-Scope` echo). Settles once via
+/// `.relay_dialer_attached` or `.err`.
+pub fn submitAttachRelayDialer(ep: *EndpointState, config: relay.Config, target: PeerId) !OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer {
+        as.ops[id.index] = .{};
+        as.slots.releaseSlot(id);
+    }
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .relay_dialer_attach,
+    };
+    try relay_session.startAttachRelayDialerAsync(ep, config, target, id, completeAttachRelayAsync);
+    as.inbox_mu.lockUncancelable(ep.io);
+    const tail = (as.inbox_head + as.inbox_count) % as.inbox.len;
+    as.inbox[tail] = id.index;
+    as.inbox_count += 1;
+    as.inbox_mu.unlock(ep.io);
+    ep.reactor_wake.signal();
+    return id;
+}
+
+/// Non-blocking host-loop submission to reconcile a bounded desired contact snapshot on a
+/// managed Host. Copies `contacts` into op-owned budgeted storage before returning so caller
+/// slices need not outlive submission. Cancellable via `cancelOp(op_id)`.
+pub fn submitSyncRelayContacts(
+    ep: *EndpointState,
+    revision: u64,
+    contacts: []const PeerId,
+    opts: AsyncRelayOpOptions,
+) (SubmitError || error{ InvalidRevision, QuotaExceeded })!OpId {
+    if (!ep.beginOp()) return error.EndpointClosed;
+    defer ep.endOp();
+    if (revision == 0) return error.InvalidRevision;
+    if (contacts.len > contact_sync.max_local_contacts) return error.QuotaExceeded;
+
+    const as = try tryEnsureAsyncState(ep);
+    const id = try as.tryAllocateNormalSlot(ep.io);
+    errdefer as.slots.releaseSlot(id);
+
+    const contacts_copy: ?[]PeerId = if (contacts.len > 0)
+        try ep.allocator().dupe(PeerId, contacts)
+    else
+        null;
+    errdefer if (contacts_copy) |c_slice| ep.allocator().free(c_slice);
+
+    as.ops[id.index] = .{
+        .active = false,
+        .id = id,
+        .kind = .relay_contacts_sync,
+        .sync_revision = revision,
+        .sync_contacts = contacts_copy,
+        .sync_timeout_ns = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms,
+    };
+    try as.tryPushInbox(ep.io, id.index);
+    ep.reactor_wake.signal();
+    return id;
 }

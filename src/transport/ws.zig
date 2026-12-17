@@ -44,10 +44,17 @@ pub const WsError = error{
     Unauthorized,
     DuplicateRegistration,
     RelayUnavailable,
+    UnsupportedCapability,
     UpgradeRejected,
     ProtocolError,
     MessageTooLarge,
     RelayClosed,
+};
+
+pub const UpgradeExtraHeader = union(enum) {
+    none,
+    control_bind: [32]u8,
+    scoped_target: PeerId,
 };
 
 pub fn computeAcceptKey(ws_key: []const u8) [28]u8 {
@@ -90,6 +97,18 @@ pub fn formatUpgradeRequest(
     ws_key: []const u8,
     role: Role,
 ) WsError![]const u8 {
+    return formatUpgradeRequestWithExtra(buf, path, host, port, ws_key, role, .none);
+}
+
+pub fn formatUpgradeRequestWithExtra(
+    buf: []u8,
+    path: []const u8,
+    host: []const u8,
+    port: u16,
+    ws_key: []const u8,
+    role: Role,
+    extra: UpgradeExtraHeader,
+) WsError![]const u8 {
     try validatePath(path);
     try validateHost(host);
     const is_ipv6_literal = std.mem.indexOfScalar(u8, host, ':') != null and host[0] != '[';
@@ -110,9 +129,30 @@ pub fn formatUpgradeRequest(
             "Sec-WebSocket-Key: {s}\r\n" ++
             "Sec-WebSocket-Version: 13\r\n" ++
             "Sec-WebSocket-Protocol: " ++ subprotocol ++ "\r\n" ++
-            role_header ++ ": {s}\r\n\r\n",
+            role_header ++ ": {s}\r\n",
         .{ ws_key, role.headerValue() },
     ) catch return error.BufferTooSmall;
+    const digits = "0123456789abcdef";
+    switch (extra) {
+        .none => {},
+        .control_bind => |nonce| {
+            var hex_buf: [64]u8 = undefined;
+            for (nonce, 0..) |b, i| {
+                hex_buf[i * 2] = digits[b >> 4];
+                hex_buf[i * 2 + 1] = digits[b & 0x0f];
+            }
+            w.print("X-Octoii-Relay-Control-Bind: {s}\r\n", .{hex_buf[0..64]}) catch return error.BufferTooSmall;
+        },
+        .scoped_target => |target| {
+            var hex_buf: [64]u8 = undefined;
+            for (target.bytes, 0..) |b, i| {
+                hex_buf[i * 2] = digits[b >> 4];
+                hex_buf[i * 2 + 1] = digits[b & 0x0f];
+            }
+            w.print("X-Octoii-Relay-Target: {s}\r\n", .{hex_buf[0..64]}) catch return error.BufferTooSmall;
+        },
+    }
+    w.writeAll("\r\n") catch return error.BufferTooSmall;
     return w.buffered();
 }
 
@@ -120,6 +160,18 @@ pub fn formatUpgradeRequest(
 /// Strictly requires exact sole `Sec-WebSocket-Protocol: octoii-relay.v1` and rejects
 /// missing, duplicate, draft, mixed, or unknown subprotocols without fallback.
 pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []const u8) WsError!void {
+    return validateUpgradeResponseWithOptions(header_block, expected_accept, false, null);
+}
+
+/// Validate HTTP/1.1 101 response for managed listener (`require_managed_cap=true`) or
+/// scoped dialer (`expected_scope != null`). Rejects `501`/`400` or missing/mismatched
+/// `X-Octoii-Relay-Scope` explicitly as `error.UnsupportedCapability` (zero silent downgrade).
+pub fn validateUpgradeResponseWithOptions(
+    header_block: []const u8,
+    expected_accept: []const u8,
+    require_managed_cap: bool,
+    expected_scope: ?PeerId,
+) WsError!void {
     var lines = std.mem.splitSequence(u8, header_block, "\r\n");
     const status_line = lines.next() orelse return error.UpgradeRejected;
 
@@ -130,16 +182,30 @@ pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []cons
     if (rest.len > 3 and rest[3] != ' ') return error.UpgradeRejected;
 
     if (!std.mem.eql(u8, code_str, "101")) {
+        if (std.mem.eql(u8, code_str, "501")) return error.UnsupportedCapability;
+        if ((require_managed_cap or expected_scope != null) and std.mem.eql(u8, code_str, "400")) {
+            return error.UnsupportedCapability;
+        }
         if (std.mem.eql(u8, code_str, "401") or std.mem.eql(u8, code_str, "403")) return error.Unauthorized;
         if (std.mem.eql(u8, code_str, "409")) return error.DuplicateRegistration;
         if (std.mem.eql(u8, code_str, "503")) return error.RelayUnavailable;
         return error.UpgradeRejected;
     }
 
+    var expected_scope_hex: [64]u8 = undefined;
+    if (expected_scope) |target| {
+        const digits = "0123456789abcdef";
+        for (target.bytes, 0..) |b, i| {
+            expected_scope_hex[i * 2] = digits[b >> 4];
+            expected_scope_hex[i * 2 + 1] = digits[b & 0x0f];
+        }
+    }
+
     var got_upgrade = false;
     var got_connection = false;
     var got_accept = false;
     var got_proto = false;
+    var got_scope = false;
 
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -165,6 +231,11 @@ pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []cons
             if (got_proto) return error.UpgradeRejected;
             if (!std.mem.eql(u8, val, subprotocol)) return error.UpgradeRejected;
             got_proto = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "X-Octoii-Relay-Scope")) {
+            if (expected_scope == null) return error.UpgradeRejected;
+            if (got_scope) return error.UnsupportedCapability;
+            if (!std.mem.eql(u8, val, expected_scope_hex[0..64])) return error.UnsupportedCapability;
+            got_scope = true;
         } else if (std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Extensions")) {
             // RFC-0004: Disable message compression / extensions.
             if (val.len > 0) return error.UpgradeRejected;
@@ -173,6 +244,9 @@ pub fn validateUpgradeResponse(header_block: []const u8, expected_accept: []cons
 
     if (!got_upgrade or !got_connection or !got_accept or !got_proto) {
         return error.UpgradeRejected;
+    }
+    if (expected_scope != null and !got_scope) {
+        return error.UnsupportedCapability;
     }
 }
 

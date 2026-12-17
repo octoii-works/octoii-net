@@ -8,8 +8,11 @@ const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const liveness_mod = @import("../routing/liveness.zig");
 const recovery = @import("../routing/recovery.zig");
+const contact_sync = @import("../routing/contact_sync.zig");
 const cmd = @import("../runtime/cmd.zig");
+const async_ops = @import("../runtime/async_ops.zig");
 const relay = @import("../transport/relay_client.zig");
+const relay_control = @import("../transport/relay_control.zig");
 const openssl = @import("../transport/openssl.zig");
 const net_if = @import("../transport/net_if.zig");
 const ice = @import("../ice/agent.zig");
@@ -560,6 +563,36 @@ pub fn updateDirectAddress(st: *EndpointState, peer: PeerId, role: @FieldType(Re
     route.choose(.relay, .address_changed);
 }
 
+pub const SessionMode = union(enum) {
+    static: void,
+    managed_host: void,
+    scoped_dialer: PeerId,
+};
+
+pub const RelayContactsSyncResult = struct {
+    listener_generation: u64,
+    bound_lease_id: u64,
+    applied_revision: u64,
+    contact_count: u16,
+};
+
+pub const SyncDoneFn = *const fn (*EndpointState, async_ops.OpId, ?RelayContactsSyncResult, ?anyerror) void;
+
+pub const SyncWaiter = struct {
+    ready: std.Io.Event = .unset,
+    result: ?RelayContactsSyncResult = null,
+    failure: ?anyerror = null,
+};
+
+pub const SyncTarget = union(enum) {
+    none,
+    sync: *SyncWaiter,
+    async_op: struct {
+        op_id: async_ops.OpId,
+        done_fn: SyncDoneFn,
+    },
+};
+
 pub const RelayPeerSlot = struct {
     peer: PeerId,
     initial: path.Kind,
@@ -573,6 +606,9 @@ pub const PendingAttemptResult = union(enum) {
     succeeded: struct {
         token: u64,
         client: *relay.Client,
+        control: ?*relay.Client = null,
+        bound_lease_id: u64 = 0,
+        max_contacts: u32 = 0,
         registration: ?*RelayRegistration = null,
     },
     failed: struct {
@@ -584,6 +620,7 @@ pub const PendingAttemptResult = union(enum) {
 pub const RelaySession = struct {
     // Protected by client_init_mutex, except for atomics & Reactor-owned steady-state fields.
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
+    mode: SessionMode = .{ .static = {} },
     status: recovery.Status = .{},
     network_epoch: std.atomic.Value(u64) = .init(0),
     role: relay.Role = .listener,
@@ -606,6 +643,12 @@ pub const RelaySession = struct {
     recovery_network_epoch: u64 = 0,
     backoff_timer_reserved: bool = false,
     active_client: ?*relay.Client = null,
+    active_control: ?*relay.Client = null,
+    contact_sync: ?contact_sync.Machine = null,
+    next_sync_token: u64 = 1,
+    active_sync_token: u64 = 0,
+    active_sync_target: SyncTarget = .none,
+    pending_ctrl_tx_buf: ?[]u8 = null,
     reactor_wss_gen: u64 = 0,
     reactor_epoch: u64 = 0,
     ping_deadline_ns: i96 = 0,
@@ -625,6 +668,21 @@ pub const RelaySession = struct {
         return null;
     }
 
+    pub fn settleActiveSync(self: *RelaySession, ep: *EndpointState, res: ?RelayContactsSyncResult, err: ?anyerror) void {
+        const target = self.active_sync_target;
+        self.active_sync_target = .none;
+        self.active_sync_token = 0;
+        switch (target) {
+            .none => {},
+            .sync => |w| {
+                w.result = res;
+                w.failure = err;
+                w.ready.set(ep.io);
+            },
+            .async_op => |ao| ao.done_fn(ep, ao.op_id, res, err),
+        }
+    }
+
     pub fn detachAndFree(self: *RelaySession, ep: *EndpointState) void {
         const alloc = ep.allocator();
         ep.relay_session_atomic.store(null, .release);
@@ -637,9 +695,22 @@ pub const RelaySession = struct {
             self.backoff_timer_reserved = false;
             ep.tracker.releaseTimer();
         }
+        if (self.contact_sync) |*cs| {
+            _ = cs.onTransportLost();
+        }
+        self.settleActiveSync(ep, null, error.EndpointClosed);
+        if (self.pending_ctrl_tx_buf) |b| {
+            self.pending_ctrl_tx_buf = null;
+            alloc.free(b);
+        }
         _ = self.recovery_machine.onShutdown();
         self.status = self.recovery_machine.status;
+        if (self.contact_sync) |*cs| self.status.managed_contacts = cs.status();
         self.pending_liveness_flushes.clear();
+        if (self.active_control) |ctrl| {
+            self.active_control = null;
+            ctrl.close();
+        }
         if (self.active_client) |cli| {
             self.active_client = null;
             cli.close();
@@ -648,11 +719,9 @@ pub const RelaySession = struct {
             .succeeded => |res| {
                 self.pending_result = .none;
                 self.has_pending_recovery_event.store(false, .release);
+                if (res.control) |ctrl| ctrl.close();
                 res.client.close();
-                if (res.registration) |reg| {
-                    reg.failure = error.EndpointClosed;
-                    reg.ready.set(ep.io);
-                }
+                if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
             },
             .failed => {
                 self.pending_result = .none;
@@ -745,10 +814,28 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
 /// - reclaims idle routes (`active_refs == 0`) after `ephemeral_idle_ttl_ms`,
 /// - reclaims routes that never established a connection after `Limits.dial_timeout_ms`,
 /// - probes quiet established routes (`active_refs > 0`) using `ephemeral_liveness_quiet_ms`
+pub const RelayAttachDoneFn = *const fn (*EndpointState, async_ops.OpId, ?anyerror) void;
+
 pub const RelayRegistration = struct {
     config: relay.Config,
     ready: std.Io.Event = .unset,
     failure: ?anyerror = null,
+    async_op_id: ?async_ops.OpId = null,
+    async_done: ?RelayAttachDoneFn = null,
+    owned_config: ?SavedRelay = null,
+
+    pub fn finish(self: *RelayRegistration, ep: *EndpointState, err: ?anyerror) void {
+        if (self.async_op_id) |op_id| {
+            const cb = self.async_done.?;
+            const alloc = ep.allocator();
+            if (self.owned_config) |oc| oc.deinit(alloc);
+            alloc.destroy(self);
+            cb(ep, op_id, err);
+        } else {
+            self.failure = err;
+            self.ready.set(ep.io);
+        }
+    }
 };
 
 pub fn matchesActiveClientCidLocked(cl: *const ClientEngine, peer: PeerId, hdr: path.QuicHeader) bool {
@@ -978,24 +1065,57 @@ test "relay configuration copy unwinds every allocation failure" {
     }.run, .{});
 }
 
+const OpenedAttempt = struct {
+    client: *relay.Client,
+    control: ?*relay.Client = null,
+    bound_lease_id: u64 = 0,
+    max_contacts: u32 = 0,
+};
+
+fn openAttemptForMode(ep: *EndpointState, mode: SessionMode, config: relay.Config) !OpenedAttempt {
+    const req_if = ep.path_policy.requiredInterface();
+    return switch (mode) {
+        .static => .{
+            .client = try relay.Client.openCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if),
+        },
+        .managed_host => blk: {
+            const pair = try relay.Client.openManagedHostPairCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if);
+            break :blk .{
+                .client = pair.data,
+                .control = pair.control,
+                .bound_lease_id = pair.bound_lease_id,
+                .max_contacts = pair.max_contacts,
+            };
+        },
+        .scoped_dialer => |target| .{
+            .client = try relay.Client.openWithModeCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, req_if, .{ .scoped_dialer = target }, null),
+        },
+    };
+}
+
 // The first registration borrows its caller's strings only until ready.
 // Retries own a budgeted copy and execute serially on the original worker.
-pub fn openFirstRelay(ep: *EndpointState, config: relay.Config, saved: *?SavedRelay) !*relay.Client {
+fn openFirstRelayForMode(ep: *EndpointState, mode: SessionMode, config: relay.Config, saved: *?SavedRelay) !OpenedAttempt {
     defer ep.tracker.releaseTimer();
     defer ep.tracker.releaseWorker();
     if (config.reconnect != null) saved.* = try SavedRelay.init(ep.allocator(), config);
-    return relay.Client.openCancelablePinned(ep.allocator(), ep.io, config, &ep.cert_bundle, &ep.closing, ep.path_policy.requiredInterface());
+    return openAttemptForMode(ep, mode, config);
 }
 
-/// Wake any caller blocked in `attachRelay`/`attachRelayPeers` waiting for the Reactor to
-/// adopt a pending registration result if shutdown stopped the Reactor before adoption ran.
-/// Must be called after `reactor_group.cancel` and `group.cancel` have joined.
+/// Wake any caller blocked in `attachRelay`/`attachRelayPeers`/`attachRelayHost`/`attachRelayDialer`
+/// waiting for the Reactor to adopt a pending registration result if shutdown stopped the Reactor
+/// before adoption ran. Must be called after `reactor_group.cancel` and `group.cancel` have joined.
 pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
     ep.client_init_mutex.lockUncancelable(ep.io);
     defer ep.client_init_mutex.unlock(ep.io);
     const session = ep.relay_session orelse return;
+    if (session.contact_sync) |*cs| {
+        _ = cs.onTransportLost();
+    }
+    session.settleActiveSync(ep, null, error.EndpointClosed);
     _ = session.recovery_machine.onShutdown();
     session.status = session.recovery_machine.status;
+    if (session.contact_sync) |*cs| session.status.managed_contacts = cs.status();
     if (session.backoff_timer_reserved) {
         session.backoff_timer_reserved = false;
         ep.tracker.releaseTimer();
@@ -1004,11 +1124,9 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
         .succeeded => |res| {
             session.pending_result = .none;
             session.has_pending_recovery_event.store(false, .release);
+            if (res.control) |ctrl| ctrl.close();
             res.client.close();
-            if (res.registration) |reg| {
-                reg.failure = error.EndpointClosed;
-                reg.ready.set(ep.io);
-            }
+            if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
         },
         .failed => {
             session.pending_result = .none;
@@ -1019,7 +1137,8 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
 }
 
 /// Short-lived off-Reactor worker for the initial WSS TCP+TLS+WS handshake & `0x01`
-/// registration. Hands the registered `*relay.Client` to the single per-Endpoint Reactor
+/// (or managed `0x10`/`0x01`/`0x11`) registration. Hands the registered `*relay.Client`
+/// (and optional `*relay.Client` control channel) to the single per-Endpoint Reactor
 /// and exits immediately (zero steady-state relay worker thread).
 pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
     const io = ep.io;
@@ -1027,14 +1146,13 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
     defer ep.tracker.releaseWorker();
 
     var saved: ?SavedRelay = null;
-    const client = openFirstRelay(ep, registration.config, &saved) catch |err| {
+    const opened = openFirstRelayForMode(ep, session.mode, registration.config, &saved) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (ep.relay_session == session) ep.relay_session = null;
         session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
         if (saved) |copy| copy.deinit(ep.allocator());
-        registration.failure = err;
-        registration.ready.set(io);
+        registration.finish(ep, err);
         return;
     };
 
@@ -1043,16 +1161,19 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
         if (ep.relay_session == session) ep.relay_session = null;
         session.detachAndFree(ep);
         ep.client_init_mutex.unlock(io);
-        client.close();
+        if (opened.control) |ctrl| ctrl.close();
+        opened.client.close();
         if (saved) |copy| copy.deinit(ep.allocator());
-        registration.failure = error.EndpointClosed;
-        registration.ready.set(io);
+        registration.finish(ep, error.EndpointClosed);
         return;
     }
     session.saved = saved;
     session.pending_result = .{ .succeeded = .{
         .token = recovery.Machine.initial_attempt_token,
-        .client = client,
+        .client = opened.client,
+        .control = opened.control,
+        .bound_lease_id = opened.bound_lease_id,
+        .max_contacts = opened.max_contacts,
         .registration = registration,
     } };
     session.has_pending_recovery_event.store(true, .release);
@@ -1073,11 +1194,14 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
     defer ep.tracker.releaseWorker(); // TCP connect helper budget
     defer ep.tracker.releaseWorker(); // this worker task budget
 
-    const maybe_client = relay.Client.openCancelablePinned(ep.allocator(), io, cfg, &ep.cert_bundle, &ep.closing, ep.path_policy.requiredInterface()) catch |err| {
+    const opened = openAttemptForMode(ep, session.mode, cfg) catch |err| {
         ep.client_init_mutex.lockUncancelable(io);
         if (!ep.isClosing()) {
             switch (session.pending_result) {
-                .succeeded => |old| old.client.close(),
+                .succeeded => |old| {
+                    if (old.control) |ctrl| ctrl.close();
+                    old.client.close();
+                },
                 .failed, .none => {},
             }
             session.pending_result = .{ .failed = .{ .token = token, .err = err } };
@@ -1091,16 +1215,23 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
     ep.client_init_mutex.lockUncancelable(io);
     if (ep.isClosing()) {
         ep.client_init_mutex.unlock(io);
-        maybe_client.close();
+        if (opened.control) |ctrl| ctrl.close();
+        opened.client.close();
         return;
     }
     switch (session.pending_result) {
-        .succeeded => |old| old.client.close(),
+        .succeeded => |old| {
+            if (old.control) |ctrl| ctrl.close();
+            old.client.close();
+        },
         .failed, .none => {},
     }
     session.pending_result = .{ .succeeded = .{
         .token = token,
-        .client = maybe_client,
+        .client = opened.client,
+        .control = opened.control,
+        .bound_lease_id = opened.bound_lease_id,
+        .max_contacts = opened.max_contacts,
         .registration = null,
     } };
     session.has_pending_recovery_event.store(true, .release);
@@ -1328,6 +1459,7 @@ fn drawJitterByte(ep: *EndpointState) u8 {
 fn syncRecoveryStatus(ep: *EndpointState, session: *RelaySession) void {
     ep.client_init_mutex.lockUncancelable(ep.io);
     session.status = session.recovery_machine.status;
+    session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
     ep.client_init_mutex.unlock(ep.io);
 }
 
@@ -1452,32 +1584,51 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                     .install_client => |ic| {
                         installed = true;
                         out.needs_immediate_next = true;
+                        if (session.active_control) |old_ctrl| {
+                            session.active_control = null;
+                            old_ctrl.close();
+                        }
                         if (session.active_client) |old| old.close();
+                        if (session.pending_ctrl_tx_buf) |b| {
+                            session.pending_ctrl_tx_buf = null;
+                            ep.allocator().free(b);
+                        }
                         if (session.ping_deadline_ns != 0) {
                             session.ping_deadline_ns = 0;
                             ep.tracker.releaseTimer();
                         }
                         syncBackoffTimerBudget(ep, session);
                         res.client.prepareNonBlockForReactor();
+                        if (res.control) |ctrl| ctrl.prepareNonBlockForReactor();
+                        if (session.contact_sync) |*cs| {
+                            switch (cs.onBound(ic.generation, res.bound_lease_id, res.max_contacts)) {
+                                .complete_err => |ce| {
+                                    if (ce.op_token == session.active_sync_token) {
+                                        session.settleActiveSync(ep, null, ce.err);
+                                    }
+                                },
+                                .complete_ok, .none => {},
+                            }
+                        }
                         ep.client_init_mutex.lockUncancelable(io);
                         activateRelay(ep, session, ic.initial, ic.generation);
                         const epoch = session.network_epoch.load(.acquire);
                         session.status = session.recovery_machine.status;
+                        session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
                         session.active_client = res.client;
+                        session.active_control = res.control;
                         session.reactor_wss_gen = ic.generation;
                         session.reactor_epoch = epoch;
                         session.recovery_network_epoch = epoch;
                         session.tx_stall_deadline_ns = 0;
                         session.pending_liveness_flushes.clear();
                         ep.client_init_mutex.unlock(io);
-                        if (res.registration) |reg| reg.ready.set(io);
+                        if (res.registration) |reg| reg.finish(ep, null);
                     },
                     .discard_client => {
+                        if (res.control) |ctrl| ctrl.close();
                         res.client.close();
-                        if (res.registration) |reg| {
-                            reg.failure = error.EndpointClosed;
-                            reg.ready.set(io);
-                        }
+                        if (res.registration) |reg| reg.finish(ep, error.EndpointClosed);
                     },
                     .mark_link_lost, .start_attempt => unreachable,
                 };
@@ -1536,6 +1687,24 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
 /// routes, schedule off-Reactor ICE cleanup, and return the next backoff deadline (if any).
 pub fn handleRelayLinkFailureOnReactor(ep: *EndpointState, session: *RelaySession, failure: anyerror, now_ns: i96) ?i96 {
     ep.assertReactorWriter();
+    if (session.active_control) |ctrl| {
+        session.active_control = null;
+        ctrl.close();
+    }
+    if (session.pending_ctrl_tx_buf) |b| {
+        session.pending_ctrl_tx_buf = null;
+        ep.allocator().free(b);
+    }
+    if (session.contact_sync) |*cs| {
+        switch (cs.onTransportLost()) {
+            .complete_err => |ce| {
+                if (ce.op_token == session.active_sync_token) {
+                    session.settleActiveSync(ep, null, ce.err);
+                }
+            },
+            .complete_ok, .none => {},
+        }
+    }
     if (session.active_client) |cli| {
         session.active_client = null;
         cli.close();
@@ -1958,6 +2127,40 @@ fn dispatchRelayEventOnReactor(
     switch (event) {
         .packet => |pkt| {
             if (pkt.data.len > 2048) return;
+            // Managed Host dynamic ephemeral ingress (`octoii-relay-control.v1` + `octoii-relay.v1`):
+            // permits ONLY currently applied non-revoked contacts with non-zero dialer route_id.
+            // Contact grant permits QUIC handshake delivery only; application ALPN admission still applies.
+            if (session.mode == .managed_host) {
+                if (pkt.route_id == 0 or session.role != .listener) return;
+                const cs = &(session.contact_sync orelse return);
+                if (!cs.isAppliedContact(pkt.peer)) return;
+                if (ep.isPeerRevoked(pkt.peer)) return;
+                const l = session.listener orelse return;
+                l.mutex.lockUncancelable(io);
+                defer l.mutex.unlock(io);
+                if (ep.isClosing() or l.active_relay_gen != wss_gen) return;
+                if (probe.isProbe(pkt.data)) {
+                    if (findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen)) |r| {
+                        handleEphemeralProbeLocked(l, r, pkt.data, now_ns);
+                    }
+                    return;
+                }
+                const managed_logical: std.Io.net.IpAddress = if (l.port.family == .ip6)
+                    .{ .ip6 = .loopback(2) }
+                else
+                    .{ .ip4 = .loopback(2) };
+                const maybe_r: ?*EphemeralRelayRoute = findExistingEphemeralRouteLocked(l, pkt.peer, pkt.route_id, wss_gen) orelse
+                    (findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, managed_logical, now_ns) catch null);
+                if (maybe_r) |r| {
+                    if (r.receiveRelay()) {
+                        if (r.liveness.phase == .idle) r.last_activity_ns = now_ns;
+                        _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
+                        l.io_progress_seq +%= 1;
+                        l.cond.broadcast(io);
+                    }
+                }
+                return;
+            }
             const slot = session.findPeerSlot(pkt.peer) orelse return;
 
             // Dynamic v1 ephemeral dialer route (`src_route_id != 0`):
@@ -2061,6 +2264,659 @@ fn dispatchRelayEventOnReactor(
             ep.scheduleDrainIceOffReactor();
         },
     }
+}
+
+// ===========================================================================
+// RFC-0004 F1: Host-Managed Contact Control & Scoped Dialer Runtime
+// ===========================================================================
+
+/// Synchronously attach a managed Host (`octoii-relay-control.v1` + bound `octoii-relay.v1`
+/// listener) with ZERO initial peer tuples and ZERO initial contacts.
+pub fn attachRelayHost(st: *EndpointState, config: relay.Config) !void {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .listener) return error.InvalidConfig;
+    }
+    relay_cfg.role = .listener;
+    var registration = RelayRegistration{ .config = relay_cfg };
+    try startManagedHostSession(st, relay_cfg, &registration);
+    registration.ready.waitUncancelable(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (registration.failure) |err| return err;
+}
+
+/// Non-blocking start for `submitAttachRelayHost` (allocates owned `RelayRegistration` +
+/// `SavedRelay` so caller's config strings need not outlive submission).
+pub fn startAttachRelayHostAsync(
+    st: *EndpointState,
+    config: relay.Config,
+    op_id: async_ops.OpId,
+    done_fn: RelayAttachDoneFn,
+) !void {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .listener) return error.InvalidConfig;
+    }
+    relay_cfg.role = .listener;
+
+    const alloc = st.allocator();
+    const owned_cfg = try SavedRelay.init(alloc, relay_cfg);
+    errdefer owned_cfg.deinit(alloc);
+    const reg = try alloc.create(RelayRegistration);
+    errdefer alloc.destroy(reg);
+    reg.* = .{
+        .config = owned_cfg.config,
+        .async_op_id = op_id,
+        .async_done = done_fn,
+        .owned_config = owned_cfg,
+    };
+    try startManagedHostSession(st, owned_cfg.config, reg);
+}
+
+fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registration: *RelayRegistration) !void {
+    try path_policy.checkRelayAttach(st.path_policy, false, false, false);
+    if (relay_cfg.reconnect) |policy| try policy.validate();
+    const family = std.meta.activeTag(relay_cfg.address);
+    const listener = st.listener orelse try lifecycle.startRelayOnlyListener(st, family);
+
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (st.relay_session != null) return error.RelayAlreadyAttached;
+
+    listener.mutex.lockUncancelable(st.io);
+    defer listener.mutex.unlock(st.io);
+    if (listener.connections.items.len != 0 or listener.pending.items.len != 0) return error.PortBusy;
+
+    const alloc = st.allocator();
+    const session = try alloc.create(RelaySession);
+    errdefer alloc.destroy(session);
+
+    session.* = .{
+        .service_address = relay_cfg.address,
+        .mode = .{ .managed_host = {} },
+        .role = .listener,
+        .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
+        .contact_sync = contact_sync.Machine.init(st.id.peerId()),
+        .listener = listener,
+        .client = null,
+        .strict_routes = true,
+        .listener_routes = &.{},
+        .client_routes = &.{},
+        .route_storage = &.{},
+        .peers = &.{},
+    };
+    session.status.managed_contacts = session.contact_sync.?.status();
+
+    try st.tracker.reserveWorker();
+    errdefer st.tracker.releaseWorker();
+    try st.tracker.reserveWorker();
+    errdefer st.tracker.releaseWorker();
+    try st.tracker.reserveTimer();
+    errdefer st.tracker.releaseTimer();
+
+    listener.port.routes = &.{};
+    listener.port.strict_routes = true;
+    listener.port.relay_wake.store(&st.reactor_wake, .release);
+    st.relay_wake_sig.store(&st.reactor_wake, .release);
+    errdefer {
+        st.relay_wake_sig.store(null, .release);
+        listener.port.relay_wake.store(null, .release);
+        listener.port.strict_routes = !st.path_policy.allow_direct;
+    }
+
+    try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, registration });
+    st.relay_session = session;
+    st.reactor_wake.signal();
+}
+
+/// Synchronously attach a scoped managed dialer (`X-Octoii-Relay-Target` + mandatory
+/// `X-Octoii-Relay-Scope` confirmation on 101) targeting a single Host `PeerId`.
+pub fn attachRelayDialer(st: *EndpointState, config: relay.Config, target: PeerId) !void {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .dialer) return error.InvalidConfig;
+    }
+    relay_cfg.role = .dialer;
+    var registration = RelayRegistration{ .config = relay_cfg };
+    try startScopedDialerSession(st, relay_cfg, target, &registration);
+    registration.ready.waitUncancelable(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (registration.failure) |err| return err;
+}
+
+/// Non-blocking start for `submitAttachRelayDialer`.
+pub fn startAttachRelayDialerAsync(
+    st: *EndpointState,
+    config: relay.Config,
+    target: PeerId,
+    op_id: async_ops.OpId,
+    done_fn: RelayAttachDoneFn,
+) !void {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    var relay_cfg = config;
+    if (relay_cfg.role) |r| {
+        if (r != .dialer) return error.InvalidConfig;
+    }
+    relay_cfg.role = .dialer;
+
+    const alloc = st.allocator();
+    const owned_cfg = try SavedRelay.init(alloc, relay_cfg);
+    errdefer owned_cfg.deinit(alloc);
+    const reg = try alloc.create(RelayRegistration);
+    errdefer alloc.destroy(reg);
+    reg.* = .{
+        .config = owned_cfg.config,
+        .async_op_id = op_id,
+        .async_done = done_fn,
+        .owned_config = owned_cfg,
+    };
+    try startScopedDialerSession(st, owned_cfg.config, target, reg);
+}
+
+fn startScopedDialerSession(
+    st: *EndpointState,
+    relay_cfg: relay.Config,
+    target: PeerId,
+    registration: *RelayRegistration,
+) !void {
+    try path_policy.checkRelayAttach(st.path_policy, false, false, false);
+    if (relay_cfg.reconnect) |policy| try policy.validate();
+    if (st.isPeerRevoked(target)) return error.PeerRevoked;
+    if (target.eql(st.id.peerId())) return error.InvalidRoute;
+
+    const family = std.meta.activeTag(relay_cfg.address);
+    const logical: std.Io.net.IpAddress = if (family == .ip6)
+        .{ .ip6 = .loopback(1) }
+    else
+        .{ .ip4 = .loopback(1) };
+    const eng = try ensureClientEngine(st, family);
+
+    st.client_init_mutex.lockUncancelable(st.io);
+    defer st.client_init_mutex.unlock(st.io);
+    if (st.isClosing()) return error.EndpointClosed;
+    if (st.relay_session != null) return error.RelayAlreadyAttached;
+    if (st.client_v4 != null and st.client_v6 != null) return error.PortBusy;
+
+    eng.mutex.lockUncancelable(st.io);
+    defer eng.mutex.unlock(st.io);
+    if (eng.connections.items.len != 0 or eng.pending_dials.items.len != 0) return error.PortBusy;
+
+    const alloc = st.allocator();
+    const session = try alloc.create(RelaySession);
+    errdefer alloc.destroy(session);
+
+    const route_storage = try alloc.alloc(path.Route, 1);
+    errdefer alloc.free(route_storage);
+    route_storage[0] = .{
+        .logical = logical,
+        .peer = target,
+        .active = .relay,
+        .failed = true,
+        .tracker = &st.tracker,
+    };
+    if (!route_storage[0].reserveControlBudget(probe.size)) return error.ResourceExhausted;
+    errdefer route_storage[0].releaseControlBudget();
+
+    const ptrs = try alloc.alloc(*path.Route, 1);
+    errdefer alloc.free(ptrs);
+    ptrs[0] = &route_storage[0];
+
+    const peer_slots = try alloc.alloc(RelayPeerSlot, 1);
+    errdefer alloc.free(peer_slots);
+    peer_slots[0] = .{
+        .peer = target,
+        .initial = .relay,
+        .listener_route = null,
+        .client_route = &route_storage[0],
+    };
+
+    session.* = .{
+        .service_address = relay_cfg.address,
+        .mode = .{ .scoped_dialer = target },
+        .role = .dialer,
+        .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
+        .listener = null,
+        .client = eng,
+        .strict_routes = true,
+        .listener_routes = &.{},
+        .client_routes = ptrs,
+        .route_storage = route_storage,
+        .peers = peer_slots,
+    };
+
+    try st.tracker.reserveWorker();
+    errdefer st.tracker.releaseWorker();
+    try st.tracker.reserveWorker();
+    errdefer st.tracker.releaseWorker();
+    try st.tracker.reserveTimer();
+    errdefer st.tracker.releaseTimer();
+
+    eng.port.routes = ptrs;
+    eng.port.strict_routes = true;
+    eng.port.relay_wake.store(&st.reactor_wake, .release);
+    st.relay_wake_sig.store(&st.reactor_wake, .release);
+    errdefer {
+        st.relay_wake_sig.store(null, .release);
+        eng.port.relay_wake.store(null, .release);
+        eng.port.routes = &.{};
+        eng.port.strict_routes = !st.path_policy.allow_direct;
+    }
+
+    try st.group.concurrent(st.io, relayConnectInitialWorker, .{ st, session, registration });
+    st.relay_session = session;
+    st.reactor_wake.signal();
+}
+
+/// Synchronously reconcile a bounded desired contact snapshot on a managed Host.
+/// Runs the exact same `contact_sync.Machine` transition on the single per-Endpoint Reactor.
+pub fn syncRelayContacts(
+    st: *EndpointState,
+    revision: u64,
+    contacts: []const PeerId,
+    opts: types.IoOptions,
+) !RelayContactsSyncResult {
+    if (!st.beginOp()) return error.EndpointClosed;
+    defer st.endOp();
+    if (opts.cancel) |tok| {
+        if (tok.isCanceled()) return error.Canceled;
+    }
+    const timeout_ns: i96 = @as(i96, opts.timeout_ms orelse 5000) * std.time.ns_per_ms;
+
+    var waiter = SyncWaiter{};
+    const SubmitSyncCmd = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        revision: u64,
+        contacts: []const PeerId,
+        timeout_ns: i96,
+        waiter: *SyncWaiter,
+        token_out: u64 = 0,
+        fn exec(node: *cmd.CmdNode) void {
+            const op: *@This() = @fieldParentPtr("node", node);
+            op.token_out = submitSyncContactsInternalOnReactor(
+                op.ep,
+                op.revision,
+                op.contacts,
+                op.timeout_ns,
+                .{ .sync = op.waiter },
+            );
+        }
+    };
+    var sc = SubmitSyncCmd{
+        .node = .{ .exec = SubmitSyncCmd.exec },
+        .ep = st,
+        .revision = revision,
+        .contacts = contacts,
+        .timeout_ns = timeout_ns,
+        .waiter = &waiter,
+    };
+    if (!st.submitReactorCmd(&sc.node)) return error.EndpointClosed;
+
+    while (!waiter.ready.isSet()) {
+        if (opts.cancel) |tok| {
+            if (tok.isCanceled()) {
+                const CancelSyncCmd = struct {
+                    node: cmd.CmdNode,
+                    ep: *EndpointState,
+                    token: u64,
+                    fn exec(node: *cmd.CmdNode) void {
+                        const op: *@This() = @fieldParentPtr("node", node);
+                        cancelSyncTokenOnReactor(op.ep, op.token);
+                    }
+                };
+                var cc = CancelSyncCmd{
+                    .node = .{ .exec = CancelSyncCmd.exec },
+                    .ep = st,
+                    .token = sc.token_out,
+                };
+                _ = st.submitReactorCmd(&cc.node);
+                waiter.ready.waitUncancelable(st.io);
+                break;
+            }
+        }
+        waiter.ready.waitTimeout(st.io, .{ .duration = .fromMilliseconds(10) }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.Canceled => {
+                const CancelSyncCmd = struct {
+                    node: cmd.CmdNode,
+                    ep: *EndpointState,
+                    token: u64,
+                    fn exec(node: *cmd.CmdNode) void {
+                        const op: *@This() = @fieldParentPtr("node", node);
+                        cancelSyncTokenOnReactor(op.ep, op.token);
+                    }
+                };
+                var cc = CancelSyncCmd{
+                    .node = .{ .exec = CancelSyncCmd.exec },
+                    .ep = st,
+                    .token = sc.token_out,
+                };
+                _ = st.submitReactorCmd(&cc.node);
+                waiter.ready.waitUncancelable(st.io);
+                return error.Canceled;
+            },
+        };
+    }
+    if (waiter.failure) |err| return err;
+    return waiter.result orelse error.ConnectionLost;
+}
+
+/// Reactor-only entrypoint for `async_api.submitSyncRelayContacts`.
+/// Returns the internal `op_token` (`0` if settled immediately) for later `cancelSyncTokenOnReactor`.
+pub fn submitSyncContactsOnReactor(
+    ep: *EndpointState,
+    op_id: async_ops.OpId,
+    revision: u64,
+    contacts: []const PeerId,
+    timeout_ns: i96,
+    done_fn: SyncDoneFn,
+) u64 {
+    return submitSyncContactsInternalOnReactor(
+        ep,
+        revision,
+        contacts,
+        timeout_ns,
+        .{ .async_op = .{ .op_id = op_id, .done_fn = done_fn } },
+    );
+}
+
+fn settleTargetDirect(ep: *EndpointState, target: SyncTarget, res: ?RelayContactsSyncResult, err: ?anyerror) void {
+    switch (target) {
+        .none => {},
+        .sync => |w| {
+            w.result = res;
+            w.failure = err;
+            w.ready.set(ep.io);
+        },
+        .async_op => |ao| ao.done_fn(ep, ao.op_id, res, err),
+    }
+}
+
+fn submitSyncContactsInternalOnReactor(
+    ep: *EndpointState,
+    revision: u64,
+    contacts: []const PeerId,
+    timeout_ns: i96,
+    target: SyncTarget,
+) u64 {
+    ep.assertReactorWriter();
+    const session = ep.relay_session_atomic.load(.acquire) orelse {
+        settleTargetDirect(ep, target, null, error.NotBound);
+        return 0;
+    };
+    const cs = &(session.contact_sync orelse {
+        settleTargetDirect(ep, target, null, error.UnsupportedCapability);
+        return 0;
+    });
+    const ctrl = session.active_control orelse {
+        settleTargetDirect(ep, target, null, error.NotBound);
+        return 0;
+    };
+    const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    const token = session.next_sync_token;
+    session.next_sync_token +%= 1;
+    if (session.next_sync_token == 0) session.next_sync_token = 1;
+
+    const outcome = cs.onSubmitSync(token, revision, contacts, now_ns, timeout_ns) catch |err| {
+        syncRecoveryStatus(ep, session);
+        settleTargetDirect(ep, target, null, err);
+        return 0;
+    };
+    syncRecoveryStatus(ep, session);
+
+    switch (outcome) {
+        .already_applied => |aa| {
+            settleTargetDirect(ep, target, .{
+                .listener_generation = aa.listener_generation,
+                .bound_lease_id = aa.bound_lease_id,
+                .applied_revision = aa.applied_revision,
+                .contact_count = aa.contact_count,
+            }, null);
+            return 0;
+        },
+        .send_sync => |ss| {
+            session.active_sync_token = token;
+            session.active_sync_target = target;
+            // Encode 0x12 CTRL_SYNC_CONTACTS into bounded frame buffer and queue non-blockingly.
+            const desired = cs.desiredContacts();
+            const frame_len = relay_control.sync_header_bytes + desired.len * 32;
+            const alloc = ep.allocator();
+            const buf = alloc.alloc(u8, frame_len) catch {
+                _ = cs.onCancel(token);
+                syncRecoveryStatus(ep, session);
+                session.settleActiveSync(ep, null, error.OutOfMemory);
+                return 0;
+            };
+            const wire = relay_control.encodeSyncContacts(buf, ss.request_id, ss.lease_id, ss.revision, desired) catch |err| {
+                alloc.free(buf);
+                _ = cs.onCancel(token);
+                syncRecoveryStatus(ep, session);
+                session.settleActiveSync(ep, null, err);
+                return 0;
+            };
+            if (session.pending_ctrl_tx_buf) |old_b| {
+                session.pending_ctrl_tx_buf = null;
+                alloc.free(old_b);
+            }
+            if (ctrl.queueControlFrameNonBlock(wire)) |_| {
+                alloc.free(buf);
+            } else |err| switch (err) {
+                error.WouldBlock => {
+                    // Stage bounded 1-slot control frame until `POLLOUT` clears.
+                    session.pending_ctrl_tx_buf = buf;
+                },
+                else => {
+                    alloc.free(buf);
+                    _ = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+                    return 0;
+                },
+            }
+            return token;
+        },
+    }
+}
+
+pub fn cancelSyncTokenOnReactor(ep: *EndpointState, token: u64) void {
+    ep.assertReactorWriter();
+    if (token == 0) return;
+    const session = ep.relay_session_atomic.load(.acquire) orelse return;
+    const cs = &(session.contact_sync orelse return);
+    switch (cs.onCancel(token)) {
+        .complete_err => |ce| {
+            syncRecoveryStatus(ep, session);
+            if (ce.op_token == session.active_sync_token) {
+                session.settleActiveSync(ep, null, ce.err);
+            }
+        },
+        .complete_ok, .none => {},
+    }
+}
+
+/// Immediately detach and close ephemeral Relay routes belonging to peers no longer present
+/// in the Host's confirmed applied contact set, preserving all kept contacts and sibling
+/// multi-dialer routes untouched!
+fn pruneRemovedContactsOnHost(ep: *EndpointState, session: *RelaySession, cs: *const contact_sync.Machine) void {
+    const l = session.listener orelse return;
+    const io = ep.io;
+    var detached_eph: [max_ephemeral_routes_cap]*EphemeralRelayRoute = undefined;
+    var detached_len: usize = 0;
+
+    l.mutex.lockUncancelable(io);
+    var ei: usize = 0;
+    while (ei < l.ephemeral_routes.items.len) {
+        const r = l.ephemeral_routes.items[ei];
+        if (!cs.isAppliedContact(r.peer)) {
+            if (r.ice_checks != null) detachEphemeralIceLocked(ep, r, .address_changed);
+            r.stopProbing();
+            r.detached = true;
+            r.failed = true;
+            r.clearPackets();
+            r.releaseControlBudget();
+            closePendingForEphemeralLocked(ep, l, r);
+            if (!ep.isClosing()) {
+                for (l.connections.items) |conn| {
+                    if (conn.ephemeral_route == r) conn.closeLocked(error.ConnectionLost, false);
+                }
+            }
+            _ = l.ephemeral_routes.swapRemove(ei);
+            if (detached_len < detached_eph.len) {
+                detached_eph[detached_len] = r;
+                detached_len += 1;
+            } else {
+                r.release();
+            }
+        } else {
+            ei += 1;
+        }
+    }
+    if (detached_len > 0) {
+        l.io_progress_seq +%= 1;
+        l.cond.broadcast(io);
+    }
+    l.mutex.unlock(io);
+
+    for (detached_eph[0..detached_len]) |r| r.release();
+}
+
+/// Steady-state Reactor step for the managed Host `octoii-relay-control.v1` channel:
+/// 1) Flushes pending control ciphertext and any staged 1-slot `CTRL_SYNC_CONTACTS` frame.
+/// 2) Drains up to 8 incoming `CTRL_SYNC_ACK` / `CTRL_ERROR` frames into `contact_sync.Machine`.
+/// 3) Advances `contact_sync.onTick(now_ns)` for exact lost-ACK deadlines.
+/// 4) Tears down BOTH control and data sockets cleanly on control loss/protocol error.
+pub fn stepRelayControlOnReactor(
+    ep: *EndpointState,
+    session: *RelaySession,
+    ctrl_readable: bool,
+    ctrl_writable: bool,
+    ctrl_err: bool,
+    now_ns: i96,
+) ReactorRelayStep {
+    ep.assertReactorWriter();
+    var out: ReactorRelayStep = .{};
+    const ctrl = session.active_control orelse return out;
+    const cs = &(session.contact_sync orelse return out);
+    if (ep.isClosing()) return out;
+
+    if (ctrl_err) {
+        out.did_work = true;
+        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.ConnectionLost, now_ns);
+        return out;
+    }
+
+    var unblocked_from_write = false;
+    if (ctrl_writable or ctrl.wantsWrite()) {
+        const was_want_write = !ctrl.wantsRead();
+        const progressed = ctrl.flushTxNonBlock() catch |err| {
+            out.did_work = true;
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+            return out;
+        };
+        if (progressed) {
+            out.did_work = true;
+            if (was_want_write and ctrl.wantsRead()) unblocked_from_write = true;
+        }
+    }
+    if (session.pending_ctrl_tx_buf) |staged| {
+        if (!ctrl.wantsWrite()) {
+            if (ctrl.queueControlFrameNonBlock(staged)) |_| {
+                session.pending_ctrl_tx_buf = null;
+                ep.allocator().free(staged);
+                out.did_work = true;
+            } else |err| switch (err) {
+                error.WouldBlock => {},
+                else => {
+                    out.did_work = true;
+                    out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+                    return out;
+                },
+            }
+        }
+    }
+
+    var allow_read = ctrl_readable or unblocked_from_write;
+    var rx_count: usize = 0;
+    while (rx_count < 8) : (rx_count += 1) {
+        if (!allow_read and !ctrl.hasBufferedInput()) break;
+        const step = ctrl.stepControlRecvNonBlock(allow_read) catch |err| {
+            out.did_work = true;
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+            return out;
+        };
+        allow_read = false;
+        switch (step) {
+            .frame => |srv_frame| {
+                out.did_work = true;
+                switch (srv_frame) {
+                    .sync_ack => |ack| {
+                        switch (cs.onSyncAck(session.reactor_wss_gen, ack)) {
+                            .complete_ok => |ok| {
+                                pruneRemovedContactsOnHost(ep, session, cs);
+                                syncRecoveryStatus(ep, session);
+                                if (ok.op_token == session.active_sync_token) {
+                                    session.settleActiveSync(ep, .{
+                                        .listener_generation = ok.listener_generation,
+                                        .bound_lease_id = ok.bound_lease_id,
+                                        .applied_revision = ok.applied_revision,
+                                        .contact_count = ok.contact_count,
+                                    }, null);
+                                }
+                            },
+                            .none => syncRecoveryStatus(ep, session),
+                            .complete_err => unreachable,
+                        }
+                    },
+                    .ctrl_error => |ef| {
+                        switch (cs.onSyncError(session.reactor_wss_gen, ef)) {
+                            .complete_err => |ce| {
+                                syncRecoveryStatus(ep, session);
+                                if (ce.op_token == session.active_sync_token) {
+                                    session.settleActiveSync(ep, null, ce.err);
+                                }
+                            },
+                            .none => syncRecoveryStatus(ep, session),
+                            .complete_ok => unreachable,
+                        }
+                    },
+                    .hello, .bound => {
+                        out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, error.ProtocolError, now_ns);
+                        return out;
+                    },
+                }
+            },
+            .pong, .control => {
+                out.did_work = true;
+            },
+            .need_more => break,
+        }
+    }
+
+    // Check exact lost-ACK deadline on the Sans-I/O contact sync machine.
+    switch (cs.onTick(now_ns)) {
+        .complete_err => |ce| {
+            out.did_work = true;
+            syncRecoveryStatus(ep, session);
+            if (ce.op_token == session.active_sync_token) {
+                session.settleActiveSync(ep, null, ce.err);
+            }
+        },
+        .complete_ok, .none => {},
+    }
+
+    if ((rx_count == 8 and !ctrl.isRxBlocked()) or ctrl.hasBufferedInput()) {
+        out.needs_immediate_next = true;
+    }
+    if (cs.nextDeadlineNs()) |dl| {
+        out.next_deadline_ns = mergeDeadlineOpt(out.next_deadline_ns, dl);
+    }
+    return out;
 }
 
 // Derive independent directional STUN credentials from a completed inner TLS

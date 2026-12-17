@@ -57,6 +57,10 @@ pub const StreamWriteError = endpoint.StreamWriteError;
 
 // --- Experimental public APIs (Relay, path switching, opt-in ICE) ---
 pub const RelayStatus = @import("routing/recovery.zig").Status;
+pub const ManagedContactStatus = endpoint.ManagedContactStatus;
+pub const RelayContactFailure = endpoint.RelayContactFailure;
+pub const RelayContactsSyncResult = endpoint.RelayContactsSyncResult;
+pub const AsyncRelayOpOptions = endpoint.AsyncRelayOpOptions;
 pub const ReconnectPolicy = @import("routing/recovery.zig").Policy;
 pub const RelayRole = relay_client.Role;
 pub const RelayConfig = relay_client.Config;
