@@ -1602,6 +1602,102 @@ fn checkF1ManagedRelayLocalContract(io: std.Io, rt: net.Runtime) !void {
     std.debug.print("[ok] F1 managed Relay public API surface, hygiene, and local fail-closed contracts verified\n", .{});
 }
 
+fn checkF2InviteLocalContract(io: std.Io, rt: net.Runtime) !void {
+    // Compile-time surface check for F2 public types, methods, and OpResult variants.
+    comptime {
+        _ = net.RelayInviteOptions;
+        _ = net.RelayInviteOpened;
+        _ = net.Endpoint.openRelayInvite;
+        _ = net.Endpoint.closeRelayInvite;
+        _ = net.Endpoint.attachRelayDialerInvite;
+        _ = net.Endpoint.submitOpenRelayInvite;
+        _ = net.Endpoint.submitCloseRelayInvite;
+        _ = net.Endpoint.submitAttachRelayDialerInvite;
+        if (!@hasField(net.OpResult, "relay_invite_opened") or !@hasField(net.OpResult, "relay_invite_closed")) {
+            @compileError("OpResult missing F2 invite variants");
+        }
+    }
+
+    const host_id = try net.Identity.fromSeed(@splat(0xf1));
+    const peer_a = (try net.Identity.fromSeed(@splat(0xf2))).peerId();
+    const loopback_ip = std.Io.net.IpAddress{ .ip4 = .loopback(1) };
+    const secret: [32]u8 = @splat(0x42);
+
+    var ep = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer {
+        ep.shutdown();
+        ep.deinit();
+    }
+
+    // 1. Single-use invite dialer strictly forbids auto-reconnect and zero secrets.
+    try expectErr(error.InvalidConfig, ep.attachRelayDialerInvite(
+        .{ .address = loopback_ip, .server_name = "localhost", .reconnect = .{} },
+        peer_a,
+        secret,
+    ));
+    try expectErr(error.InvalidConfig, ep.submitAttachRelayDialerInvite(
+        .{ .address = loopback_ip, .server_name = "localhost", .reconnect = .{} },
+        peer_a,
+        secret,
+    ));
+    try expectErr(error.InvalidConfig, ep.attachRelayDialerInvite(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+        peer_a,
+        @splat(0),
+    ));
+
+    // 2. Host invite open/close local fail-closed validation.
+    try expectErr(error.ProtocolNotRegistered, ep.submitOpenRelayInvite(.{ .alpn = "contract.pair/1" }));
+    try ep.registerProtocol("contract.pair/1", .{ .admission_fn = admitAll });
+    try expectErr(error.InvalidInviteTtl, ep.openRelayInvite(.{ .alpn = "contract.pair/1", .ttl_ms = 10 }));
+    try expectErr(error.PeerNotRevoked, ep.submitOpenRelayInvite(.{ .alpn = "contract.pair/1", .target_peer = peer_a }));
+    try expectErr(error.InvalidInviteId, ep.closeRelayInvite(0, .{}));
+    try expectErr(error.RelayNotAttached, ep.openRelayInvite(.{ .alpn = "contract.pair/1" }));
+
+    // 3. Async submitOpenRelayInvite & submitCloseRelayInvite settle cleanly on unattached endpoint.
+    const op_open = try ep.submitOpenRelayInvite(.{ .alpn = "contract.pair/1", .timeout_ms = 500 });
+    const op_close = try ep.submitCloseRelayInvite(1, .{ .timeout_ms = 500 });
+    var evs: [8]net.EndpointEvent = undefined;
+    var got_open = false;
+    var got_close = false;
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (!(got_open and got_close) and std.Io.Clock.awake.now(io).nanoseconds < dl) {
+        const dr = ep.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const done = ev.op_completed;
+            if (done.op_id.eql(op_open)) {
+                try check(done.result == .err and done.result.err == error.RelayNotAttached, "expected open RelayNotAttached");
+                got_open = true;
+            } else if (done.op_id.eql(op_close)) {
+                try check(done.result == .err and done.result.err == error.RelayNotAttached, "expected close RelayNotAttached");
+                got_close = true;
+            }
+        }
+        if (!(got_open and got_close)) try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try check(got_open and got_close, "F2 async invite ops did not settle");
+
+    // 4. `allow_relay = false` denies `attachRelayDialerInvite`.
+    var direct_only = try net.Endpoint.initWithRuntime(rt, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = true, .allow_relay = false },
+    });
+    defer {
+        direct_only.shutdown();
+        direct_only.deinit();
+    }
+    try expectErr(error.PathPolicyDenied, direct_only.attachRelayDialerInvite(
+        .{ .address = loopback_ip, .server_name = "localhost" },
+        peer_a,
+        secret,
+    ));
+
+    std.debug.print("[ok] F2 single-use invite & targeted repair public API surface and fail-closed contracts verified\n", .{});
+}
+
 pub fn main(init: std.process.Init) !void {
     verifyCompileTimeApiContract();
     std.debug.print("[ok] compile-time public API & error-set contract verified\n", .{});
@@ -1620,6 +1716,7 @@ pub fn main(init: std.process.Init) !void {
     try checkAdmissionReadinessContract(init.io, rt);
     try checkS21SaturationAndWatchContract(init.io, rt);
     try checkF1ManagedRelayLocalContract(init.io, rt);
+    try checkF2InviteLocalContract(init.io, rt);
 
     try check(counting.live_bytes.load(.acquire) == 0, "borrowed host allocator leaked bytes");
     try check(counting.live_allocs.load(.acquire) == 0, "borrowed host allocator leaked allocations");

@@ -213,6 +213,27 @@ pub fn build(b: *std.Build) void {
         "Verify F1 Host-managed contact permissions end-to-end against standalone octoii-relay",
     ).dependOn(&managed_contacts_run.step);
 
+    const invite_pairing_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/invite_pairing.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const invite_pairing_exe = b.addExecutable(.{
+        .name = "exp-relay-invite",
+        .root_module = invite_pairing_mod,
+    });
+    const invite_pairing_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestManagedInvitePairingAndRepairStandalone$", ".", "-args", "-invite-probe",
+    });
+    invite_pairing_run.setCwd(b.path("experiments/relay"));
+    invite_pairing_run.addArtifactArg(invite_pairing_exe);
+    b.step(
+        "exp-relay-invite",
+        "Verify F2 single-use Relay invitations and targeted revocation repair end-to-end against standalone octoii-relay",
+    ).dependOn(&invite_pairing_run.step);
+
     const if_disappear_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/if_disappear.zig"),
         .target = target,
@@ -360,7 +381,7 @@ pub fn build(b: *std.Build) void {
 
     const sim_seed = b.option([]const u8, "sim-seed", "Fixed PRNG seed (decimal or 0x hex) for exp-sim deterministic replay");
     const sim_days = b.option([]const u8, "sim-days", "Virtual days (1..365, default 30) for exp-sim 30-day recovery scenario");
-    const sim_scenario = b.option([]const u8, "sim-scenario", "Scenario selector for exp-sim (all, 30day, capacity, dial, admission-probe, contact-sync)");
+    const sim_scenario = b.option([]const u8, "sim-scenario", "Scenario selector for exp-sim (all, 30day, capacity, dial, admission-probe, contact-sync, invite)");
     const sim_mod = b.createModule(.{
         .root_source_file = b.path("src/sim_cli.zig"),
         .target = target,

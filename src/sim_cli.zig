@@ -12,6 +12,7 @@ const capacity_sim = @import("sim/capacity_sim.zig");
 const dial_sim = @import("sim/dial_sim.zig");
 const admission_probe_sim = @import("sim/admission_probe_sim.zig");
 const contact_sync_sim = @import("sim/contact_sync_sim.zig");
+const invite_sim = @import("sim/invite_sim.zig");
 
 const Scenario = enum {
     all,
@@ -20,6 +21,7 @@ const Scenario = enum {
     dial,
     admission_probe,
     contact_sync,
+    invite,
 };
 
 fn formatDigestHex(digest: [32]u8, out: *[64]u8) []const u8 {
@@ -65,6 +67,8 @@ pub fn main(init: std.process.Init) !void {
                 scenario = .admission_probe;
             } else if (std.mem.eql(u8, args[i], "contact-sync")) {
                 scenario = .contact_sync;
+            } else if (std.mem.eql(u8, args[i], "invite")) {
+                scenario = .invite;
             } else {
                 return error.InvalidScenario;
             }
@@ -80,8 +84,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print(
         \\=== Octoii Net RFC-0009 S3 Deterministic Simulation & Replay ===
         \\mode={s} os={s} arch={s} seed=0x{x:0>16} days={d} scenario={s} replay_check={any}
-        \\production_layer: recovery.Machine, contact_sync.Machine, relay_control(octoii-relay-control.v1), adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, path_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
-        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver, ContactSyncObserver
+        \\production_layer: recovery.Machine, contact_sync.Machine, invite_window.Machine, relay_control(octoii-relay-control.v1), adaptive.State, liveness.Machine+PendingFlushQueue, admission_policy, path_decision, path_policy, dial_machine.DialMachine, probe(1200B HMAC-SHA256), ws(octoii-relay.v1), BudgetTracker, BudgetedAllocator, BufferPool, OpSlotTable, EventRing, PeerAddress(UTC expiry), Identity/PeerId
+        \\sim_harness_and_observer_layer: VirtualClock(0-start + suspendJump), bounded (time_ns,seq) EventQueue, SimLink(loss/delay/reorder/dup/blackhole), ZeroProgressGuard, AppEnvelope(req_id,gen,tx_seq), RecoveryObserver, CapacityObserver, DialObserver, AdmissionProbeObserver, ContactSyncObserver, InviteObserver
         \\outside_s3_scope: OpenSSL QUIC, real OS sockets, Go octoii-relay, optional libjuice ICE (verified by live loopback suites)
         \\
     , .{
@@ -451,6 +455,79 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
+    if (scenario == .all or scenario == .invite) {
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        const iv1 = try invite_sim.runCombinedInviteReplay(seed);
+        const wall1_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+
+        if (iv1.pre_confirm_forward_violations != 0 or
+            iv1.double_claim_violations != 0 or
+            iv1.wrong_target_violations != 0 or
+            iv1.post_expiry_forward_violations != 0 or
+            iv1.double_settlement_violations != 0 or
+            iv1.final_active_invites != 0)
+        {
+            return error.SecurityInvariantViolation;
+        }
+        if (iv1.invites_opened == 0 or
+            iv1.invites_claimed == 0 or
+            iv1.invites_confirmed == 0 or
+            iv1.racing_claims_rejected == 0 or
+            iv1.wrong_target_non_consuming_rejects == 0 or
+            iv1.pre_confirm_forwards_blocked == 0 or
+            iv1.exact_boundary_expiries == 0 or
+            iv1.second_revoke_invalidations == 0 or
+            iv1.unsent_cancels_discarded == 0 or
+            iv1.post_tx_cancel_cleanups == 0 or
+            iv1.stale_gen_frames_fenced == 0)
+        {
+            return error.InsufficientCoverage;
+        }
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = formatDigestHex(iv1.digest, &hex_buf);
+
+        var replay_wall_ms: i96 = 0;
+        if (replay_check) {
+            const t1 = std.Io.Clock.awake.now(io).nanoseconds;
+            const iv2 = try invite_sim.runCombinedInviteReplay(seed);
+            replay_wall_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t1, std.time.ns_per_ms);
+            if (!std.mem.eql(u8, &iv1.digest, &iv2.digest)) return error.ReplayDigestMismatch;
+            if (iv1.trace_records != iv2.trace_records or iv1.invites_opened != iv2.invites_opened) {
+                return error.ReplayCounterMismatch;
+            }
+        }
+
+        std.debug.print(
+            "[INVITE] PASS wall_ms={d} replay_wall_ms={d} turns={d} trace={d} gens={d} open/claim/conf/close={d}/{d}/{d}/{d} race_rej={d} wrong_tgt_nc={d} pre_conf_blk={d} exp={d} rev2={d} cancel_u/p={d}/{d} stale_gen={d} viol={d}/{d}/{d}/{d}/{d} sha256={s}\n",
+            .{
+                wall1_ms,
+                replay_wall_ms,
+                iv1.total_turns,
+                iv1.trace_records,
+                iv1.generations_bound,
+                iv1.invites_opened,
+                iv1.invites_claimed,
+                iv1.invites_confirmed,
+                iv1.invites_closed,
+                iv1.racing_claims_rejected,
+                iv1.wrong_target_non_consuming_rejects,
+                iv1.pre_confirm_forwards_blocked,
+                iv1.exact_boundary_expiries,
+                iv1.second_revoke_invalidations,
+                iv1.unsent_cancels_discarded,
+                iv1.post_tx_cancel_cleanups,
+                iv1.stale_gen_frames_fenced,
+                iv1.pre_confirm_forward_violations,
+                iv1.double_claim_violations,
+                iv1.wrong_target_violations,
+                iv1.post_expiry_forward_violations,
+                iv1.double_settlement_violations,
+                hex,
+            },
+        );
+    }
+
     std.debug.print("=== S3 DETERMINISTIC REPLAY COMPLETE (ALL INVARIANTS VERIFIED) ===\n", .{});
 }
 
@@ -461,4 +538,5 @@ test {
     _ = dial_sim;
     _ = admission_probe_sim;
     _ = contact_sync_sim;
+    _ = invite_sim;
 }
