@@ -816,7 +816,11 @@ pub const RelaySession = struct {
             r.clear();
             r.releaseControlBudget();
         }
-        ep.drainIce();
+        if (ep.writer_guard.isCurrentThread()) {
+            ep.scheduleDrainIceOffReactor();
+        } else {
+            ep.drainIce();
+        }
         if (self.listener_routes.len > 0) alloc.free(self.listener_routes);
         if (self.client_routes.len > 0) alloc.free(self.client_routes);
         if (self.route_storage.len > 0) alloc.free(self.route_storage);
