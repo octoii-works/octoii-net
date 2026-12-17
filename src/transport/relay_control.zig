@@ -51,10 +51,10 @@ pub const frame_ctrl_error: u8 = 0x14;
 
 pub const hello_frame_bytes: usize = 1 + 4 + 4 + binding_nonce_bytes; // 41
 pub const bound_frame_bytes: usize = 1 + 8; // 9
-pub const sync_header_bytes: usize = 1 + 8 + 8 + 2; // 19
-pub const sync_ack_frame_bytes: usize = 1 + 8 + 8 + 2; // 19
-pub const error_frame_bytes: usize = 1 + 8 + 8 + 2; // 19
-pub const max_sync_frame_bytes: usize = sync_header_bytes + @as(usize, max_wire_contacts) * ws.peer_key_bytes; // 32787
+pub const sync_header_bytes: usize = 1 + 8 + 8 + 8 + 2; // 27: type(1) || request_id(8) || lease_id(8) || revision(8) || count(2)
+pub const sync_ack_frame_bytes: usize = 1 + 8 + 8 + 8 + 2; // 27
+pub const error_frame_bytes: usize = 1 + 8 + 8 + 8 + 2; // 27
+pub const max_sync_frame_bytes: usize = sync_header_bytes + @as(usize, max_wire_contacts) * ws.peer_key_bytes; // 32795
 
 pub const ControlErrorCode = enum(u16) {
     not_bound = 0x0001,
@@ -73,6 +73,7 @@ pub const ControlErrorCode = enum(u16) {
 pub const CodecError = error{
     BufferTooSmall,
     InvalidFrame,
+    InvalidRequestId,
     InvalidRevision,
     InvalidLeaseId,
     TooManyContacts,
@@ -97,12 +98,14 @@ pub const Bound = struct {
 };
 
 pub const SyncAck = struct {
+    request_id: u64,
     listener_lease_id: u64,
     applied_revision: u64,
     contact_count: u16,
 };
 
 pub const ControlErrorFrame = struct {
+    request_id: u64,
     listener_lease_id: u64,
     revision: u64,
     code: ControlErrorCode,
@@ -116,6 +119,7 @@ pub const ServerFrame = union(enum) {
 };
 
 pub const DecodedSyncContacts = struct {
+    request_id: u64,
     listener_lease_id: u64,
     revision: u64,
     contact_count: u16,
@@ -250,19 +254,22 @@ pub fn decodeBound(frame: []const u8) CodecError!Bound {
 /// Encode `0x12 CTRL_SYNC_CONTACTS`. Caller MUST pass canonically sorted, duplicate-free `contacts`.
 pub fn encodeSyncContacts(
     buf: []u8,
+    request_id: u64,
     listener_lease_id: u64,
     revision: u64,
     contacts: []const PeerId,
 ) CodecError![]const u8 {
+    if (request_id == 0) return error.InvalidRequestId;
     if (listener_lease_id == 0) return error.InvalidLeaseId;
     if (revision == 0) return error.InvalidRevision;
     try validateCanonicalContacts(contacts, null);
     const total = sync_header_bytes + contacts.len * ws.peer_key_bytes;
     if (buf.len < total) return error.BufferTooSmall;
     buf[0] = frame_ctrl_sync_contacts;
-    std.mem.writeInt(u64, buf[1..9], listener_lease_id, .big);
-    std.mem.writeInt(u64, buf[9..17], revision, .big);
-    std.mem.writeInt(u16, buf[17..19], @intCast(contacts.len), .big);
+    std.mem.writeInt(u64, buf[1..9], request_id, .big);
+    std.mem.writeInt(u64, buf[9..17], listener_lease_id, .big);
+    std.mem.writeInt(u64, buf[17..25], revision, .big);
+    std.mem.writeInt(u16, buf[25..27], @intCast(contacts.len), .big);
     for (contacts, 0..) |p, i| {
         const off = sync_header_bytes + i * ws.peer_key_bytes;
         @memcpy(buf[off .. off + ws.peer_key_bytes], &p.bytes);
@@ -274,9 +281,11 @@ pub fn decodeSyncContacts(frame: []const u8) CodecError!DecodedSyncContacts {
     if (frame.len < sync_header_bytes or frame.len > max_sync_frame_bytes or frame[0] != frame_ctrl_sync_contacts) {
         return error.InvalidFrame;
     }
-    const lease_id = std.mem.readInt(u64, frame[1..9], .big);
-    const revision = std.mem.readInt(u64, frame[9..17], .big);
-    const count = std.mem.readInt(u16, frame[17..19], .big);
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
+    const lease_id = std.mem.readInt(u64, frame[9..17], .big);
+    const revision = std.mem.readInt(u64, frame[17..25], .big);
+    const count = std.mem.readInt(u16, frame[25..27], .big);
+    if (request_id == 0) return error.InvalidRequestId;
     if (lease_id == 0) return error.InvalidLeaseId;
     if (revision == 0) return error.InvalidRevision;
     if (count > max_wire_contacts) return error.TooManyContacts;
@@ -290,6 +299,7 @@ pub fn decodeSyncContacts(frame: []const u8) CodecError!DecodedSyncContacts {
         if (std.mem.order(u8, prev, cur) != .lt) return error.UnsortedOrDuplicateContacts;
     }
     return .{
+        .request_id = request_id,
         .listener_lease_id = lease_id,
         .revision = revision,
         .contact_count = count,
@@ -298,26 +308,31 @@ pub fn decodeSyncContacts(frame: []const u8) CodecError!DecodedSyncContacts {
 }
 
 pub fn encodeSyncAck(buf: []u8, ack: SyncAck) CodecError![]const u8 {
+    if (ack.request_id == 0) return error.InvalidRequestId;
     if (ack.listener_lease_id == 0) return error.InvalidLeaseId;
     if (ack.applied_revision == 0) return error.InvalidRevision;
     if (ack.contact_count > max_wire_contacts) return error.TooManyContacts;
     if (buf.len < sync_ack_frame_bytes) return error.BufferTooSmall;
     buf[0] = frame_ctrl_sync_ack;
-    std.mem.writeInt(u64, buf[1..9], ack.listener_lease_id, .big);
-    std.mem.writeInt(u64, buf[9..17], ack.applied_revision, .big);
-    std.mem.writeInt(u16, buf[17..19], ack.contact_count, .big);
+    std.mem.writeInt(u64, buf[1..9], ack.request_id, .big);
+    std.mem.writeInt(u64, buf[9..17], ack.listener_lease_id, .big);
+    std.mem.writeInt(u64, buf[17..25], ack.applied_revision, .big);
+    std.mem.writeInt(u16, buf[25..27], ack.contact_count, .big);
     return buf[0..sync_ack_frame_bytes];
 }
 
 pub fn decodeSyncAck(frame: []const u8) CodecError!SyncAck {
     if (frame.len != sync_ack_frame_bytes or frame[0] != frame_ctrl_sync_ack) return error.InvalidFrame;
-    const lease_id = std.mem.readInt(u64, frame[1..9], .big);
-    const rev = std.mem.readInt(u64, frame[9..17], .big);
-    const count = std.mem.readInt(u16, frame[17..19], .big);
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
+    const lease_id = std.mem.readInt(u64, frame[9..17], .big);
+    const rev = std.mem.readInt(u64, frame[17..25], .big);
+    const count = std.mem.readInt(u16, frame[25..27], .big);
+    if (request_id == 0) return error.InvalidRequestId;
     if (lease_id == 0) return error.InvalidLeaseId;
     if (rev == 0) return error.InvalidRevision;
     if (count > max_wire_contacts) return error.TooManyContacts;
     return .{
+        .request_id = request_id,
         .listener_lease_id = lease_id,
         .applied_revision = rev,
         .contact_count = count,
@@ -325,21 +340,26 @@ pub fn decodeSyncAck(frame: []const u8) CodecError!SyncAck {
 }
 
 pub fn encodeControlError(buf: []u8, err_frame: ControlErrorFrame) CodecError![]const u8 {
+    if (err_frame.request_id == 0) return error.InvalidRequestId;
     if (buf.len < error_frame_bytes) return error.BufferTooSmall;
     buf[0] = frame_ctrl_error;
-    std.mem.writeInt(u64, buf[1..9], err_frame.listener_lease_id, .big);
-    std.mem.writeInt(u64, buf[9..17], err_frame.revision, .big);
-    std.mem.writeInt(u16, buf[17..19], @intFromEnum(err_frame.code), .big);
+    std.mem.writeInt(u64, buf[1..9], err_frame.request_id, .big);
+    std.mem.writeInt(u64, buf[9..17], err_frame.listener_lease_id, .big);
+    std.mem.writeInt(u64, buf[17..25], err_frame.revision, .big);
+    std.mem.writeInt(u16, buf[25..27], @intFromEnum(err_frame.code), .big);
     return buf[0..error_frame_bytes];
 }
 
 pub fn decodeControlError(frame: []const u8) CodecError!ControlErrorFrame {
     if (frame.len != error_frame_bytes or frame[0] != frame_ctrl_error) return error.InvalidFrame;
-    const raw_code = std.mem.readInt(u16, frame[17..19], .big);
+    const request_id = std.mem.readInt(u64, frame[1..9], .big);
+    if (request_id == 0) return error.InvalidRequestId;
+    const raw_code = std.mem.readInt(u16, frame[25..27], .big);
     const code = ControlErrorCode.fromU16(raw_code) orelse return error.InvalidFrame;
     return .{
-        .listener_lease_id = std.mem.readInt(u64, frame[1..9], .big),
-        .revision = std.mem.readInt(u64, frame[9..17], .big),
+        .request_id = request_id,
+        .listener_lease_id = std.mem.readInt(u64, frame[9..17], .big),
+        .revision = std.mem.readInt(u64, frame[17..25], .big),
         .code = code,
     };
 }
@@ -465,6 +485,7 @@ pub fn validateControlUpgradeResponse(
 //   K1 = 00 01 02 ... 1f (32 bytes ascending)
 //   K2 = 10 11 12 ... 2f (32 bytes ascending, K1 < K2)
 //   N  = a0 a1 a2 ... bf (32-byte binding nonce)
+//   Q  = 00 00 00 00 00 00 00 09 (request_id = 9)
 //   L  = 00 00 00 00 00 00 00 2a (listener_lease_id = 42)
 //   V  = 00 00 00 00 00 00 00 07 (revision = 7)
 
@@ -505,68 +526,76 @@ test "relay_control shared golden vectors match RFC-0004 F1 wire layout" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x11, 0, 0, 0, 0, 0, 0, 0, 0x2a }, bound_wire);
     try std.testing.expectEqual(@as(u64, 42), (try decodeServerFrame(bound_wire)).bound.listener_lease_id);
 
-    // 3. 0x12 CTRL_SYNC_CONTACTS empty (19 bytes): 12 | L(8) | V(8) | 0000
-    const sync0_wire = try encodeSyncContacts(&buf, 42, 7, &.{});
+    // 3. 0x12 CTRL_SYNC_CONTACTS empty (27 bytes): 12 | Q(8) | L(8) | V(8) | 0000
+    const sync0_wire = try encodeSyncContacts(&buf, 9, 42, 7, &.{});
     try std.testing.expectEqualSlices(
         u8,
-        &[_]u8{ 0x12, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x00 },
+        &[_]u8{ 0x12, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x00 },
         sync0_wire,
     );
     const dec_sync0 = try decodeSyncContacts(sync0_wire);
+    try std.testing.expectEqual(@as(u64, 9), dec_sync0.request_id);
     try std.testing.expectEqual(@as(u64, 42), dec_sync0.listener_lease_id);
     try std.testing.expectEqual(@as(u64, 7), dec_sync0.revision);
     try std.testing.expectEqual(@as(u16, 0), dec_sync0.contact_count);
 
-    // 4. 0x12 CTRL_SYNC_CONTACTS 2 contacts (83 bytes): 12 | L(8) | V(8) | 0002 | K1(32) | K2(32)
-    const sync2_wire = try encodeSyncContacts(&buf, 42, 7, &.{ k1, k2 });
-    try std.testing.expectEqual(@as(usize, 83), sync2_wire.len);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x12, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02 }, sync2_wire[0..19]);
-    try std.testing.expectEqualSlices(u8, &k1_bytes, sync2_wire[19..51]);
-    try std.testing.expectEqualSlices(u8, &k2_bytes, sync2_wire[51..83]);
+    // 4. 0x12 CTRL_SYNC_CONTACTS 2 contacts (91 bytes): 12 | Q(8) | L(8) | V(8) | 0002 | K1(32) | K2(32)
+    const sync2_wire = try encodeSyncContacts(&buf, 9, 42, 7, &.{ k1, k2 });
+    try std.testing.expectEqual(@as(usize, 91), sync2_wire.len);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x12, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02 }, sync2_wire[0..27]);
+    try std.testing.expectEqualSlices(u8, &k1_bytes, sync2_wire[27..59]);
+    try std.testing.expectEqualSlices(u8, &k2_bytes, sync2_wire[59..91]);
     const dec_sync2 = try decodeSyncContacts(sync2_wire);
+    try std.testing.expectEqual(@as(u64, 9), dec_sync2.request_id);
     try std.testing.expect(dec_sync2.contactAt(0).eql(k1));
     try std.testing.expect(dec_sync2.contactAt(1).eql(k2));
 
-    // 5. 0x13 CTRL_SYNC_ACK (19 bytes): 13 | L(8) | V(8) | 0002
-    const ack_wire = try encodeSyncAck(&buf, .{ .listener_lease_id = 42, .applied_revision = 7, .contact_count = 2 });
+    // 5. 0x13 CTRL_SYNC_ACK (27 bytes): 13 | Q(8) | L(8) | V(8) | 0002
+    const ack_wire = try encodeSyncAck(&buf, .{ .request_id = 9, .listener_lease_id = 42, .applied_revision = 7, .contact_count = 2 });
     try std.testing.expectEqualSlices(
         u8,
-        &[_]u8{ 0x13, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02 },
+        &[_]u8{ 0x13, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02 },
         ack_wire,
     );
     const dec_ack = (try decodeServerFrame(ack_wire)).sync_ack;
+    try std.testing.expectEqual(@as(u64, 9), dec_ack.request_id);
     try std.testing.expectEqual(@as(u64, 42), dec_ack.listener_lease_id);
     try std.testing.expectEqual(@as(u64, 7), dec_ack.applied_revision);
     try std.testing.expectEqual(@as(u16, 2), dec_ack.contact_count);
 
-    // 6. 0x14 CTRL_ERROR (19 bytes): 14 | L(8) | V(8) | 0004 (conflicting_revision)
-    const err_wire = try encodeControlError(&buf, .{ .listener_lease_id = 42, .revision = 7, .code = .conflicting_revision });
+    // 6. 0x14 CTRL_ERROR (27 bytes): 14 | Q(8) | L(8) | V(8) | 0004 (conflicting_revision)
+    const err_wire = try encodeControlError(&buf, .{ .request_id = 9, .listener_lease_id = 42, .revision = 7, .code = .conflicting_revision });
     try std.testing.expectEqualSlices(
         u8,
-        &[_]u8{ 0x14, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x04 },
+        &[_]u8{ 0x14, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x04 },
         err_wire,
     );
     const dec_err = (try decodeServerFrame(err_wire)).ctrl_error;
+    try std.testing.expectEqual(@as(u64, 9), dec_err.request_id);
     try std.testing.expectEqual(ControlErrorCode.conflicting_revision, dec_err.code);
 }
 
-test "relay_control rejects malformed, unsorted, duplicate, wrong-direction, and static-only upgrade responses" {
+test "relay_control rejects malformed, unsorted, duplicate, zero-request-id, wrong-direction, and static-only upgrade responses" {
     const k1: PeerId = .{ .bytes = @splat(0x11) };
     const k2: PeerId = .{ .bytes = @splat(0x22) };
     var buf: [256]u8 = undefined;
 
-    // Zero lease / zero revision / unsorted / duplicate contacts rejected.
+    // Zero request_id / zero lease / zero revision / unsorted / duplicate contacts rejected.
     try std.testing.expectError(error.InvalidLeaseId, encodeBound(&buf, 0));
-    try std.testing.expectError(error.InvalidLeaseId, encodeSyncContacts(&buf, 0, 1, &.{}));
-    try std.testing.expectError(error.InvalidRevision, encodeSyncContacts(&buf, 1, 0, &.{}));
-    try std.testing.expectError(error.UnsortedOrDuplicateContacts, encodeSyncContacts(&buf, 1, 1, &.{ k2, k1 }));
-    try std.testing.expectError(error.UnsortedOrDuplicateContacts, encodeSyncContacts(&buf, 1, 1, &.{ k1, k1 }));
+    try std.testing.expectError(error.InvalidRequestId, encodeSyncContacts(&buf, 0, 1, 1, &.{}));
+    try std.testing.expectError(error.InvalidLeaseId, encodeSyncContacts(&buf, 1, 0, 1, &.{}));
+    try std.testing.expectError(error.InvalidRevision, encodeSyncContacts(&buf, 1, 1, 0, &.{}));
+    try std.testing.expectError(error.InvalidRequestId, encodeSyncAck(&buf, .{ .request_id = 0, .listener_lease_id = 1, .applied_revision = 1, .contact_count = 0 }));
+    try std.testing.expectError(error.InvalidRequestId, encodeControlError(&buf, .{ .request_id = 0, .listener_lease_id = 1, .revision = 1, .code = .rate_limited }));
+    try std.testing.expectError(error.UnsortedOrDuplicateContacts, encodeSyncContacts(&buf, 1, 1, 1, &.{ k2, k1 }));
+    try std.testing.expectError(error.UnsortedOrDuplicateContacts, encodeSyncContacts(&buf, 1, 1, 1, &.{ k1, k1 }));
 
-    // Server frame decoder rejects Host->Relay 0x12 and Relay v1 data opcodes 0x01..0x04.
-    const sync_wire = try encodeSyncContacts(&buf, 1, 1, &.{k1});
+    // Server frame decoder rejects Host->Relay 0x12, Relay v1 data opcodes 0x01..0x04, zero request_id, and unknown error codes.
+    const sync_wire = try encodeSyncContacts(&buf, 1, 1, 1, &.{k1});
     try std.testing.expectError(error.InvalidFrame, decodeServerFrame(sync_wire));
     try std.testing.expectError(error.InvalidFrame, decodeServerFrame(&[_]u8{ 0x01, 0, 0, 0, 0, 0, 0, 0, 0 }));
-    try std.testing.expectError(error.InvalidFrame, decodeServerFrame(&[_]u8{ 0x14, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x99, 0x99 }));
+    try std.testing.expectError(error.InvalidRequestId, decodeServerFrame(&[_]u8{ 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x07 }));
+    try std.testing.expectError(error.InvalidFrame, decodeServerFrame(&[_]u8{ 0x14, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x99, 0x99 }));
 
     // Control upgrade response validation rejects static-only 501/400 and missing/wrong subprotocol as UnsupportedCapability.
     const accept = ws.computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==");

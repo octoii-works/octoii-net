@@ -125,10 +125,18 @@ func connectManagedHost(t *testing.T, ctx context.Context, srvURL string, host *
 	return ctrlConn, listConn, leaseID, maxContacts
 }
 
+var testReqCounter uint64 = 100
+
+func nextTestReqID() uint64 {
+	testReqCounter++
+	return testReqCounter
+}
+
 func syncContactsExpectAck(t *testing.T, ctx context.Context, ctrlConn *websocket.Conn, leaseID, rev uint64, contacts [][32]byte) {
 	t.Helper()
 	sorted := sortKeys(contacts)
-	frame, err := EncodeCtrlSyncContacts(leaseID, rev, sorted)
+	reqID := nextTestReqID()
+	frame, err := EncodeCtrlSyncContacts(reqID, leaseID, rev, sorted)
 	if err != nil {
 		t.Fatalf("EncodeCtrlSyncContacts failed: %v", err)
 	}
@@ -139,12 +147,12 @@ func syncContactsExpectAck(t *testing.T, ctx context.Context, ctrlConn *websocke
 	if err != nil || typ != websocket.MessageBinary {
 		t.Fatalf("read CTRL_SYNC_ACK failed: typ=%v err=%v", typ, err)
 	}
-	gotLease, gotRev, gotCount, err := DecodeCtrlSyncAck(resp)
+	gotReq, gotLease, gotRev, gotCount, err := DecodeCtrlSyncAck(resp)
 	if err != nil {
 		t.Fatalf("DecodeCtrlSyncAck failed (raw=%x): %v", resp, err)
 	}
-	if gotLease != leaseID || gotRev != rev || int(gotCount) != len(sorted) {
-		t.Fatalf("unexpected ACK lease=%d rev=%d count=%d (want %d/%d/%d)", gotLease, gotRev, gotCount, leaseID, rev, len(sorted))
+	if gotReq != reqID || gotLease != leaseID || gotRev != rev || int(gotCount) != len(sorted) {
+		t.Fatalf("unexpected ACK req=%d lease=%d rev=%d count=%d (want %d/%d/%d/%d)", gotReq, gotLease, gotRev, gotCount, reqID, leaseID, rev, len(sorted))
 	}
 }
 
@@ -210,61 +218,67 @@ func TestControlGoldenVectors(t *testing.T) {
 		t.Fatalf("DecodeCtrlBound: got=%d err=%v", got, err)
 	}
 
-	// 3. 0x12 CTRL_SYNC_CONTACTS empty (19 bytes)
-	sync0, err := EncodeCtrlSyncContacts(42, 7, nil)
+	// 3. 0x12 CTRL_SYNC_CONTACTS empty (27 bytes): 12 | Q=9(8) | L=42(8) | V=7(8) | 0000
+	sync0, err := EncodeCtrlSyncContacts(9, 42, 7, nil)
 	if err != nil {
 		t.Fatalf("EncodeCtrlSyncContacts(0): %v", err)
 	}
-	expSync0 := []byte{0x12, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x00}
+	expSync0 := []byte{0x12, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x00}
 	if !bytes.Equal(sync0, expSync0) {
 		t.Fatalf("CTRL_SYNC_CONTACTS(0) mismatch: got %x want %x", sync0, expSync0)
 	}
 
-	// 4. 0x12 CTRL_SYNC_CONTACTS 2 contacts (83 bytes)
-	sync2, err := EncodeCtrlSyncContacts(42, 7, [][32]byte{k1, k2})
+	// 4. 0x12 CTRL_SYNC_CONTACTS 2 contacts (91 bytes): 12 | Q=9(8) | L=42(8) | V=7(8) | 0002 | K1(32) | K2(32)
+	sync2, err := EncodeCtrlSyncContacts(9, 42, 7, [][32]byte{k1, k2})
 	if err != nil {
 		t.Fatalf("EncodeCtrlSyncContacts(2): %v", err)
 	}
-	expSync2 := make([]byte, 83)
-	copy(expSync2[0:19], []byte{0x12, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02})
-	copy(expSync2[19:51], k1[:])
-	copy(expSync2[51:83], k2[:])
+	expSync2 := make([]byte, 91)
+	copy(expSync2[0:27], []byte{0x12, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02})
+	copy(expSync2[27:59], k1[:])
+	copy(expSync2[59:91], k2[:])
 	if !bytes.Equal(sync2, expSync2) {
 		t.Fatalf("CTRL_SYNC_CONTACTS(2) mismatch")
 	}
-	dl, dr, dc, err := DecodeCtrlSyncContacts(sync2)
-	if err != nil || dl != 42 || dr != 7 || len(dc) != 2 || dc[0] != k1 || dc[1] != k2 {
+	dq, dl, dr, dc, err := DecodeCtrlSyncContacts(sync2)
+	if err != nil || dq != 9 || dl != 42 || dr != 7 || len(dc) != 2 || dc[0] != k1 || dc[1] != k2 {
 		t.Fatalf("DecodeCtrlSyncContacts(2) mismatch: %v", err)
 	}
 
-	// 5. 0x13 CTRL_SYNC_ACK (19 bytes)
-	ack, err := EncodeCtrlSyncAck(42, 7, 2)
+	// 5. 0x13 CTRL_SYNC_ACK (27 bytes)
+	ack, err := EncodeCtrlSyncAck(9, 42, 7, 2)
 	if err != nil {
 		t.Fatalf("EncodeCtrlSyncAck: %v", err)
 	}
-	expAck := []byte{0x13, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02}
+	expAck := []byte{0x13, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x02}
 	if !bytes.Equal(ack, expAck) {
 		t.Fatalf("CTRL_SYNC_ACK mismatch: got %x want %x", ack, expAck)
 	}
 
-	// 6. 0x14 CTRL_ERROR (19 bytes, conflicting_revision = 0x0004)
-	errF, err := EncodeCtrlError(42, 7, CtrlErrConflictingRevision)
+	// 6. 0x14 CTRL_ERROR (27 bytes, conflicting_revision = 0x0004)
+	errF, err := EncodeCtrlError(9, 42, 7, CtrlErrConflictingRevision)
 	if err != nil {
 		t.Fatalf("EncodeCtrlError: %v", err)
 	}
-	expErr := []byte{0x14, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x04}
+	expErr := []byte{0x14, 0, 0, 0, 0, 0, 0, 0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x00, 0x04}
 	if !bytes.Equal(errF, expErr) {
 		t.Fatalf("CTRL_ERROR mismatch: got %x want %x", errF, expErr)
 	}
 
-	// Negative codec checks: unsorted, duplicates, zero lease/rev, wrong opcodes.
-	if _, err := EncodeCtrlSyncContacts(42, 7, [][32]byte{k2, k1}); err == nil {
+	// Negative codec checks: zero request_id, unsorted, duplicates, zero lease/rev, wrong opcodes.
+	if _, err := EncodeCtrlSyncContacts(0, 42, 7, nil); err == nil {
+		t.Fatal("expected zero request_id to fail")
+	}
+	if _, err := EncodeCtrlError(0, 42, 7, CtrlErrRateLimited); err == nil {
+		t.Fatal("expected zero request_id in CTRL_ERROR to fail")
+	}
+	if _, err := EncodeCtrlSyncContacts(9, 42, 7, [][32]byte{k2, k1}); err == nil {
 		t.Fatal("expected unsorted contacts to fail")
 	}
-	if _, err := EncodeCtrlSyncContacts(42, 7, [][32]byte{k1, k1}); err == nil {
+	if _, err := EncodeCtrlSyncContacts(9, 42, 7, [][32]byte{k1, k1}); err == nil {
 		t.Fatal("expected duplicate contacts to fail")
 	}
-	if _, _, _, err := DecodeCtrlSyncContacts(ack); err == nil {
+	if _, _, _, _, err := DecodeCtrlSyncContacts(ack); err == nil {
 		t.Fatal("expected wrong opcode to fail DecodeCtrlSyncContacts")
 	}
 }
@@ -518,14 +532,14 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 	_, helloRaw, _ := ctrlPre.Read(ctx)
 	_, _, nonce1, _ := DecodeCtrlHello(helloRaw)
 
-	preSync, _ := EncodeCtrlSyncContacts(1, 1, nil)
+	preSync, _ := EncodeCtrlSyncContacts(501, 1, 1, nil)
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, preSync)
 	_, errRaw, err := ctrlPre.Read(ctx)
 	if err != nil {
 		t.Fatalf("read CtrlErrNotBound: %v", err)
 	}
-	if _, _, code, err := DecodeCtrlError(errRaw); err != nil || code != CtrlErrNotBound {
-		t.Fatalf("expected CtrlErrNotBound, got code=%d err=%v", code, err)
+	if reqID, _, _, code, err := DecodeCtrlError(errRaw); err != nil || reqID != 501 || code != CtrlErrNotBound {
+		t.Fatalf("expected CtrlErrNotBound(req=501), got req=%d code=%d err=%v", reqID, code, err)
 	}
 
 	// Host2 cannot steal Host1's binding nonce!
@@ -559,27 +573,27 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 	defer ctrl2.CloseNow()
 	defer list2.CloseNow()
 
-	// Test structured control errors on Host1:
+	// Test structured control errors on Host1 (every error strictly echoes exact request_id):
 	// (a) Wrong lease ID -> CtrlErrLeaseMismatch
-	badLease, _ := EncodeCtrlSyncContacts(lease1+999, 1, nil)
+	badLease, _ := EncodeCtrlSyncContacts(502, lease1+999, 1, nil)
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, badLease)
 	_, er, _ := ctrlPre.Read(ctx)
-	if _, _, code, _ := DecodeCtrlError(er); code != CtrlErrLeaseMismatch {
-		t.Fatalf("expected CtrlErrLeaseMismatch, got %d", code)
+	if reqID, l, r, code, err := DecodeCtrlError(er); err != nil || reqID != 502 || l != lease1+999 || r != 1 || code != CtrlErrLeaseMismatch {
+		t.Fatalf("expected CtrlErrLeaseMismatch(req=502), got req=%d l=%d r=%d code=%d err=%v", reqID, l, r, code, err)
 	}
 	// (b) Quota exceeded (> 1) -> CtrlErrQuotaExceeded
-	overQuota, _ := EncodeCtrlSyncContacts(lease1, 1, sortKeys([][32]byte{clientA.key, extraPeer.key}))
+	overQuota, _ := EncodeCtrlSyncContacts(503, lease1, 1, sortKeys([][32]byte{clientA.key, extraPeer.key}))
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, overQuota)
 	_, er, _ = ctrlPre.Read(ctx)
-	if _, _, code, _ := DecodeCtrlError(er); code != CtrlErrQuotaExceeded {
-		t.Fatalf("expected CtrlErrQuotaExceeded, got %d", code)
+	if reqID, _, _, code, err := DecodeCtrlError(er); err != nil || reqID != 503 || code != CtrlErrQuotaExceeded {
+		t.Fatalf("expected CtrlErrQuotaExceeded(req=503), got req=%d code=%d err=%v", reqID, code, err)
 	}
 	// (c) Self-contact -> CtrlErrInvalidContact
-	selfSync, _ := EncodeCtrlSyncContacts(lease1, 1, [][32]byte{host1.key})
+	selfSync, _ := EncodeCtrlSyncContacts(504, lease1, 1, [][32]byte{host1.key})
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, selfSync)
 	_, er, _ = ctrlPre.Read(ctx)
-	if _, _, code, _ := DecodeCtrlError(er); code != CtrlErrInvalidContact {
-		t.Fatalf("expected CtrlErrInvalidContact, got %d", code)
+	if reqID, _, _, code, err := DecodeCtrlError(er); err != nil || reqID != 504 || code != CtrlErrInvalidContact {
+		t.Fatalf("expected CtrlErrInvalidContact(req=504), got req=%d code=%d err=%v", reqID, code, err)
 	}
 
 	// Grant clientA on Host1 at rev 2.
@@ -587,18 +601,18 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 	// Idempotent same rev + same content -> ACK!
 	syncContactsExpectAck(t, ctx, ctrlPre, lease1, 2, [][32]byte{clientA.key})
 	// Conflicting same rev + different content -> CtrlErrConflictingRevision!
-	confSync, _ := EncodeCtrlSyncContacts(lease1, 2, [][32]byte{extraPeer.key})
+	confSync, _ := EncodeCtrlSyncContacts(505, lease1, 2, [][32]byte{extraPeer.key})
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, confSync)
 	_, er, _ = ctrlPre.Read(ctx)
-	if _, _, code, _ := DecodeCtrlError(er); code != CtrlErrConflictingRevision {
-		t.Fatalf("expected CtrlErrConflictingRevision, got %d", code)
+	if reqID, _, _, code, err := DecodeCtrlError(er); err != nil || reqID != 505 || code != CtrlErrConflictingRevision {
+		t.Fatalf("expected CtrlErrConflictingRevision(req=505), got req=%d code=%d err=%v", reqID, code, err)
 	}
 	// Stale revision -> CtrlErrStaleRevision!
-	staleSync, _ := EncodeCtrlSyncContacts(lease1, 1, nil)
+	staleSync, _ := EncodeCtrlSyncContacts(506, lease1, 1, nil)
 	_ = ctrlPre.Write(ctx, websocket.MessageBinary, staleSync)
 	_, er, _ = ctrlPre.Read(ctx)
-	if _, _, code, _ := DecodeCtrlError(er); code != CtrlErrStaleRevision {
-		t.Fatalf("expected CtrlErrStaleRevision, got %d", code)
+	if reqID, _, _, code, err := DecodeCtrlError(er); err != nil || reqID != 506 || code != CtrlErrStaleRevision {
+		t.Fatalf("expected CtrlErrStaleRevision(req=506), got req=%d code=%d err=%v", reqID, code, err)
 	}
 
 	// Client A granted on Host1 CANNOT register for Host2 (403).
@@ -713,4 +727,96 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 		t.Fatalf("expected 403 for revoked host re-connect, got resp=%v err=%v", resp, err)
 	}
 	_ = ed25519.PublicKeySize // keep ed25519 reference clean if needed
+}
+
+func TestControlRateLimitAttributedToExactRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	host := newTestPeer(t)
+	clientA := newTestPeer(t)
+
+	now := time.Now()
+	var nowMu = make(chan struct{}, 1)
+	nowMu <- struct{}{}
+	getNow := func() time.Time {
+		<-nowMu
+		v := now
+		nowMu <- struct{}{}
+		return v
+	}
+	advance := func(d time.Duration) {
+		<-nowMu
+		now = now.Add(d)
+		nowMu <- struct{}{}
+	}
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts:             [][32]byte{host.key},
+		MaxControlMsgRatePerHost: 1, // burst=1, rate=1/sec
+		Now:                      getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctrlConn, listConn, leaseID, _ := connectManagedHost(t, ctx, ts.URL, host)
+	defer ctrlConn.CloseNow()
+	defer listConn.CloseNow()
+
+	// Request 701 consumes the sole burst token -> ACK echoes exact req=701!
+	f1, err := EncodeCtrlSyncContacts(701, leaseID, 1, [][32]byte{clientA.key})
+	if err != nil {
+		t.Fatalf("encode f1: %v", err)
+	}
+	if err := ctrlConn.Write(ctx, websocket.MessageBinary, f1); err != nil {
+		t.Fatalf("write f1: %v", err)
+	}
+	_, r1, err := ctrlConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read r1: %v", err)
+	}
+	if reqID, l, rev, cnt, err := DecodeCtrlSyncAck(r1); err != nil || reqID != 701 || l != leaseID || rev != 1 || cnt != 1 {
+		t.Fatalf("expected ACK(701, %d, 1, 1), got (%d, %d, %d, %d) err=%v", leaseID, reqID, l, rev, cnt, err)
+	}
+
+	// Request 702 arrives immediately with 0 tokens -> MUST return CtrlErrRateLimited
+	// carrying the EXACT (req=702, lease=leaseID, rev=2), NEVER (0, 0)!
+	f2, err := EncodeCtrlSyncContacts(702, leaseID, 2, nil)
+	if err != nil {
+		t.Fatalf("encode f2: %v", err)
+	}
+	if err := ctrlConn.Write(ctx, websocket.MessageBinary, f2); err != nil {
+		t.Fatalf("write f2: %v", err)
+	}
+	_, r2, err := ctrlConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read r2: %v", err)
+	}
+	if reqID, l, rev, code, err := DecodeCtrlError(r2); err != nil || reqID != 702 || l != leaseID || rev != 2 || code != CtrlErrRateLimited {
+		t.Fatalf("expected CtrlErrRateLimited(702, %d, 2), got (%d, %d, %d, code=%d) err=%v", leaseID, reqID, l, rev, code, err)
+	}
+
+	// Advance clock by 2s and retry rev 2 with fresh req=703 -> succeeds with ACK(703)!
+	advance(2 * time.Second)
+	f3, err := EncodeCtrlSyncContacts(703, leaseID, 2, nil)
+	if err != nil {
+		t.Fatalf("encode f3: %v", err)
+	}
+	if err := ctrlConn.Write(ctx, websocket.MessageBinary, f3); err != nil {
+		t.Fatalf("write f3: %v", err)
+	}
+	_, r3, err := ctrlConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read r3: %v", err)
+	}
+	if reqID, l, rev, cnt, err := DecodeCtrlSyncAck(r3); err != nil || reqID != 703 || l != leaseID || rev != 2 || cnt != 0 {
+		t.Fatalf("expected ACK(703, %d, 2, 0), got (%d, %d, %d, %d) err=%v", leaseID, reqID, l, rev, cnt, err)
+	}
 }

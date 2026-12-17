@@ -59,9 +59,9 @@ const (
 
 	CtrlHelloFrameBytes   = 1 + 4 + 4 + BindingNonceBytes // 41
 	CtrlBoundFrameBytes   = 1 + 8                         // 9
-	CtrlSyncHeaderBytes   = 1 + 8 + 8 + 2                 // 19
-	CtrlSyncAckFrameBytes = 1 + 8 + 8 + 2                 // 19
-	CtrlErrorFrameBytes   = 1 + 8 + 8 + 2                 // 19
+	CtrlSyncHeaderBytes   = 1 + 8 + 8 + 8 + 2             // 27: type(1) || request_id(8) || lease_id(8) || revision(8) || count(2)
+	CtrlSyncAckFrameBytes = 1 + 8 + 8 + 8 + 2             // 27
+	CtrlErrorFrameBytes   = 1 + 8 + 8 + 8 + 2             // 27
 	MaxCtrlSyncFrameBytes = CtrlSyncHeaderBytes + MaxWireContacts*PeerKeyBytes
 
 	// Structured 0x14 CTRL_ERROR codes.
@@ -166,8 +166,8 @@ func DecodeCtrlBound(data []byte) (uint64, error) {
 
 // EncodeCtrlSyncContacts encodes a `0x12 CTRL_SYNC_CONTACTS` frame.
 // Contacts MUST be strictly sorted ascending (no duplicates).
-func EncodeCtrlSyncContacts(listenerLeaseID, revision uint64, contacts [][32]byte) ([]byte, error) {
-	if listenerLeaseID == 0 || revision == 0 || len(contacts) > MaxWireContacts {
+func EncodeCtrlSyncContacts(requestID, listenerLeaseID, revision uint64, contacts [][32]byte) ([]byte, error) {
+	if requestID == 0 || listenerLeaseID == 0 || revision == 0 || len(contacts) > MaxWireContacts {
 		return nil, ErrInvalidControlFrame
 	}
 	for i := 1; i < len(contacts); i++ {
@@ -177,9 +177,10 @@ func EncodeCtrlSyncContacts(listenerLeaseID, revision uint64, contacts [][32]byt
 	}
 	frame := make([]byte, CtrlSyncHeaderBytes+len(contacts)*PeerKeyBytes)
 	frame[0] = FrameCtrlSyncContacts
-	binary.BigEndian.PutUint64(frame[1:9], listenerLeaseID)
-	binary.BigEndian.PutUint64(frame[9:17], revision)
-	binary.BigEndian.PutUint16(frame[17:19], uint16(len(contacts)))
+	binary.BigEndian.PutUint64(frame[1:9], requestID)
+	binary.BigEndian.PutUint64(frame[9:17], listenerLeaseID)
+	binary.BigEndian.PutUint64(frame[17:25], revision)
+	binary.BigEndian.PutUint16(frame[25:27], uint16(len(contacts)))
 	for i, k := range contacts {
 		off := CtrlSyncHeaderBytes + i*PeerKeyBytes
 		copy(frame[off:off+PeerKeyBytes], k[:])
@@ -188,83 +189,88 @@ func EncodeCtrlSyncContacts(listenerLeaseID, revision uint64, contacts [][32]byt
 }
 
 // DecodeCtrlSyncContacts validates and decodes a Host->Relay `0x12 CTRL_SYNC_CONTACTS` frame.
-// Rejects wrong opcodes, malformed lengths, zero lease/revision, >MaxWireContacts, and unsorted/duplicate keys.
-func DecodeCtrlSyncContacts(data []byte) (listenerLeaseID, revision uint64, contacts [][32]byte, err error) {
+// Rejects wrong opcodes, malformed lengths, zero request_id/lease/revision, >MaxWireContacts, and unsorted/duplicate keys.
+func DecodeCtrlSyncContacts(data []byte) (requestID, listenerLeaseID, revision uint64, contacts [][32]byte, err error) {
 	if len(data) < CtrlSyncHeaderBytes || len(data) > MaxCtrlSyncFrameBytes || data[0] != FrameCtrlSyncContacts {
-		return 0, 0, nil, ErrInvalidControlFrame
+		return 0, 0, 0, nil, ErrInvalidControlFrame
 	}
-	listenerLeaseID = binary.BigEndian.Uint64(data[1:9])
-	revision = binary.BigEndian.Uint64(data[9:17])
-	count := int(binary.BigEndian.Uint16(data[17:19]))
-	if listenerLeaseID == 0 || revision == 0 || count > MaxWireContacts {
-		return 0, 0, nil, ErrInvalidControlFrame
+	requestID = binary.BigEndian.Uint64(data[1:9])
+	listenerLeaseID = binary.BigEndian.Uint64(data[9:17])
+	revision = binary.BigEndian.Uint64(data[17:25])
+	count := int(binary.BigEndian.Uint16(data[25:27]))
+	if requestID == 0 || listenerLeaseID == 0 || revision == 0 || count > MaxWireContacts {
+		return 0, 0, 0, nil, ErrInvalidControlFrame
 	}
 	if len(data) != CtrlSyncHeaderBytes+count*PeerKeyBytes {
-		return 0, 0, nil, ErrInvalidControlFrame
+		return 0, 0, 0, nil, ErrInvalidControlFrame
 	}
 	contacts = make([][32]byte, count)
 	for i := 0; i < count; i++ {
 		off := CtrlSyncHeaderBytes + i*PeerKeyBytes
 		copy(contacts[i][:], data[off:off+PeerKeyBytes])
 		if i > 0 && bytes.Compare(contacts[i-1][:], contacts[i][:]) >= 0 {
-			return 0, 0, nil, ErrInvalidControlFrame
+			return 0, 0, 0, nil, ErrInvalidControlFrame
 		}
 	}
-	return listenerLeaseID, revision, contacts, nil
+	return requestID, listenerLeaseID, revision, contacts, nil
 }
 
-// EncodeCtrlSyncAck encodes a `0x13 CTRL_SYNC_ACK` frame (19 bytes).
-func EncodeCtrlSyncAck(listenerLeaseID, appliedRevision uint64, contactCount uint16) ([]byte, error) {
-	if listenerLeaseID == 0 || appliedRevision == 0 || int(contactCount) > MaxWireContacts {
+// EncodeCtrlSyncAck encodes a `0x13 CTRL_SYNC_ACK` frame (27 bytes).
+func EncodeCtrlSyncAck(requestID, listenerLeaseID, appliedRevision uint64, contactCount uint16) ([]byte, error) {
+	if requestID == 0 || listenerLeaseID == 0 || appliedRevision == 0 || int(contactCount) > MaxWireContacts {
 		return nil, ErrInvalidControlFrame
 	}
 	frame := make([]byte, CtrlSyncAckFrameBytes)
 	frame[0] = FrameCtrlSyncAck
-	binary.BigEndian.PutUint64(frame[1:9], listenerLeaseID)
-	binary.BigEndian.PutUint64(frame[9:17], appliedRevision)
-	binary.BigEndian.PutUint16(frame[17:19], contactCount)
+	binary.BigEndian.PutUint64(frame[1:9], requestID)
+	binary.BigEndian.PutUint64(frame[9:17], listenerLeaseID)
+	binary.BigEndian.PutUint64(frame[17:25], appliedRevision)
+	binary.BigEndian.PutUint16(frame[25:27], contactCount)
 	return frame, nil
 }
 
-// DecodeCtrlSyncAck validates and decodes a `0x13 CTRL_SYNC_ACK` frame (19 bytes).
-func DecodeCtrlSyncAck(data []byte) (listenerLeaseID, appliedRevision uint64, contactCount uint16, err error) {
+// DecodeCtrlSyncAck validates and decodes a `0x13 CTRL_SYNC_ACK` frame (27 bytes).
+func DecodeCtrlSyncAck(data []byte) (requestID, listenerLeaseID, appliedRevision uint64, contactCount uint16, err error) {
 	if len(data) != CtrlSyncAckFrameBytes || data[0] != FrameCtrlSyncAck {
-		return 0, 0, 0, ErrInvalidControlFrame
+		return 0, 0, 0, 0, ErrInvalidControlFrame
 	}
-	listenerLeaseID = binary.BigEndian.Uint64(data[1:9])
-	appliedRevision = binary.BigEndian.Uint64(data[9:17])
-	contactCount = binary.BigEndian.Uint16(data[17:19])
-	if listenerLeaseID == 0 || appliedRevision == 0 || int(contactCount) > MaxWireContacts {
-		return 0, 0, 0, ErrInvalidControlFrame
+	requestID = binary.BigEndian.Uint64(data[1:9])
+	listenerLeaseID = binary.BigEndian.Uint64(data[9:17])
+	appliedRevision = binary.BigEndian.Uint64(data[17:25])
+	contactCount = binary.BigEndian.Uint16(data[25:27])
+	if requestID == 0 || listenerLeaseID == 0 || appliedRevision == 0 || int(contactCount) > MaxWireContacts {
+		return 0, 0, 0, 0, ErrInvalidControlFrame
 	}
-	return listenerLeaseID, appliedRevision, contactCount, nil
+	return requestID, listenerLeaseID, appliedRevision, contactCount, nil
 }
 
-// EncodeCtrlError encodes a `0x14 CTRL_ERROR` frame (19 bytes).
-func EncodeCtrlError(listenerLeaseID, revision uint64, code uint16) ([]byte, error) {
-	if code < CtrlErrNotBound || code > CtrlErrRateLimited {
+// EncodeCtrlError encodes a `0x14 CTRL_ERROR` frame (27 bytes).
+func EncodeCtrlError(requestID, listenerLeaseID, revision uint64, code uint16) ([]byte, error) {
+	if requestID == 0 || code < CtrlErrNotBound || code > CtrlErrRateLimited {
 		return nil, ErrInvalidControlFrame
 	}
 	frame := make([]byte, CtrlErrorFrameBytes)
 	frame[0] = FrameCtrlError
-	binary.BigEndian.PutUint64(frame[1:9], listenerLeaseID)
-	binary.BigEndian.PutUint64(frame[9:17], revision)
-	binary.BigEndian.PutUint16(frame[17:19], code)
+	binary.BigEndian.PutUint64(frame[1:9], requestID)
+	binary.BigEndian.PutUint64(frame[9:17], listenerLeaseID)
+	binary.BigEndian.PutUint64(frame[17:25], revision)
+	binary.BigEndian.PutUint16(frame[25:27], code)
 	return frame, nil
 }
 
-// DecodeCtrlError validates and decodes a `0x14 CTRL_ERROR` frame (19 bytes).
-func DecodeCtrlError(data []byte) (listenerLeaseID, revision uint64, code uint16, err error) {
+// DecodeCtrlError validates and decodes a `0x14 CTRL_ERROR` frame (27 bytes).
+func DecodeCtrlError(data []byte) (requestID, listenerLeaseID, revision uint64, code uint16, err error) {
 	if len(data) != CtrlErrorFrameBytes || data[0] != FrameCtrlError {
-		return 0, 0, 0, ErrInvalidControlFrame
+		return 0, 0, 0, 0, ErrInvalidControlFrame
 	}
-	listenerLeaseID = binary.BigEndian.Uint64(data[1:9])
-	revision = binary.BigEndian.Uint64(data[9:17])
-	code = binary.BigEndian.Uint16(data[17:19])
-	if code < CtrlErrNotBound || code > CtrlErrRateLimited {
-		return 0, 0, 0, ErrInvalidControlFrame
+	requestID = binary.BigEndian.Uint64(data[1:9])
+	listenerLeaseID = binary.BigEndian.Uint64(data[9:17])
+	revision = binary.BigEndian.Uint64(data[17:25])
+	code = binary.BigEndian.Uint16(data[25:27])
+	if requestID == 0 || code < CtrlErrNotBound || code > CtrlErrRateLimited {
+		return 0, 0, 0, 0, ErrInvalidControlFrame
 	}
-	return listenerLeaseID, revision, code, nil
+	return requestID, listenerLeaseID, revision, code, nil
 }
 
 // parseSoleSubprotocol extracts the single unambiguous WebSocket subprotocol token.
@@ -547,28 +553,29 @@ func (cs *controlSession) readLoop() {
 			_ = conn.Close(websocket.StatusProtocolError, "invalid control frame type")
 			return
 		}
+		// Inspect fixed header fields BEFORE rate limiting so every CTRL_ERROR (including
+		// CtrlErrRateLimited) strictly attributes to the exact (request_id, lease_id, revision).
+		if len(data) < CtrlSyncHeaderBytes || len(data) > MaxCtrlSyncFrameBytes {
+			_ = conn.Close(websocket.StatusProtocolError, "malformed sync frame length")
+			return
+		}
+		requestID := binary.BigEndian.Uint64(data[1:9])
+		leaseID := binary.BigEndian.Uint64(data[9:17])
+		revision := binary.BigEndian.Uint64(data[17:25])
+		count := int(binary.BigEndian.Uint16(data[25:27]))
+		if requestID == 0 || len(data) != CtrlSyncHeaderBytes+count*PeerKeyBytes {
+			_ = conn.Close(websocket.StatusProtocolError, "invalid sync request_id or length")
+			return
+		}
 		if !cs.msgLimiter.AllowN(cs.server.cfg.Now(), 1) {
-			errFrame, _ := EncodeCtrlError(0, 0, CtrlErrRateLimited)
+			errFrame, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrRateLimited)
 			if err := cs.writeFrame(errFrame); err != nil {
 				return
 			}
 			continue
 		}
-		// Inspect header fields first so we can distinguish quota/unsorted/self errors
-		// cleanly from fatal framing corruption.
-		if len(data) < CtrlSyncHeaderBytes || len(data) > MaxCtrlSyncFrameBytes {
-			_ = conn.Close(websocket.StatusProtocolError, "malformed sync frame length")
-			return
-		}
-		leaseID := binary.BigEndian.Uint64(data[1:9])
-		revision := binary.BigEndian.Uint64(data[9:17])
-		count := int(binary.BigEndian.Uint16(data[17:19]))
-		if len(data) != CtrlSyncHeaderBytes+count*PeerKeyBytes {
-			_ = conn.Close(websocket.StatusProtocolError, "sync frame length mismatch")
-			return
-		}
 
-		respFrame, toTerminate := cs.server.handleSyncContacts(cs, leaseID, revision, count, data[CtrlSyncHeaderBytes:])
+		respFrame, toTerminate := cs.server.handleSyncContacts(cs, requestID, leaseID, revision, count, data[CtrlSyncHeaderBytes:])
 		for _, dialer := range toTerminate {
 			dialer.terminate(websocket.StatusPolicyViolation, "contact removed")
 		}
@@ -580,13 +587,13 @@ func (cs *controlSession) readLoop() {
 	}
 }
 
-func (s *Server) handleSyncContacts(cs *controlSession, leaseID, revision uint64, count int, rawContacts []byte) ([]byte, []*peerSession) {
+func (s *Server) handleSyncContacts(cs *controlSession, requestID, leaseID, revision uint64, count int, rawContacts []byte) ([]byte, []*peerSession) {
 	if revision == 0 {
-		f, _ := EncodeCtrlError(leaseID, revision, CtrlErrStaleRevision)
+		f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrStaleRevision)
 		return f, nil
 	}
 	if count > s.cfg.MaxManagedContactsPerHost || count > MaxWireContacts {
-		f, _ := EncodeCtrlError(leaseID, revision, CtrlErrQuotaExceeded)
+		f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrQuotaExceeded)
 		return f, nil
 	}
 
@@ -595,11 +602,11 @@ func (s *Server) handleSyncContacts(cs *controlSession, leaseID, revision uint64
 		off := i * PeerKeyBytes
 		copy(contacts[i][:], rawContacts[off:off+PeerKeyBytes])
 		if contacts[i] == cs.hostKey {
-			f, _ := EncodeCtrlError(leaseID, revision, CtrlErrInvalidContact)
+			f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrInvalidContact)
 			return f, nil
 		}
 		if i > 0 && bytes.Compare(contacts[i-1][:], contacts[i][:]) >= 0 {
-			f, _ := EncodeCtrlError(leaseID, revision, CtrlErrInvalidContact)
+			f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrInvalidContact)
 			return f, nil
 		}
 	}
@@ -617,29 +624,29 @@ func (s *Server) handleSyncContacts(cs *controlSession, leaseID, revision uint64
 	}
 	if cs.boundLeaseID == 0 || cs.boundListener == nil {
 		s.mu.Unlock()
-		f, _ := EncodeCtrlError(leaseID, revision, CtrlErrNotBound)
+		f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrNotBound)
 		return f, nil
 	}
 	if leaseID != cs.boundLeaseID {
 		s.mu.Unlock()
-		f, _ := EncodeCtrlError(leaseID, revision, CtrlErrLeaseMismatch)
+		f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrLeaseMismatch)
 		return f, nil
 	}
 	if cs.appliedRevision != 0 {
 		if revision < cs.appliedRevision {
 			s.mu.Unlock()
-			f, _ := EncodeCtrlError(leaseID, revision, CtrlErrStaleRevision)
+			f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrStaleRevision)
 			return f, nil
 		}
 		if revision == cs.appliedRevision {
 			if newHash == cs.appliedHash {
 				// Idempotent replay of exact same revision & canonical contact set.
-				ack, _ := EncodeCtrlSyncAck(cs.boundLeaseID, cs.appliedRevision, uint16(len(cs.appliedContacts)))
+				ack, _ := EncodeCtrlSyncAck(requestID, cs.boundLeaseID, cs.appliedRevision, uint16(len(cs.appliedContacts)))
 				s.mu.Unlock()
 				return ack, nil
 			}
 			s.mu.Unlock()
-			f, _ := EncodeCtrlError(leaseID, revision, CtrlErrConflictingRevision)
+			f, _ := EncodeCtrlError(requestID, leaseID, revision, CtrlErrConflictingRevision)
 			return f, nil
 		}
 	}
@@ -679,7 +686,7 @@ func (s *Server) handleSyncContacts(cs *controlSession, leaseID, revision uint64
 			}
 		}
 	}
-	ack, _ := EncodeCtrlSyncAck(cs.boundLeaseID, cs.appliedRevision, uint16(count))
+	ack, _ := EncodeCtrlSyncAck(requestID, cs.boundLeaseID, cs.appliedRevision, uint16(count))
 	s.mu.Unlock()
 	return ack, toTerminate
 }

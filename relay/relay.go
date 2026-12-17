@@ -1178,26 +1178,6 @@ func (p *peerSession) readLoop() {
 	}
 }
 
-// validateSubprotocolOffer enforces that the client offers ONLY `octoii-relay.v1`
-// with no missing, empty, duplicate, draft, unknown, or mixed subprotocol tokens.
-func validateSubprotocolOffer(h http.Header) bool {
-	hdrs := h.Values("Sec-WebSocket-Protocol")
-	if len(hdrs) == 0 {
-		return false
-	}
-	count := 0
-	for _, hdr := range hdrs {
-		for _, part := range strings.Split(hdr, ",") {
-			tok := strings.TrimSpace(part)
-			if tok == "" || tok != Subprotocol {
-				return false
-			}
-			count++
-		}
-	}
-	return count == 1
-}
-
 // tokenBucket is a lightweight mutex-guarded token bucket for rate limiting.
 type tokenBucket struct {
 	mu     sync.Mutex

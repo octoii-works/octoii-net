@@ -79,6 +79,7 @@ pub const Status = struct {
 
 pub const InFlight = struct {
     op_token: u64,
+    request_id: u64,
     lease_id: u64,
     generation: u64,
     revision: u64,
@@ -89,9 +90,10 @@ pub const InFlight = struct {
 };
 
 pub const SubmitOutcome = union(enum) {
-    /// Caller must encode and transmit `0x12 CTRL_SYNC_CONTACTS` for `(lease_id, revision)`
+    /// Caller must encode and transmit `0x12 CTRL_SYNC_CONTACTS` for `(request_id, lease_id, revision)`
     /// using the machine's current canonical `desiredContacts()`.
     send_sync: struct {
+        request_id: u64,
         lease_id: u64,
         revision: u64,
     },
@@ -125,6 +127,9 @@ pub const Machine = struct {
     listener_generation: u64 = 0,
     bound_lease_id: u64 = 0,
     max_contacts: u32 = 0,
+    /// Strictly monotonic per-dispatch request identifier across the Endpoint's entire
+    /// lifetime (never resets on reconnect or Relay restart).
+    next_request_id: u64 = 1,
 
     desired_revision: u64 = 0,
     desired_count: u16 = 0,
@@ -315,10 +320,15 @@ pub const Machine = struct {
             } };
         }
 
-        // Supersede any previously canceled in-flight slot and arm the new dispatch.
+        // Supersede any previously canceled in-flight slot and arm the new dispatch with a
+        // strictly unique, never-reused per-dispatch `request_id`.
+        const req_id = self.next_request_id;
+        self.next_request_id +%= 1;
+        if (self.next_request_id == 0) self.next_request_id = 1;
         const effective_timeout: i96 = if (timeout_ns > 0) timeout_ns else 5 * std.time.ns_per_s;
         self.in_flight = .{
             .op_token = op_token,
+            .request_id = req_id,
             .lease_id = self.bound_lease_id,
             .generation = self.listener_generation,
             .revision = revision,
@@ -328,28 +338,35 @@ pub const Machine = struct {
             .canceled = false,
         };
         return .{ .send_sync = .{
+            .request_id = req_id,
             .lease_id = self.bound_lease_id,
             .revision = revision,
         } };
     }
 
     /// Process a `0x13 CTRL_SYNC_ACK` frame from the Relay.
-    /// Strictly fences by exact current `bound_lease_id` and in-flight revision; ignores stale
-    /// or cross-generation ACKs cleanly.
-    pub fn onSyncAck(self: *Machine, ack: rc.SyncAck) TransitionOutcome {
-        if (self.bound_lease_id == 0 or ack.listener_lease_id != self.bound_lease_id) {
+    /// Strictly correlates by local `recv_generation`, exact per-dispatch `request_id`,
+    /// exact `bound_lease_id`, exact `revision`, and exact `contact_count`. Rejects any
+    /// stale, cross-generation, or prior-attempt ACK without ever mis-settling a newer op.
+    pub fn onSyncAck(self: *Machine, recv_generation: u64, ack: rc.SyncAck) TransitionOutcome {
+        if (self.bound_lease_id == 0 or recv_generation != self.listener_generation) {
+            return .none;
+        }
+        if (ack.request_id == 0 or ack.listener_lease_id != self.bound_lease_id) {
             return .none;
         }
         const f = self.in_flight orelse return .none;
-        if (ack.listener_lease_id != f.lease_id or ack.applied_revision != f.revision) {
-            // Late ACK from a superseded/stale dispatch: ignore without corrupting current state.
-            return .none;
-        }
-        if (ack.contact_count != f.contact_count) {
+        if (f.generation != recv_generation or
+            ack.request_id != f.request_id or
+            ack.listener_lease_id != f.lease_id or
+            ack.applied_revision != f.revision or
+            ack.contact_count != f.contact_count)
+        {
+            // Late or mismatched ACK from a prior attempt/generation: ignore cleanly.
             return .none;
         }
 
-        // Confirm applied snapshot on this exact lease.
+        // Confirm applied snapshot on this exact lease & dispatch.
         self.in_flight = null;
         if (ack.applied_revision >= self.applied_revision) {
             self.applied_revision = ack.applied_revision;
@@ -360,8 +377,8 @@ pub const Machine = struct {
             }
         }
         if (f.canceled) {
-            // Caller already received Canceled; do NOT double-complete. Remote state is now
-            // known for this revision, so clear uncertainty only if desired matches applied.
+            // Caller already received Canceled; do NOT double-complete. Clear uncertainty
+            // only if confirmed applied snapshot matches current desired snapshot.
             if (self.desired_revision == self.applied_revision and std.mem.eql(u8, &self.desired_hash, &self.applied_hash)) {
                 self.remote_outcome_unknown = false;
             }
@@ -380,13 +397,19 @@ pub const Machine = struct {
     }
 
     /// Process a `0x14 CTRL_ERROR` frame from the Relay.
-    pub fn onSyncError(self: *Machine, err_frame: rc.ControlErrorFrame) TransitionOutcome {
-        if (self.bound_lease_id == 0) return .none;
+    /// Zero wildcard matching: strictly requires exact local `recv_generation`, non-zero
+    /// `request_id`, exact `listener_lease_id`, and exact `revision` matching the live
+    /// in-flight dispatch. Preserves `remote_outcome_unknown` if already true from an
+    /// earlier timeout/cancel.
+    pub fn onSyncError(self: *Machine, recv_generation: u64, err_frame: rc.ControlErrorFrame) TransitionOutcome {
+        if (self.bound_lease_id == 0 or recv_generation != self.listener_generation) return .none;
+        if (err_frame.request_id == 0) return .none;
         const f = self.in_flight orelse return .none;
-        if (err_frame.listener_lease_id != 0 and err_frame.listener_lease_id != f.lease_id) {
-            return .none;
-        }
-        if (err_frame.revision != 0 and err_frame.revision != f.revision) {
+        if (f.generation != recv_generation or
+            err_frame.request_id != f.request_id or
+            err_frame.listener_lease_id != f.lease_id or
+            err_frame.revision != f.revision)
+        {
             return .none;
         }
 
@@ -497,6 +520,8 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
 
     // Submit rev 1 [B, A] (unsorted input -> canonicalized to [A, B]).
     const s1 = try m.onSubmitSync(10, 1, &.{ peer_b, peer_a }, 1000, 500);
+    const req1 = s1.send_sync.request_id;
+    try std.testing.expect(req1 >= 1);
     try std.testing.expectEqual(@as(u64, 10), s1.send_sync.lease_id);
     try std.testing.expectEqual(@as(u64, 1), s1.send_sync.revision);
     try std.testing.expectEqual(@as(u64, 1), m.status().desired_revision);
@@ -508,13 +533,15 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     // Concurrent second sync while in-flight rejected cleanly.
     try std.testing.expectError(error.SyncInProgress, m.onSubmitSync(11, 2, &.{peer_b}, 1100, 500));
 
-    // Wrong-lease or wrong-revision ACK ignored!
-    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 99, .applied_revision = 1, .contact_count = 2 }));
-    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 2, .contact_count = 2 }));
+    // Wrong-gen, wrong-request-id, wrong-lease, or wrong-revision ACK ignored!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(2, .{ .request_id = req1, .listener_lease_id = 10, .applied_revision = 1, .contact_count = 2 }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req1 + 1, .listener_lease_id = 10, .applied_revision = 1, .contact_count = 2 }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req1, .listener_lease_id = 99, .applied_revision = 1, .contact_count = 2 }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req1, .listener_lease_id = 10, .applied_revision = 2, .contact_count = 2 }));
     try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
 
     // Exact ACK confirms applied_revision=1!
-    const ok1 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 1, .contact_count = 2 });
+    const ok1 = m.onSyncAck(1, .{ .request_id = req1, .listener_lease_id = 10, .applied_revision = 1, .contact_count = 2 });
     try std.testing.expectEqual(@as(u64, 10), ok1.complete_ok.op_token);
     try std.testing.expectEqual(@as(u64, 1), ok1.complete_ok.applied_revision);
     try std.testing.expect(m.status().isSynchronized());
@@ -526,62 +553,82 @@ test "contact_sync separates desired vs applied across generations, lost ACK, co
     const idem = try m.onSubmitSync(13, 1, &.{ peer_a, peer_b }, 1200, 500);
     try std.testing.expectEqual(@as(u64, 1), idem.already_applied.applied_revision);
 
-    // Lost ACK scenario: submit rev 2 [B] -> timeout at 1700ms!
-    _ = try m.onSubmitSync(20, 2, &.{peer_b}, 1200, 500);
+    // Lost ACK + same-lease, same-revision, same-content retry + late error & late ACK from attempt 1!
+    const s2a = try m.onSubmitSync(20, 2, &.{peer_b}, 1200, 500);
+    const req2a = s2a.send_sync.request_id;
     try std.testing.expectEqual(@as(i96, 1700), m.nextDeadlineNs().?);
     try std.testing.expectEqual(TransitionOutcome.none, m.onTick(1699));
     const to2 = m.onTick(1700);
     try std.testing.expectEqual(@as(u64, 20), to2.complete_err.op_token);
     try std.testing.expectEqual(error.DeadlineExceeded, to2.complete_err.err);
-    // Remote outcome is unknown; applied_revision did NOT advance!
     try std.testing.expectEqual(@as(u64, 1), m.status().applied_revision);
     try std.testing.expectEqual(@as(u64, 2), m.status().desired_revision);
     try std.testing.expect(m.status().remote_outcome_unknown);
     try std.testing.expect(!m.status().isSynchronized());
 
-    // Reconcile same rev 2 [B] MUST re-send (not fast-path!) because remote_outcome_unknown=true.
-    const retry2 = try m.onSubmitSync(21, 2, &.{peer_b}, 1800, 500);
-    try std.testing.expectEqual(@as(u64, 2), retry2.send_sync.revision);
-    const ok2 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 2, .contact_count = 1 });
-    try std.testing.expectEqual(@as(u64, 21), ok2.complete_ok.op_token);
+    // Reconcile SAME (lease=10, rev=2, [B]) -> gets distinct req2b!
+    const s2b = try m.onSubmitSync(21, 2, &.{peer_b}, 1800, 500);
+    const req2b = s2b.send_sync.request_id;
+    try std.testing.expect(req2b > req2a);
+    // Late rate-limited error AND late ACK from attempt 1 (req2a, SAME lease=10 & SAME rev=2!)
+    // MUST BOTH be ignored so attempt 2 (op 21) is never mis-settled!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncError(1, .{ .request_id = req2a, .listener_lease_id = 10, .revision = 2, .code = .rate_limited }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncError(1, .{ .request_id = 0, .listener_lease_id = 0, .revision = 0, .code = .rate_limited }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req2a, .listener_lease_id = 10, .applied_revision = 2, .contact_count = 1 }));
+    try std.testing.expect(m.status().sync_pending);
+    // Matched rate-limit error on req2b fails op 21 cleanly AND preserves remote_outcome_unknown=true!
+    const rl2b = m.onSyncError(1, .{ .request_id = req2b, .listener_lease_id = 10, .revision = 2, .code = .rate_limited });
+    try std.testing.expectEqual(@as(u64, 21), rl2b.complete_err.op_token);
+    try std.testing.expectEqual(error.RateLimited, rl2b.complete_err.err);
+    try std.testing.expect(m.status().remote_outcome_unknown);
+
+    // Third attempt (req2c) succeeds cleanly and clears remote_outcome_unknown!
+    const s2c = try m.onSubmitSync(22, 2, &.{peer_b}, 1850, 500);
+    const req2c = s2c.send_sync.request_id;
+    const ok2 = m.onSyncAck(1, .{ .request_id = req2c, .listener_lease_id = 10, .applied_revision = 2, .contact_count = 1 });
+    try std.testing.expectEqual(@as(u64, 22), ok2.complete_ok.op_token);
     try std.testing.expect(!m.isAppliedContact(peer_a));
     try std.testing.expect(m.isAppliedContact(peer_b));
     try std.testing.expect(m.status().isSynchronized());
 
     // Stale revision rejected!
-    try std.testing.expectError(error.StaleRevision, m.onSubmitSync(22, 1, &.{peer_b}, 1900, 500));
+    try std.testing.expectError(error.StaleRevision, m.onSubmitSync(23, 1, &.{peer_b}, 1900, 500));
 
-    // Cancel after dispatch + late ACK fencing + supersede with rev 4!
-    _ = try m.onSubmitSync(30, 3, &.{}, 2000, 500);
+    // Cancel after dispatch (req3) -> submit req4 -> late rate-limit error & late ACK for req3
+    // MUST NEVER settle req4!
+    const s3 = try m.onSubmitSync(30, 3, &.{}, 2000, 500);
+    const req3 = s3.send_sync.request_id;
     const c3 = m.onCancel(30);
     try std.testing.expectEqual(@as(u64, 30), c3.complete_err.op_token);
     try std.testing.expectEqual(error.Canceled, c3.complete_err.err);
     try std.testing.expect(m.status().remote_outcome_unknown);
-    // Superseding with rev 4 [B] is allowed while canceled rev 3 is still on wire.
-    _ = try m.onSubmitSync(31, 4, &.{peer_b}, 2100, 500);
-    // Late ACK for canceled rev 3 MUST be ignored (no double-complete, doesn't settle op 31!).
-    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 3, .contact_count = 0 }));
-    // ACK for rev 4 settles op 31 cleanly!
-    const ok4 = m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 });
+    const s4 = try m.onSubmitSync(31, 4, &.{peer_b}, 2100, 500);
+    const req4 = s4.send_sync.request_id;
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncError(1, .{ .request_id = req3, .listener_lease_id = 10, .revision = 3, .code = .rate_limited }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req3, .listener_lease_id = 10, .applied_revision = 3, .contact_count = 0 }));
+    const ok4 = m.onSyncAck(1, .{ .request_id = req4, .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 });
     try std.testing.expectEqual(@as(u64, 31), ok4.complete_ok.op_token);
     try std.testing.expect(m.status().isSynchronized());
 
-    // Transport loss + Generation 2 bind: starts UNSYNCHRONIZED even though desired_revision=4!
+    // Transport loss + Relay restart REUSING exact same lease_id=10 on local generation 2!
     try std.testing.expectEqual(TransitionOutcome.none, m.onTransportLost());
     try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
     try std.testing.expectEqual(@as(u64, 4), m.status().desired_revision);
     try std.testing.expect(!m.isAppliedContact(peer_b));
 
-    try std.testing.expectEqual(TransitionOutcome.none, m.onBound(2, 20, 2));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onBound(2, 10, 2)); // SAME lease_id=10 after Relay restart!
     try std.testing.expectEqual(@as(u64, 0), m.status().applied_revision);
     try std.testing.expect(!m.status().isSynchronized());
-    // Re-submitting SAME desired_revision=4 on gen 2 MUST send on wire (new empty lease 20!).
     const g2 = try m.onSubmitSync(40, 4, &.{peer_b}, 3000, 500);
-    try std.testing.expectEqual(@as(u64, 20), g2.send_sync.lease_id);
-    try std.testing.expectEqual(@as(u64, 4), g2.send_sync.revision);
-    // Stale gen-1 ACK (lease 10) ignored; gen-2 ACK (lease 20) confirms!
-    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(.{ .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 }));
-    const ok_g2 = m.onSyncAck(.{ .listener_lease_id = 20, .applied_revision = 4, .contact_count = 1 });
+    const req_g2 = g2.send_sync.request_id;
+    try std.testing.expectEqual(@as(u64, 10), g2.send_sync.lease_id);
+    try std.testing.expect(req_g2 > req4);
+    // Stale gen-1 ACK and ERROR carrying the REUSED lease_id=10 are BOTH rejected by gen AND request_id!
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{ .request_id = req_g2, .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncError(1, .{ .request_id = req_g2, .listener_lease_id = 10, .revision = 4, .code = .rate_limited }));
+    try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(2, .{ .request_id = req4, .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 }));
+    // Exact gen-2 + req_g2 ACK confirms!
+    const ok_g2 = m.onSyncAck(2, .{ .request_id = req_g2, .listener_lease_id = 10, .applied_revision = 4, .contact_count = 1 });
     try std.testing.expectEqual(@as(u64, 40), ok_g2.complete_ok.op_token);
     try std.testing.expect(m.status().isSynchronized());
     try std.testing.expect(m.isAppliedContact(peer_b));

@@ -302,7 +302,7 @@ func TestRelayV1NegotiationMatrix(t *testing.T) {
 		})
 	}
 
-	// Direct unit check on validateSubprotocolOffer for multi-line and trailing-comma edge cases.
+	// Direct unit check on unified parseSoleSubprotocol for multi-line and trailing-comma edge cases.
 	mkSubprotoHdr := func(vals ...string) http.Header {
 		h := http.Header{}
 		for _, v := range vals {
@@ -316,14 +316,19 @@ func TestRelayV1NegotiationMatrix(t *testing.T) {
 		mkSubprotoHdr(Subprotocol + ","),
 		mkSubprotoHdr(Subprotocol, Subprotocol),
 		mkSubprotoHdr(Subprotocol, "octoii-relay.draft2"),
-		mkSubprotoHdr("octoii-relay.draft2"),
 	} {
-		if validateSubprotocolOffer(hdr) {
-			t.Fatalf("validateSubprotocolOffer accepted invalid header: %v", hdr)
+		if proto, ok := parseSoleSubprotocol(hdr); ok {
+			t.Fatalf("parseSoleSubprotocol accepted invalid header %v -> %q", hdr, proto)
 		}
 	}
-	if !validateSubprotocolOffer(mkSubprotoHdr(Subprotocol)) {
-		t.Fatalf("validateSubprotocolOffer rejected valid sole v1 header")
+	if proto, ok := parseSoleSubprotocol(mkSubprotoHdr("octoii-relay.draft2")); !ok || proto == Subprotocol || proto == ControlSubprotocol {
+		t.Fatalf("unexpected parseSoleSubprotocol result for draft2: %q %v", proto, ok)
+	}
+	if proto, ok := parseSoleSubprotocol(mkSubprotoHdr(Subprotocol)); !ok || proto != Subprotocol {
+		t.Fatalf("parseSoleSubprotocol rejected valid sole v1 header: %q %v", proto, ok)
+	}
+	if proto, ok := parseSoleSubprotocol(mkSubprotoHdr(ControlSubprotocol)); !ok || proto != ControlSubprotocol {
+		t.Fatalf("parseSoleSubprotocol rejected valid sole control v1 header: %q %v", proto, ok)
 	}
 
 	if srv.LivePeers() != 0 || srv.LiveSessions() != 0 {
