@@ -1394,55 +1394,195 @@ pub fn main(init: std.process.Init) !void {
     try assertServiceDialRejected(&cli_u_rep, host1_peer);
     if (svc_srv.accepted_count.load(.acquire) != svc_acc_rep) return error.RepairEscalatedToService;
 
-    // U completes independent application repair proof -> Host durably persists re-approval to disk,
-    // enrolls U, syncs [S, U], and closes rep1!
+    // U completes independent application repair proof driven by PURE M2 ASYNC single-loop Host
+    // (`submitAcceptConnection`, `submitWatchConnection`, `submitAcceptStream`, `submitWatchStream`,
+    // `submitOpenStream` BEFORE `enrollPeer`, `submitRead`, `submitWrite`, `submitFinishWrite`,
+    // `cancelOp`, `drainEvents`, `rearmHostWaker` — ZERO sync stream/connection calls on Host!).
     const repair_proof = "APP-REPAIR-PROOF";
-    const RepairCtx = struct {
-        ep: *net.Endpoint,
-        approvals: *DurableApprovalFixture,
-        expected_proof: []const u8,
-        expected_peer: net.PeerId,
-        sib_peer: net.PeerId,
-        ok: std.atomic.Value(bool) = .init(false),
+    const repair_challenge = "HOST-CHALLENGE-1";
+    const RepairClientCtx = struct {
+        cli: *net.Endpoint,
+        wp: *WakePipe,
+        io: std.Io,
+        host_peer: net.PeerId,
+        proof: []const u8,
+        expected_challenge: []const u8,
+        err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            var conn = self.ep.acceptConnectionWithOptions(pair_alpn, .{ .timeout_ms = 5000 }) catch return;
-            defer conn.close();
-            const peer = conn.peerId();
-            var st = conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 }) catch return;
-            defer st.close();
-            var buf: [64]u8 = undefined;
-            const n = st.readWithOptions(&buf, .{ .timeout_ms = 3000 }) catch return;
-            if (n == self.expected_proof.len and std.mem.eql(u8, buf[0..n], self.expected_proof) and peer.eql(self.expected_peer)) {
-                self.approvals.approve(peer) catch return;
-                self.ep.enrollPeer(peer, &.{}) catch return;
-                _ = self.ep.syncRelayContacts(2, &.{ self.sib_peer, peer }, io_opts) catch return;
-                st.writeAllWithOptions("REPAIR_OK", .{ .timeout_ms = 3000 }) catch return;
-                self.ok.store(true, .release);
+            self.runImpl() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runImpl(self: *@This()) !void {
+            var rc = try asyncConnect(self.cli, self.wp, self.io, self.host_peer, pair_alpn);
+            defer rc.close();
+            // 1. Accept Host-initiated challenge stream (sent BEFORE Host calls enrollPeer!).
+            const acc_ch = try self.cli.submitAcceptStream(&rc);
+            var ch_st = switch (try awaitOp(self.cli, self.wp, self.io, acc_ch, 5000)) {
+                .stream_accepted => |s| s,
+                .err => |e| return e,
+                else => return error.UnexpectedResult,
+            };
+            defer ch_st.close();
+            const ch_rd_op = try self.cli.submitRead(&ch_st, 64);
+            const ch_rd = switch (try awaitOp(self.cli, self.wp, self.io, ch_rd_op, 5000)) {
+                .stream_read => |v| v,
+                .err => |e| return e,
+                else => return error.UnexpectedResult,
+            };
+            defer self.cli.releaseEventBuffer(ch_rd.buf);
+            if (!std.mem.eql(u8, ch_rd.buf.slice(), self.expected_challenge)) return error.ChallengeMismatch;
+
+            // 2. Open Client-initiated proof stream and send independent repair proof via M2 async!
+            var rs = try asyncOpenStream(self.cli, self.wp, self.io, &rc);
+            defer rs.close();
+            const wop = try self.cli.submitWrite(&rs, self.proof);
+            switch (try awaitOp(self.cli, self.wp, self.io, wop, 5000)) {
+                .stream_written => |n| if (n != self.proof.len) return error.ShortWrite,
+                .err => |e| return e,
+                else => return error.UnexpectedResult,
             }
+            // Half-close client write side so Host `submitWatchStream` observes genuine `.read_finished`!
+            const fop = try self.cli.submitFinishWrite(&rs);
+            switch (try awaitOp(self.cli, self.wp, self.io, fop, 5000)) {
+                .stream_finished => {},
+                .err => |e| return e,
+                else => return error.UnexpectedResult,
+            }
+            const rop = try self.cli.submitRead(&rs, 64);
+            const rd = switch (try awaitOp(self.cli, self.wp, self.io, rop, 5000)) {
+                .stream_read => |v| v,
+                .err => |e| return e,
+                else => return error.UnexpectedResult,
+            };
+            defer self.cli.releaseEventBuffer(rd.buf);
+            if (!std.mem.eql(u8, rd.buf.slice(), "REPAIR_OK")) return error.ExpectedRepairOk;
         }
     };
-    var rep_ctx = RepairCtx{
-        .ep = &h1,
-        .approvals = &approvals,
-        .expected_proof = repair_proof,
-        .expected_peer = u_peer,
-        .sib_peer = sib_peer,
+    var rep_cli_ctx = RepairClientCtx{
+        .cli = &cli_u_rep,
+        .wp = &u_rep_wp,
+        .io = io,
+        .host_peer = host1_peer,
+        .proof = repair_proof,
+        .expected_challenge = repair_challenge,
     };
+    const acc_rep_op = try h1.submitAcceptConnection(pair_alpn);
     var rep_grp: std.Io.Group = .init;
-    try rep_grp.concurrent(io, RepairCtx.run, .{&rep_ctx});
+    try rep_grp.concurrent(io, RepairClientCtx.run, .{&rep_cli_ctx});
+
+    // Host single-loop M2 async targeted repair (BEFORE enrollPeer(U)!):
     {
-        var rc = try asyncConnect(&cli_u_rep, &u_rep_wp, io, host1_peer, pair_alpn);
-        defer rc.close();
-        var rs = try asyncOpenStream(&cli_u_rep, &u_rep_wp, io, &rc);
-        defer rs.close();
-        try rs.writeAllWithOptions(repair_proof, io_opts);
-        var rb: [32]u8 = undefined;
-        const rn = try rs.readWithOptions(&rb, io_opts);
-        if (!std.mem.eql(u8, rb[0..rn], "REPAIR_OK")) return error.ExpectedRepairOk;
+        var rep_conn = switch (try awaitOp(&h1, &h1_wp, io, acc_rep_op, 5000)) {
+            .connection_accepted => |c| c,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitAcceptConnection failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        };
+        defer rep_conn.close();
+        if (!rep_conn.peerId().eql(u_peer)) return error.WrongRepairPeer;
+
+        // Exercise `submitWatchConnection` + `cancelOp` BEFORE `enrollPeer(U)`!
+        const w_conn_op = try h1.submitWatchConnection(&rep_conn);
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+        h1.cancelOp(w_conn_op);
+        const w_conn_res = try awaitOp(&h1, &h1_wp, io, w_conn_op, 3000);
+        if (w_conn_res != .err or w_conn_res.err != error.Canceled) {
+            std.debug.print("M2 async targeted repair submitWatchConnection+cancelOp failed: {any}\n", .{w_conn_res});
+            return error.WatchConnCancelMismatch;
+        }
+
+        // Exercise Host-initiated `submitOpenStream` + `submitWrite` + `submitFinishWrite` BEFORE `enrollPeer(U)`!
+        const open_ch_op = try h1.submitOpenStream(&rep_conn, .{});
+        var ch_st = switch (try awaitOp(&h1, &h1_wp, io, open_ch_op, 5000)) {
+            .stream_opened => |s| s,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitOpenStream failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        };
+        defer ch_st.close();
+        const ch_wop = try h1.submitWrite(&ch_st, repair_challenge);
+        switch (try awaitOp(&h1, &h1_wp, io, ch_wop, 5000)) {
+            .stream_written => |n| if (n != repair_challenge.len) return error.ShortWrite,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitWrite challenge failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        }
+        const ch_fop = try h1.submitFinishWrite(&ch_st);
+        switch (try awaitOp(&h1, &h1_wp, io, ch_fop, 5000)) {
+            .stream_finished => {},
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitFinishWrite failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        }
+
+        // Exercise `submitAcceptStream` + `submitWatchStream` + `submitRead` BEFORE `enrollPeer(U)`!
+        const acc_st_op = try h1.submitAcceptStream(&rep_conn);
+        var rep_st = switch (try awaitOp(&h1, &h1_wp, io, acc_st_op, 5000)) {
+            .stream_accepted => |s| s,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitAcceptStream failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        };
+        defer rep_st.close();
+
+        // Exercise `submitWatchStream` + `cancelOp`, then `submitRead` proof, then `submitWatchStream` -> `.read_finished` BEFORE `enrollPeer(U)`!
+        const w_st_cancel = try h1.submitWatchStream(&rep_st);
+        h1.cancelOp(w_st_cancel);
+        const w_st_cancel_res = try awaitOp(&h1, &h1_wp, io, w_st_cancel, 3000);
+        if (w_st_cancel_res != .err and w_st_cancel_res != .stream_watch) return error.UnexpectedResult;
+
+        const rd_op = try h1.submitRead(&rep_st, 64);
+        const rd = switch (try awaitOp(&h1, &h1_wp, io, rd_op, 5000)) {
+            .stream_read => |v| v,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitRead failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        };
+        defer h1.releaseEventBuffer(rd.buf);
+        if (!std.mem.eql(u8, rd.buf.slice(), repair_proof)) return error.InvalidRepairProof;
+
+        const w_st_op = try h1.submitWatchStream(&rep_st);
+        switch (try awaitOp(&h1, &h1_wp, io, w_st_op, 5000)) {
+            .stream_watch => |sw| if (sw != .read_finished) return error.ExpectedStreamWatchFin,
+            .err => |e| {
+                std.debug.print("M2 async targeted repair submitWatchStream failed: {s}\n", .{@errorName(e)});
+                return e;
+            },
+            else => return error.UnexpectedResult,
+        }
+
+        // ONLY AFTER verified independent repair proof: durably persist approval on disk,
+        // enrollPeer(U), reconcile Relay contacts via M2 async, reply "REPAIR_OK" via M2 async!
+        try approvals.approve(u_peer);
+        try h1.enrollPeer(u_peer, &.{});
+        const sync_rep_res = try awaitOp(&h1, &h1_wp, io, try h1.submitSyncRelayContacts(2, &.{ sib_peer, u_peer }, .{ .timeout_ms = 5000 }), 5000);
+        if (sync_rep_res != .relay_contacts_synced or sync_rep_res.relay_contacts_synced.applied_revision != 2) {
+            return error.SyncFailed;
+        }
+        const ok_wop = try h1.submitWrite(&rep_st, "REPAIR_OK");
+        switch (try awaitOp(&h1, &h1_wp, io, ok_wop, 5000)) {
+            .stream_written => |n| if (n != "REPAIR_OK".len) return error.ShortWrite,
+            .err => |e| return e,
+            else => return error.UnexpectedResult,
+        }
     }
     rep_grp.await(io) catch {};
-    if (!rep_ctx.ok.load(.acquire)) return error.RepairServerFailed;
+    if (rep_cli_ctx.err) |e| return e;
     if ((try awaitOp(&h1, &h1_wp, io, try h1.submitCloseRelayInvite(rep1.invite_id, .{ .timeout_ms = 5000 }), 5000)) != .relay_invite_closed) {
         return error.CloseInviteFailed;
     }
