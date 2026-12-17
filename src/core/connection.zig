@@ -709,7 +709,11 @@ pub const Connection = struct {
     /// its underlying connection terminated, or its peer was revoked.
     pub fn isClosed(self: *const Connection) bool {
         const st = self.state orelse return true;
-        return st.closed_atomic.load(.acquire) or st.revoked_atomic.load(.acquire);
+        if (st.closed_atomic.load(.acquire) or st.revoked_atomic.load(.acquire)) return true;
+        if (st.ephemeral_route) |r| {
+            if (r.isInviteRoute() and r.invite_closed_atomic.load(.acquire)) return true;
+        }
+        return false;
     }
 
     /// ADR 0001: Open a bidirectional QUIC stream on this connection.
@@ -738,7 +742,9 @@ pub const Connection = struct {
         if (!ep.beginOp()) return error.EndpointClosed;
         defer ep.endOp();
 
-        if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
+        if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+            return mapConnectionTerminalError(fe);
+        }
 
         const OpenStreamOp = struct {
             node: cmd.CmdNode,
@@ -922,6 +928,9 @@ pub const Connection = struct {
             if (ep.isClosing()) return error.EndpointClosed;
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                return mapAcceptTerminalError(fe);
+            }
 
             // Fast check of already-queued incoming streams without waking the Reactor.
             {
@@ -955,6 +964,9 @@ pub const Connection = struct {
             if (ep.isClosing()) return error.EndpointClosed;
             if (opts.cancel) |tok| if (tok.isCanceled()) return error.Canceled;
             ep.io.checkCancel() catch return error.Canceled;
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                return mapAcceptTerminalError(fe);
+            }
             if (cs.closed) return mapAcceptTerminalError(cs.terminal_err);
             if (cs.incoming_streams.items.len > 0) {
                 const st = cs.incoming_streams.orderedRemove(0);

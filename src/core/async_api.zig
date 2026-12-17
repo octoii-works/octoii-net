@@ -732,6 +732,89 @@ pub const AsyncState = struct {
         cs.deferred_release_next = null;
         return cs;
     }
+
+    /// Single-pass Reactor-thread scrub of still-undrained `QueuedEvent` entries bound to a
+    /// closed, expired, disconnected, or second-revoked F2 invite route `r`. Runs strictly on
+    /// the single-writer Reactor (serialized by `events.mu`) so `drainEvents` and this scrub
+    /// execute exact-once reclamation with zero double-free, zero double-close, and zero host
+    /// blocking while leaving sibling ordinary connections completely untouched.
+    pub fn scrubInviteRouteEventsOnReactor(self: *AsyncState, ep: *EndpointState, r: *ephemeral.EphemeralRelayRoute, term_err: anyerror) void {
+        ep.assertReactorWriter();
+        var bufs_to_free: [32][]u8 = undefined;
+        var streams_to_close: [32]*StreamState = undefined;
+        var conns_to_close: [32]*ConnectionState = undefined;
+        var conns_to_release: [32]*ConnectionState = undefined;
+
+        while (true) {
+            var buf_count: usize = 0;
+            var stream_count: usize = 0;
+            var close_conn_count: usize = 0;
+            var conn_count: usize = 0;
+            var more = false;
+
+            self.events.mu.lockUncancelable(ep.io);
+            const cap = self.events.buf.len;
+            var i: usize = 0;
+            while (i < self.events.count) : (i += 1) {
+                const idx = (self.events.head + i) % cap;
+                const entry = &self.events.buf[idx];
+                const cs = entry.conn orelse continue;
+                if (cs.ephemeral_route != r) continue;
+
+                if (conn_count >= conns_to_release.len) {
+                    more = true;
+                    break;
+                }
+                const err_out: anyerror = if (cs.revoked_atomic.load(.acquire)) error.PeerRevoked else term_err;
+                switch (entry.event.op_completed.result) {
+                    .stream_read => |rd| {
+                        if (rd.buf.storage.len > 0) {
+                            if (buf_count >= bufs_to_free.len) {
+                                more = true;
+                                break;
+                            }
+                            bufs_to_free[buf_count] = rd.buf.storage;
+                            buf_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    .stream_opened, .stream_accepted => |s_val| {
+                        if (s_val.state) |st| {
+                            if (stream_count >= streams_to_close.len) {
+                                more = true;
+                                break;
+                            }
+                            streams_to_close[stream_count] = st;
+                            stream_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    .connected, .connection_accepted => |c_val| {
+                        if (c_val.state) |c_st| {
+                            if (close_conn_count >= conns_to_close.len) {
+                                more = true;
+                                break;
+                            }
+                            conns_to_close[close_conn_count] = c_st;
+                            close_conn_count += 1;
+                        }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    else => {},
+                }
+                entry.conn = null;
+                conns_to_release[conn_count] = cs;
+                conn_count += 1;
+            }
+            self.events.mu.unlock(ep.io);
+
+            for (bufs_to_free[0..buf_count]) |b| self.pool.release(ep.io, ep.allocator(), b);
+            for (streams_to_close[0..stream_count]) |st| stream_mod.closeStateOnWriter(ep, st);
+            for (conns_to_close[0..close_conn_count]) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
+            for (conns_to_release[0..conn_count]) |cs| cs.release();
+            if (!more) break;
+        }
+    }
 };
 
 pub fn isShutdownPending(ep: *EndpointState) bool {
@@ -818,6 +901,7 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
     var has_more = false;
     var contended = false;
     var wake_reactor = false;
+    var cached_now_ns: ?i96 = null;
     var tmp: [32]QueuedEvent = undefined;
 
     while (total_drained < out.len) {
@@ -826,29 +910,44 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
         for (tmp[0..dr.count]) |qev| {
             var ev = qev.event;
             // Single atomic linearization point on claim: if `cs.revoked_atomic` was set
-            // synchronously by `fencePeerRevocationSync` (even AFTER Reactor checked
-            // `isPeerOpRevoked` and BEFORE Reactor's second scrub), scrub exact-once here
-            // without ever blocking the host thread on `s.close()` or `ep.mutex`!
+            // synchronously by `fencePeerRevocationSync` OR an invite route was closed/expired
+            // (even BEFORE Reactor's scrub pass), scrub exact-once here without ever blocking
+            // the host thread on `s.close()` or `ep.mutex`!
             if (qev.conn) |cs| {
-                if (cs.revoked_atomic.load(.acquire)) {
+                const scrub_err: ?anyerror = blk: {
+                    if (cs.revoked_atomic.load(.acquire)) break :blk error.PeerRevoked;
+                    if (cs.ephemeral_route) |r| {
+                        if (r.isInviteRoute()) {
+                            if (r.invite_closed_atomic.load(.acquire)) break :blk error.ConnectionLost;
+                            const now_ns = cached_now_ns orelse nblk: {
+                                const t = std.Io.Clock.awake.now(ep.io).nanoseconds;
+                                cached_now_ns = t;
+                                break :nblk t;
+                            };
+                            if (r.isInviteExpired(now_ns)) break :blk error.ConnectionLost;
+                        }
+                    }
+                    break :blk null;
+                };
+                if (scrub_err) |se| {
                     switch (ev.op_completed.result) {
                         .stream_read => |rd| {
                             if (rd.buf.storage.len > 0) as.pool.releaseNonBlocking(ep.io, ep.allocator(), rd.buf.storage);
-                            ev.op_completed.result = .{ .err = error.PeerRevoked };
+                            ev.op_completed.result = .{ .err = se };
                         },
                         .stream_opened, .stream_accepted => |s_val| {
                             if (s_val.state) |st| {
                                 as.pushDeferredCloseStream(st);
                                 wake_reactor = true;
                             }
-                            ev.op_completed.result = .{ .err = error.PeerRevoked };
+                            ev.op_completed.result = .{ .err = se };
                         },
                         .connected, .connection_accepted => |c_val| {
                             if (c_val.state) |c_st| {
                                 as.pushDeferredCloseConn(c_st);
                                 wake_reactor = true;
                             }
-                            ev.op_completed.result = .{ .err = error.PeerRevoked };
+                            ev.op_completed.result = .{ .err = se };
                         },
                         else => {},
                     }
@@ -1902,19 +2001,20 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
             else => false,
         };
         if (carries_sensitive) {
-            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
+            const fence_now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+            if (ephemeral.connFenceError(ep, cs, fence_now_ns)) |fence_err| {
                 switch (final_result) {
                     .stream_read => |rd| {
                         if (rd.buf.storage.len > 0) as.pool.release(ep.io, ep.allocator(), rd.buf.storage);
-                        final_result = .{ .err = error.PeerRevoked };
+                        final_result = .{ .err = fence_err };
                     },
                     .stream_opened, .stream_accepted => |s_val| {
                         if (s_val.state) |st| stream_mod.closeStateOnWriter(ep, st);
-                        final_result = .{ .err = error.PeerRevoked };
+                        final_result = .{ .err = fence_err };
                     },
                     .connected, .connection_accepted => |c_val| {
                         if (c_val.state) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
-                        final_result = .{ .err = error.PeerRevoked };
+                        final_result = .{ .err = fence_err };
                     },
                     else => {},
                 }
@@ -2178,8 +2278,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         },
         .accept_stream => {
             const cs = op.conn.?;
-            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2225,8 +2325,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 finishOpOnReactor(ep, as, op, .{ .connection_watch = .endpoint_closed });
                 return true;
             }
-            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .connection_watch = .peer_revoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .connection_watch = if (fe == error.PeerRevoked) .peer_revoked else .connection_lost });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2252,8 +2352,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 finishOpOnReactor(ep, as, op, .{ .stream_watch = .endpoint_closed });
                 return true;
             }
-            if (cs.revoked_atomic.load(.acquire) or ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .stream_watch = .peer_revoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .stream_watch = if (fe == error.PeerRevoked) .peer_revoked else .connection_lost });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2348,8 +2448,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         },
         .open_stream => {
             const cs = op.conn.?;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2459,8 +2559,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .read => {
             const st = op.stream.?;
             const cs = st.conn;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2585,8 +2685,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .write => {
             const st = op.stream.?;
             const cs = st.conn;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2707,8 +2807,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .finish_write => {
             const st = op.stream.?;
             const cs = st.conn;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2766,8 +2866,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .reset_write => {
             const st = op.stream.?;
             const cs = st.conn;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();
@@ -2828,8 +2928,8 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
         .stop_read => {
             const st = op.stream.?;
             const cs = st.conn;
-            if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) {
-                finishOpOnReactor(ep, as, op, .{ .err = error.PeerRevoked });
+            if (ephemeral.connFenceError(ep, cs, std.Io.Clock.awake.now(ep.io).nanoseconds)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const m = cs.owner.mutex();

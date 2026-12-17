@@ -13281,7 +13281,7 @@ test "F2 invite route lifecycle: immune to ordinary eviction, idle TTL, and cont
             var torn: ephemeral.TornInviteList = .{};
             defer {
                 for (torn.items[0..torn.len]) |r| {
-                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r);
+                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r, error.ConnectionLost);
                     r.release();
                 }
             }
@@ -13351,7 +13351,7 @@ test "F2 invite route lifecycle: immune to ordinary eviction, idle TTL, and cont
                 try std.testing.expect(inv_r.invite_closed_atomic.load(.acquire));
             }
             for (torn.items[0..torn.len]) |r| {
-                ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r);
+                ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep_st, r, error.ConnectionLost);
                 r.release();
             }
             torn.len = 0;
@@ -13534,7 +13534,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
                     const det = ephemeral.teardownInviteEphemeralRouteLocked(self.ep, self.l, self.invite_id, error.ConnectionLost);
                     self.l.mutex.unlock(self.ep.io);
                     if (det) |r| {
-                        ephemeral.purgeUnclaimedInviteConnectionsOnWriter(self.ep, r);
+                        ephemeral.purgeUnclaimedInviteConnectionsOnWriter(self.ep, r, error.ConnectionLost);
                         r.release();
                     }
                 }
@@ -13727,4 +13727,452 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     try std.testing.expectEqual(@as(usize, 0), qlen_b);
     try std.testing.expectEqual(@as(usize, 0), srv.budgetSnapshot().active_connections);
     try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 30 }));
+}
+
+test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close, TTL expiry, and second revoke without affecting sibling" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const ws = @import("../transport/ws.zig");
+
+    const host_id = Identity.generate(io);
+    const inv_cli_id = Identity.generate(io);
+    const sib_cli_id = Identity.generate(io);
+    const host_peer = host_id.peerId();
+    const inv_peer = inv_cli_id.peerId();
+    const sib_peer = sib_cli_id.peerId();
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .listen_address = .{ .ip4 = .loopback(0) },
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    var inv_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = inv_cli_id,
+    });
+    defer {
+        inv_cli.shutdown();
+        inv_cli.deinit();
+    }
+    var sib_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = sib_cli_id,
+    });
+    defer {
+        sib_cli.shutdown();
+        sib_cli.deinit();
+    }
+
+    const allowAll = struct {
+        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol("octoii.pair/1", .{ .admission_fn = allowAll });
+    try srv.registerProtocol("octoii.svc/1", .{ .admission_fn = allowAll });
+    try srv.enrollPeer(sib_peer, &.{});
+    try sib_cli.enrollPeer(host_peer, &.{.{ .address = srv.listenAddress().? }});
+
+    // Establish an independent ordinary direct sibling connection + stream on `"octoii.svc/1"`.
+    var sib_client_conn = try sib_cli.connect(host_peer, "octoii.svc/1");
+    defer sib_client_conn.close();
+    var sib_srv_conn = try srv.acceptConnectionWithOptions("octoii.svc/1", .{ .timeout_ms = 3000 });
+    defer sib_srv_conn.close();
+    var sib_client_st = try sib_client_conn.openStream();
+    defer sib_client_st.close();
+    try sib_client_st.writeAllWithOptions("sib-init", .{ .timeout_ms = 2000 });
+    var sib_srv_st = try sib_srv_conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer sib_srv_st.close();
+    {
+        var init_buf: [16]u8 = undefined;
+        const n = try sib_srv_st.readWithOptions(&init_buf, .{ .timeout_ms = 2000 });
+        try std.testing.expectEqualStrings("sib-init", init_buf[0..n]);
+    }
+
+    const st_srv = srv.state.?;
+    const l_srv = st_srv.listener.?;
+    const st_cli = inv_cli.state.?;
+    const c_eng = try ensureClientEngine(st_cli, .ip4);
+    const logical = std.Io.net.IpAddress{ .ip4 = .loopback(2) };
+
+    var cr_val = path.Route{
+        .logical = logical,
+        .peer = host_peer,
+        .active = .relay,
+        .opening = false,
+        .failed = false,
+        .wss_gen = 1,
+        .tracker = &st_cli.tracker,
+    };
+    var cr_ptrs = [_]*path.Route{&cr_val};
+    var cli_slots = [_]RelayPeerSlot{.{
+        .peer = host_peer,
+        .initial = .relay,
+        .client_route = &cr_val,
+    }};
+    var cli_sess = RelaySession{
+        .role = .dialer,
+        .client = c_eng,
+        .client_routes = &cr_ptrs,
+        .peers = &cli_slots,
+    };
+    c_eng.mutex.lockUncancelable(io);
+    c_eng.port.routes = &cr_ptrs;
+    c_eng.port.strict_routes = true;
+    c_eng.mutex.unlock(io);
+    st_cli.relay_session = &cli_sess;
+    defer {
+        st_cli.relay_session = null;
+        c_eng.mutex.lockUncancelable(io);
+        cr_val.stopProbing();
+        cr_val.clear();
+        c_eng.port.routes = &.{};
+        c_eng.port.strict_routes = false;
+        c_eng.mutex.unlock(io);
+    }
+    try inv_cli.enrollPeer(host_peer, &.{.{ .address = logical }});
+
+    const installInvite = struct {
+        fn f(ep: *EndpointState, l: *ListenerEngine, peer: PeerId, route_id: u64, invite_id: u64, repair_rev_seq: u64, ttl_ms: i64) !*EphemeralRelayRoute {
+            const Op = struct {
+                node: cmd.CmdNode,
+                ep: *EndpointState,
+                l: *ListenerEngine,
+                peer: PeerId,
+                route_id: u64,
+                invite_id: u64,
+                repair_rev_seq: u64,
+                ttl_ms: i64,
+                out: ?*EphemeralRelayRoute = null,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                    const now_ns = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+                    self.l.mutex.lockUncancelable(self.ep.io);
+                    defer self.l.mutex.unlock(self.ep.io);
+                    self.l.active_relay_gen = 1;
+                    self.out = ephemeral.createInviteEphemeralRouteLocked(
+                        self.ep,
+                        self.l,
+                        self.peer,
+                        self.route_id,
+                        1,
+                        self.invite_id,
+                        "octoii.pair/1",
+                        self.repair_rev_seq,
+                        now_ns + @as(i96, self.ttl_ms) * std.time.ns_per_ms,
+                        .{ .ip4 = .loopback(2) },
+                        now_ns,
+                    ) catch null;
+                }
+            };
+            var op = Op{
+                .node = .{ .exec = Op.exec },
+                .ep = ep,
+                .l = l,
+                .peer = peer,
+                .route_id = route_id,
+                .invite_id = invite_id,
+                .repair_rev_seq = repair_rev_seq,
+                .ttl_ms = ttl_ms,
+            };
+            if (!ep.submitReactorCmd(&op.node)) return error.EndpointClosed;
+            const r = op.out orelse return error.OpenSslError;
+            r.retain();
+            return r;
+        }
+    }.f;
+
+    const teardownInvite = struct {
+        fn f(ep: *EndpointState, l: *ListenerEngine, invite_id: u64, term_err: anyerror) void {
+            const Op = struct {
+                node: cmd.CmdNode,
+                ep: *EndpointState,
+                l: *ListenerEngine,
+                invite_id: u64,
+                term_err: anyerror,
+                fn exec(n: *cmd.CmdNode) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                    self.l.mutex.lockUncancelable(self.ep.io);
+                    const det = ephemeral.teardownInviteEphemeralRouteLocked(self.ep, self.l, self.invite_id, self.term_err);
+                    self.l.mutex.unlock(self.ep.io);
+                    if (det) |r| {
+                        ephemeral.purgeUnclaimedInviteConnectionsOnWriter(self.ep, r, self.term_err);
+                        r.release();
+                    }
+                }
+            };
+            var op = Op{ .node = .{ .exec = Op.exec }, .ep = ep, .l = l, .invite_id = invite_id, .term_err = term_err };
+            _ = ep.submitReactorCmd(&op.node);
+        }
+    }.f;
+
+    const pumpBridge = struct {
+        fn run(io_v: std.Io, stop: *std.atomic.Value(bool), srv_ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, cli_ep: *EndpointState, ce: *ClientEngine, c_route: *path.Route) void {
+            while (!stop.load(.acquire)) {
+                var moved = false;
+                ce.mutex.lockUncancelable(io_v);
+                if (c_route.pop()) |p| {
+                    ce.mutex.unlock(io_v);
+                    l.mutex.lockUncancelable(io_v);
+                    if (r.receiveRelay()) {
+                        _ = r.dgram_pair.injectDatagram(p.bytes[0..p.len], r.logical) catch {};
+                        l.io_progress_seq +%= 1;
+                        l.cond.broadcast(io_v);
+                    }
+                    l.mutex.unlock(io_v);
+                    srv_ep.reactor_wake.signal();
+                    moved = true;
+                } else {
+                    ce.mutex.unlock(io_v);
+                }
+                l.mutex.lockUncancelable(io_v);
+                if (r.popPacket()) |p| {
+                    l.mutex.unlock(io_v);
+                    ce.mutex.lockUncancelable(io_v);
+                    if (c_route.receiveRelay()) {
+                        _ = ce.dgram_pair.injectDatagram(p.bytes[0..p.len], c_route.logical) catch {};
+                        ce.io_progress_seq +%= 1;
+                        ce.cond.broadcast(io_v);
+                    }
+                    ce.mutex.unlock(io_v);
+                    cli_ep.reactor_wake.signal();
+                    moved = true;
+                } else {
+                    l.mutex.unlock(io_v);
+                }
+                if (!moved) io_v.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+        }
+    }.run;
+
+    const waitEventRingCount = struct {
+        fn f(ep: *EndpointState, want: usize) !void {
+            const as = ep.async_state_atomic.load(.acquire) orelse return error.MissingAsyncState;
+            const dl = std.Io.Clock.awake.now(ep.io).nanoseconds + 3000 * std.time.ns_per_ms;
+            while (true) {
+                as.events.mu.lockUncancelable(ep.io);
+                const cnt = as.events.count;
+                as.events.mu.unlock(ep.io);
+                if (cnt >= want) return;
+                if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) return error.DeadlineExceeded;
+                ep.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    }.f;
+
+    // --- Case 1: Un-drained `connection_accepted` scrubbed by Reactor teardown while sibling `stream_read` stays intact ---
+    {
+        const r1 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 201, 201, 0, 30_000);
+        defer r1.release();
+        var stop1: std.atomic.Value(bool) = .init(false);
+        var br1 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop1, st_srv, l_srv, r1, st_cli, c_eng, &cr_val });
+
+        const acc_op = try srv.submitAcceptConnection("octoii.pair/1");
+        const sib_rd_op = try srv.submitRead(&sib_srv_st, 64);
+
+        var c1 = try inv_cli.connect(host_peer, "octoii.pair/1");
+        defer c1.close();
+        try sib_client_st.writeAllWithOptions("sib-intact-1", .{ .timeout_ms = 2000 });
+
+        // Wait until BOTH `connection_accepted` AND sibling `stream_read` sit UN-DRAINED in EventRing!
+        try waitEventRingCount(st_srv, 2);
+
+        // Tear down invite BEFORE host calls `drainEvents`!
+        stop1.store(true, .release);
+        br1.join();
+        teardownInvite(st_srv, l_srv, 201, error.ConnectionLost);
+
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dr = srv.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 2), dr.count);
+        var saw_inv_err = false;
+        var saw_sib_ok = false;
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id == acc_op) {
+                try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), oc.result.err);
+                saw_inv_err = true;
+            } else if (oc.op_id == sib_rd_op) {
+                const rd = oc.result.stream_read;
+                defer srv.releaseEventBuffer(rd.buf);
+                try std.testing.expectEqualStrings("sib-intact-1", rd.buf.slice());
+                saw_sib_ok = true;
+            }
+        }
+        try std.testing.expect(saw_inv_err and saw_sib_ok);
+    }
+
+    // --- Case 2: Un-drained `stream_accepted` + `stream_read` scrubbed lock-free inside `drainEvents` BEFORE Reactor scrub ---
+    {
+        const r2 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 202, 202, 0, 30_000);
+        defer r2.release();
+        var stop2: std.atomic.Value(bool) = .init(false);
+        var br2 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop2, st_srv, l_srv, r2, st_cli, c_eng, &cr_val });
+
+        var c2 = try inv_cli.connect(host_peer, "octoii.pair/1");
+        defer c2.close();
+        var srv_c2 = try srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 3000 });
+        defer srv_c2.close();
+        var cli_s1 = try c2.openStream();
+        defer cli_s1.close();
+        try cli_s1.writeAllWithOptions("hi", .{ .timeout_ms = 2000 });
+        var srv_s1 = try srv_c2.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer srv_s1.close();
+        {
+            var tmp: [8]u8 = undefined;
+            _ = try srv_s1.readWithOptions(&tmp, .{ .timeout_ms = 2000 });
+        }
+
+        // Queue `submitRead` on srv_s1 + `submitAcceptStream` on srv_c2 + sibling `submitRead`.
+        const inv_rd_op = try srv.submitRead(&srv_s1, 64);
+        const inv_as_op = try srv.submitAcceptStream(&srv_c2);
+        const sib_rd_op = try srv.submitRead(&sib_srv_st, 64);
+
+        try cli_s1.writeAllWithOptions("secret-invite-bytes", .{ .timeout_ms = 2000 });
+        var cli_s2 = try c2.openStream();
+        defer cli_s2.close();
+        try cli_s2.writeAllWithOptions("s2", .{ .timeout_ms = 2000 });
+        try sib_client_st.writeAllWithOptions("sib-intact-2", .{ .timeout_ms = 2000 });
+
+        try waitEventRingCount(st_srv, 3);
+
+        // Mark invite closed atomically WITHOUT invoking Reactor scrub yet -> exercises `drainEvents` lock-free fence!
+        r2.markInviteClosed();
+
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dr = srv.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 3), dr.count);
+        var got_rd_err = false;
+        var got_as_err = false;
+        var got_sib_ok = false;
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id == inv_rd_op) {
+                try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), oc.result.err);
+                got_rd_err = true;
+            } else if (oc.op_id == inv_as_op) {
+                try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), oc.result.err);
+                got_as_err = true;
+            } else if (oc.op_id == sib_rd_op) {
+                const rd = oc.result.stream_read;
+                defer srv.releaseEventBuffer(rd.buf);
+                try std.testing.expectEqualStrings("sib-intact-2", rd.buf.slice());
+                got_sib_ok = true;
+            }
+        }
+        try std.testing.expect(got_rd_err and got_as_err and got_sib_ok);
+
+        stop2.store(true, .release);
+        br2.join();
+        teardownInvite(st_srv, l_srv, 202, error.ConnectionLost);
+    }
+
+    // --- Case 3: Un-drained `stream_read` scrubbed at TTL expiry (`now_ns >= invite_expires_ns`) ---
+    {
+        const r3 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 203, 203, 0, 180);
+        defer r3.release();
+        var stop3: std.atomic.Value(bool) = .init(false);
+        var br3 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop3, st_srv, l_srv, r3, st_cli, c_eng, &cr_val });
+
+        var c3 = try inv_cli.connect(host_peer, "octoii.pair/1");
+        defer c3.close();
+        var srv_c3 = try srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 3000 });
+        defer srv_c3.close();
+        var cli_s3 = try c3.openStream();
+        defer cli_s3.close();
+        try cli_s3.writeAllWithOptions("expire-me", .{ .timeout_ms = 2000 });
+        var srv_s3 = try srv_c3.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+        defer srv_s3.close();
+
+        const exp_rd_op = try srv.submitRead(&srv_s3, 64);
+        try waitEventRingCount(st_srv, 1);
+
+        // Wait past exact `invite_expires_ns` BEFORE draining!
+        while (std.Io.Clock.awake.now(io).nanoseconds < r3.invite_expires_ns) {
+            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        const dr = srv.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 1), dr.count);
+        try std.testing.expectEqual(exp_rd_op, evs[0].op_completed.op_id);
+        try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), evs[0].op_completed.result.err);
+
+        stop3.store(true, .release);
+        br3.join();
+        teardownInvite(st_srv, l_srv, 203, error.ConnectionLost);
+    }
+
+    // --- Case 4: Targeted repair invite un-drained `stream_read` scrubbed to `PeerRevoked` on second `revokePeer` while sibling survives ---
+    {
+        try srv.enrollPeer(inv_peer, &.{});
+        try srv.revokePeer(inv_peer);
+        st_srv.mutex.lockUncancelable(io);
+        const rev1 = st_srv.currentRevokeSeqLocked(inv_peer).?;
+        st_srv.mutex.unlock(io);
+
+        const r4 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 204, 204, rev1, 30_000);
+        defer r4.release();
+        var stop4: std.atomic.Value(bool) = .init(false);
+        var br4 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop4, st_srv, l_srv, r4, st_cli, c_eng, &cr_val });
+
+        // Pure M2 async accept + acceptStream + read on targeted repair invite WITHOUT enrollPeer!
+        const rep_acc = try srv.submitAcceptConnection("octoii.pair/1");
+        var c4 = try inv_cli.connect(host_peer, "octoii.pair/1");
+        defer c4.close();
+        try waitEventRingCount(st_srv, 1);
+        var evs: [8]endpoint.EndpointEvent = undefined;
+        var dr = srv.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 1), dr.count);
+        try std.testing.expectEqual(rep_acc, evs[0].op_completed.op_id);
+        var srv_c4 = evs[0].op_completed.result.connection_accepted;
+        defer srv_c4.close();
+
+        const rep_as = try srv.submitAcceptStream(&srv_c4);
+        var cli_s4 = try c4.openStream();
+        defer cli_s4.close();
+        try cli_s4.writeAllWithOptions("rev2-secret", .{ .timeout_ms = 2000 });
+        try waitEventRingCount(st_srv, 1);
+        dr = srv.drainEvents(&evs);
+        try std.testing.expectEqual(@as(usize, 1), dr.count);
+        try std.testing.expectEqual(rep_as, evs[0].op_completed.op_id);
+        var srv_s4 = evs[0].op_completed.result.stream_accepted;
+        defer srv_s4.close();
+
+        // Now queue `submitRead` on repair stream + sibling `submitRead`, let BOTH complete un-drained!
+        const rep_rd = try srv.submitRead(&srv_s4, 64);
+        const sib_rd = try srv.submitRead(&sib_srv_st, 64);
+        try sib_client_st.writeAllWithOptions("sib-intact-3", .{ .timeout_ms = 2000 });
+        try waitEventRingCount(st_srv, 2);
+
+        // SECOND `revokePeer(inv_peer)` BEFORE `drainEvents` -> MUST scrub repair read to `PeerRevoked`!
+        const rev2_op = try srv.submitRevokePeer(inv_peer);
+        _ = rev2_op;
+        stop4.store(true, .release);
+        br4.join();
+        teardownInvite(st_srv, l_srv, 204, error.PeerRevoked);
+
+        // Drain all events (rep_rd, sib_rd, and rev2_op completion).
+        var got_rep_rev = false;
+        var got_sib_ok = false;
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        while (!got_rep_rev or !got_sib_ok) {
+            const d2 = srv.drainEvents(&evs);
+            for (evs[0..d2.count]) |ev| {
+                const oc = ev.op_completed;
+                if (oc.op_id == rep_rd) {
+                    try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), oc.result.err);
+                    got_rep_rev = true;
+                } else if (oc.op_id == sib_rd) {
+                    const rd = oc.result.stream_read;
+                    defer srv.releaseEventBuffer(rd.buf);
+                    try std.testing.expectEqualStrings("sib-intact-3", rd.buf.slice());
+                    got_sib_ok = true;
+                }
+            }
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
 }

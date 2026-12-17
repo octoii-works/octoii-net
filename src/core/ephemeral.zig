@@ -365,6 +365,40 @@ pub fn isInboundConnRevokedLocked(
         ep.isPeerOpRevokedLocked(peer_id, started_rev_seq);
 }
 
+/// Authoritative connection-level trust & invite-route lifecycle fence (safe to call from
+/// either the single-writer Reactor or synchronous `Connection` helpers; acquires `ep.mutex`
+/// briefly and never acquires `l.mutex`).
+/// - Ordinary connections (`ephemeral_route == null` or `!r.isInviteRoute()`): strictly enforces
+///   `cs.revoked_atomic` and `ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)`.
+/// - Untargeted first-contact invites: requires exact `(r.peer, r.inviteAlpn())`, non-revoked
+///   peer, and open/non-expired invite (`!r.invite_closed_atomic` and `now_ns < r.invite_expires_ns`).
+/// - Targeted revocation repair invites: permits operations ONLY on exact `(r.peer, r.inviteAlpn())`
+///   at exact `r.invite_repair_rev_seq` without early `enrollPeer`; ANY second `revokePeer`
+///   immediately returns `error.PeerRevoked`, and invite close/expiry returns `error.ConnectionLost`.
+pub fn connFenceError(ep: *EndpointState, cs: *const ConnectionState, now_ns: i96) ?anyerror {
+    if (cs.revoked_atomic.load(.acquire)) return error.PeerRevoked;
+    if (cs.ephemeral_route) |r| {
+        if (r.isInviteRoute()) {
+            if (!cs.peer_id.eql(r.peer) or !std.mem.eql(u8, cs.alpnSlice(), r.inviteAlpn())) {
+                return error.PeerRevoked;
+            }
+            ep.mutex.lockUncancelable(ep.io);
+            const rev_ok = if (r.invite_repair_rev_seq != 0)
+                ep.isRepairRevocationGenerationValidLocked(cs.peer_id, r.invite_repair_rev_seq)
+            else
+                !ep.isPeerOpRevokedLocked(cs.peer_id, cs.started_rev_seq);
+            ep.mutex.unlock(ep.io);
+            if (!rev_ok) return error.PeerRevoked;
+            if (r.invite_closed_atomic.load(.acquire) or r.isInviteExpired(now_ns)) {
+                return error.ConnectionLost;
+            }
+            return null;
+        }
+    }
+    if (ep.isPeerOpRevoked(cs.peer_id, cs.started_rev_seq, null)) return error.PeerRevoked;
+    return null;
+}
+
 pub fn closePendingForEphemeralLocked(ep: *EndpointState, l: *ListenerEngine, target: *EphemeralRelayRoute) void {
     ep.assertReactorWriter();
     var pi: usize = 0;
@@ -637,12 +671,15 @@ pub const TornInviteList = struct {
 };
 
 /// Immediately purge any unpublished connections bound to a closed/expired F2 invite route
-/// from all protocol `accept_queue`s and `ep.all_connections` (called on the Reactor writer
-/// strictly outside `l.mutex`). Guarantees zero post-close/post-expiry delivery and prompt
-/// reclamation of `ConnectionState` + `EphemeralRelayRoute` even when the application never
-/// calls `acceptConnection` again.
-pub fn purgeUnclaimedInviteConnectionsOnWriter(ep: *EndpointState, r: *EphemeralRelayRoute) void {
+/// from all protocol `accept_queue`s, `ep.all_connections`, AND any un-drained `EventRing`
+/// completion entries (called on the Reactor writer strictly outside `l.mutex`). Guarantees
+/// zero post-close/post-expiry handle or byte escape and prompt reclamation of `ConnectionState`,
+/// `StreamState`, `EventBuffer`, and `EphemeralRelayRoute`.
+pub fn purgeUnclaimedInviteConnectionsOnWriter(ep: *EndpointState, r: *EphemeralRelayRoute, term_err: anyerror) void {
     ep.assertReactorWriter();
+    if (ep.async_state_atomic.load(.acquire)) |as| {
+        as.scrubInviteRouteEventsOnReactor(ep, r, term_err);
+    }
     while (true) {
         var batch: [16]*ConnectionState = undefined;
         var drops: [16]u8 = undefined;

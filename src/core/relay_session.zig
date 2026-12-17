@@ -3995,7 +3995,7 @@ fn executeInviteActionsOnReactor(
                         const det = teardownInviteEphemeralRouteLocked(ep, l, inst.invite_id, error.ConnectionLost);
                         l.mutex.unlock(ep.io);
                         if (det) |r| {
-                            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+                            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r, error.ConnectionLost);
                             r.release();
                         }
                     }
@@ -4035,7 +4035,7 @@ fn executeInviteActionsOnReactor(
                 const det = teardownInviteEphemeralRouteLocked(ep, l, td.invite_id, teardown_err);
                 l.mutex.unlock(ep.io);
                 if (det) |r| {
-                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+                    ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r, teardown_err);
                     r.release();
                 }
             }

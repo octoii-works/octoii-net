@@ -315,7 +315,8 @@ pub fn stepListenerLocked(
     var torn_invites: ephemeral.TornInviteList = .{};
     defer {
         for (torn_invites.items[0..torn_invites.len]) |r| {
-            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r);
+            const te: anyerror = if (r.revoked) error.PeerRevoked else error.ConnectionLost;
+            ephemeral.purgeUnclaimedInviteConnectionsOnWriter(ep, r, te);
             r.release();
         }
     }
