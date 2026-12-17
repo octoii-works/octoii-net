@@ -6,7 +6,7 @@ This roadmap sets priorities. The [README](README.md) describes the current inte
 
 ## 0.6.0 · Application integration and Relay deployment
 
-**Planning only.** Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) defines the proposed sequencing and tests.
+**In development.** The first two workstreams are application admission and a local Cloudflare feasibility experiment. Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) describes the deployment boundaries.
 
 | Priority | Target | Exit condition |
 | --- | --- | --- |
@@ -15,6 +15,13 @@ This roadmap sets priorities. The [README](README.md) describes the current inte
 | P0 study | 0.6.0 Cloudflare feasibility | Assess service terms, authentication and slow readers first. Prove a complete Host-scoped relay locally using Workers and Durable Objects without an upstream Relay. An authorized remote trial depends on eligibility and a separate deployment decision. |
 | P1 | 0.6.x operations | Reload certificate and Host policy safely. Validate key rotation, optional ACME and a domain-free trust path. |
 | Conditional | 0.6.x or later | Qualify the Workers backend and consider UDP Relay only after independent measurements. Neither should delay the application admission fixes. |
+
+### First acceptance checkpoints
+
+1. **Admission origin.** On one endpoint, accept Direct, ordinary managed Relay and invitation connections. Verify that admission and delivery report the same immutable origin after a path change. Reject the wrong entry before the application callback. Exercise window replacement while a callback is pending and while an event awaits collection.
+2. **Direct repair.** Keep the original UDP listener and a sibling terminal open. Admit only the target identity on the pairing protocol until the deadline. Repeat after restoring application revocations on restart. Require a new service connection after durable approval. Confirm that a second revocation immediately invalidates the window.
+3. **Host loop.** Under lock contention, observe path changes, Relay generation and contact synchronization without blocking or polling. Separate a validated fallback on a live connection from a fresh authenticated dial after loss. Never replay an application operation.
+4. **Local Worker experiment.** In an independent workspace, prove authenticated binary forwarding between two clients through a Host-scoped Durable Object with no upstream Relay. Reject an invalid proof and a wrong target. Measure queue bounds under a stalled reader. Report local emulation separately from any future authorized edge trial.
 
 ## 0.5.0 · Self-hosted Relay contacts and pairing
 
