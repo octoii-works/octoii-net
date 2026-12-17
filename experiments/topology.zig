@@ -4,7 +4,7 @@
 const std = @import("std");
 const net = @import("octoii_net");
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

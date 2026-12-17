@@ -39,7 +39,7 @@ const ProcSample = struct {
 const alpn = "octoii.el-bench/v1";
 const io_opts = net.IoOptions{ .timeout_ms = 5000 };
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

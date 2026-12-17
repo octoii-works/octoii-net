@@ -15,7 +15,7 @@ const Node = struct {
     dialer: Address,
     trusted: [2]net.PeerId = undefined,
 
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
         const node: *const Node = @ptrCast(@alignCast(ctx.?));
         for (node.trusted) |id| if (id.eql(peer)) return .admit;
         return .deny;

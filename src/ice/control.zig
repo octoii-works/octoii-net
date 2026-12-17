@@ -199,7 +199,7 @@ test "ICE control on real streams isolates failed negotiations and never consume
     const conn_mod = @import("../core/connection.zig");
     const timeout = types.IoOptions{ .timeout_ms = 3000 };
     const Helpers = struct {
-        fn admit(_: ?*anyopaque, _: types.PeerId, _: []const u8) types.AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: types.AdmissionInfo) types.AdmissionDecision {
             return .admit;
         }
         fn readBytes(s: *net.Stream, expected: []const u8) !void {

@@ -234,6 +234,27 @@ pub fn build(b: *std.Build) void {
         "Verify F2 single-use Relay invitations and targeted revocation repair end-to-end against standalone octoii-relay",
     ).dependOn(&invite_pairing_run.step);
 
+    const origin_repair_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/origin_direct_repair.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const origin_repair_exe = b.addExecutable(.{
+        .name = "exp-origin-repair",
+        .root_module = origin_repair_mod,
+    });
+    const origin_repair_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestOriginAndDirectRepairStandalone$", ".", "-args", "-origin-repair-probe",
+    });
+    origin_repair_run.setCwd(b.path("experiments/relay"));
+    origin_repair_run.addArtifactArg(origin_repair_exe);
+    b.step(
+        "exp-origin-repair",
+        "Verify 0.6.0 mixed Direct+Relay admission origin, same-port Direct pairing/repair window, and non-blocking observation",
+    ).dependOn(&origin_repair_run.step);
+
     const if_disappear_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/if_disappear.zig"),
         .target = target,

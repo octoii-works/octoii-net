@@ -366,7 +366,7 @@ const AllowList = struct {
         self.count += 1;
     }
 
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
         const self: *const AllowList = @ptrCast(@alignCast(ctx.?));
         if (!std.mem.eql(u8, proto, alpn)) return .deny;
         for (self.peers[0..self.count]) |p| {

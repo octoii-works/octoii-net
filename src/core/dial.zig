@@ -1112,6 +1112,30 @@ pub fn dialSingleCandidateDualCancel(
 
     const conn = alloc.create(ConnectionState) catch return error.OutOfMemory;
     errdefer alloc.destroy(conn);
+    const dial_origin: types.ConnectionOrigin = blk_orig: {
+        eng.mutex.lockUncancelable(st.io);
+        defer eng.mutex.unlock(st.io);
+        if (eng.port.findRouteByAddress(remote_addr)) |route| {
+            if (route.active == .relay) {
+                if (st.relay_session_atomic.load(.acquire)) |rs| {
+                    break :blk_orig switch (rs.mode) {
+                        .invite_dialer => .{ .relay_invite = .{
+                            .invite_id = 0,
+                            .listener_generation = rs.status.generation,
+                            .listener_lease_id = 0,
+                            .targeted_repair = false,
+                        } },
+                        else => .{ .relay = .{
+                            .listener_generation = rs.status.generation,
+                            .listener_lease_id = 0,
+                        } },
+                    };
+                }
+                break :blk_orig .{ .relay = .{ .listener_generation = 0, .listener_lease_id = 0 } };
+            }
+        }
+        break :blk_orig .{ .direct = {} };
+    };
     // 1 ref for `st.all_connections` + 1 ref for the returned `Connection` handle.
     conn.* = .{
         .refs = .init(2),
@@ -1123,6 +1147,7 @@ pub fn dialSingleCandidateDualCancel(
         .published = true,
         .started_rev_seq = start_rev_seq,
         .local_cid = dial.local_cid,
+        .origin = dial_origin,
     };
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
 
@@ -1534,6 +1559,30 @@ pub const AsyncDialMachine = struct {
             return error.ConnectionLost;
         };
         const local_cid = slot.dial.local_cid;
+        const async_dial_origin: types.ConnectionOrigin = blk_orig: {
+            if (slot.candidate_idx < self.cands.items.len) {
+                if (eng.port.findRouteByAddress(self.cands.items[slot.candidate_idx].address)) |route| {
+                    if (route.active == .relay) {
+                        if (ep.relay_session_atomic.load(.acquire)) |rs| {
+                            break :blk_orig switch (rs.mode) {
+                                .invite_dialer => .{ .relay_invite = .{
+                                    .invite_id = 0,
+                                    .listener_generation = rs.status.generation,
+                                    .listener_lease_id = 0,
+                                    .targeted_repair = false,
+                                } },
+                                else => .{ .relay = .{
+                                    .listener_generation = rs.status.generation,
+                                    .listener_lease_id = 0,
+                                } },
+                            };
+                        }
+                        break :blk_orig .{ .relay = .{ .listener_generation = 0, .listener_lease_id = 0 } };
+                    }
+                }
+            }
+            break :blk_orig .{ .direct = {} };
+        };
         eng.mutex.unlock(ep.io);
 
         ep.tracker.reserveConnection(ep.backing_allocator, self.peer_id) catch |err| switch (err) {
@@ -1555,6 +1604,7 @@ pub const AsyncDialMachine = struct {
             .published = true,
             .started_rev_seq = self.start_rev_seq,
             .local_cid = local_cid,
+            .origin = async_dial_origin,
         };
         @memcpy(conn.alpn_buf[0..self.alpn_len], self.alpnSlice());
 

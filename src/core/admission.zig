@@ -299,6 +299,7 @@ fn protocolSnapshot(entry: ?*const ProtocolEntry) admission_policy.ProtocolSnaps
         .generation = e.generation,
         .allow_direct_ice = e.config.allow_direct_ice,
         .has_handler = e.config.handler_fn != null,
+        .allowed_origin = e.config.allowed_origin,
     };
 }
 
@@ -358,6 +359,7 @@ pub fn acceptConnectionWithOptions(st: *EndpointState, alpn: []const u8, opts: I
                     .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(st, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false, now_ns),
                     .conn_lost = conn.lost.load(.acquire),
                     .conn_closed = conn.closed_atomic.load(.acquire),
+                    .origin_allowed = admission_policy.originMatches(entry.?.config.allowed_origin, conn.origin.kind()),
                 })) {
                     .deliver => {
                         conn.published = true;
@@ -396,6 +398,7 @@ pub const ReadyInbound = struct {
     peer_id: PeerId,
     slot: *InboundAdmissionSlot,
     ephemeral_route: ?*EphemeralRelayRoute,
+    origin: types.ConnectionOrigin,
     alpn_buf: [255]u8,
     alpn_len: u8,
 };
@@ -416,7 +419,7 @@ pub fn rejectUnspawnedInbound(ep: *EndpointState, l: *ListenerEngine, item: Read
     if (item.ephemeral_route) |r| r.release();
 }
 
-pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96, started_rev_seq: u64, slot: *InboundAdmissionSlot, ephemeral_route: ?*EphemeralRelayRoute) void {
+pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId, alpn: []const u8, started_at_ns: i96, started_rev_seq: u64, slot: *InboundAdmissionSlot, ephemeral_route: ?*EphemeralRelayRoute, origin: types.ConnectionOrigin) void {
     const l = ep.listener orelse {
         ep.mutex.lockUncancelable(ep.io);
         ep.releaseInboundSlotLocked(slot);
@@ -472,6 +475,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
             ep.isClosing(),
             slot.op.revoked or ephemeral.isInboundConnRevokedLocked(ep, peer_id, started_rev_seq, ephemeral_route, alpn, false, pre_now_ns),
             protocolSnapshot(entry),
+            origin.kind(),
         );
         switch (pre) {
             .proceed => |gen| break :blk .{ .config = entry.?.config, .generation = gen },
@@ -487,7 +491,11 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
 
     // Invoke application admission callback outside all SDK locks.
     const start_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
-    const decision = proto_cfg.admission_fn(proto_cfg.admission_ctx, peer_id, alpn);
+    const decision = proto_cfg.admission_fn(proto_cfg.admission_ctx, .{
+        .peer_id = peer_id,
+        .alpn = alpn,
+        .origin = origin,
+    });
     const finish_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
 
     // Fail closed on denial, timeout, shutdown, or revocation race (RFC 0001 §2, §4).
@@ -531,6 +539,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         .started_rev_seq = started_rev_seq,
         .ephemeral_route = ephemeral_route,
         .ephemeral_active_counted = (ephemeral_route != null),
+        .origin = origin,
     };
     eph_held = false;
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
@@ -617,10 +626,11 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         .proto = protocolSnapshot(pentry),
         .expected_gen = policy_gen,
         .is_ice_route = is_ice_route,
+        .origin_kind = origin.kind(),
     });
     switch (publish_decision) {
         .publish_handler, .enqueue_accept => {},
-        .reject_revoked, .reject_stale_generation, .reject_direct_ice_disallowed, .reject_closed => {
+        .reject_revoked, .reject_stale_generation, .reject_origin_not_allowed, .reject_direct_ice_disallowed, .reject_closed => {
             ep.releaseInboundSlotLocked(slot);
             slot_held = false;
             ep.mutex.unlock(ep.io);

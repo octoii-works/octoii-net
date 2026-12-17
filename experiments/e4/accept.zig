@@ -270,7 +270,7 @@ const HostState = struct {
     bulk_pattern_ok: std.atomic.Value(bool) = .init(true),
     bulk_streams_completed: std.atomic.Value(u32) = .init(0),
 
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, alpn: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const alpn = info.alpn;
         const self: *HostState = @ptrCast(@alignCast(ctx.?));
         if (!peer.eql(self.allowed_peer)) {
             _ = self.denied_count.fetchAdd(1, .monotonic);

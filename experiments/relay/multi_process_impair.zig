@@ -478,7 +478,7 @@ fn runIceProxy(io: std.Io, alloc: std.mem.Allocator) !void {
 const AllowList = struct {
     peers: [2]net.PeerId,
     count: usize,
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
         const self: *const AllowList = @ptrCast(@alignCast(ctx.?));
         for (self.peers[0..self.count]) |p| if (p.eql(peer)) return .admit;
         return .deny;

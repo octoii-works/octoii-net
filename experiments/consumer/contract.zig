@@ -270,11 +270,11 @@ const CountingAllocator = struct {
     }
 };
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 
-fn denyAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn denyAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .deny;
 }
 
@@ -1088,7 +1088,7 @@ fn checkAdmissionReadinessContract(io: std.Io, rt: net.Runtime) !void {
 
     const Gate = struct {
         allowed: net.PeerId,
-        fn admit(ctx: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
             const self: *const @This() = @ptrCast(@alignCast(ctx.?));
             if (!std.mem.eql(u8, proto, alpn)) return .deny;
             return if (peer.eql(self.allowed)) .admit else .deny;
@@ -1605,6 +1605,10 @@ fn checkF1ManagedRelayLocalContract(io: std.Io, rt: net.Runtime) !void {
 fn checkF2InviteLocalContract(io: std.Io, rt: net.Runtime) !void {
     // Compile-time surface check for F2 public types, methods, and OpResult variants.
     comptime {
+        _ = net.ConnectionOrigin;
+        _ = net.AllowedOrigin;
+        _ = net.AdmissionInfo;
+        _ = net.Connection.origin;
         _ = net.RelayInviteOptions;
         _ = net.RelayInviteOpened;
         _ = net.Endpoint.openRelayInvite;
@@ -1651,7 +1655,9 @@ fn checkF2InviteLocalContract(io: std.Io, rt: net.Runtime) !void {
 
     // 2. Host invite open/close local fail-closed validation.
     try expectErr(error.ProtocolNotRegistered, ep.submitOpenRelayInvite(.{ .alpn = "contract.pair/1" }));
-    try ep.registerProtocol("contract.pair/1", .{ .admission_fn = admitAll });
+    try ep.registerProtocol("contract.dir_only/1", .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    try expectErr(error.InvalidConfig, ep.submitOpenRelayInvite(.{ .alpn = "contract.dir_only/1" }));
+    try ep.registerProtocol("contract.pair/1", .{ .admission_fn = admitAll, .allowed_origin = .relay_invite_only });
     try expectErr(error.InvalidInviteTtl, ep.openRelayInvite(.{ .alpn = "contract.pair/1", .ttl_ms = 10 }));
     try expectErr(error.PeerNotRevoked, ep.submitOpenRelayInvite(.{ .alpn = "contract.pair/1", .target_peer = peer_a }));
     try expectErr(error.InvalidInviteId, ep.closeRelayInvite(0, .{}));

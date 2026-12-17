@@ -414,7 +414,7 @@ const DurableApprovalFixture = struct {
         return self.revoked_len;
     }
 
-    fn svcAdmissionFn(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn svcAdmissionFn(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
         const self: *DurableApprovalFixture = @ptrCast(@alignCast(ctx.?));
         if (self.isApproved(peer)) {
             _ = self.svc_admits.fetchAdd(1, .acq_rel);
@@ -424,7 +424,7 @@ const DurableApprovalFixture = struct {
         return .deny;
     }
 
-    fn pairAdmissionFn(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn pairAdmissionFn(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
         return .admit;
     }
 };

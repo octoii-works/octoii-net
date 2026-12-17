@@ -9,6 +9,39 @@
 
 const std = @import("std");
 
+/// Optional ingress provenance restriction enforced inside Net BEFORE invoking
+/// `AdmissionFn`, at atomic publication, and at sync/async event claim.
+pub const AllowedOrigin = enum {
+    /// Permit any valid ingress permitted by Endpoint policy and trust rules.
+    any,
+    /// Permit ONLY ordinary Direct UDP ingress (never Direct pairing windows, never Relay).
+    direct_only,
+    /// Permit ONLY an active local Direct pairing or targeted-repair window bound to this ALPN.
+    direct_window_only,
+    /// Permit ONLY ordinary Relay ingress (never Direct UDP, never F2 Relay invites).
+    relay_only,
+    /// Permit ONLY an active F2 single-use Relay invitation bound to this ALPN.
+    relay_invite_only,
+};
+
+/// Coarse provenance kind corresponding to `ConnectionOrigin` variants.
+pub const OriginKind = enum {
+    direct,
+    direct_window,
+    relay,
+    relay_invite,
+};
+
+pub fn originMatches(allowed: AllowedOrigin, actual: OriginKind) bool {
+    return switch (allowed) {
+        .any => true,
+        .direct_only => actual == .direct,
+        .direct_window_only => actual == .direct_window,
+        .relay_only => actual == .relay,
+        .relay_invite_only => actual == .relay_invite,
+    };
+}
+
 /// Point-in-time snapshot of a protocol ALPN registration entry.
 pub const ProtocolSnapshot = struct {
     exists: bool = false,
@@ -16,6 +49,7 @@ pub const ProtocolSnapshot = struct {
     generation: u64 = 0,
     allow_direct_ice: bool = false,
     has_handler: bool = false,
+    allowed_origin: AllowedOrigin = .any,
 
     pub fn isActive(self: ProtocolSnapshot) bool {
         return self.exists and !self.removed;
@@ -77,6 +111,7 @@ pub const DeliverQueuedInput = struct {
     peer_op_revoked: bool = false,
     conn_lost: bool = false,
     conn_closed: bool = false,
+    origin_allowed: bool = true,
 };
 
 pub const DeliverQueuedOutcome = enum {
@@ -90,7 +125,7 @@ pub const DeliverQueuedOutcome = enum {
 /// Revocation takes priority over generic loss/close so revoked peers are never misclassified.
 pub fn decideDeliverQueued(in: DeliverQueuedInput) DeliverQueuedOutcome {
     if (in.conn_revoked or in.peer_op_revoked) return .discard_revoked;
-    if (in.conn_lost or in.conn_closed) return .discard_lost;
+    if (!in.origin_allowed or in.conn_lost or in.conn_closed) return .discard_lost;
     return .deliver;
 }
 
@@ -98,6 +133,7 @@ pub const InboundPreReject = enum {
     endpoint_closed,
     peer_revoked,
     protocol_not_registered,
+    origin_not_allowed,
 };
 
 pub const InboundPreCheckOutcome = union(enum) {
@@ -106,11 +142,13 @@ pub const InboundPreCheckOutcome = union(enum) {
 };
 
 /// Phase 1 inbound admission check before invoking the application's `AdmissionFn` outside locks.
-/// Captures the exact ALPN registration generation that MUST still match at final atomic publish.
-pub fn decideInboundPreCheck(closing: bool, peer_op_revoked: bool, proto: ProtocolSnapshot) InboundPreCheckOutcome {
+/// Enforces `ProtocolSnapshot.allowed_origin` BEFORE the application callback can run and
+/// captures the exact ALPN registration generation that MUST still match at final atomic publish.
+pub fn decideInboundPreCheck(closing: bool, peer_op_revoked: bool, proto: ProtocolSnapshot, origin_kind: OriginKind) InboundPreCheckOutcome {
     if (closing) return .{ .reject = .endpoint_closed };
     if (peer_op_revoked) return .{ .reject = .peer_revoked };
     if (!proto.isActive()) return .{ .reject = .protocol_not_registered };
+    if (!originMatches(proto.allowed_origin, origin_kind)) return .{ .reject = .origin_not_allowed };
     return .{ .proceed = proto.generation };
 }
 
@@ -212,6 +250,7 @@ pub const InboundPublishInput = struct {
     proto: ProtocolSnapshot = .{},
     expected_gen: u64 = 0,
     is_ice_route: bool = false,
+    origin_kind: OriginKind = .direct,
 };
 
 pub const InboundPublishOutcome = enum {
@@ -219,6 +258,7 @@ pub const InboundPublishOutcome = enum {
     enqueue_accept,
     reject_revoked,
     reject_stale_generation,
+    reject_origin_not_allowed,
     reject_direct_ice_disallowed,
     reject_closed,
 };
@@ -226,11 +266,12 @@ pub const InboundPublishOutcome = enum {
 /// Phase 4 atomic publish fence executed under `l.mutex -> ep.mutex` right before
 /// inserting into `l.connections`, `ep.all_connections`, and handler/accept_queue.
 /// Re-verifies shutdown, loss, revocation sequence, exact ALPN registration generation,
-/// and latest `allow_direct_ice` policy atomically.
+/// provenance origin constraint, and latest `allow_direct_ice` policy atomically.
 pub fn decideInboundPublish(in: InboundPublishInput) InboundPublishOutcome {
     if (in.peer_op_revoked) return .reject_revoked;
     if (in.closing or in.conn_lost) return .reject_closed;
     if (!in.proto.isActive() or in.proto.generation != in.expected_gen) return .reject_stale_generation;
+    if (!originMatches(in.proto.allowed_origin, in.origin_kind)) return .reject_origin_not_allowed;
     if (in.is_ice_route and !in.proto.allow_direct_ice) return .reject_direct_ice_disallowed;
     return if (in.proto.has_handler) .publish_handler else .enqueue_accept;
 }
@@ -315,10 +356,31 @@ test "decideDeliverQueued prioritizes revocation over generic loss/close" {
     }));
 }
 
-test "inbound admission phases fail closed on timeout, WSS generation mismatch, ICE downgrade, and re-register" {
+test "inbound admission phases fail closed on timeout, WSS generation mismatch, ICE downgrade, origin mismatch, and re-register" {
     const p1 = ProtocolSnapshot{ .exists = true, .removed = false, .generation = 3, .allow_direct_ice = true, .has_handler = false };
-    try std.testing.expectEqual(InboundPreCheckOutcome{ .proceed = 3 }, decideInboundPreCheck(false, false, p1));
-    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .peer_revoked }, decideInboundPreCheck(false, true, p1));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .proceed = 3 }, decideInboundPreCheck(false, false, p1, .direct));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .peer_revoked }, decideInboundPreCheck(false, true, p1, .direct));
+
+    // Origin enforcement BEFORE application callback: pairing ALPN restricted to `.relay_invite_only`
+    // rejects `.direct`, `.direct_window`, and ordinary `.relay` before AdmissionFn runs.
+    const p_inv = ProtocolSnapshot{ .exists = true, .removed = false, .generation = 5, .allowed_origin = .relay_invite_only };
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_inv, .direct));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_inv, .direct_window));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_inv, .relay));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .proceed = 5 }, decideInboundPreCheck(false, false, p_inv, .relay_invite));
+
+    const p_dw = ProtocolSnapshot{ .exists = true, .removed = false, .generation = 6, .allowed_origin = .direct_window_only };
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_dw, .direct));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_dw, .relay));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .reject = .origin_not_allowed }, decideInboundPreCheck(false, false, p_dw, .relay_invite));
+    try std.testing.expectEqual(InboundPreCheckOutcome{ .proceed = 6 }, decideInboundPreCheck(false, false, p_dw, .direct_window));
+
+    try std.testing.expectEqual(DeliverQueuedOutcome.discard_lost, decideDeliverQueued(.{ .origin_allowed = false }));
+    try std.testing.expectEqual(InboundPublishOutcome.reject_origin_not_allowed, decideInboundPublish(.{
+        .proto = p_inv,
+        .expected_gen = 5,
+        .origin_kind = .relay,
+    }));
 
     // Callback boundary: exact timeout_ms passes; +1ns fails closed.
     const ms = std.time.ns_per_ms;

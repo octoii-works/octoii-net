@@ -4,7 +4,7 @@ const net = @import("octoii_net");
 const ssl = net.openssl;
 const c = ssl.c;
 
-fn admit(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admit(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

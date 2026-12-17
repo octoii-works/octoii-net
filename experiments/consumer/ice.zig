@@ -5,7 +5,7 @@ const alpn = "ice-consumer/v1";
 const timeout = net.IoOptions{ .timeout_ms = 4000 };
 const ice = net.IceConfig{ .checks = .{ .interval_ms = 120, .timeout_ms = 90, .min_dwell_ms = 600, .promote_after = 2 } };
 
-fn admit(ctx: ?*anyopaque, id: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const id = info.peer_id;
     const expected: *const net.PeerId = @ptrCast(ctx.?);
     return if (expected.eql(id)) .admit else .deny;
 }
@@ -934,7 +934,7 @@ fn exerciseMultiConn(init: std.process.Init, family: net.IceLoopbackFamily, logi
     const AdmitCtx = struct {
         expected: net.PeerId,
         count: std.atomic.Value(u32) = .init(0),
-        fn check(raw: ?*anyopaque, id: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn check(raw: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const id = info.peer_id;
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (!self.expected.eql(id)) return .deny;
             _ = self.count.fetchAdd(1, .acq_rel);

@@ -3,9 +3,11 @@ const std = @import("std");
 const wake = @import("wake.zig");
 const sync = @import("sync.zig");
 const cmd = @import("cmd.zig");
+const admission_policy = @import("../routing/admission_policy.zig");
 const path = @import("../routing/path.zig");
 const adaptive = @import("../routing/adaptive.zig");
 const openssl = @import("../transport/openssl.zig");
+const types = @import("../core/types.zig");
 const engines = @import("../core/engines.zig");
 const ephemeral = @import("../core/ephemeral.zig");
 const endpoint_state = @import("../core/endpoint_state.zig");
@@ -500,11 +502,44 @@ pub fn stepListenerLocked(
                 }
             }
 
+            // Derive immutable connection provenance strictly from actual ingress before
+            // invoking any admission callback or queueing.
+            const inbound_origin: types.ConnectionOrigin = if (p.ephemeral_route) |r|
+                if (r.isInviteRoute())
+                    .{ .relay_invite = .{
+                        .invite_id = r.invite_id,
+                        .listener_generation = r.wss_gen,
+                        .listener_lease_id = r.listener_lease_id,
+                        .targeted_repair = r.isTargetedRepair(),
+                    } }
+                else
+                    .{ .relay = .{
+                        .listener_generation = r.wss_gen,
+                        .listener_lease_id = r.listener_lease_id,
+                    } }
+            else blk_orig: {
+                if (l.port.routes.len > 0) {
+                    if (l.port.findRouteByPeer(peer_id)) |route| {
+                        if (route.active == .relay and l.active_relay_gen != 0) {
+                            break :blk_orig .{ .relay = .{
+                                .listener_generation = l.active_relay_gen,
+                                .listener_lease_id = 0,
+                            } };
+                        }
+                    }
+                }
+                break :blk_orig .{ .direct = {} };
+            };
+
             if (newly_ready_count.* < newly_ready.len) {
                 const maybe_slot: ?*InboundAdmissionSlot = blk: {
                     ep.mutex.lockUncancelable(ep.io);
                     defer ep.mutex.unlock(ep.io);
                     if (ep.isClosing() or ephemeral.isInboundConnRevokedLocked(ep, peer_id, p.started_rev_seq, p.ephemeral_route, sel_alpn, true, now_ns)) {
+                        break :blk null;
+                    }
+                    const pentry = ep.protocols.get(sel_alpn) orelse break :blk null;
+                    if (pentry.removed or !admission_policy.originMatches(pentry.config.allowed_origin, inbound_origin.kind())) {
                         break :blk null;
                     }
                     break :blk ep.acquireInboundSlotLocked(l, peer_id);
@@ -521,6 +556,7 @@ pub fn stepListenerLocked(
                     .peer_id = peer_id,
                     .slot = slot,
                     .ephemeral_route = p.ephemeral_route,
+                    .origin = inbound_origin,
                     .alpn_buf = undefined,
                     .alpn_len = @intCast(sel_alpn.len),
                 };
@@ -922,6 +958,7 @@ fn reactorLoop(ep: *EndpointState) void {
                                 a.ready.started_rev_seq,
                                 a.ready.slot,
                                 a.ready.ephemeral_route,
+                                a.ready.origin,
                             );
                         }
                     }.run, .{args}) catch {

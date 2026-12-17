@@ -6,6 +6,7 @@ const sync = @import("../runtime/sync.zig");
 const path = @import("../routing/path.zig");
 const path_policy = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const admission_policy = @import("../routing/admission_policy.zig");
 
 pub const PeerId = identity.PeerId;
 pub const Identity = identity.Identity;
@@ -14,6 +15,7 @@ pub const Limits = budget.Limits;
 pub const StreamClass = budget.StreamClass;
 pub const CancelToken = sync.CancelToken;
 
+pub const AllowedOrigin = admission_policy.AllowedOrigin;
 pub const IceLoopbackFamily = path.IceLoopbackFamily;
 pub const IcePrefix = path.IcePrefix;
 pub const IceStunConfig = path.IceStunConfig;
@@ -86,12 +88,58 @@ pub const Config = struct {
     path_policy: PathPolicy = .{},
 };
 
+/// Immutable initial connection provenance established from actual ingress (inbound)
+/// or initial dial binding (outbound). Contains zero secrets and never changes if the
+/// live connection later switches transport paths (`Connection.pathStatus()`).
+pub const ConnectionOrigin = union(enum) {
+    /// Ordinary Direct UDP listener ingress (or Direct UDP outbound dial).
+    direct: void,
+    /// Local Direct UDP pairing or targeted revocation-repair window on the Host listener.
+    direct_window: struct {
+        window_id: u64,
+        protocol_generation: u64,
+        targeted_repair: bool,
+    },
+    /// Ordinary Relay ingress (static `-allow` or managed Host contact) or Relay outbound dial.
+    relay: struct {
+        listener_generation: u64,
+        listener_lease_id: u64,
+    },
+    /// Single-use F2 Relay invitation ingress (or invite outbound dial).
+    relay_invite: struct {
+        invite_id: u64,
+        listener_generation: u64,
+        listener_lease_id: u64,
+        targeted_repair: bool,
+    },
+
+    pub fn kind(self: ConnectionOrigin) admission_policy.OriginKind {
+        return switch (self) {
+            .direct => .direct,
+            .direct_window => .direct_window,
+            .relay => .relay,
+            .relay_invite => .relay_invite,
+        };
+    }
+
+    pub fn eql(self: ConnectionOrigin, other: ConnectionOrigin) bool {
+        return std.meta.eql(self, other);
+    }
+};
+
+/// Authenticated immutable ingress metadata passed to `AdmissionFn`.
+pub const AdmissionInfo = struct {
+    peer_id: PeerId,
+    alpn: []const u8,
+    origin: ConnectionOrigin,
+};
+
 pub const AdmissionDecision = enum {
     admit,
     deny,
 };
 
-pub const AdmissionFn = *const fn (ctx: ?*anyopaque, peer_id: PeerId, alpn: []const u8) AdmissionDecision;
+pub const AdmissionFn = *const fn (ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision;
 
 pub const ConnectOptions = struct {
     timeout_ms: ?u32 = null,

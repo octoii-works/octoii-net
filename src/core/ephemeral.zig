@@ -39,6 +39,8 @@ pub const EphemeralRelayRoute = struct {
     peer: PeerId,
     route_id: u64,
     wss_gen: u64,
+    /// Relay listener lease identifier (`0` for static Relay, non-zero for managed Host).
+    listener_lease_id: u64 = 0,
     dgram_pair: openssl.DgramPair,
     listener_ssl: ?*c.SSL,
     logical: std.Io.net.IpAddress,

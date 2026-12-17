@@ -26,7 +26,7 @@ export fn toDialer(p: [*]const u8, len: usize) c_int {
     return @intFromBool(known.load(.acquire) and cid.matchesIncomingHeader(h));
 }
 
-pub fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+pub fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
     const expected: *const net.PeerId = @ptrCast(ctx.?);
     return if (expected.eql(peer)) .admit else .deny;
 }

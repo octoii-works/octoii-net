@@ -16,7 +16,7 @@ const AdmissionCtx = struct {
     allowed_peer: net.PeerId,
 };
 
-fn admitPeer(ctx_ptr: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+fn admitPeer(ctx_ptr: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
     const ctx: *const AdmissionCtx = @ptrCast(@alignCast(ctx_ptr.?));
     if (peer.eql(ctx.allowed_peer) and std.mem.eql(u8, proto, alpn)) {
         return .admit;

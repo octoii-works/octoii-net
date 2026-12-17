@@ -3036,6 +3036,7 @@ pub fn dispatchRelayEventOnReactor(
                     .{ .ip4 = .loopback(2) };
                 const maybe_r: ?*EphemeralRelayRoute = findOrCreateEphemeralRouteLocked(ep, l, pkt.peer, pkt.route_id, wss_gen, managed_logical, now_ns) catch null;
                 if (maybe_r) |r| {
+                    if (r.listener_lease_id == 0) r.listener_lease_id = cs.bound_lease_id;
                     if (r.receiveRelay()) {
                         if (r.liveness.phase == .idle) r.last_activity_ns = now_ns;
                         _ = r.dgram_pair.injectDatagram(pkt.data, r.logical) catch {};
@@ -3308,7 +3309,7 @@ fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registra
         .invite_window = invite_window.Machine.init(st.id.peerId()),
         .listener = listener,
         .client = null,
-        .strict_routes = true,
+        .strict_routes = !st.path_policy.allow_direct,
         .listener_routes = &.{},
         .client_routes = &.{},
         .route_storage = &.{},
@@ -3324,7 +3325,7 @@ fn startManagedHostSession(st: *EndpointState, relay_cfg: relay.Config, registra
     errdefer st.tracker.releaseTimer();
 
     listener.port.routes = &.{};
-    listener.port.strict_routes = true;
+    listener.port.strict_routes = !st.path_policy.allow_direct;
     listener.port.relay_wake.store(&st.reactor_wake, .release);
     st.relay_wake_sig.store(&st.reactor_wake, .release);
     errdefer {
@@ -3977,7 +3978,8 @@ fn executeInviteActionsOnReactor(
                             inst.expires_ns,
                             logical,
                             now_ns,
-                        )) |_| {
+                        )) |inv_route| {
+                            inv_route.listener_lease_id = inst.lease_id;
                             installed = true;
                         } else |_| {}
                     }
@@ -4729,6 +4731,10 @@ fn submitOpenInviteInternalOnReactor(
         const pentry = ep.protocols.get(alpn);
         if (pentry == null or pentry.?.removed) {
             settleInviteOpenDirect(ep, target, null, error.ProtocolNotRegistered);
+            return 0;
+        }
+        if (pentry.?.config.allowed_origin != .any and pentry.?.config.allowed_origin != .relay_invite_only) {
+            settleInviteOpenDirect(ep, target, null, error.InvalidConfig);
             return 0;
         }
         if (target_peer) |tp| {

@@ -2,7 +2,7 @@
 const std = @import("std");
 const net = @import("octoii_net");
 
-fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
     const expected: *const net.PeerId = @ptrCast(ctx.?);
     return if (expected.eql(peer)) .admit else .deny;
 }

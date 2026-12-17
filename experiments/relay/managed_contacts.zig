@@ -392,7 +392,7 @@ const AdmissionGate = struct {
     admit_b: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     denied_a_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    fn check(ctx: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+    fn check(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
         _ = proto;
         const self: *AdmissionGate = @ptrCast(@alignCast(ctx.?));
         if (peer.eql(self.peer_a)) {

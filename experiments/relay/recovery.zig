@@ -22,7 +22,7 @@ const Node = struct {
     trusted: [2]net.PeerId = undefined,
     admissions: std.atomic.Value(u32) = .init(0),
 
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
         const node: *Node = @ptrCast(@alignCast(ctx.?));
         for (node.trusted) |id| if (id.eql(peer)) {
             _ = node.admissions.fetchAdd(1, .monotonic);

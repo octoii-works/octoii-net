@@ -8,7 +8,7 @@ extern fn report(control_p99: u64, cancel_max: u64) void;
 const protocol = "idle/v1";
 const timeout = net.IoOptions{ .timeout_ms = 3000 };
 
-fn allow(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn allow(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

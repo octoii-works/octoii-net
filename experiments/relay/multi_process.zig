@@ -98,7 +98,7 @@ const AllowList = struct {
     peers: [2]net.PeerId,
     count: usize,
 
-    fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
         const self: *const AllowList = @ptrCast(@alignCast(ctx.?));
         for (self.peers[0..self.count]) |p| {
             if (p.eql(peer)) return .admit;
@@ -715,7 +715,7 @@ fn runRelayDialer(io: std.Io, args: []const [:0]const u8) !void {
             }
         } else if (std.mem.eql(u8, line, "FORCE_DIRECT_FAIL")) {
             const DenyAll = struct {
-                fn admit(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+                fn admit(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
                     return .deny;
                 }
             };
@@ -725,7 +725,7 @@ fn runRelayDialer(io: std.Io, args: []const [:0]const u8) !void {
             try printStdout(io, "DIRECT_FAILED\n", .{});
         } else if (std.mem.eql(u8, line, "REDIAL")) {
             const DenyAll = struct {
-                fn admit(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+                fn admit(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
                     return .deny;
                 }
             };

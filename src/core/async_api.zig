@@ -2259,6 +2259,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                             .peer_op_revoked = ephemeral.isInboundConnRevokedLocked(ep, conn.peer_id, conn.started_rev_seq, conn.ephemeral_route, conn.alpnSlice(), false, now_ns),
                             .conn_lost = conn.lost.load(.acquire),
                             .conn_closed = conn.closed_atomic.load(.acquire),
+                            .origin_allowed = admission_policy.originMatches(entry.?.config.allowed_origin, conn.origin.kind()),
                         })) {
                             .deliver => {
                                 conn.published = true;
@@ -3481,6 +3482,9 @@ pub fn submitOpenRelayInvite(
         if (ep.isClosing()) return error.EndpointClosed;
         const pentry = ep.protocols.get(opts.alpn);
         if (pentry == null or pentry.?.removed) return error.ProtocolNotRegistered;
+        if (pentry.?.config.allowed_origin != .any and pentry.?.config.allowed_origin != .relay_invite_only) {
+            return error.InvalidConfig;
+        }
         if (opts.target_peer) |tp| {
             expected_repair_seq = ep.currentRevokeSeqLocked(tp) orelse return error.PeerNotRevoked;
         }

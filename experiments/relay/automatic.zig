@@ -34,7 +34,7 @@ const Gate = struct {
     }
 };
 
-fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
     const id: *const net.PeerId = @ptrCast(ctx.?);
     return if (peer.eql(id.*)) .admit else .deny;
 }

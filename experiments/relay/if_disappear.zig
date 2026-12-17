@@ -15,7 +15,7 @@ const alpn_direct = "octoii.e2.if-direct/v1";
 const alpn_relay = "octoii.e2.if-relay/v1";
 const io_opts = net.IoOptions{ .timeout_ms = 4000 };
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

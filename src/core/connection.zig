@@ -59,6 +59,9 @@ pub const ConnectionState = struct {
     /// Bound `octoii-relay.v1` ephemeral relay route on `ListenerEngine` (`null` for direct/static/client).
     ephemeral_route: ?*EphemeralRelayRoute = null,
     ephemeral_active_counted: bool = false,
+    /// Immutable transport provenance established at connection ingress or initial dial binding.
+    /// Written once before publication and never mutated on subsequent path switches.
+    origin: types.ConnectionOrigin = .{ .direct = {} },
 
     // The accept queue and the packet pump use different locks.
     lost: std.atomic.Value(bool) = .init(false),
@@ -688,6 +691,14 @@ pub const Connection = struct {
         if (route.revoked) return error.PeerRevoked;
         if (route.direct_relay_lost) return error.ConnectionLost;
         return .{ .static = route };
+    }
+
+    /// Immutable provenance established at connection ingress (inbound) or initial dial
+    /// binding (outbound). Lock-free and safe to call on a single-loop host thread; never
+    /// changes if the live connection later switches paths (`pathStatus()`).
+    pub fn origin(self: *const Connection) ?types.ConnectionOrigin {
+        const cs = self.state orelse return null;
+        return cs.origin;
     }
 
     /// Last path decision for this connection's direction. Direct-only

@@ -311,7 +311,7 @@ pub fn main(init: std.process.Init) !void {
     try cli.setHostWaker(.{ .ctx = &cli_wake, .wake_fn = WakeSignal.wake });
 
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn f(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
             return .admit;
         }
     }.f;

@@ -377,7 +377,7 @@ const ImpairedIceMapper = struct {
 // Common Endpoint, Signaling (Host-Stripped), Echo, Bulk & Budget Helpers
 // ============================================================================
 
-fn admitExpected(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitExpected(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
     const expected: *const net.PeerId = @ptrCast(@alignCast(ctx.?));
     return if (peer.eql(expected.*)) .admit else .deny;
 }

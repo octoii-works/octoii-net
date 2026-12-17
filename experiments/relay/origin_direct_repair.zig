@@ -1,0 +1,549 @@
+// Octoii Net 0.6.0 public-API acceptance suite against standalone Go `octoii-relay`:
+//   Checkpoint 1: Mixed Direct UDP + managed Host Relay + F2 Relay Invite on ONE Endpoint;
+//                 immutable `ConnectionOrigin` across AdmissionFn & Connection.origin();
+//                 `AllowedOrigin` wrong-entry rejection BEFORE AdmissionFn (incl. same-identity
+//                 ordinary contact trying invite ALPN, cross-WSS-generation lease bump, and
+//                 path-switch origin immutability).
+const std = @import("std");
+const net = @import("octoii_net");
+
+const svc_alpn = "octoii.060.svc/1";
+const direct_only_alpn = "octoii.060.direct/1";
+const relay_only_alpn = "octoii.060.relay/1";
+const pair_inv_alpn = "octoii.060.pair.inv/1";
+
+fn idFromSeed(seed: u8) net.Identity {
+    return net.Identity.fromSeed(@splat(seed)) catch unreachable;
+}
+
+fn parseAddr(raw: []const u8) !std.Io.net.IpAddress {
+    const colon = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return error.InvalidAddress;
+    const host = raw[0..colon];
+    const port = try std.fmt.parseInt(u16, raw[colon + 1 ..], 10);
+    return std.Io.net.IpAddress.parseIp4(host, port);
+}
+
+fn printLine(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    var buf: [512]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, fmt ++ "\n", args);
+    var out = std.Io.File.stdout().writer(io, &.{});
+    try out.interface.writeAll(line);
+    try out.interface.flush();
+}
+
+fn sendCmdAndWaitAck(io: std.Io, cmd_line: []const u8, expected_ack: []const u8) !void {
+    try printLine(io, "{s}", .{cmd_line});
+    var rbuf: [128]u8 = undefined;
+    var in = std.Io.File.stdin().reader(io, &rbuf);
+    const line = (try in.interface.takeDelimiter('\n')) orelse return error.UnexpectedEof;
+    const trimmed = std.mem.trim(u8, line, " \r\t");
+    if (!std.mem.eql(u8, trimmed, expected_ack)) return error.BadControlAck;
+}
+
+const OriginRecorder = struct {
+    calls: std.atomic.Value(u32) = .init(0),
+    mu: std.Io.Mutex = .init,
+    io: std.Io,
+    last_origin: ?net.ConnectionOrigin = null,
+    last_peer: ?net.PeerId = null,
+
+    fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        self.mu.lockUncancelable(self.io);
+        self.last_origin = info.origin;
+        self.last_peer = info.peer_id;
+        self.mu.unlock(self.io);
+        return .admit;
+    }
+
+    fn takeLastOrigin(self: *@This()) ?net.ConnectionOrigin {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.last_origin;
+    }
+};
+
+fn checkZeroLeaks(ep: *net.Endpoint, label: []const u8) !void {
+    const snap = ep.budgetSnapshot();
+    if (snap.active_connections != 0 or snap.active_streams != 0 or snap.active_handshakes != 0 or snap.queued_bytes != 0 or snap.active_timers != 0) {
+        std.debug.print("LEAK[{s}]: conns={d} streams={d} hs={d} q={d} timers={d}\n", .{
+            label, snap.active_connections, snap.active_streams, snap.active_handshakes, snap.queued_bytes, snap.active_timers,
+        });
+        return error.ResourceLeak;
+    }
+}
+
+fn echoClient(conn: *net.Connection, payload: []const u8) !void {
+    var st = try conn.openStream();
+    defer st.close();
+    try st.writeAllWithOptions(payload, .{ .timeout_ms = 3000 });
+    try st.finishWrite();
+    var buf: [64]u8 = undefined;
+    const n = try st.readWithOptions(&buf, .{ .timeout_ms = 3000 });
+    if (!std.mem.eql(u8, buf[0..n], payload)) return error.EchoMismatch;
+}
+
+fn echoServerOne(conn: *net.Connection) !void {
+    var st = try conn.acceptStreamWithOptions(.{ .timeout_ms = 3000 });
+    defer st.close();
+    var buf: [64]u8 = undefined;
+    const n = try st.readWithOptions(&buf, .{ .timeout_ms = 3000 });
+    try st.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 3000 });
+    try st.finishWrite();
+    // Wait for client close/EOF so CONNECTION_CLOSE never races with stream delivery.
+    var sink: [1]u8 = undefined;
+    _ = st.readWithOptions(&sink, .{ .timeout_ms = 2000 }) catch {};
+}
+
+fn assertDialRejected(cli: *net.Endpoint, addr: net.PeerAddress, alpn: []const u8) !void {
+    var conn = cli.connectAddressWithOptions(addr, alpn, .{ .timeout_ms = 1200 }) catch return;
+    defer conn.close();
+    var st = conn.openStream() catch return;
+    defer st.close();
+    st.writeAllWithOptions("probe", .{ .timeout_ms = 800 }) catch return;
+    var buf: [32]u8 = undefined;
+    const n = st.readWithOptions(&buf, .{ .timeout_ms = 800 }) catch return;
+    if (n > 0) return error.UnexpectedAcceptance;
+}
+
+fn assertPeerDialRejected(cli: *net.Endpoint, host_peer: net.PeerId, alpn: []const u8) !void {
+    var conn = cli.connectWithOptions(host_peer, alpn, .{ .timeout_ms = 1200 }) catch return;
+    defer conn.close();
+    var st = conn.openStream() catch return;
+    defer st.close();
+    st.writeAllWithOptions("probe", .{ .timeout_ms = 800 }) catch return;
+    var buf: [32]u8 = undefined;
+    const n = st.readWithOptions(&buf, .{ .timeout_ms = 800 }) catch return;
+    if (n > 0) return error.UnexpectedAcceptance;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const alloc = init.gpa;
+
+    var args_it = try init.minimal.args.iterateAllocator(alloc);
+    defer args_it.deinit();
+    _ = args_it.next();
+    const managed_addr_str = args_it.next() orelse return error.MissingArg;
+    const static_addr_str = args_it.next() orelse return error.MissingArg;
+    const cert_path_z = args_it.next() orelse return error.MissingArg;
+
+    const managed_addr = try parseAddr(managed_addr_str);
+    const static_addr = try parseAddr(static_addr_str);
+
+    const host_id = idFromSeed(0x81);
+    const dual_id = idFromSeed(0x82);
+    const direct_id = idFromSeed(0x83);
+    const inv_id = idFromSeed(0x84);
+    const host_peer = host_id.peerId();
+    const dual_peer = dual_id.peerId();
+    const direct_peer = direct_id.peerId();
+    const inv_peer = inv_id.peerId();
+
+    const relay_cfg_managed = net.RelayConfig{
+        .address = managed_addr,
+        .server_name = "localhost",
+        .ca_file = cert_path_z,
+        .reconnect = .{ .initial_ms = 50, .max_ms = 150, .max_attempts = 40 },
+    };
+
+    // -----------------------------------------------------------------------
+    // 1/3: REAL MIXED MODE — One Host Endpoint with BOTH Direct UDP listen_address
+    //      AND attachRelayHost (managed Relay + F2 single-use Relay invite)!
+    // -----------------------------------------------------------------------
+    var host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        host.shutdown();
+        checkZeroLeaks(&host, "mixed-host") catch unreachable;
+        host.deinit();
+    }
+
+    var svc_rec = OriginRecorder{ .io = io };
+    var direct_only_rec = OriginRecorder{ .io = io };
+    var relay_only_rec = OriginRecorder{ .io = io };
+    var pair_inv_rec = OriginRecorder{ .io = io };
+
+    try host.registerProtocol(svc_alpn, .{
+        .admission_fn = OriginRecorder.admit,
+        .admission_ctx = &svc_rec,
+        .allowed_origin = .any,
+    });
+    try host.registerProtocol(direct_only_alpn, .{
+        .admission_fn = OriginRecorder.admit,
+        .admission_ctx = &direct_only_rec,
+        .allowed_origin = .direct_only,
+    });
+    try host.registerProtocol(relay_only_alpn, .{
+        .admission_fn = OriginRecorder.admit,
+        .admission_ctx = &relay_only_rec,
+        .allowed_origin = .relay_only,
+    });
+    try host.registerProtocol(pair_inv_alpn, .{
+        .admission_fn = OriginRecorder.admit,
+        .admission_ctx = &pair_inv_rec,
+        .allowed_origin = .relay_invite_only,
+    });
+
+    // Attach managed Relay Host on the SAME Endpoint that already owns a live UDP listener!
+    try host.attachRelayHost(relay_cfg_managed);
+    const st1 = host.relayStatus() orelse return error.MissingRelayStatus;
+    const mc1 = st1.managed_contacts orelse return error.MissingManagedStatus;
+    if (st1.generation != 1 or mc1.bound_lease_id == 0) return error.BadManagedBind;
+
+    // Opening a Relay invite for a `.direct_only` or `.relay_only` ALPN MUST fail closed!
+    if (host.openRelayInvite(.{ .alpn = direct_only_alpn, .ttl_ms = 10_000 }) != error.InvalidConfig) {
+        return error.ExpectedOriginMismatchOnInviteOpen;
+    }
+    if (host.openRelayInvite(.{ .alpn = relay_only_alpn, .ttl_ms = 10_000 }) != error.InvalidConfig) {
+        return error.ExpectedOriginMismatchOnInviteOpen;
+    }
+
+    // Sync managed contacts = [dual_peer, inv_peer] (notice: inv_peer IS an applied ordinary contact!).
+    try host.enrollPeer(dual_peer, &.{});
+    try host.enrollPeer(direct_peer, &.{});
+    try host.enrollPeer(inv_peer, &.{});
+    const sync1 = try host.syncRelayContacts(1, &.{ dual_peer, inv_peer }, .{ .timeout_ms = 5000 });
+    if (sync1.applied_revision != 1 or sync1.contact_count != 2) return error.SyncFailed;
+
+    const host_direct_addr = try host.address();
+
+    // 1a. Direct UDP client reaches `svc_alpn` AND `direct_only_alpn` on mixed Host -> origin == `.direct`.
+    //     Trying `relay_only_alpn` or `pair_inv_alpn` over Direct UDP MUST be rejected BEFORE AdmissionFn!
+    {
+        var cli_dir = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = direct_id });
+        defer {
+            cli_dir.shutdown();
+            checkZeroLeaks(&cli_dir, "cli-dir") catch unreachable;
+            cli_dir.deinit();
+        }
+        // Wrong entries BEFORE AdmissionFn:
+        try assertDialRejected(&cli_dir, host_direct_addr, relay_only_alpn);
+        try assertDialRejected(&cli_dir, host_direct_addr, pair_inv_alpn);
+        if (relay_only_rec.calls.load(.acquire) != 0) return error.WrongOriginReachedRelayOnlyCallback;
+        if (pair_inv_rec.calls.load(.acquire) != 0) return error.WrongOriginReachedPairInvCallback;
+
+        // Valid Direct UDP on `svc_alpn`:
+        var srv_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, rec: *OriginRecorder) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const orig = c.origin() orelse return error.MissingOrigin;
+                if (orig != .direct) return error.ExpectedDirectOrigin;
+                if (!orig.eql(rec.takeLastOrigin() orelse return error.MissingCallbackOrigin)) return error.OriginMismatch;
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host, &svc_rec });
+        var cc = try cli_dir.connectAddressWithOptions(host_direct_addr, svc_alpn, .{ .timeout_ms = 4000 });
+        defer cc.close();
+        if ((cc.origin() orelse return error.MissingOrigin) != .direct) return error.ExpectedClientDirectOrigin;
+        try echoClient(&cc, "mixed-direct-svc");
+        try srv_fut.await(io);
+
+        // Valid Direct UDP on `direct_only_alpn`:
+        var srv_d_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, rec: *OriginRecorder) !void {
+                var c = try ep.acceptConnectionWithOptions(direct_only_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const orig = c.origin() orelse return error.MissingOrigin;
+                if (orig != .direct) return error.ExpectedDirectOrigin;
+                if (!orig.eql(rec.takeLastOrigin() orelse return error.MissingCallbackOrigin)) return error.OriginMismatch;
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host, &direct_only_rec });
+        var dc = try cli_dir.connectAddressWithOptions(host_direct_addr, direct_only_alpn, .{ .timeout_ms = 4000 });
+        defer dc.close();
+        try echoClient(&dc, "mixed-direct-only");
+        try srv_d_fut.await(io);
+    }
+
+    // 1b. Ordinary managed Relay contact (`inv_peer`, ALSO an applied contact!) reaches `svc_alpn`
+    //     and `relay_only_alpn` with immutable `.relay{ listener_generation = 1, listener_lease_id = mc1.bound_lease_id }`.
+    //     Trying `direct_only_alpn` or `pair_inv_alpn` over ordinary Relay MUST fail BEFORE AdmissionFn!
+    {
+        var cli_rel = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = inv_id,
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer {
+            cli_rel.shutdown();
+            checkZeroLeaks(&cli_rel, "cli-rel") catch unreachable;
+            cli_rel.deinit();
+        }
+        try cli_rel.enrollPeer(host_peer, &.{});
+        try cli_rel.attachRelayDialer(.{
+            .address = managed_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, host_peer);
+
+        const direct_calls_before = direct_only_rec.calls.load(.acquire);
+        try assertPeerDialRejected(&cli_rel, host_peer, direct_only_alpn);
+        try assertPeerDialRejected(&cli_rel, host_peer, pair_inv_alpn);
+        if (direct_only_rec.calls.load(.acquire) != direct_calls_before) return error.WrongOriginReachedDirectOnlyCallback;
+        if (pair_inv_rec.calls.load(.acquire) != 0) return error.OrdinaryRelayReachedInviteAlpnCallback;
+
+        var srv_r_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, rec: *OriginRecorder, exp_gen: u64, exp_lease: u64) !void {
+                var c = try ep.acceptConnectionWithOptions(relay_only_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const orig = c.origin() orelse return error.MissingOrigin;
+                switch (orig) {
+                    .relay => |ro| {
+                        if (ro.listener_generation != exp_gen or ro.listener_lease_id != exp_lease) {
+                            return error.BadRelayOriginMeta;
+                        }
+                    },
+                    else => return error.ExpectedRelayOrigin,
+                }
+                if (!orig.eql(rec.takeLastOrigin() orelse return error.MissingCallbackOrigin)) return error.OriginMismatch;
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host, &relay_only_rec, st1.generation, mc1.bound_lease_id });
+        var rc = try cli_rel.connectWithOptions(host_peer, relay_only_alpn, .{ .timeout_ms = 4000 });
+        defer rc.close();
+        switch (rc.origin() orelse return error.MissingOrigin) {
+            .relay => {},
+            else => return error.ExpectedClientRelayOrigin,
+        }
+        try echoClient(&rc, "mixed-relay-only");
+        try srv_r_fut.await(io);
+    }
+
+    // 1c. Single-use F2 Relay invite on the SAME mixed Host: ONLY the invite route reaches `pair_inv_alpn`
+    //     with `.relay_invite{ invite_id, listener_generation, listener_lease_id, targeted_repair = false }`,
+    //     while the SAME `inv_peer` on an ordinary managed Relay dialer is STILL rejected BEFORE AdmissionFn!
+    {
+        const inv = try host.openRelayInvite(.{ .alpn = pair_inv_alpn, .ttl_ms = 15_000 });
+        defer host.closeRelayInvite(inv.invite_id, .{ .timeout_ms = 3000 }) catch {};
+
+        var cli_inv = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = inv_id,
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer {
+            cli_inv.shutdown();
+            checkZeroLeaks(&cli_inv, "cli-inv") catch unreachable;
+            cli_inv.deinit();
+        }
+        try cli_inv.enrollPeer(host_peer, &.{});
+        try cli_inv.attachRelayDialerInvite(.{
+            .address = managed_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, host_peer, inv.claim_secret);
+
+        // Same-identity ordinary contact on ordinary Relay STILL blocked on `pair_inv_alpn` even while invite is open!
+        var cli_ord_same = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = inv_id,
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer {
+            cli_ord_same.shutdown();
+            checkZeroLeaks(&cli_ord_same, "cli-ord-same") catch unreachable;
+            cli_ord_same.deinit();
+        }
+        try cli_ord_same.enrollPeer(host_peer, &.{});
+        try cli_ord_same.attachRelayDialer(.{
+            .address = managed_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, host_peer);
+        try assertPeerDialRejected(&cli_ord_same, host_peer, pair_inv_alpn);
+        if (pair_inv_rec.calls.load(.acquire) != 0) return error.OrdinarySameIdentityReachedInviteCallback;
+
+        // Genuine invite dialer succeeds on `pair_inv_alpn` with exact immutable `.relay_invite` origin!
+        var srv_i_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, rec: *OriginRecorder, exp_id: u64, exp_gen: u64, exp_lease: u64) !void {
+                var c = try ep.acceptConnectionWithOptions(pair_inv_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const orig = c.origin() orelse return error.MissingOrigin;
+                switch (orig) {
+                    .relay_invite => |ri| {
+                        if (ri.invite_id != exp_id or ri.listener_generation != exp_gen or ri.listener_lease_id != exp_lease or ri.targeted_repair) {
+                            return error.BadRelayInviteOriginMeta;
+                        }
+                    },
+                    else => return error.ExpectedRelayInviteOrigin,
+                }
+                if (!orig.eql(rec.takeLastOrigin() orelse return error.MissingCallbackOrigin)) return error.OriginMismatch;
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host, &pair_inv_rec, inv.invite_id, inv.listener_generation, inv.bound_lease_id });
+        var ic = try cli_inv.connectWithOptions(host_peer, pair_inv_alpn, .{ .timeout_ms = 4000 });
+        defer ic.close();
+        switch (ic.origin() orelse return error.MissingOrigin) {
+            .relay_invite => {},
+            else => return error.ExpectedClientInviteOrigin,
+        }
+        try echoClient(&ic, "mixed-relay-invite");
+        try srv_i_fut.await(io);
+    }
+
+    // 1d. Restart managed Relay -> generation bumps 1 -> 2; Direct UDP STILL works while Relay reconnects,
+    //     and post-restart Relay connection reports new `listener_generation >= 2`!
+    try sendCmdAndWaitAck(io, "CMD:RESTART_MANAGED_RELAY", "OK:RESTARTED");
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 6000 * std.time.ns_per_ms;
+        while (true) {
+            if (host.relayStatus()) |st| {
+                if (st.phase == .online and st.generation >= 2) break;
+            }
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.HostGen2Timeout;
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+        }
+        const st2 = host.relayStatus() orelse return error.MissingRelayStatus;
+        const mc2 = st2.managed_contacts orelse return error.MissingManagedStatus;
+        const sync2 = try host.syncRelayContacts(2, &.{ dual_peer, inv_peer }, .{ .timeout_ms = 5000 });
+        if (sync2.applied_revision != 2) return error.SyncGen2Failed;
+
+        var cli_rel2 = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = inv_id,
+            .path_policy = .{ .allow_direct = false },
+        });
+        defer {
+            cli_rel2.shutdown();
+            checkZeroLeaks(&cli_rel2, "cli-rel2") catch unreachable;
+            cli_rel2.deinit();
+        }
+        try cli_rel2.enrollPeer(host_peer, &.{});
+        try cli_rel2.attachRelayDialer(.{
+            .address = managed_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, host_peer);
+
+        var srv_r2 = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, exp_gen: u64, exp_lease: u64) !void {
+                var c = try ep.acceptConnectionWithOptions(relay_only_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                switch (c.origin() orelse return error.MissingOrigin) {
+                    .relay => |ro| if (ro.listener_generation != exp_gen or ro.listener_lease_id != exp_lease) return error.BadGen2Origin,
+                    else => return error.ExpectedRelayOrigin,
+                }
+                try echoServerOne(&c);
+            }
+        }.run, .{ &host, st2.generation, mc2.bound_lease_id });
+        var rc2 = try cli_rel2.connectWithOptions(host_peer, relay_only_alpn, .{ .timeout_ms = 4000 });
+        defer rc2.close();
+        try echoClient(&rc2, "mixed-gen2-relay");
+        try srv_r2.await(io);
+    }
+    try printLine(io, "PASS 1/2 mixed Direct UDP + managed Relay + F2 invite on single Host; wrong-entry rejected pre-callback; gen 1->2 provenance verified", .{});
+
+    // -----------------------------------------------------------------------
+    // 2/2: Live path switch (Relay -> Direct -> Relay via AutoPath / selectPath)
+    //      NEVER mutates `Connection.origin()` while `Connection.pathStatus()` updates!
+    // -----------------------------------------------------------------------
+    {
+        var srv_sw = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            srv_sw.shutdown();
+            checkZeroLeaks(&srv_sw, "srv-sw") catch unreachable;
+            srv_sw.deinit();
+        }
+        var sw_rec = OriginRecorder{ .io = io };
+        try srv_sw.registerProtocol(svc_alpn, .{
+            .admission_fn = OriginRecorder.admit,
+            .admission_ctx = &sw_rec,
+        });
+
+        var cli_sw = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = dual_id,
+            .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        });
+        defer {
+            cli_sw.shutdown();
+            checkZeroLeaks(&cli_sw, "cli-sw") catch unreachable;
+            cli_sw.deinit();
+        }
+        const cli_local = std.Io.net.IpAddress{ .ip4 = .loopback((try cli_sw.prepareOutbound(.ip4)).getPort()) };
+        const srv_local = srv_sw.listenAddress() orelse return error.NotListening;
+
+        try srv_sw.attachRelay(.{
+            .address = static_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, .{
+            .remote = dual_peer,
+            .logical = cli_local,
+            .role = .listener,
+            .initial = .relay,
+        });
+        try cli_sw.attachRelayPeers(.{
+            .address = static_addr,
+            .server_name = "localhost",
+            .ca_file = cert_path_z,
+        }, &.{.{
+            .remote = host_peer,
+            .listen_address = srv_local,
+            .dial_address = srv_local,
+            .initial = .relay,
+        }});
+        try cli_sw.enrollPeer(host_peer, &.{.{ .address = srv_local }});
+
+        var srv_sw_fut = try io.concurrent(struct {
+            fn run(ep: *net.Endpoint, io_v: std.Io) !void {
+                var c = try ep.acceptConnectionWithOptions(svc_alpn, .{ .timeout_ms = 4000 });
+                defer c.close();
+                const orig_before = c.origin() orelse return error.MissingOrigin;
+                if (orig_before != .relay) return error.ExpectedRelayOriginBeforeSwitch;
+                var st = try c.acceptStreamWithOptions(.{ .timeout_ms = 4000 });
+                defer st.close();
+                var buf: [64]u8 = undefined;
+                while (true) {
+                    const n = st.readWithOptions(&buf, .{ .timeout_ms = 4000 }) catch break;
+                    if (n == 0) break;
+                    // Verify origin stays immutable on server even after switching to `.direct`!
+                    const orig_now = c.origin() orelse return error.MissingOrigin;
+                    if (!orig_now.eql(orig_before)) return error.OriginMutatedAfterSwitch;
+                    st.writeAllWithOptions(buf[0..n], .{ .timeout_ms = 4000 }) catch break;
+                }
+                _ = io_v;
+            }
+        }.run, .{ &srv_sw, io });
+
+        var cc = try cli_sw.connectWithOptions(host_peer, svc_alpn, .{ .timeout_ms = 4000 });
+        defer cc.close();
+        const cli_orig_before = cc.origin() orelse return error.MissingOrigin;
+        if (cli_orig_before != .relay) return error.ExpectedClientRelayOriginBeforeSwitch;
+        if ((cc.pathStatus() orelse return error.MissingPathStatus).active != .relay) return error.ExpectedRelayPath;
+
+        var st = try cc.openStream();
+        defer st.close();
+        try st.writeAllWithOptions("before-switch", .{ .timeout_ms = 3000 });
+        var rx: [64]u8 = undefined;
+        var rn = try st.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        if (!std.mem.eql(u8, rx[0..rn], "before-switch")) return error.EchoMismatch;
+
+        // Switch live dual-path connection from `.relay` -> `.direct`!
+        try srv_sw.selectPath(.direct);
+        try cli_sw.selectPath(.direct);
+        if ((cc.pathStatus() orelse return error.MissingPathStatus).active != .direct) return error.ExpectedDirectPathAfterSwitch;
+        if (!cli_orig_before.eql(cc.origin() orelse return error.MissingOrigin)) return error.ClientOriginMutatedAfterSwitch;
+
+        try st.writeAllWithOptions("after-direct-switch", .{ .timeout_ms = 3000 });
+        rn = try st.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        if (!std.mem.eql(u8, rx[0..rn], "after-direct-switch")) return error.EchoMismatch;
+
+        // Switch back `.direct` -> `.relay` on the SAME live stream!
+        try srv_sw.selectPath(.relay);
+        try cli_sw.selectPath(.relay);
+        if ((cc.pathStatus() orelse return error.MissingPathStatus).active != .relay) return error.ExpectedRelayPathAfterFallback;
+        if (!cli_orig_before.eql(cc.origin() orelse return error.MissingOrigin)) return error.ClientOriginMutatedAfterFallback;
+
+        try st.writeAllWithOptions("after-relay-fallback", .{ .timeout_ms = 3000 });
+        try st.finishWrite();
+        rn = try st.readWithOptions(&rx, .{ .timeout_ms = 3000 });
+        if (!std.mem.eql(u8, rx[0..rn], "after-relay-fallback")) return error.EchoMismatch;
+        try srv_sw_fut.await(io);
+    }
+    try printLine(io, "PASS 2/2 live path switch (Relay <-> Direct) preserved stream continuity and immutable Connection.origin()", .{});
+    try printLine(io, "PASS_ALL_060_ORIGIN_REPAIR", .{});
+}

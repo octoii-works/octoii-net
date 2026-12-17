@@ -669,7 +669,7 @@ const DemoHost = struct {
         return issued;
     }
 
-    fn admitExec(ctx_ptr: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+    fn admitExec(ctx_ptr: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
         const self: *DemoHost = @ptrCast(@alignCast(ctx_ptr.?));
         if (!std.mem.eql(u8, proto, exec_alpn)) {
             _ = self.exec_denied.fetchAdd(1, .acq_rel);
@@ -686,7 +686,7 @@ const DemoHost = struct {
         return .deny;
     }
 
-    fn admitPair(ctx_ptr: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+    fn admitPair(ctx_ptr: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
         const self: *DemoHost = @ptrCast(@alignCast(ctx_ptr.?));
         if (!std.mem.eql(u8, proto, pair_alpn)) {
             _ = self.pair_denied.fetchAdd(1, .acq_rel);
@@ -1095,7 +1095,7 @@ const ShortLivedRepairEndpoint = struct {
         }
     }
 
-    fn admitRepair(ctx_ptr: ?*anyopaque, peer: net.PeerId, proto: []const u8) net.AdmissionDecision {
+    fn admitRepair(ctx_ptr: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id; const proto = info.alpn;
         const self: *ShortLivedRepairEndpoint = @ptrCast(@alignCast(ctx_ptr.?));
         if (!std.mem.eql(u8, proto, pair_alpn)) return .deny;
         // Enforce target-PeerId binding via transport-authenticated `peer` (never self-reported payload).

@@ -426,7 +426,7 @@ fn computeLatencyStats(samples: []u64, timeouts: usize) LatencyStats {
     };
 }
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 

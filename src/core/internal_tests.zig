@@ -25,6 +25,9 @@ const ConnectionState = connection_mod.ConnectionState;
 const Stream = endpoint.Stream;
 const CancelToken = endpoint.CancelToken;
 const AdmissionDecision = endpoint.AdmissionDecision;
+const AdmissionInfo = endpoint.AdmissionInfo;
+const ConnectionOrigin = endpoint.ConnectionOrigin;
+const AllowedOrigin = endpoint.AllowedOrigin;
 const AcceptError = endpoint.AcceptError;
 const PeerId = identity.PeerId;
 const Identity = identity.Identity;
@@ -285,7 +288,7 @@ test "protocol allow_direct_ice policy enforcement and unregister isolation" {
     const st = ep.state.?;
 
     const dummyAdmit = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.admit;
@@ -444,7 +447,7 @@ test "ICE route detaches cleanly when surviving connection lacks valid probe key
     // the established connection, bump `ice_epoch`, and refund the retired agent's tracked memory.
     {
         const dummyAdmit = struct {
-            fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
                 return .admit;
             }
         }.admit;
@@ -651,7 +654,7 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
         first_entered: std.Io.Event = .unset,
         release_first: std.Io.Event = .unset,
 
-        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             const n = self.calls.fetchAdd(1, .acq_rel);
             if (n == 0) {
@@ -1027,7 +1030,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
     const logical = std.Io.net.IpAddress{ .ip4 = .loopback(56789) };
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -1340,7 +1343,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
     const logical = std.Io.net.IpAddress{ .ip4 = .loopback(57890) };
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -1569,7 +1572,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     const alpn = "/octoii/eph-ice-iso/1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -1980,7 +1983,7 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     const alpn_alt = "/octoii/eph-ice-alt/1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -2351,7 +2354,7 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
     const alpn = "/octoii/dialer-04/1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -2660,7 +2663,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
         entered_delayed: std.Io.Event = .unset,
         release_delayed: std.Io.Event = .unset,
 
-        fn admit(raw: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(raw: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             const n = self.call_num.fetchAdd(1, .acq_rel) + 1;
             if (n == 3) {
@@ -2954,7 +2957,7 @@ test "Stage 6A: single-candidate mid-dial expiry under max_workers=1 still dials
     const alpn = "addr6a-race/v1";
 
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -3215,7 +3218,7 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
         srv.deinit();
     }
     try srv.registerProtocol(alpn, .{ .admission_fn = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f });
@@ -3286,7 +3289,7 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
         io: std.Io,
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
-        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.entered.set(self.io);
             self.release.waitUncancelable(self.io);
@@ -3297,7 +3300,7 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
         io: std.Io,
         ready: std.Io.Event = .unset,
         exited: std.atomic.Value(bool) = .init(false),
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
         fn handle(ctx: ?*anyopaque, conn_val: Connection) void {
@@ -3317,7 +3320,7 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
         }
     };
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -3447,7 +3450,7 @@ test "sustained Reactor command burst does not starve sibling stream or real dea
     const io = std.testing.io;
     const alpn = "m22-burst-fairness/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -3566,7 +3569,7 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
     const io = std.testing.io;
     const alpn = "m23-keepalive-idle/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -3693,7 +3696,7 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     const io = std.testing.io;
     const alpn = "p02-zero-drain/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -3873,7 +3876,7 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     const io = std.testing.io;
     const alpn = "p03-revoke-sync/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4060,7 +4063,7 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
     const io = std.testing.io;
     const alpn = "p04-hotpath-barrier/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4184,7 +4187,7 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
     const io = std.testing.io;
     const alpn = "p03b-publish-gate/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4355,7 +4358,7 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
     const io = std.testing.io;
     const alpn = "m2-4-new-stream/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4432,7 +4435,7 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
     const io = std.testing.io;
     const alpn = "m2-2-submit-gen/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4567,7 +4570,7 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     const io = std.testing.io;
     const alpn = "m2-1-dial-parity/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -4809,7 +4812,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     const alpn = "m2-3-lock-contention/v1";
     const AsyncStateType = @import("async_api.zig").AsyncState;
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -5233,7 +5236,7 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
     const alpn = "m2-3c-real-mux/v1";
     const AsyncStateType = @import("async_api.zig").AsyncState;
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -5512,7 +5515,7 @@ test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (ow
     const io = std.testing.io;
     const alpn = "m2-3d-lastref-shutdown/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -5625,7 +5628,7 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
         srv.deinit();
     }
     const allowAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: endpoint.AdmissionInfo) endpoint.AdmissionDecision {
             return .admit;
         }
     }.admit;
@@ -5862,7 +5865,7 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     const alpn_timer = "/octoii/fair-timer/1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -6251,7 +6254,7 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
     const alpn = "octoii-d1-cert/v1";
 
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -6321,7 +6324,7 @@ test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered
         const fake_id = try Identity.fromSeed(@splat(0xC7));
 
         const denyAll = struct {
-            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
                 return .deny;
             }
         }.f;
@@ -6484,7 +6487,7 @@ test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-sli
     const alpn = "octoii-d1-b1/v1";
 
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -6940,7 +6943,7 @@ test "D1: sync writeWithOptions forced-parked cancel under pinned queue ceiling 
     const alpn = "octoii-d1-sync-cancel/v1";
 
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -7527,7 +7530,7 @@ test "S2.1: Stream.setClass, Stream.class, and Connection.isClosed are lock-free
     const alpn = "s21-nonblock/v1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -7595,7 +7598,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
     const alpn = "s21-progress/v1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -8170,7 +8173,7 @@ test "S2.1: one-shot non-consuming submitWatchConnection and submitWatchStream a
     const alpn = "s21-watch/v1";
 
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -8539,7 +8542,7 @@ test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra w
     const io = std.testing.io;
     const alpn = "e1-dial-parity/v1";
     const AdmitAll = struct {
-        fn admit(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     };
@@ -8961,7 +8964,7 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     });
     defer ep_srv.deinit();
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+        fn f(_: ?*anyopaque, _: endpoint.AdmissionInfo) endpoint.AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -9139,7 +9142,7 @@ test "E1 carrier local send rejection distinguishes transient retry vs persisten
     });
     defer srv_ep.deinit();
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) endpoint.AdmissionDecision {
+        fn f(_: ?*anyopaque, _: endpoint.AdmissionInfo) endpoint.AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -9478,7 +9481,7 @@ test "E2 Slice 1: PathPolicy init validation, zero-UDP Relay-only socket invaria
         });
         defer srv.deinit();
         const admitAll = struct {
-            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
                 return .admit;
             }
         }.f;
@@ -9631,7 +9634,7 @@ test "E2 Slice 1: Relay-only live QUIC route transfers zero-UDP-socket traffic a
     });
     defer srv.deinit();
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -9823,7 +9826,7 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
     const lo_idx = try net_if.resolveInterfaceIndex(lo_name);
     const alpn = "e2.pin/v1";
     const admitAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -12778,7 +12781,7 @@ test "F2 invite API validation, non-blocking submit, and targeted repair revocat
     try std.testing.expectError(error.ProtocolNotRegistered, ep.submitOpenRelayInvite(.{ .alpn = "octoii.pair/1" }));
     try ep.registerProtocol("octoii.pair/1", .{
         .admission_fn = struct {
-            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
                 return .admit;
             }
         }.f,
@@ -13101,7 +13104,7 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
     }
     try h1.registerProtocol("octoii.pair/1", .{
         .admission_fn = struct {
-            fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+            fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
                 return .admit;
             }
         }.f,
@@ -13459,7 +13462,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
         release: std.atomic.Value(bool) = .init(false),
         io: std.Io,
 
-        fn admit(ctx: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (self.pause_enabled.load(.acquire)) {
                 self.entered.store(true, .release);
@@ -13765,7 +13768,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
     }
 
     const allowAll = struct {
-        fn f(_: ?*anyopaque, _: PeerId, _: []const u8) AdmissionDecision {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
         }
     }.f;
@@ -14175,4 +14178,98 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
             io.sleep(.fromMilliseconds(2), .awake) catch {};
         }
     }
+}
+
+test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened before publish" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0x91));
+    const cli_id = try Identity.fromSeed(@splat(0x92));
+    const alpn = "octoii.060.slow-origin/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+
+    const Gate = struct {
+        io: std.Io,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        saw_direct: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            if (info.origin == .direct) self.saw_direct.store(true, .release);
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
+    try srv.registerProtocol(alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+        .allowed_origin = .direct_only,
+    });
+
+    const srv_addr = try srv.address();
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{ .identity = cli_id });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+
+    const DialCtx = struct {
+        ep: *Endpoint,
+        addr: PeerAddress,
+        fn run(self: *@This()) void {
+            var conn = self.ep.connectAddressWithOptions(self.addr, alpn, .{ .timeout_ms = 2000 }) catch return;
+            defer conn.close();
+            var st = conn.openStream() catch return;
+            defer st.close();
+            st.writeAllWithOptions("hi", .{ .timeout_ms = 500 }) catch {};
+            var b: [16]u8 = undefined;
+            _ = st.readWithOptions(&b, .{ .timeout_ms = 500 }) catch {};
+        }
+    };
+    var dctx = DialCtx{ .ep = &cli, .addr = srv_addr };
+    var grp: std.Io.Group = .init;
+    try grp.concurrent(io, DialCtx.run, .{&dctx});
+
+    // Wait until the Direct connection enters the slow `AdmissionFn`.
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!gate.entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(gate.saw_direct.load(.acquire));
+
+    // While callback is in-flight, replace the ALPN with `.relay_only` -> advances generation & tightens origin!
+    try srv.registerProtocol(alpn, .{
+        .admission_fn = Gate.admit,
+        .admission_ctx = &gate,
+        .allowed_origin = .relay_only,
+    });
+    gate.release.store(true, .release);
+    grp.await(io) catch {};
+
+    // Late-finishing Direct callback MUST be fenced at atomic publish — zero accepted connections!
+    try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 80 }));
+
+    // A fresh Direct dial against `.relay_only` MUST be rejected BEFORE AdmissionFn (`calls` unchanged!).
+    const calls_before = gate.calls.load(.acquire);
+    var dctx2 = DialCtx{ .ep = &cli, .addr = srv_addr };
+    var grp2: std.Io.Group = .init;
+    try grp2.concurrent(io, DialCtx.run, .{&dctx2});
+    grp2.await(io) catch {};
+    try std.testing.expectEqual(calls_before, gate.calls.load(.acquire));
 }

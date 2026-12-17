@@ -216,7 +216,7 @@ fn runAdmissionSuite(
 ) !void {
     // 1. Slow AdmissionFn callback crosses unregisterProtocol + immediate re-register (gen 1 -> 2 -> 3).
     const proto_v1 = ap.ProtocolSnapshot{ .exists = true, .removed = false, .generation = 1, .allow_direct_ice = true, .has_handler = false };
-    const pre = ap.decideInboundPreCheck(false, false, proto_v1);
+    const pre = ap.decideInboundPreCheck(false, false, proto_v1, .direct);
     const captured_gen = switch (pre) {
         .proceed => |g| g,
         .reject => return error.UnexpectedPreReject,

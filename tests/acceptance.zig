@@ -16,11 +16,11 @@ fn initEndpoint(mode: RuntimeMode, config: net.Config) !net.Endpoint {
     };
 }
 
-fn admitAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn admitAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .admit;
 }
 
-fn denyAll(_: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+fn denyAll(_: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
     return .deny;
 }
 
@@ -480,7 +480,7 @@ test "RFC 0001: revoke during admission fences publication and revoke during tra
         entered: std.atomic.Value(bool) = .init(false),
         proceed: std.atomic.Value(bool) = .init(false),
 
-        fn admit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.entered.store(true, .release);
             while (!self.proceed.load(.acquire)) {
@@ -687,7 +687,7 @@ fn exerciseShutdownDuringActiveWork(mode: RuntimeMode) !void {
         entered: std.atomic.Value(bool) = .init(false),
         finished: std.atomic.Value(bool) = .init(false),
 
-        fn cb(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn cb(ctx: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.entered.store(true, .release);
             std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
@@ -3478,7 +3478,7 @@ test "same-peer same-ALPN multi-connection enforces independent admission, close
         calls: std.atomic.Value(u32) = .init(0),
         deny_call_index: u32 = 2,
 
-        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (!peer.eql(self.expected)) return .deny;
             const call_num = self.calls.fetchAdd(1, .acq_rel) + 1;
@@ -4176,7 +4176,7 @@ test "revokePeer handles missing-entry OOM without resurrecting in-flight admiss
         entered: std.atomic.Value(bool) = .init(false),
         proceed: std.atomic.Value(bool) = .init(false),
 
-        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
             const g: *@This() = @ptrCast(@alignCast(ctx.?));
             if (g.arm_block.load(.acquire) and peer.eql(g.target_peer)) {
                 g.entered.store(true, .release);
@@ -4391,7 +4391,7 @@ test "linked InboundAdmissionSlot and unrelated live or new handshakes survive 2
         unrelated_entered: std.atomic.Value(bool) = .init(false),
         proceed: std.atomic.Value(bool) = .init(false),
 
-        fn admit(ctx: ?*anyopaque, peer: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, info: net.AdmissionInfo) net.AdmissionDecision { const peer = info.peer_id;
             const g: *@This() = @ptrCast(@alignCast(ctx.?));
             if (g.arm_hold.load(.acquire)) {
                 if (peer.eql(g.target_peer)) {
@@ -5061,7 +5061,7 @@ test "Stage 5C closure regression: per-ALPN registration generation fences >16 q
         release: std.atomic.Value(bool) = .init(false),
         old_handler_calls: std.atomic.Value(u32) = .init(0),
 
-        fn admit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn admit(ctx: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.entered.store(true, .release);
             while (!self.release.load(.acquire)) {
@@ -5603,7 +5603,7 @@ test "RFC-0006 M1: slow AdmissionFn and exhausted worker quota fail closed witho
         release: std.Io.Event = .unset,
         calls: std.atomic.Value(u32) = .init(0),
 
-        fn slowAdmit(ctx: ?*anyopaque, _: net.PeerId, _: []const u8) net.AdmissionDecision {
+        fn slowAdmit(ctx: ?*anyopaque, _: net.AdmissionInfo) net.AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             _ = self.calls.fetchAdd(1, .acq_rel);
             self.entered.store(true, .release);

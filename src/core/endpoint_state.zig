@@ -44,6 +44,9 @@ pub const ProtocolConfig = struct {
     /// direct path route. Defaults to `true`; set `false` for relay-only services
     /// that must never attach to an ICE peer route.
     allow_direct_ice: bool = true,
+    /// Optional single-entry provenance constraint enforced inside Net before invoking
+    /// `admission_fn`, at atomic publication, and on event delivery. Defaults to `.any`.
+    allowed_origin: types.AllowedOrigin = .any,
 };
 
 pub const PeerEntry = struct {
