@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -375,11 +376,11 @@ func TestManagedContactsLifecycleAndSiblingContinuity(t *testing.T) {
 		t.Fatalf("expected 409 for duplicate control channel, got resp=%v err=%v", resp, err)
 	}
 
-	// Client A cannot connect before being granted (zero contacts!).
+	// Client A cannot connect before Host completes initial contact sync (appliedRevision == 0 -> 503, zero routes allocated).
 	hdrT := make(http.Header)
 	hdrT.Set(TargetHeader, formatHex32Lower(host.key))
-	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrT); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for ungranted client A, got resp=%v err=%v", resp, err)
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrT); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for unsynchronized managed host (appliedRevision=0), got resp=%v err=%v", resp, err)
 	}
 
 	// Rev 1: grant [A].
@@ -569,7 +570,7 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 	}
 
 	// Bind Host2 (0 contacts).
-	ctrl2, list2, _, _ := connectManagedHost(t, ctx, ts.URL, host2)
+	ctrl2, list2, lease2, _ := connectManagedHost(t, ctx, ts.URL, host2)
 	defer ctrl2.CloseNow()
 	defer list2.CloseNow()
 
@@ -615,11 +616,16 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 		t.Fatalf("expected CtrlErrStaleRevision(req=506), got req=%d code=%d err=%v", reqID, code, err)
 	}
 
-	// Client A granted on Host1 CANNOT register for Host2 (403).
+	// Before Host2 syncs (appliedRevision == 0), targeting Host2 yields 503; once Host2
+	// confirms an empty contact table (rev 1, 0 contacts), Client A granted on Host1 MUST get 403!
 	hdrH2 := make(http.Header)
 	hdrH2.Set(TargetHeader, formatHex32Lower(host2.key))
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH2); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for unsynchronized Host2 before sync, got resp=%v err=%v", resp, err)
+	}
+	syncContactsExpectAck(t, ctx, ctrl2, lease2, 1, nil)
 	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH2); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for A targeting Host2, got resp=%v err=%v", resp, err)
+		t.Fatalf("expected 403 for A targeting synchronized empty Host2, got resp=%v err=%v", resp, err)
 	}
 
 	// Connect A to Host1 and StaticPeer as static listener.
@@ -702,11 +708,12 @@ func TestManagedIsolationTwoHostsStaticPeerAndErrors(t *testing.T) {
 	if lease1Gen2 == lease1 {
 		t.Fatalf("expected new lease ID on gen 2, got same %d", lease1Gen2)
 	}
-	// New generation starts EMPTY -> A must be rejected until Host1 syncs again!
+	// New generation starts unsynchronized (appliedRevision == 0) -> A receives retryable 503
+	// with zero routes allocated until Host1 reconciles its contact table!
 	hdrH1 := make(http.Header)
 	hdrH1.Set(TargetHeader, formatHex32Lower(host1.key))
-	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH1); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 on fresh empty gen-2 listener before sync, got resp=%v err=%v", resp, err)
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH1); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on fresh unsynchronized gen-2 listener before sync, got resp=%v err=%v", resp, err)
 	}
 
 	// Re-sync rev 2 on gen 2, then test Operator Withdrawal (`RevokeManagedHost`)!
@@ -818,5 +825,281 @@ func TestControlRateLimitAttributedToExactRequest(t *testing.T) {
 	}
 	if reqID, l, rev, cnt, err := DecodeCtrlSyncAck(r3); err != nil || reqID != 703 || l != leaseID || rev != 2 || cnt != 0 {
 		t.Fatalf("expected ACK(703, %d, 2, 0), got (%d, %d, %d, %d) err=%v", leaseID, reqID, l, rev, cnt, err)
+	}
+}
+
+func TestManagedHostRecoveryWindow503Vs403(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host := newTestPeer(t)
+	unknownTarget := newTestPeer(t)
+	clientA := newTestPeer(t)
+	clientB := newTestPeer(t)
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts:              [][32]byte{host.key},
+		MaxManagedContactsPerHost: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	hdrHost := make(http.Header)
+	hdrHost.Set(TargetHeader, formatHex32Lower(host.key))
+	hdrUnknown := make(http.Header)
+	hdrUnknown.Set(TargetHeader, formatHex32Lower(unknownTarget.key))
+
+	// 1. Unknown target MUST return 403 Forbidden (never 503).
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrUnknown); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unknown target, got resp=%v err=%v", resp, err)
+	}
+
+	// 2. Configured managed Host temporarily offline (no listener) -> 503 Service Unavailable, zero sessions allocated.
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for offline configured managed host, got resp=%v err=%v", resp, err)
+	}
+	if srv.LiveSessions() != 0 {
+		t.Fatalf("expected 0 live sessions after 503, got %d", srv.LiveSessions())
+	}
+
+	// 3. Managed Host control open, listener NOT yet bound -> 503 Service Unavailable.
+	ctrlConn, _, err := dialControl(t, ctx, ts.URL, host)
+	if err != nil {
+		t.Fatalf("dialControl: %v", err)
+	}
+	defer ctrlConn.CloseNow()
+	_, helloRaw, err := ctrlConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read CTRL_HELLO: %v", err)
+	}
+	_, _, nonce, err := DecodeCtrlHello(helloRaw)
+	if err != nil {
+		t.Fatalf("DecodeCtrlHello: %v", err)
+	}
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while host listener unbound, got resp=%v err=%v", resp, err)
+	}
+
+	// 4. Listener bound, appliedRevision == 0 -> 503 Service Unavailable.
+	hdrBind := make(http.Header)
+	hdrBind.Set(ControlBindHeader, formatHex32Lower(nonce))
+	listConn, _, err := dialManagedWithHeaders(t, ctx, ts.URL, host, RoleListener, hdrBind)
+	if err != nil {
+		t.Fatalf("bind listener: %v", err)
+	}
+	defer listConn.CloseNow()
+	_, _, _ = listConn.Read(ctx) // 0x01 REGISTERED
+	_, boundRaw, err := ctrlConn.Read(ctx)
+	if err != nil {
+		t.Fatalf("read CTRL_BOUND: %v", err)
+	}
+	leaseID, err := DecodeCtrlBound(boundRaw)
+	if err != nil {
+		t.Fatalf("DecodeCtrlBound: %v", err)
+	}
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while appliedRevision==0, got resp=%v err=%v", resp, err)
+	}
+
+	// 5. Host confirms an empty contact table (rev 1, 0 contacts) -> 403 Forbidden!
+	syncContactsExpectAck(t, ctx, ctrlConn, leaseID, 1, nil)
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 once host confirmed empty contact table, got resp=%v err=%v", resp, err)
+	}
+
+	// 6. Host grants A (rev 2 [A]) -> A gets 101, ungranted B gets 403!
+	syncContactsExpectAck(t, ctx, ctrlConn, leaseID, 2, [][32]byte{clientA.key})
+	connA, _ := connectScopedDialer(t, ctx, ts.URL, clientA, host)
+	defer connA.CloseNow()
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientB, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for ungranted B on synced host, got resp=%v err=%v", resp, err)
+	}
+
+	// 7. Operator revokes managed Host -> even with no listener, targeting revoked Host MUST return 403 (NEVER 503)!
+	srv.RevokeManagedHost(host.key)
+	_, _, _ = connA.Read(ctx)
+	if _, resp, err := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrHost); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 after operator RevokeManagedHost, got resp=%v err=%v", resp, err)
+	}
+}
+
+func TestScopedDialerAllowRouteOutsideLockAndRecheck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	host1 := newTestPeer(t)
+	host2 := newTestPeer(t)
+	clientA := newTestPeer(t)
+	clientB := newTestPeer(t)
+
+	var srv *Server
+	var gateMu sync.Mutex
+	var entered chan struct{}
+	var release chan struct{}
+	var gateTarget [32]byte
+
+	srv, err := NewWithConfig(Config{
+		ManagedHosts:              [][32]byte{host1.key, host2.key},
+		MaxManagedContactsPerHost: 4,
+		AllowRoute: func(src, dst [32]byte) bool {
+			// Re-entrantly inspect Server state (acquires s.mu.RLock) to prove AllowRoute
+			// never executes while Server.mu is exclusively held!
+			_ = srv.LivePeers()
+			gateMu.Lock()
+			e := entered
+			r := release
+			tKey := gateTarget
+			gateMu.Unlock()
+			if e != nil && src == clientA.key && dst == tKey {
+				select {
+				case e <- struct{}{}:
+				default:
+				}
+				<-r
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewUnstartedServer(srv)
+	ts.TLS = NewServerTLSConfig(newTestServerCert(t))
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctrl1, list1, lease1, _ := connectManagedHost(t, ctx, ts.URL, host1)
+	defer ctrl1.CloseNow()
+	defer list1.CloseNow()
+	syncContactsExpectAck(t, ctx, ctrl1, lease1, 1, [][32]byte{clientA.key})
+
+	armGate := func(target [32]byte) (chan struct{}, chan struct{}) {
+		e := make(chan struct{}, 1)
+		r := make(chan struct{})
+		gateMu.Lock()
+		entered = e
+		release = r
+		gateTarget = target
+		gateMu.Unlock()
+		return e, r
+	}
+	clearGate := func() {
+		gateMu.Lock()
+		entered = nil
+		release = nil
+		gateTarget = [32]byte{}
+		gateMu.Unlock()
+	}
+
+	hdrH1 := make(http.Header)
+	hdrH1.Set(TargetHeader, formatHex32Lower(host1.key))
+
+	// 1. Slow AllowRoute(A, H1) MUST NOT block unrelated Host2 registration, sync, or B<->H2 traffic;
+	//    meanwhile H1 removes A before AllowRoute returns -> re-lock MUST reject with 403!
+	e1, r1 := armGate(host1.key)
+	type dialRes struct {
+		conn *websocket.Conn
+		resp *http.Response
+		err  error
+	}
+	resCh1 := make(chan dialRes, 1)
+	go func() {
+		c, resp, dErr := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH1)
+		resCh1 <- dialRes{c, resp, dErr}
+	}()
+	<-e1
+
+	// While A's AllowRoute is blocked, Host2 attaches, syncs [B], and B connects & echoes freely!
+	ctrl2, list2, lease2, _ := connectManagedHost(t, ctx, ts.URL, host2)
+	defer ctrl2.CloseNow()
+	defer list2.CloseNow()
+	syncContactsExpectAck(t, ctx, ctrl2, lease2, 1, [][32]byte{clientB.key})
+	connB, _ := connectScopedDialer(t, ctx, ts.URL, clientB, host2)
+	defer connB.CloseNow()
+
+	// Remove A from Host1's contacts while A is STILL inside AllowRoute!
+	syncContactsExpectAck(t, ctx, ctrl1, lease1, 2, nil)
+	clearGate()
+	close(r1)
+
+	d1 := <-resCh1
+	if d1.conn != nil {
+		d1.conn.CloseNow()
+	}
+	if d1.err == nil || d1.resp == nil || d1.resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when contact removed during slow AllowRoute, got resp=%v err=%v", d1.resp, d1.err)
+	}
+
+	// 2. Host1 re-grants A, then rotates listener lease while A is inside AllowRoute ->
+	//    Phase 2 MUST detect lease mismatch (`targetListener.leaseID != expectedLeaseID`) and return 503!
+	syncContactsExpectAck(t, ctx, ctrl1, lease1, 3, [][32]byte{clientA.key})
+	e2, r2 := armGate(host1.key)
+	resCh2 := make(chan dialRes, 1)
+	go func() {
+		c, resp, dErr := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH1)
+		resCh2 <- dialRes{c, resp, dErr}
+	}()
+	<-e2
+
+	// Close Host1's old lease and re-bind a fresh lease + re-grant A while AllowRoute is paused.
+	_ = ctrl1.Close(websocket.StatusNormalClosure, "rotate")
+	_ = list1.Close(websocket.StatusNormalClosure, "rotate")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.RLock()
+		_, hasL := srv.listeners[host1.key]
+		_, hasC := srv.controls[host1.key]
+		srv.mu.RUnlock()
+		if !hasL && !hasC {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctrl1New, list1New, lease1New, _ := connectManagedHost(t, ctx, ts.URL, host1)
+	defer ctrl1New.CloseNow()
+	defer list1New.CloseNow()
+	if lease1New == lease1 {
+		t.Fatalf("expected rotated lease ID, got same %d", lease1New)
+	}
+	syncContactsExpectAck(t, ctx, ctrl1New, lease1New, 1, [][32]byte{clientA.key})
+	clearGate()
+	close(r2)
+
+	d2 := <-resCh2
+	if d2.conn != nil {
+		d2.conn.CloseNow()
+	}
+	if d2.err == nil || d2.resp == nil || d2.resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when target lease rotated during slow AllowRoute, got resp=%v err=%v", d2.resp, d2.err)
+	}
+
+	// 3. Operator revokes Host1 while A is inside AllowRoute -> Phase 2 MUST reject with 403!
+	e3, r3 := armGate(host1.key)
+	resCh3 := make(chan dialRes, 1)
+	go func() {
+		c, resp, dErr := dialManagedWithHeaders(t, ctx, ts.URL, clientA, RoleDialer, hdrH1)
+		resCh3 <- dialRes{c, resp, dErr}
+	}()
+	<-e3
+
+	srv.RevokeManagedHost(host1.key)
+	clearGate()
+	close(r3)
+
+	d3 := <-resCh3
+	if d3.conn != nil {
+		d3.conn.CloseNow()
+	}
+	if d3.err == nil || d3.resp == nil || d3.resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when operator revoked host during slow AllowRoute, got resp=%v err=%v", d3.resp, d3.err)
 	}
 }

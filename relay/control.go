@@ -382,10 +382,10 @@ func (cs *controlSession) writeFrame(frame []byte) error {
 	return err
 }
 
-// hasContactLocked checks whether `peer` is currently granted in this Host's bound contact set.
-// Caller MUST hold `s.mu.RLock()` or `s.mu.Lock()`.
+// hasContactLocked checks whether `peer` is currently granted in this Host's bound,
+// synchronized contact set. Caller MUST hold `s.mu.RLock()` or `s.mu.Lock()`.
 func (cs *controlSession) hasContactLocked(peer [32]byte) bool {
-	if cs == nil || cs.boundLeaseID == 0 || cs.appliedContacts == nil {
+	if cs == nil || cs.boundLeaseID == 0 || cs.appliedRevision == 0 || cs.appliedContacts == nil {
 		return false
 	}
 	_, ok := cs.appliedContacts[peer]
@@ -832,27 +832,59 @@ func (s *Server) reserveManagedListenerLease(sess *peerSession, nonce [BindingNo
 }
 
 func (s *Server) reserveScopedDialerLease(sess *peerSession, targetKey [32]byte) error {
+	checkTargetLocked := func() (*peerSession, error) {
+		if s.closed {
+			return nil, errServerClosed
+		}
+		if !s.managedEnabled {
+			return nil, errManagedUnsupported
+		}
+		if _, ok := s.managedHosts[targetKey]; !ok {
+			return nil, errForbidden
+		}
+		targetListener := s.listeners[targetKey]
+		if targetListener == nil || !targetListener.managedListener || !targetListener.ready.Load() {
+			return nil, errHostNotSynced
+		}
+		ctrl := targetListener.boundControl
+		if ctrl == nil || ctrl.boundLeaseID != targetListener.leaseID || ctrl.appliedRevision == 0 {
+			return nil, errHostNotSynced
+		}
+		if !ctrl.hasContactLocked(sess.key) {
+			return nil, errForbidden
+		}
+		return targetListener, nil
+	}
+
+	var expectedLeaseID uint64
+	if s.cfg.AllowRoute != nil {
+		// Pre-check target Host lease and contact grant under RLock, then release s.mu
+		// BEFORE invoking the external AllowRoute callback so slow or re-entrant user
+		// callbacks never block other Hosts or deadlock on Server locks.
+		s.mu.RLock()
+		targetListener, err := checkTargetLocked()
+		if err == nil {
+			expectedLeaseID = targetListener.leaseID
+		}
+		s.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		if !s.cfg.AllowRoute(sess.key, targetKey) {
+			return errForbidden
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return errServerClosed
+	targetListener, err := checkTargetLocked()
+	if err != nil {
+		return err
 	}
-	if !s.managedEnabled {
-		return errManagedUnsupported
-	}
-	if _, ok := s.managedHosts[targetKey]; !ok {
-		return errForbidden
-	}
-	targetListener := s.listeners[targetKey]
-	if targetListener == nil || !targetListener.managedListener || !targetListener.ready.Load() {
-		return errForbidden
-	}
-	ctrl := targetListener.boundControl
-	if ctrl == nil || ctrl.boundLeaseID != targetListener.leaseID || !ctrl.hasContactLocked(sess.key) {
-		return errForbidden
-	}
-	if s.cfg.AllowRoute != nil && !s.cfg.AllowRoute(sess.key, targetKey) {
-		return errForbidden
+	if expectedLeaseID != 0 && targetListener.leaseID != expectedLeaseID {
+		// Target Host rotated its listener lease while AllowRoute executed; never bind
+		// a pre-rotation authorization decision onto a different lease generation.
+		return errHostNotSynced
 	}
 	if len(s.listeners)+len(s.ephemeral) >= s.cfg.MaxLivePeers {
 		return errLivePeerCap
@@ -888,5 +920,6 @@ func (s *Server) reserveScopedDialerLease(sess *peerSession, targetKey [32]byte)
 var (
 	errManagedUnsupported = errors.New("relay: managed contact control unsupported")
 	errForbidden          = errors.New("relay: forbidden")
+	errHostNotSynced      = errors.New("relay: managed host temporarily unavailable or unsynchronized")
 	errInvalidBindNonce   = errors.New("relay: invalid or expired control binding nonce")
 )

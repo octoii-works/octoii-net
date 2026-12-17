@@ -531,7 +531,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "managed contact control not supported", http.StatusNotImplemented)
 		case errors.Is(regErr, errInvalidBindNonce):
 			http.Error(w, "invalid or expired control bind nonce", http.StatusForbidden)
-		case errors.Is(regErr, errServerClosed):
+		case errors.Is(regErr, errServerClosed), errors.Is(regErr, errHostNotSynced):
 			http.Error(w, "relay unavailable", http.StatusServiceUnavailable)
 		case errors.Is(regErr, errDuplicateLease):
 			http.Error(w, "peer already registered", http.StatusConflict)
