@@ -629,6 +629,7 @@ pub const PendingAttemptResult = union(enum) {
         control: ?*relay.Client = null,
         bound_lease_id: u64 = 0,
         max_contacts: u32 = 0,
+        attempt_rev_seq: u64 = 0,
         registration: ?*RelayRegistration = null,
     },
     failed: struct {
@@ -649,9 +650,9 @@ pub const RelaySession = struct {
     // Protected by client_init_mutex, except for atomics & Reactor-owned steady-state fields.
     service_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
     mode: SessionMode = .{ .static = {} },
-    scoped_start_rev_seq: u64 = 0,
     status: recovery.Status = .{},
     network_epoch: std.atomic.Value(u64) = .init(0),
+    reenroll_epoch: std.atomic.Value(u64) = .init(0),
     role: relay.Role = .listener,
     listener: ?*ListenerEngine = null,
     client: ?*ClientEngine = null,
@@ -671,6 +672,7 @@ pub const RelaySession = struct {
     // on the Reactor thread while running, and torn down in `detachAndFree` after Reactor stops):
     recovery_machine: recovery.Machine = recovery.Machine.init(null),
     recovery_network_epoch: u64 = 0,
+    recovery_reenroll_epoch: u64 = 0,
     backoff_timer_reserved: bool = false,
     active_client: ?*relay.Client = null,
     active_control: ?*relay.Client = null,
@@ -1342,9 +1344,9 @@ pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, reg
 }
 
 /// Short-lived off-Reactor worker executing ONE single registration attempt tagged with `token`
-/// (zero sleep/retry loop; backoff timing and retry decisions live strictly in `recovery.Machine`
-/// driven by the single per-Endpoint Reactor).
-fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token: u64, cfg: relay.Config) void {
+/// and its per-attempt revocation generation `attempt_rev_seq` (zero sleep/retry loop; backoff
+/// timing and retry decisions live strictly in `recovery.Machine` driven by the single Reactor).
+fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token: u64, cfg: relay.Config, attempt_rev_seq: u64) void {
     const io = ep.io;
     defer openssl.threadStop();
     defer ep.tracker.releaseTimer();
@@ -1376,6 +1378,22 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
         opened.client.close();
         return;
     }
+    if (isScopedDialerRevoked(ep, session.mode, attempt_rev_seq)) {
+        switch (session.pending_result) {
+            .succeeded => |old| {
+                if (old.control) |ctrl| ctrl.close();
+                old.client.close();
+            },
+            .failed, .none => {},
+        }
+        session.pending_result = .{ .failed = .{ .token = token, .err = error.PeerRevoked } };
+        session.has_pending_recovery_event.store(true, .release);
+        ep.client_init_mutex.unlock(io);
+        if (opened.control) |ctrl| ctrl.close();
+        opened.client.close();
+        ep.reactor_wake.signal();
+        return;
+    }
     switch (session.pending_result) {
         .succeeded => |old| {
             if (old.control) |ctrl| ctrl.close();
@@ -1389,6 +1407,7 @@ fn relayReconnectAttemptWorker(ep: *EndpointState, session: *RelaySession, token
         .control = opened.control,
         .bound_lease_id = opened.bound_lease_id,
         .max_contacts = opened.max_contacts,
+        .attempt_rev_seq = attempt_rev_seq,
         .registration = null,
     } };
     session.has_pending_recovery_event.store(true, .release);
@@ -1646,6 +1665,28 @@ fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, 
         return;
     }
 
+    // For scoped dialers, verify the target Host is NOT currently revoked BEFORE spawning any
+    // reconnect worker and snapshot the fresh per-attempt `attempt_rev_seq` atomically under
+    // `ep.mutex`. Zero network contact occurs while target is locally revoked.
+    var attempt_rev_seq: u64 = 0;
+    switch (session.mode) {
+        .scoped_dialer => |target| {
+            ep.mutex.lockUncancelable(ep.io);
+            const target_revoked = ep.isPeerCurrentlyRevokedLocked(target);
+            if (!target_revoked) {
+                attempt_rev_seq = ep.revocation_seq.load(.acquire);
+            }
+            ep.mutex.unlock(ep.io);
+            if (target_revoked) {
+                _ = session.recovery_machine.onAttemptTargetRevoked(token);
+                syncRecoveryStatus(ep, session);
+                syncBackoffTimerBudget(ep, session);
+                return;
+            }
+        },
+        .static, .managed_host => {},
+    }
+
     const maybe_cfg: ?relay.Config = blk: {
         ep.client_init_mutex.lockUncancelable(ep.io);
         defer ep.client_init_mutex.unlock(ep.io);
@@ -1692,7 +1733,7 @@ fn dispatchRecoveryAttemptOnReactor(ep: *EndpointState, session: *RelaySession, 
         };
     }
 
-    ep.group.concurrent(ep.io, relayReconnectAttemptWorker, .{ ep, session, token, cfg }) catch {
+    ep.group.concurrent(ep.io, relayReconnectAttemptWorker, .{ ep, session, token, cfg, attempt_rev_seq }) catch {
         if (!borrowed_backoff_timer) ep.tracker.releaseTimer();
         ep.tracker.releaseWorker();
         ep.tracker.releaseWorker();
@@ -1723,6 +1764,42 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
         return out;
     }
 
+    // 0. For post-mount scoped dialers (`generation > 0`), synchronize local target revocation
+    //    suppression and explicit `enrollPeer` resumption before processing timers or network wakes:
+    //    - While target is revoked: zero backoff timer held, zero reconnect attempts dispatched.
+    //    - On explicit re-enrollment: clears suppression and resumes recovery if paused in backoff.
+    if (session.recovery_machine.status.generation > 0) {
+        switch (session.mode) {
+            .scoped_dialer => |target| {
+                const target_revoked_now = ep.isPeerCurrentlyRevoked(target);
+                const latest_re_epoch = session.reenroll_epoch.load(.acquire);
+                const reenroll_bumped = (latest_re_epoch != session.recovery_reenroll_epoch);
+                if (reenroll_bumped) session.recovery_reenroll_epoch = latest_re_epoch;
+
+                if (target_revoked_now) {
+                    if (!session.recovery_machine.target_revoked) {
+                        _ = session.recovery_machine.onTargetRevoked();
+                        syncRecoveryStatus(ep, session);
+                        syncBackoffTimerBudget(ep, session);
+                        out.did_work = true;
+                    }
+                } else if (session.recovery_machine.target_revoked or reenroll_bumped) {
+                    const re_step = session.recovery_machine.onTargetReenrolled(now_ns);
+                    syncRecoveryStatus(ep, session);
+                    syncBackoffTimerBudget(ep, session);
+                    if (re_step.actions().len > 0) {
+                        out.did_work = true;
+                        for (re_step.actions()) |act| switch (act) {
+                            .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                            else => unreachable,
+                        };
+                    }
+                }
+            },
+            .static, .managed_host => {},
+        }
+    }
+
     // 1. Drain any completed off-Reactor registration attempt (initial or reconnect).
     if (session.has_pending_recovery_event.load(.acquire)) {
         ep.client_init_mutex.lockUncancelable(io);
@@ -1735,200 +1812,344 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
             .none => {},
             .succeeded => |res| {
                 out.did_work = true;
-                // Check atomic cancel AND scoped-dialer revocation generation BEFORE adopting
-                // any registration (both async AND sync) so a canceled or pre-revocation attach
-                // can NEVER silently mount a listener/control/dialer lease even across immediate
-                // `revokePeer(target)` + `enrollPeer(target)`!
-                if (res.registration) |reg| {
-                    const revoked_now = isScopedDialerRevoked(ep, session.mode, reg.start_rev_seq);
-                    if (reg.async_op_id) |op_id| {
-                        const canceled_now = (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or
-                            reg.cancel_flag.load(.acquire);
-                        ep.client_init_mutex.lockUncancelable(io);
-                        const was_pending = (reg.state == .pending);
-                        const still_pending = was_pending and !canceled_now and !revoked_now and !ep.isClosing();
-                        if (!still_pending) {
+                // Scoped dialer adoption (BOTH initial attach AND post-mount reconnect) uses a
+                // single atomic linearization point under strict global lock order:
+                //   `ep.client_init_mutex -> cl.mutex -> ep.mutex`
+                // Because `revokePeer` / `submitRevokePeer` / `enrollPeer` all linearize under
+                // `ep.mutex`, checking `isPeerOpRevokedLocked(target, attempt_rev_seq)` and
+                // activating the route + publishing `active_client` + `adopted_ok` while holding
+                // all three locks eliminates any gap between revocation check and activation.
+                if (session.mode == .scoped_dialer) {
+                    const target = session.mode.scoped_dialer;
+                    const attempt_rev_seq = if (res.registration) |reg| reg.start_rev_seq else res.attempt_rev_seq;
+                    res.client.prepareNonBlockForReactor();
+                    if (res.control) |ctrl| ctrl.prepareNonBlockForReactor();
+
+                    if (@import("builtin").is_test) {
+                        if (ep.test_before_relay_adopt_fn) |hook| {
+                            hook(ep.test_before_relay_adopt_ctx, res.registration != null);
+                        }
+                    }
+
+                    const cl = session.client.?;
+                    ep.client_init_mutex.lockUncancelable(io);
+                    cl.mutex.lockUncancelable(io);
+                    ep.mutex.lockUncancelable(io);
+
+                    const closing_now = ep.isClosing();
+                    const revoked_now = ep.isPeerOpRevokedLocked(target, attempt_rev_seq);
+                    const currently_revoked = ep.isPeerCurrentlyRevokedLocked(target);
+                    const canceled_now = if (res.registration) |reg|
+                        (if (reg.async_op_id) |op_id|
+                            (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or reg.cancel_flag.load(.acquire)
+                        else
+                            false)
+                    else
+                        false;
+                    const reg_not_pending = if (res.registration) |reg| reg.state != .pending else false;
+                    const machine_can_accept = session.recovery_machine.canAcceptAttempt(res.token);
+
+                    if (closing_now or revoked_now or canceled_now or reg_not_pending or !machine_can_accept) {
+                        ep.mutex.unlock(io);
+                        cl.mutex.unlock(io);
+                        if (res.registration) |reg| {
+                            const was_pending = (reg.state == .pending);
                             if (ep.relay_session == session) ep.relay_session = null;
                             session.uninstallPortsLocked(ep);
                             reg.state = .canceled_or_failed;
                             reg.session = null;
-                            const settle_inline = was_pending and !reg.reactor_done;
+                            const async_op = reg.async_op_id;
+                            const settle_inline = (async_op != null) and was_pending and !reg.reactor_done;
                             if (settle_inline) reg.reactor_done = true;
                             const settle_cb = reg.async_settle;
-                            const free_reg = reg.reactor_done and reg.worker_done;
+                            const free_reg = (async_op != null) and reg.reactor_done and reg.worker_done;
                             ep.client_init_mutex.unlock(io);
+
                             if (res.control) |ctrl| ctrl.close();
                             res.client.close();
                             session.detachAndFree(ep);
-                            if (free_reg) reg.destroyOwned(ep.allocator());
-                            if (settle_inline) {
-                                const abort_err: anyerror = if (ep.isClosing())
-                                    error.EndpointClosed
-                                else if (canceled_now)
-                                    error.Canceled
-                                else
-                                    error.PeerRevoked;
-                                settle_cb.?(ep, op_id, abort_err);
+                            if (async_op) |op_id| {
+                                if (free_reg) reg.destroyOwned(ep.allocator());
+                                if (settle_inline) {
+                                    const abort_err: anyerror = if (closing_now)
+                                        error.EndpointClosed
+                                    else if (canceled_now)
+                                        error.Canceled
+                                    else if (revoked_now)
+                                        error.PeerRevoked
+                                    else
+                                        error.EndpointClosed;
+                                    settle_cb.?(ep, op_id, abort_err);
+                                }
+                            } else {
+                                reg.finishSync(ep, if (closing_now) error.EndpointClosed else if (revoked_now) error.PeerRevoked else error.EndpointClosed);
                             }
                             return out;
                         }
-                        ep.client_init_mutex.unlock(io);
-                    } else if (revoked_now or ep.isClosing()) {
-                        ep.client_init_mutex.lockUncancelable(io);
-                        if (ep.relay_session == session) ep.relay_session = null;
-                        session.uninstallPortsLocked(ep);
-                        reg.state = .canceled_or_failed;
-                        reg.session = null;
+                        // Post-mount reconnect rejected/stale: unlock and transition recovery
+                        // cleanly without bricking a re-enrolled session offline!
                         ep.client_init_mutex.unlock(io);
                         if (res.control) |ctrl| ctrl.close();
                         res.client.close();
-                        session.detachAndFree(ep);
-                        reg.finishSync(ep, if (ep.isClosing()) error.EndpointClosed else error.PeerRevoked);
+                        if (closing_now) {
+                            _ = session.recovery_machine.onShutdown();
+                            syncRecoveryStatus(ep, session);
+                            syncBackoffTimerBudget(ep, session);
+                        } else if (currently_revoked) {
+                            _ = session.recovery_machine.onAttemptTargetRevoked(res.token);
+                            syncRecoveryStatus(ep, session);
+                            syncBackoffTimerBudget(ep, session);
+                        } else if (revoked_now) {
+                            const sup_step = session.recovery_machine.onAttemptSupersededByReenroll(res.token, now_ns, drawJitterByte(ep));
+                            syncRecoveryStatus(ep, session);
+                            syncBackoffTimerBudget(ep, session);
+                            for (sup_step.actions()) |act| switch (act) {
+                                .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                                else => unreachable,
+                            };
+                        } else {
+                            // Machine itself rejected `res.token` (e.g. `in_flight_revoked` or stale token).
+                            const rej_step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
+                            syncRecoveryStatus(ep, session);
+                            syncBackoffTimerBudget(ep, session);
+                            for (rej_step.actions()) |act| switch (act) {
+                                .discard_client => {},
+                                .start_attempt => |sa| dispatchRecoveryAttemptOnReactor(ep, session, sa.token, now_ns),
+                                else => unreachable,
+                            };
+                        }
+                        out.next_deadline_ns = session.recovery_machine.nextDeadlineNs();
                         return out;
                     }
-                } else if (isScopedDialerRevoked(ep, session.mode, session.scoped_start_rev_seq)) {
-                    if (res.control) |ctrl| ctrl.close();
-                    res.client.close();
-                    _ = session.recovery_machine.onShutdown();
-                    syncRecoveryStatus(ep, session);
+
+                    // ATOMIC ADOPTION COMMIT while holding `client_init_mutex -> cl.mutex -> ep.mutex`!
+                    const step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
+                    const ic = step.actions()[0].install_client;
+                    for (cl.port.routes, session.peers) |route, slot| {
+                        route.opening = false;
+                        route.failed = false;
+                        route.revoked = false;
+                        route.wss_gen = ic.generation;
+                        if (ic.initial) route.active = slot.initial;
+                    }
+                    const old_control = session.active_control;
+                    const old_client = session.active_client;
+                    const epoch = session.network_epoch.load(.acquire);
+                    session.status = session.recovery_machine.status;
+                    session.status.managed_contacts = null;
+                    session.active_client = res.client;
+                    session.active_control = res.control;
+                    session.reactor_wss_gen = ic.generation;
+                    session.reactor_epoch = epoch;
+                    session.recovery_network_epoch = epoch;
+                    session.tx_stall_deadline_ns = 0;
+                    session.ctrl_tx_stall_deadline_ns = 0;
+                    session.pending_liveness_flushes.clear();
+                    var adopted_async: ?struct { op_id: async_ops.OpId, cb: RelayAttachSettleOnReactorFn, free_reg: bool, reg: *RelayRegistration } = null;
+                    if (res.registration) |reg| {
+                        if (reg.async_op_id) |op_id| {
+                            reg.state = .adopted_ok;
+                            reg.reactor_done = true;
+                            reg.session = null;
+                            adopted_async = .{
+                                .op_id = op_id,
+                                .cb = reg.async_settle.?,
+                                .free_reg = reg.worker_done,
+                                .reg = reg,
+                            };
+                        }
+                    }
+                    ep.mutex.unlock(io);
+                    cl.cond.broadcast(io);
+                    cl.mutex.unlock(io);
+                    ep.client_init_mutex.unlock(io);
+
+                    if (@import("builtin").is_test) {
+                        if (ep.test_after_relay_adopt_fn) |hook| {
+                            hook(ep.test_after_relay_adopt_ctx, res.registration != null);
+                        }
+                    }
+
+                    out.needs_immediate_next = true;
+                    if (old_control) |oc| oc.close();
+                    if (old_client) |oc| oc.close();
+                    session.clearPendingCtrlTx(ep.allocator());
+                    if (session.ping_deadline_ns != 0) {
+                        session.ping_deadline_ns = 0;
+                        ep.tracker.releaseTimer();
+                    }
                     syncBackoffTimerBudget(ep, session);
-                    return out;
-                }
-                const step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
-                var installed = false;
-                for (step.actions()) |act| switch (act) {
-                    .install_client => |ic| {
-                        installed = true;
-                        out.needs_immediate_next = true;
-                        if (session.active_control) |old_ctrl| {
-                            session.active_control = null;
-                            old_ctrl.close();
-                        }
-                        if (session.active_client) |old| old.close();
-                        session.clearPendingCtrlTx(ep.allocator());
-                        if (session.ping_deadline_ns != 0) {
-                            session.ping_deadline_ns = 0;
-                            ep.tracker.releaseTimer();
-                        }
-                        syncBackoffTimerBudget(ep, session);
-                        res.client.prepareNonBlockForReactor();
-                        if (res.control) |ctrl| ctrl.prepareNonBlockForReactor();
-                        if (session.contact_sync) |*cs| {
-                            switch (cs.onBound(ic.generation, res.bound_lease_id, res.max_contacts)) {
-                                .complete_err => |ce| {
-                                    if (ce.op_token == session.active_sync_token) {
-                                        session.settleActiveSync(ep, null, ce.err);
-                                    }
-                                },
-                                .complete_ok, .applied_canceled, .none => {},
-                            }
-                        }
-                        session.clearPendingCtrlTx(ep.allocator());
-                        ep.client_init_mutex.lockUncancelable(io);
-                        // Final atomic adoption gate under `client_init_mutex -> ep.mutex`:
-                        // eliminates any race window between the pre-check above and `activateRelay`.
-                        if (res.registration) |reg| {
-                            const revoked_final = isScopedDialerRevoked(ep, session.mode, reg.start_rev_seq);
-                            const canceled_final = if (reg.async_op_id) |op_id|
-                                (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or reg.cancel_flag.load(.acquire)
-                            else
-                                false;
-                            if (ep.isClosing() or revoked_final or canceled_final or reg.state != .pending) {
-                                const was_pending = (reg.state == .pending);
+                    if (adopted_async) |aa| {
+                        if (aa.free_reg) aa.reg.destroyOwned(ep.allocator());
+                        aa.cb(ep, aa.op_id, null);
+                    } else if (res.registration) |reg| {
+                        reg.finishSync(ep, null);
+                    }
+                } else {
+                    // Static / Managed Host adoption path.
+                    if (res.registration) |reg| {
+                        if (reg.async_op_id) |op_id| {
+                            const canceled_now = (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or
+                                reg.cancel_flag.load(.acquire);
+                            ep.client_init_mutex.lockUncancelable(io);
+                            const was_pending = (reg.state == .pending);
+                            const still_pending = was_pending and !canceled_now and !ep.isClosing();
+                            if (!still_pending) {
                                 if (ep.relay_session == session) ep.relay_session = null;
                                 session.uninstallPortsLocked(ep);
                                 reg.state = .canceled_or_failed;
                                 reg.session = null;
-                                const async_op = reg.async_op_id;
-                                const settle_inline = (async_op != null) and was_pending and !reg.reactor_done;
+                                const settle_inline = was_pending and !reg.reactor_done;
                                 if (settle_inline) reg.reactor_done = true;
                                 const settle_cb = reg.async_settle;
-                                const free_reg = (async_op != null) and reg.reactor_done and reg.worker_done;
+                                const free_reg = reg.reactor_done and reg.worker_done;
                                 ep.client_init_mutex.unlock(io);
                                 if (res.control) |ctrl| ctrl.close();
                                 res.client.close();
                                 session.detachAndFree(ep);
-                                if (async_op) |op_id| {
-                                    if (free_reg) reg.destroyOwned(ep.allocator());
-                                    if (settle_inline) {
-                                        const abort_err: anyerror = if (ep.isClosing())
-                                            error.EndpointClosed
-                                        else if (canceled_final)
-                                            error.Canceled
-                                        else
-                                            error.PeerRevoked;
-                                        settle_cb.?(ep, op_id, abort_err);
-                                    }
-                                } else {
-                                    reg.finishSync(ep, if (ep.isClosing()) error.EndpointClosed else error.PeerRevoked);
+                                if (free_reg) reg.destroyOwned(ep.allocator());
+                                if (settle_inline) {
+                                    settle_cb.?(ep, op_id, if (ep.isClosing()) error.EndpointClosed else error.Canceled);
                                 }
-                                out.needs_immediate_next = false;
                                 return out;
                             }
+                            ep.client_init_mutex.unlock(io);
                         }
-                        activateRelay(ep, session, ic.initial, ic.generation);
-                        const epoch = session.network_epoch.load(.acquire);
-                        session.status = session.recovery_machine.status;
-                        session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
-                        session.active_client = res.client;
-                        session.active_control = res.control;
-                        session.reactor_wss_gen = ic.generation;
-                        session.reactor_epoch = epoch;
-                        session.recovery_network_epoch = epoch;
-                        session.tx_stall_deadline_ns = 0;
-                        session.ctrl_tx_stall_deadline_ns = 0;
-                        session.pending_liveness_flushes.clear();
-                        var adopted_async: ?struct { op_id: async_ops.OpId, cb: RelayAttachSettleOnReactorFn, free_reg: bool, reg: *RelayRegistration } = null;
-                        if (res.registration) |reg| {
-                            if (reg.async_op_id) |op_id| {
-                                reg.state = .adopted_ok;
-                                reg.reactor_done = true;
-                                reg.session = null;
-                                adopted_async = .{
-                                    .op_id = op_id,
-                                    .cb = reg.async_settle.?,
-                                    .free_reg = reg.worker_done,
-                                    .reg = reg,
-                                };
+                    }
+                    const step = session.recovery_machine.onAttemptSucceeded(res.token, now_ns);
+                    var installed = false;
+                    for (step.actions()) |act| switch (act) {
+                        .install_client => |ic| {
+                            installed = true;
+                            out.needs_immediate_next = true;
+                            if (session.active_control) |old_ctrl| {
+                                session.active_control = null;
+                                old_ctrl.close();
                             }
-                        }
-                        ep.client_init_mutex.unlock(io);
-                        if (adopted_async) |aa| {
-                            if (aa.free_reg) aa.reg.destroyOwned(ep.allocator());
-                            // Settle IMMEDIATELY on the Reactor thread before `stepLaneRange`
-                            // so any subsequent `cancelOp` sees a completed slot and NEVER
-                            // overrides an adopted attach with `Canceled`!
-                            aa.cb(ep, aa.op_id, null);
-                        } else if (res.registration) |reg| {
-                            reg.finishSync(ep, null);
-                        }
-                    },
-                    .discard_client => {
-                        if (res.control) |ctrl| ctrl.close();
-                        res.client.close();
-                        if (res.registration) |reg| {
-                            if (reg.async_op_id) |op_id| {
-                                const done_cb = reg.async_done.?;
-                                ep.client_init_mutex.lockUncancelable(io);
-                                reg.state = .canceled_or_failed;
-                                reg.session = null;
-                                ep.client_init_mutex.unlock(io);
-                                done_cb(ep, op_id, error.EndpointClosed);
-                            } else {
-                                reg.finishSync(ep, error.EndpointClosed);
+                            if (session.active_client) |old| old.close();
+                            session.clearPendingCtrlTx(ep.allocator());
+                            if (session.ping_deadline_ns != 0) {
+                                session.ping_deadline_ns = 0;
+                                ep.tracker.releaseTimer();
                             }
-                        }
-                    },
-                    .mark_link_lost, .start_attempt => unreachable,
-                };
-                if (!installed) {
-                    syncRecoveryStatus(ep, session);
-                    syncBackoffTimerBudget(ep, session);
+                            syncBackoffTimerBudget(ep, session);
+                            res.client.prepareNonBlockForReactor();
+                            if (res.control) |ctrl| ctrl.prepareNonBlockForReactor();
+                            if (session.contact_sync) |*cs| {
+                                switch (cs.onBound(ic.generation, res.bound_lease_id, res.max_contacts)) {
+                                    .complete_err => |ce| {
+                                        if (ce.op_token == session.active_sync_token) {
+                                            session.settleActiveSync(ep, null, ce.err);
+                                        }
+                                    },
+                                    .complete_ok, .applied_canceled, .none => {},
+                                }
+                            }
+                            session.clearPendingCtrlTx(ep.allocator());
+                            ep.client_init_mutex.lockUncancelable(io);
+                            if (res.registration) |reg| {
+                                const canceled_final = if (reg.async_op_id) |op_id|
+                                    (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or reg.cancel_flag.load(.acquire)
+                                else
+                                    false;
+                                if (ep.isClosing() or canceled_final or reg.state != .pending) {
+                                    const was_pending = (reg.state == .pending);
+                                    if (ep.relay_session == session) ep.relay_session = null;
+                                    session.uninstallPortsLocked(ep);
+                                    reg.state = .canceled_or_failed;
+                                    reg.session = null;
+                                    const async_op = reg.async_op_id;
+                                    const settle_inline = (async_op != null) and was_pending and !reg.reactor_done;
+                                    if (settle_inline) reg.reactor_done = true;
+                                    const settle_cb = reg.async_settle;
+                                    const free_reg = (async_op != null) and reg.reactor_done and reg.worker_done;
+                                    ep.client_init_mutex.unlock(io);
+                                    if (res.control) |ctrl| ctrl.close();
+                                    res.client.close();
+                                    session.detachAndFree(ep);
+                                    if (async_op) |op_id| {
+                                        if (free_reg) reg.destroyOwned(ep.allocator());
+                                        if (settle_inline) {
+                                            settle_cb.?(ep, op_id, if (ep.isClosing()) error.EndpointClosed else error.Canceled);
+                                        }
+                                    } else {
+                                        reg.finishSync(ep, error.EndpointClosed);
+                                    }
+                                    out.needs_immediate_next = false;
+                                    return out;
+                                }
+                            }
+                            activateRelay(ep, session, ic.initial, ic.generation);
+                            const epoch = session.network_epoch.load(.acquire);
+                            session.status = session.recovery_machine.status;
+                            session.status.managed_contacts = if (session.contact_sync) |*cs| cs.status() else null;
+                            session.active_client = res.client;
+                            session.active_control = res.control;
+                            session.reactor_wss_gen = ic.generation;
+                            session.reactor_epoch = epoch;
+                            session.recovery_network_epoch = epoch;
+                            session.tx_stall_deadline_ns = 0;
+                            session.ctrl_tx_stall_deadline_ns = 0;
+                            session.pending_liveness_flushes.clear();
+                            var adopted_async: ?struct { op_id: async_ops.OpId, cb: RelayAttachSettleOnReactorFn, free_reg: bool, reg: *RelayRegistration } = null;
+                            if (res.registration) |reg| {
+                                if (reg.async_op_id) |op_id| {
+                                    reg.state = .adopted_ok;
+                                    reg.reactor_done = true;
+                                    reg.session = null;
+                                    adopted_async = .{
+                                        .op_id = op_id,
+                                        .cb = reg.async_settle.?,
+                                        .free_reg = reg.worker_done,
+                                        .reg = reg,
+                                    };
+                                }
+                            }
+                            ep.client_init_mutex.unlock(io);
+                            if (adopted_async) |aa| {
+                                if (aa.free_reg) aa.reg.destroyOwned(ep.allocator());
+                                aa.cb(ep, aa.op_id, null);
+                            } else if (res.registration) |reg| {
+                                reg.finishSync(ep, null);
+                            }
+                        },
+                        .discard_client => {
+                            if (res.control) |ctrl| ctrl.close();
+                            res.client.close();
+                            if (res.registration) |reg| {
+                                if (reg.async_op_id) |op_id| {
+                                    const done_cb = reg.async_done.?;
+                                    ep.client_init_mutex.lockUncancelable(io);
+                                    reg.state = .canceled_or_failed;
+                                    reg.session = null;
+                                    ep.client_init_mutex.unlock(io);
+                                    done_cb(ep, op_id, error.EndpointClosed);
+                                } else {
+                                    reg.finishSync(ep, error.EndpointClosed);
+                                }
+                            }
+                        },
+                        .mark_link_lost, .start_attempt => unreachable,
+                    };
+                    if (!installed) {
+                        syncRecoveryStatus(ep, session);
+                        syncBackoffTimerBudget(ep, session);
+                    }
                 }
             },
             .failed => |res| {
                 out.did_work = true;
-                const step = session.recovery_machine.onAttemptFailed(res.token, res.err, now_ns, drawJitterByte(ep));
+                const step = blk: {
+                    if (session.mode == .scoped_dialer and res.err == error.PeerRevoked) {
+                        const target = session.mode.scoped_dialer;
+                        if (ep.isPeerCurrentlyRevoked(target)) {
+                            break :blk session.recovery_machine.onAttemptTargetRevoked(res.token);
+                        } else {
+                            break :blk session.recovery_machine.onAttemptSupersededByReenroll(res.token, now_ns, drawJitterByte(ep));
+                        }
+                    }
+                    break :blk session.recovery_machine.onAttemptFailed(res.token, res.err, now_ns, drawJitterByte(ep));
+                };
                 syncRecoveryStatus(ep, session);
                 syncBackoffTimerBudget(ep, session);
                 for (step.actions()) |act| switch (act) {
@@ -2835,7 +3056,6 @@ fn startScopedDialerSession(
     session.* = .{
         .service_address = relay_cfg.address,
         .mode = .{ .scoped_dialer = target },
-        .scoped_start_rev_seq = registration.start_rev_seq,
         .role = .dialer,
         .recovery_machine = recovery.Machine.init(relay_cfg.reconnect),
         .listener = null,

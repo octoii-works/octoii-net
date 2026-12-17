@@ -11,6 +11,7 @@ const std = @import("std");
 const engine = @import("engine.zig");
 const identity = @import("../identity.zig");
 const contact_sync = @import("../routing/contact_sync.zig");
+const recovery = @import("../routing/recovery.zig");
 const relay_control = @import("../transport/relay_control.zig");
 
 const PeerId = identity.PeerId;
@@ -928,4 +929,91 @@ test "contact_sync_sim: negative control observer catches injected stale settlem
     try std.testing.expectEqual(@as(u64, 1), obs.false_sync_claims);
     try std.testing.expectEqual(@as(u64, 2), obs.unauthorized_contact_accepts);
     try std.testing.expectEqual(@as(u64, 5), obs.totalViolations());
+}
+
+test "contact_sync_sim: scoped-dialer recovery revocation suppression, stale in-flight discard, and re-enroll replay" {
+    const runReplay = struct {
+        fn exec(seed: u64) ![32]u8 {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rand = prng.random();
+            var clock = engine.VirtualClock{};
+            var hasher = engine.TraceRecorder.init(seed);
+
+            var rec = recovery.Machine.init(.{ .initial_ms = 50, .max_ms = 400, .max_attempts = 8 });
+            const init_ok = rec.onAttemptSucceeded(recovery.Machine.initial_attempt_token, clock.now_ns);
+            try std.testing.expectEqual(@as(usize, 1), init_ok.actions().len);
+            try std.testing.expectEqual(@as(u64, 1), rec.status.generation);
+
+            var rev_seq: u64 = 0;
+            var last_revoke_seq: u64 = 0;
+            var target_revoked = false;
+            var attempts_while_revoked: u64 = 0;
+            var stale_discarded: u64 = 0;
+            var authorized_installs: u64 = 1;
+
+            for (0..12) |cycle| {
+                // Phase A: Revoke while online, then drop link; verify ZERO attempts across networkChanged/time.
+                rev_seq += 1;
+                last_revoke_seq = rev_seq;
+                target_revoked = true;
+                _ = rec.onTargetRevoked();
+                try clock.advanceTo(clock.now_ns + 50 * ns_per_ms);
+                const lost = rec.onLinkLost(error.RelayClosed, clock.now_ns, rand.int(u8));
+                try std.testing.expectEqual(@as(?i96, null), lost.next_deadline_ns);
+
+                for (0..3) |_| {
+                    try clock.advanceTo(clock.now_ns + 500 * ns_per_ms);
+                    if (rec.onDeadline(clock.now_ns).actions().len > 0) attempts_while_revoked += 1;
+                    if (rec.onNetworkChanged(clock.now_ns).actions().len > 0) attempts_while_revoked += 1;
+                }
+                try std.testing.expectEqual(@as(u64, 0), attempts_while_revoked);
+
+                // Phase B: Explicit re-enroll resumes with ONE authorized attempt carrying current `rev_seq`.
+                target_revoked = false;
+                const re = rec.onTargetReenrolled(clock.now_ns);
+                try std.testing.expectEqual(@as(usize, 1), re.actions().len);
+                const tok1 = re.actions()[0].start_attempt.token;
+                const snap_seq1 = rev_seq;
+
+                if (cycle % 2 == 0) {
+                    // Mid-flight revoke + immediate re-enroll before `tok1` finishes -> `tok1` MUST be discarded!
+                    rev_seq += 1;
+                    last_revoke_seq = rev_seq;
+                    _ = rec.onTargetRevoked();
+                    _ = rec.onTargetReenrolled(clock.now_ns + 5 * ns_per_ms);
+                    try std.testing.expect(last_revoke_seq > snap_seq1);
+                    try std.testing.expect(!rec.canAcceptAttempt(tok1));
+                    const stale_step = rec.onAttemptSucceeded(tok1, clock.now_ns + 10 * ns_per_ms);
+                    try std.testing.expectEqual(@as(usize, 2), stale_step.actions().len);
+                    try std.testing.expectEqual(recovery.Action.discard_client, stale_step.actions()[0]);
+                    stale_discarded += 1;
+
+                    const tok2 = stale_step.actions()[1].start_attempt.token;
+                    const snap_seq2 = rev_seq;
+                    try std.testing.expect(snap_seq2 >= last_revoke_seq);
+                    try std.testing.expect(rec.canAcceptAttempt(tok2));
+                    const ok2 = rec.onAttemptSucceeded(tok2, clock.now_ns + 20 * ns_per_ms);
+                    try std.testing.expectEqual(@as(usize, 1), ok2.actions().len);
+                    authorized_installs += 1;
+                } else {
+                    try std.testing.expect(snap_seq1 >= last_revoke_seq);
+                    try std.testing.expect(rec.canAcceptAttempt(tok1));
+                    const ok1 = rec.onAttemptSucceeded(tok1, clock.now_ns + 15 * ns_per_ms);
+                    try std.testing.expectEqual(@as(usize, 1), ok1.actions().len);
+                    authorized_installs += 1;
+                }
+                hasher.record(clock.now_ns, @intCast(cycle), @truncate(rec.status.generation), stale_discarded, authorized_installs);
+            }
+
+            try std.testing.expectEqual(@as(u64, 0), attempts_while_revoked);
+            try std.testing.expectEqual(@as(u64, 6), stale_discarded);
+            try std.testing.expectEqual(@as(u64, 13), authorized_installs);
+            try std.testing.expectEqual(@as(u64, 13), rec.status.generation);
+            return hasher.digest();
+        }
+    }.exec;
+
+    const d1 = try runReplay(0x5303_F1_D1A1);
+    const d2 = try runReplay(0x5303_F1_D1A1);
+    try std.testing.expectEqualSlices(u8, &d1, &d2);
 }

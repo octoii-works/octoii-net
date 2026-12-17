@@ -100,6 +100,12 @@ pub const Machine = struct {
     in_flight_token: ?u64 = initial_attempt_token,
     retry_deadline_ns: ?i96 = null,
     network_changed_during_attempt: bool = false,
+    /// True while a scoped dialer's target Host is locally revoked: suppresses all new
+    /// reconnect attempts and backoff timers until explicit `onTargetReenrolled`.
+    target_revoked: bool = false,
+    /// True when the sole in-flight reconnect attempt started BEFORE a revocation event
+    /// and therefore MUST be discarded even if `onTargetReenrolled` ran before it returned.
+    in_flight_revoked: bool = false,
     shut_down: bool = false,
 
     /// Create a recovery machine whose initial registration (`attachRelay` / `attachRelayPeers`)
@@ -112,14 +118,25 @@ pub const Machine = struct {
             .in_flight_token = initial_attempt_token,
             .retry_deadline_ns = null,
             .network_changed_during_attempt = false,
+            .target_revoked = false,
+            .in_flight_revoked = false,
             .shut_down = false,
         };
     }
 
     /// Nearest monotonic deadline required by this machine, or `null` if no timed work is armed.
     pub fn nextDeadlineNs(self: *const Machine) ?i96 {
-        if (self.shut_down or self.status.phase != .backoff) return null;
+        if (self.shut_down or self.target_revoked or self.status.phase != .backoff) return null;
         return self.retry_deadline_ns;
+    }
+
+    /// True iff `token` matches the sole active, non-revoked in-flight registration attempt.
+    pub fn canAcceptAttempt(self: *const Machine, token: u64) bool {
+        return !self.shut_down and
+            !self.target_revoked and
+            !self.in_flight_revoked and
+            self.status.phase == .connecting and
+            self.in_flight_token == token;
     }
 
     /// Established online WSS link failed with `err` at `now_ns`.
@@ -128,6 +145,7 @@ pub const Machine = struct {
         if (self.status.phase != .online) return step;
 
         self.in_flight_token = null;
+        self.in_flight_revoked = false;
         self.network_changed_during_attempt = false;
         self.status.last_error = err;
 
@@ -136,8 +154,14 @@ pub const Machine = struct {
             const pol = self.policy.?;
             self.status.phase = .backoff;
             self.status.attempts = 0;
-            const delay_ns: i96 = @as(i96, pol.delay(0, jitter)) * std.time.ns_per_ms;
-            self.retry_deadline_ns = now_ns +| delay_ns;
+            if (self.target_revoked) {
+                // Keep reconnect paused with zero timer/attempts until explicit `onTargetReenrolled`.
+                self.retry_deadline_ns = null;
+                self.status.last_error = error.PeerRevoked;
+            } else {
+                const delay_ns: i96 = @as(i96, pol.delay(0, jitter)) * std.time.ns_per_ms;
+                self.retry_deadline_ns = now_ns +| delay_ns;
+            }
             step.push(.{ .mark_link_lost = .{ .err = err, .will_retry = true } });
         } else {
             self.status.phase = .offline;
@@ -152,7 +176,7 @@ pub const Machine = struct {
     /// Spurious wakes prior to `retry_deadline_ns` emit zero actions and preserve the deadline.
     pub fn onDeadline(self: *Machine, now_ns: i96) Step {
         var step = Step{ .next_deadline_ns = self.nextDeadlineNs() };
-        if (self.shut_down or self.status.phase != .backoff) return step;
+        if (self.shut_down or self.target_revoked or self.status.phase != .backoff) return step;
         const dl = self.retry_deadline_ns orelse return step;
         if (now_ns < dl) return step;
 
@@ -161,14 +185,14 @@ pub const Machine = struct {
     }
 
     /// Host reported a wake or network change at `now_ns`.
-    /// - In `.backoff`: cancels the remaining sleep and emits one immediate attempt.
+    /// - In `.backoff`: cancels the remaining sleep and emits one immediate attempt (unless suppressed by target revocation).
     /// - In `.connecting`: records the change without spawning a second concurrent attempt.
     /// - In `.online` or `.offline`: no recovery transition (online reachability is probed separately;
     ///   terminal `.offline` is never resurrected).
     pub fn onNetworkChanged(self: *Machine, now_ns: i96) Step {
         _ = now_ns;
         var step = Step{ .next_deadline_ns = self.nextDeadlineNs() };
-        if (self.shut_down) return step;
+        if (self.shut_down or self.target_revoked) return step;
         switch (self.status.phase) {
             .backoff => self.beginReconnectAttempt(&step),
             .connecting => {
@@ -178,6 +202,94 @@ pub const Machine = struct {
             },
             .online, .offline => {},
         }
+        return step;
+    }
+
+    /// Scoped dialer target Host was locally revoked. Immediately suppresses any armed
+    /// backoff timer and marks any in-flight reconnect attempt as stale so zero new Relay
+    /// registration attempts occur while the target remains revoked.
+    pub fn onTargetRevoked(self: *Machine) Step {
+        if (self.shut_down) return .{ .next_deadline_ns = null };
+        self.target_revoked = true;
+        self.retry_deadline_ns = null;
+        self.network_changed_during_attempt = false;
+        if (self.status.phase == .connecting and self.status.generation > 0 and self.in_flight_token != null) {
+            self.in_flight_revoked = true;
+        }
+        if (self.status.phase == .backoff) {
+            self.status.last_error = error.PeerRevoked;
+        }
+        return .{ .next_deadline_ns = null };
+    }
+
+    /// Scoped dialer target Host was explicitly re-enrolled (`enrollPeer`). Clears revocation
+    /// suppression and, if reconnect was paused in `.backoff` waiting for re-authorization,
+    /// dispatches ONE fresh authorized reconnect attempt (still preserving `in_flight_revoked`
+    /// so an older pre-revocation attempt already in flight is still discarded).
+    pub fn onTargetReenrolled(self: *Machine, now_ns: i96) Step {
+        _ = now_ns;
+        var step = Step{ .next_deadline_ns = self.nextDeadlineNs() };
+        if (self.shut_down) return step;
+        const was_revoked = self.target_revoked;
+        self.target_revoked = false;
+        if (self.status.phase == .backoff and self.retry_deadline_ns == null and (was_revoked or self.status.last_error == @as(?anyerror, error.PeerRevoked))) {
+            self.status.attempts = 0;
+            self.status.last_error = null;
+            self.beginReconnectAttempt(&step);
+        }
+        step.next_deadline_ns = self.nextDeadlineNs();
+        return step;
+    }
+
+    /// Runtime observed that `token` cannot be dispatched or adopted because the scoped
+    /// dialer's target Host is currently revoked. Transitions to suppressed `.backoff`
+    /// with zero timer/attempt burn until explicit `onTargetReenrolled`.
+    pub fn onAttemptTargetRevoked(self: *Machine, token: u64) Step {
+        var step = Step{ .next_deadline_ns = self.nextDeadlineNs() };
+        if (self.shut_down or self.status.phase != .connecting or self.in_flight_token != token) {
+            return step;
+        }
+        self.target_revoked = true;
+        self.in_flight_token = null;
+        self.in_flight_revoked = false;
+        self.retry_deadline_ns = null;
+        self.network_changed_during_attempt = false;
+        if (self.status.generation == 0 or self.policy == null) {
+            self.status.phase = .offline;
+            self.status.last_error = error.PeerRevoked;
+        } else {
+            self.status.phase = .backoff;
+            self.status.attempts = 0;
+            self.status.last_error = error.PeerRevoked;
+        }
+        step.next_deadline_ns = null;
+        return step;
+    }
+
+    /// Runtime discarded stale pre-revocation reconnect attempt `token` AFTER the target
+    /// Host was already explicitly re-enrolled (`entry.revoked == false`). Emits ONE fresh
+    /// authorized reconnect attempt bounded by `Policy.max_attempts` instead of permanently
+    /// bricking the session offline.
+    pub fn onAttemptSupersededByReenroll(self: *Machine, token: u64, now_ns: i96, jitter: u8) Step {
+        _ = now_ns;
+        _ = jitter;
+        var step = Step{ .next_deadline_ns = self.nextDeadlineNs() };
+        if (self.shut_down or self.status.phase != .connecting or self.in_flight_token != token) {
+            return step;
+        }
+        self.in_flight_token = null;
+        self.in_flight_revoked = false;
+        self.target_revoked = false;
+        self.retry_deadline_ns = null;
+        self.network_changed_during_attempt = false;
+        if (self.status.generation == 0 or self.policy == null) {
+            self.status.phase = .offline;
+            self.status.last_error = error.PeerRevoked;
+            step.next_deadline_ns = null;
+            return step;
+        }
+        self.status.last_error = error.PeerRevoked;
+        self.beginReconnectAttempt(&step);
         return step;
     }
 
@@ -216,8 +328,9 @@ pub const Machine = struct {
     }
 
     /// Off-Reactor registration attempt `token` succeeded at `now_ns`.
-    /// Authorizes installation ONLY if `token` matches the sole active in-flight attempt
-    /// and the machine has not shut down; otherwise instructs the runtime to discard the client.
+    /// Authorizes installation ONLY if `token` matches the sole active non-revoked in-flight
+    /// attempt and the machine has not shut down; otherwise instructs the runtime to discard
+    /// the client (and starts a fresh post-re-enroll attempt when superseded by re-enrollment).
     pub fn onAttemptSucceeded(self: *Machine, token: u64, now_ns: i96) Step {
         _ = now_ns;
         var step = Step{};
@@ -226,8 +339,35 @@ pub const Machine = struct {
             step.next_deadline_ns = self.nextDeadlineNs();
             return step;
         }
+        if (self.target_revoked) {
+            step.push(.discard_client);
+            self.in_flight_token = null;
+            self.in_flight_revoked = false;
+            self.retry_deadline_ns = null;
+            self.network_changed_during_attempt = false;
+            if (self.status.generation == 0 or self.policy == null) {
+                self.status.phase = .offline;
+            } else {
+                self.status.phase = .backoff;
+                self.status.attempts = 0;
+            }
+            self.status.last_error = error.PeerRevoked;
+            step.next_deadline_ns = null;
+            return step;
+        }
+        if (self.in_flight_revoked) {
+            step.push(.discard_client);
+            self.in_flight_token = null;
+            self.in_flight_revoked = false;
+            self.retry_deadline_ns = null;
+            self.network_changed_during_attempt = false;
+            self.status.last_error = error.PeerRevoked;
+            self.beginReconnectAttempt(&step);
+            return step;
+        }
         const is_initial = (self.status.generation == 0);
         self.in_flight_token = null;
+        self.in_flight_revoked = false;
         self.retry_deadline_ns = null;
         self.network_changed_during_attempt = false;
         const next_gen = self.status.generation +| 1;
@@ -247,6 +387,7 @@ pub const Machine = struct {
     pub fn onShutdown(self: *Machine) Step {
         self.shut_down = true;
         self.in_flight_token = null;
+        self.in_flight_revoked = false;
         self.retry_deadline_ns = null;
         self.network_changed_during_attempt = false;
         self.status.phase = .offline;
@@ -288,7 +429,9 @@ pub const Machine = struct {
         if (self.shut_down or self.status.phase != .connecting or self.in_flight_token != token) {
             return step;
         }
+        const was_in_flight_revoked = self.in_flight_revoked;
         self.in_flight_token = null;
+        self.in_flight_revoked = false;
         self.status.last_error = err;
 
         // Initial registration (generation == 0) is never retried; caller observes failure directly.
@@ -307,6 +450,24 @@ pub const Machine = struct {
             step.next_deadline_ns = null;
             return step;
         };
+
+        if (self.target_revoked) {
+            // Remain paused with zero timer/attempt burn until explicit `onTargetReenrolled`.
+            self.network_changed_during_attempt = false;
+            self.retry_deadline_ns = null;
+            self.status.phase = .backoff;
+            self.status.attempts = 0;
+            self.status.last_error = error.PeerRevoked;
+            step.next_deadline_ns = null;
+            return step;
+        }
+
+        if (was_in_flight_revoked) {
+            // Prior pre-revocation attempt failed after explicit re-enrollment: start ONE
+            // fresh authorized attempt (bounded by `pol.max_attempts`).
+            self.beginReconnectAttempt(&step);
+            return step;
+        }
 
         if (!retryable(err) or self.status.attempts >= pol.max_attempts) {
             self.network_changed_during_attempt = false;
@@ -787,4 +948,80 @@ test "S1+S2+S3 recovery.Machine: 30-day deterministic virtual-clock replay with 
     try std.testing.expect(r1.final_gen >= 40);
     try std.testing.expect(r1.total_attempts >= 80);
     try std.testing.expect(r1.total_discards >= 40);
+}
+
+test "F1 recovery.Machine: scoped-dialer target revocation suppresses attempts and re-enroll resumes cleanly" {
+    const pol = Policy{ .initial_ms = 100, .max_ms = 800, .max_attempts = 4 };
+
+    // 1. Revoked while online -> link lost -> suppressed backoff (zero deadline, zero attempts
+    //    even on networkChanged) -> explicit re-enroll -> fresh attempt succeeds on gen 2.
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        const s_rev = m.onTargetRevoked();
+        try std.testing.expectEqual(@as(?i96, null), s_rev.next_deadline_ns);
+        const s_lost = m.onLinkLost(error.RelayClosed, 100 * std.time.ns_per_ms, 0);
+        try std.testing.expectEqual(@as(usize, 1), s_lost.actions().len);
+        try std.testing.expectEqual(Action{ .mark_link_lost = .{ .err = error.RelayClosed, .will_retry = true } }, s_lost.actions()[0]);
+        try std.testing.expectEqual(@as(?i96, null), s_lost.next_deadline_ns);
+        try std.testing.expectEqual(@FieldType(Status, "phase").backoff, m.status.phase);
+        try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), m.status.last_error);
+
+        // Neither deadline nor networkChanged may dispatch an attempt while revoked.
+        try std.testing.expectEqual(@as(usize, 0), m.onDeadline(10_000 * std.time.ns_per_ms).actions().len);
+        try std.testing.expectEqual(@as(usize, 0), m.onNetworkChanged(10_000 * std.time.ns_per_ms).actions().len);
+        try std.testing.expectEqual(@as(u32, 0), m.status.attempts);
+
+        // Explicit re-enrollment immediately dispatches ONE fresh authorized attempt.
+        const s_re = m.onTargetReenrolled(20_000 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(usize, 1), s_re.actions().len);
+        const tok = s_re.actions()[0].start_attempt.token;
+        try std.testing.expect(m.canAcceptAttempt(tok));
+        const s_ok = m.onAttemptSucceeded(tok, 20_050 * std.time.ns_per_ms);
+        try std.testing.expectEqual(Action{ .install_client = .{ .generation = 2, .initial = false } }, s_ok.actions()[0]);
+        try std.testing.expectEqual(@FieldType(Status, "phase").online, m.status.phase);
+    }
+
+    // 2. Stale in-flight reconnect attempt during revoke + immediate re-enroll:
+    //    old attempt MUST be discarded (NEVER installed!), and ONE fresh attempt starts
+    //    immediately without bricking the session offline.
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        _ = m.onLinkLost(error.ConnectionLost, 0, 0);
+        const d1 = m.onDeadline(100 * std.time.ns_per_ms);
+        const old_tok = d1.actions()[0].start_attempt.token;
+
+        _ = m.onTargetRevoked();
+        const re_mid = m.onTargetReenrolled(120 * std.time.ns_per_ms);
+        // Must NOT spawn a second concurrent worker while `old_tok` is still in flight.
+        try std.testing.expectEqual(@as(usize, 0), re_mid.actions().len);
+        try std.testing.expect(!m.canAcceptAttempt(old_tok));
+
+        // When `old_tok` returns succeeded, it is discarded AND a fresh attempt starts!
+        const s_stale = m.onAttemptSucceeded(old_tok, 150 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(usize, 2), s_stale.actions().len);
+        try std.testing.expectEqual(Action.discard_client, s_stale.actions()[0]);
+        const new_tok = s_stale.actions()[1].start_attempt.token;
+        try std.testing.expect(new_tok != old_tok);
+        try std.testing.expect(m.canAcceptAttempt(new_tok));
+
+        const s_ok = m.onAttemptSucceeded(new_tok, 180 * std.time.ns_per_ms);
+        try std.testing.expectEqual(Action{ .install_client = .{ .generation = 2, .initial = false } }, s_ok.actions()[0]);
+        try std.testing.expectEqual(@as(u64, 2), m.status.generation);
+    }
+
+    // 3. Repeated mid-flight supersessions remain strictly bounded by `max_attempts` (zero spin).
+    {
+        var m = Machine.init(.{ .initial_ms = 50, .max_ms = 200, .max_attempts = 2 });
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        _ = m.onLinkLost(error.ConnectionLost, 0, 0);
+        const tok1 = m.onDeadline(50 * std.time.ns_per_ms).actions()[0].start_attempt.token;
+        const sup1 = m.onAttemptSupersededByReenroll(tok1, 60 * std.time.ns_per_ms, 0);
+        try std.testing.expectEqual(@as(usize, 1), sup1.actions().len);
+        const tok2 = sup1.actions()[0].start_attempt.token;
+        const sup2 = m.onAttemptSupersededByReenroll(tok2, 70 * std.time.ns_per_ms, 0);
+        try std.testing.expectEqual(@as(usize, 0), sup2.actions().len);
+        try std.testing.expectEqual(@FieldType(Status, "phase").offline, m.status.phase);
+    }
 }

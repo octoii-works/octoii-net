@@ -153,6 +153,11 @@ pub const EndpointState = struct {
     listener_sched: AtomicEngineWakeStats = .{},
     relay_sched: AtomicEngineWakeStats = .{},
     sync_wait_timeouts: std.atomic.Value(u64) = .init(0),
+    // Test-only deterministic linearization hooks around Relay adoption (`client_init_mutex -> cl.mutex -> ep.mutex`).
+    test_before_relay_adopt_fn: if (@import("builtin").is_test) ?*const fn (?*anyopaque, bool) void else void = if (@import("builtin").is_test) null else {},
+    test_before_relay_adopt_ctx: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
+    test_after_relay_adopt_fn: if (@import("builtin").is_test) ?*const fn (?*anyopaque, bool) void else void = if (@import("builtin").is_test) null else {},
+    test_after_relay_adopt_ctx: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
 
     pub fn signalRelayWake(self: *const EndpointState) void {
         if (self.relay_wake_sig.load(.acquire)) |w| w.signal();
@@ -339,6 +344,22 @@ pub const EndpointState = struct {
             }
         }
         return false;
+    }
+
+    /// Authoritative current revocation status under `self.mutex`: returns `true` iff
+    /// `peer_id` is currently revoked (including an un-reenrolled OOM tombstone).
+    /// Unlike `isPeerOpRevokedLocked`, this returns `false` after explicit `enrollPeer`.
+    pub fn isPeerCurrentlyRevokedLocked(self: *const EndpointState, peer_id: PeerId) bool {
+        if (self.peers.get(peer_id.bytes)) |entry| {
+            return entry.revoked;
+        }
+        return self.hasOomRevokeSinceLocked(peer_id, 0);
+    }
+
+    pub fn isPeerCurrentlyRevoked(self: *EndpointState, peer_id: PeerId) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.isPeerCurrentlyRevokedLocked(peer_id);
     }
 
     pub fn isPeerRevoked(self: *EndpointState, peer_id: PeerId) bool {

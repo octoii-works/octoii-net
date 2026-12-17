@@ -122,6 +122,13 @@ pub fn enrollPeer(st: *EndpointState, peer_id: PeerId, candidates: []const Addre
                     if (restore) cl.cond.broadcast(st.io);
                 }
             }
+            switch (session.mode) {
+                .scoped_dialer => |target| if (target.eql(peer_id)) {
+                    _ = session.reenroll_epoch.fetchAdd(1, .release);
+                    st.reactor_wake.signal();
+                },
+                .static, .managed_host => {},
+            }
         }
     }
 }
@@ -532,6 +539,12 @@ fn revokeRelayRoutesOnWriter(st: *EndpointState, peer_id: PeerId, persist_failed
                 if (apply) {
                     cl.io_progress_seq +%= 1;
                     cl.cond.broadcast(st.io);
+                    switch (session.mode) {
+                        .scoped_dialer => |target| if (target.eql(peer_id)) {
+                            st.reactor_wake.signal();
+                        },
+                        .static, .managed_host => {},
+                    }
                 }
             }
         }

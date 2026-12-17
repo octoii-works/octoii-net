@@ -434,6 +434,48 @@ const DialerRunner = struct {
         err: ?anyerror = null,
     };
 
+    fn openOnExistingEndpoint(
+        io: std.Io,
+        ep: *net.Endpoint,
+        target: net.PeerId,
+        host_loop: *HostLoop,
+    ) !struct { conn: net.Connection, stream: net.Stream } {
+        const Ctx = struct {
+            ep: *net.Endpoint,
+            target: net.PeerId,
+            done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            conn: ?net.Connection = null,
+            stream: ?net.Stream = null,
+            err: ?anyerror = null,
+        };
+        var ctx = Ctx{ .ep = ep, .target = target };
+        const th = try std.Thread.spawn(.{}, struct {
+            fn run(c: *Ctx) void {
+                defer c.done.store(true, .release);
+                var conn = c.ep.connectWithOptions(c.target, alpn, .{ .timeout_ms = 5000 }) catch |e| {
+                    c.err = e;
+                    return;
+                };
+                const st = conn.openStream() catch |e| {
+                    conn.close();
+                    c.err = e;
+                    return;
+                };
+                c.conn = conn;
+                c.stream = st;
+            }
+        }.run, .{&ctx});
+
+        const deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + 6 * std.time.ns_per_s;
+        while (!ctx.done.load(.acquire)) {
+            host_loop.stepForMs(15);
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns) break;
+        }
+        th.join();
+        if (ctx.err) |e| return e;
+        return .{ .conn = ctx.conn.?, .stream = ctx.stream.? };
+    }
+
     fn dialAndOpen(
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -730,7 +772,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try expectDialerAttachError(alloc, io, a_id, static_cfg, h1_id.peerId(), error.UnsupportedCapability, "static-dialer-probe");
-    try writeStdoutLine("PASS 1/9 static-only relay rejects managed host and scoped dialer (UnsupportedCapability)\n");
+    try writeStdoutLine("PASS 1/10 static-only relay rejects managed host and scoped dialer (UnsupportedCapability)\n");
 
     // -----------------------------------------------------------------------
     // 2. Managed Host H1 attaches on single HostWaker loop with ZERO contacts.
@@ -785,7 +827,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try expectDialerAttachError(alloc, io, a_id, managed_dialer_cfg, h1_id.peerId(), error.Unauthorized, "a-before-sync");
-    try writeStdoutLine("PASS 2/9 managed host H1 attached empty (gen=1, applied_rev=0, max=2); client A rejected Unauthorized\n");
+    try writeStdoutLine("PASS 2/10 managed host H1 attached empty (gen=1, applied_rev=0, max=2); client A rejected Unauthorized\n");
 
     // -----------------------------------------------------------------------
     // 3. Contact grant != Application ALPN admission.
@@ -868,7 +910,7 @@ pub fn main(init: std.process.Init) !void {
         client_a.ep.deinit();
     };
     try DialerRunner.echoOnce(io, &client_a.stream, "a-hello-1", &host_loop);
-    try writeStdoutLine("PASS 3/9 contact grant != ALPN admission; denied A blocked, admitted A echoed\n");
+    try writeStdoutLine("PASS 3/10 contact grant != ALPN admission; denied A blocked, admitted A echoed\n");
 
     // -----------------------------------------------------------------------
     // 4. Online add B (rev 2, intentionally unsorted [B, A]) + TWO simultaneous
@@ -905,7 +947,7 @@ pub fn main(init: std.process.Init) !void {
     };
     try DialerRunner.echoOnce(io, &client_b1.stream, "b1-msg-1", &host_loop);
     try DialerRunner.echoOnce(io, &client_b2.stream, "b2-msg-1", &host_loop);
-    try writeStdoutLine("PASS 4/9 online add B (rev=2); A uninterrupted and two shared-identity dialers B1+B2 concurrent\n");
+    try writeStdoutLine("PASS 4/10 online add B (rev=2); A uninterrupted and two shared-identity dialers B1+B2 concurrent\n");
 
     // -----------------------------------------------------------------------
     // 5. Online remove A (rev 3 [B]): A's stream MUST break and fresh A fails
@@ -931,7 +973,7 @@ pub fn main(init: std.process.Init) !void {
     // BOTH B1 and B2 streams MUST remain completely uninterrupted!
     try DialerRunner.echoOnce(io, &client_b1.stream, "b1-after-remove-a", &host_loop);
     try DialerRunner.echoOnce(io, &client_b2.stream, "b2-after-remove-a", &host_loop);
-    try writeStdoutLine("PASS 5/9 online remove A (rev=3); A broken & rejected while B1+B2 streams uninterrupted\n");
+    try writeStdoutLine("PASS 5/10 online remove A (rev=3); A broken & rejected while B1+B2 streams uninterrupted\n");
 
     // -----------------------------------------------------------------------
     // 6. Multi-Host isolation (H2 on same Relay) + Static peer S non-bypass.
@@ -955,7 +997,7 @@ pub fn main(init: std.process.Init) !void {
         // Static peer S is in Relay -allow-file, NOT in H1's contacts -> MUST fail Unauthorized on H1!
         try expectDialerAttachError(alloc, io, s_id, managed_dialer_cfg, h1_id.peerId(), error.Unauthorized, "static-s-cannot-bypass-h1");
     }
-    try writeStdoutLine("PASS 6/9 multi-host isolation (B !-> H2) and static -allow non-bypass (S !-> H1)\n");
+    try writeStdoutLine("PASS 6/10 multi-host isolation (B !-> H2) and static -allow non-bypass (S !-> H1)\n");
 
     // -----------------------------------------------------------------------
     // 7. Structured sync rejections (QuotaExceeded, ConflictingRevision,
@@ -1032,7 +1074,7 @@ pub fn main(init: std.process.Init) !void {
     try assertZeroBudgets("client-b2", &client_b2.ep);
     client_b2.ep.deinit();
     b2_closed = true;
-    try writeStdoutLine("PASS 7/9 structured sync errors, idempotency, and cancelOp + reconcile verified\n");
+    try writeStdoutLine("PASS 7/10 structured sync errors, idempotency, and cancelOp + reconcile verified\n");
 
     // -----------------------------------------------------------------------
     // 8. Real standalone `octoii-relay` restart -> generation 2 starts EMPTY
@@ -1077,7 +1119,7 @@ pub fn main(init: std.process.Init) !void {
         client_b3.ep.deinit();
     };
     try DialerRunner.echoOnce(io, &client_b3.stream, "b3-after-restart", &host_loop);
-    try writeStdoutLine("PASS 8/9 relay restart -> gen=2 started empty -> reconciled rev=5 -> B3 echoed with zero admin edits\n");
+    try writeStdoutLine("PASS 8/10 relay restart -> gen=2 started empty -> reconciled rev=5 -> B3 echoed with zero admin edits\n");
 
     // -----------------------------------------------------------------------
     // 9. Local `submitRevokePeer(B)` terminates B3 immediately even BEFORE
@@ -1105,7 +1147,115 @@ pub fn main(init: std.process.Init) !void {
         else => return error.UnexpectedOpResult,
     }
     try expectDialerAttachError(alloc, io, b_id, managed_dialer_cfg, h1_id.peerId(), error.Unauthorized, "b-after-empty-sync");
+    try writeStdoutLine("PASS 9/10 local revoke immediate + empty snapshot rev=6 cleared Relay table; zero leaks\n");
+
+    // -----------------------------------------------------------------------
+    // 10. Post-mount scoped-dialer reconnect lifecycle on real `octoii-relay`:
+    //     Already-online scoped dialer (`reconnect` enabled) -> local
+    //     `revokePeer(H1)` breaks active stream & blocks dials -> explicit
+    //     `enrollPeer(H1)` -> real Relay restart -> H1 reconciles on gen 3 ->
+    //     SAME dialer Endpoint reconnects to gen 2 (NEVER bricks offline!),
+    //     old stream stays terminal, and fresh dial on SAME Endpoint echoes!
+    // -----------------------------------------------------------------------
+    try h1.enrollPeer(b_id.peerId(), &.{});
+    const sync_rev7_op = try h1.submitSyncRelayContacts(7, &.{b_id.peerId()}, .{ .timeout_ms = 4000 });
+    switch (try host_loop.awaitOp(sync_rev7_op, 5000)) {
+        .relay_contacts_synced => |r| {
+            if (r.applied_revision != 7 or r.contact_count != 1) return error.InvalidSyncResult;
+        },
+        .err => |e| return e,
+        else => return error.UnexpectedOpResult,
+    }
+
+    var dialer_reconn_cfg = managed_dialer_cfg;
+    dialer_reconn_cfg.reconnect = .{
+        .initial_ms = 600,
+        .max_ms = 1200,
+        .max_attempts = 15,
+    };
+    var b_reconn = try DialerRunner.dialAndOpen(io, alloc, b_id, dialer_reconn_cfg, h1_id.peerId(), &host_loop);
+    var b_reconn_old_closed = false;
+    defer {
+        if (!b_reconn_old_closed) {
+            b_reconn.stream.close();
+            b_reconn.conn.close();
+        }
+        b_reconn.ep.shutdown();
+        assertZeroBudgets("client-b-reconn", &b_reconn.ep) catch unreachable;
+        b_reconn.ep.deinit();
+    }
+    try DialerRunner.echoOnce(io, &b_reconn.stream, "b-reconn-gen1", &host_loop);
+
+    // Local revoke on the scoped dialer itself: active stream breaks immediately, new dial PeerRevoked.
+    try b_reconn.ep.revokePeer(h1_id.peerId());
+    try DialerRunner.expectStreamBroken(io, &b_reconn.stream, &host_loop);
+    if (b_reconn.ep.connectWithOptions(h1_id.peerId(), alpn, .{ .timeout_ms = 500 })) |c_val| {
+        var c_unexp = c_val;
+        c_unexp.close();
+        return error.ExpectedPeerRevoked;
+    } else |err| {
+        if (err != error.PeerRevoked) {
+            std.debug.print("FAIL [reconn-dial-while-revoked]: got {s}\n", .{@errorName(err)});
+            return error.ExpectedPeerRevoked;
+        }
+    }
+
+    // Explicit re-enrollment on the scoped dialer before Relay restart!
+    try b_reconn.ep.enrollPeer(h1_id.peerId(), &.{});
+
+    // Real standalone `octoii-relay` restart (Host gen 2 -> gen 3, Dialer gen 1 -> gen 2).
+    try writeStdoutLine("CMD:RESTART_MANAGED_RELAY\n");
+    try waitStdinLine("RESTARTED");
+
+    const gen3_st = try host_loop.waitUntilOnlineGen(3, 8000);
+    if (gen3_st.generation != 3) return error.Gen3Expected;
+    const sync_gen3_op = try h1.submitSyncRelayContacts(7, &.{b_id.peerId()}, .{ .timeout_ms = 4000 });
+    switch (try host_loop.awaitOp(sync_gen3_op, 5000)) {
+        .relay_contacts_synced => |r| {
+            if (r.applied_revision != 7 or r.contact_count != 1 or r.listener_generation != 3) return error.InvalidSyncResult;
+        },
+        .err => |e| return e,
+        else => return error.UnexpectedOpResult,
+    }
+
+    // Wait for `b_reconn` to reach `phase == .online` at `generation >= 2` on the SAME Endpoint!
+    {
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 6 * std.time.ns_per_s;
+        while (true) {
+            host_loop.stepForMs(15);
+            const st = b_reconn.ep.relayStatus() orelse return error.MissingRelayStatus;
+            if (st.phase == .online and st.generation >= 2) break;
+            if (st.phase == .offline) {
+                std.debug.print(
+                    "FAIL [b-reconn-bricked-offline]: phase=offline gen={d} attempts={d} last_err={s}\n",
+                    .{ st.generation, st.attempts, if (st.last_error) |e| @errorName(e) else "none" },
+                );
+                return error.DialerBrickedOffline;
+            }
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) {
+                std.debug.print(
+                    "FAIL [b-reconn-timeout]: phase={s} gen={d} attempts={d} last_err={s}\n",
+                    .{ @tagName(st.phase), st.generation, st.attempts, if (st.last_error) |e| @errorName(e) else "none" },
+                );
+                return error.DeadlineExceeded;
+            }
+        }
+    }
+
+    // Old pre-revocation stream MUST remain terminal (NEVER resurrected across re-enroll + gen 2)!
+    try DialerRunner.expectStreamBroken(io, &b_reconn.stream, &host_loop);
+    b_reconn.stream.close();
+    b_reconn.conn.close();
+    b_reconn_old_closed = true;
+
+    // Fresh dial on the EXACT SAME Endpoint succeeds cleanly on gen 2!
+    var b_fresh = try DialerRunner.openOnExistingEndpoint(io, &b_reconn.ep, h1_id.peerId(), &host_loop);
+    defer {
+        b_fresh.stream.close();
+        b_fresh.conn.close();
+    }
+    try DialerRunner.echoOnce(io, &b_fresh.stream, "b-reconn-gen2-fresh", &host_loop);
 
     host_loop.closeAllHandles();
-    try writeStdoutLine("PASS 9/9 local revoke immediate + empty snapshot rev=6 cleared Relay table; zero leaks\n");
+    try writeStdoutLine("PASS 10/10 online scoped dialer revoke -> enroll -> Relay restart -> gen=2 reconnect + fresh dial verified\n");
 }
