@@ -24,6 +24,18 @@ For independent codec tests, let `K` be the 32 bytes from `00` through `1f` in a
 
 Both the Go Relay and Zig SDK codecs are verified against these exact fixed bytes, including zero route IDs, the exact `65,495`-byte maximum payload (`65,536`-byte binary frame), empty and oversized (`65,496`-byte) payloads, malformed and legacy draft lengths, and incorrect directions (`0x02` rejected on client decode; `0x01`/`0x03`/`0x04` rejected on Relay ingest). Subprotocol negotiation is verified independently of payload decoding, because the identical framing layout cannot distinguish a negotiated version on its own.
 
+For `octoii-relay-control.v1`, let `Q` be the eight-byte big-endian request identifier `00 00 00 00 00 00 00 07`, `L` be the eight-byte big-endian listener lease identifier `00 00 00 00 00 00 00 0a`, `V` be the eight-byte big-endian revision `00 00 00 00 00 00 00 03`, and `N` be the 32 bytes from `a0` through `bf` in ascending order:
+
+| Control Message | Bytes | Length |
+| --- | --- | ---: |
+| `0x10` (`CTRL_HELLO`, flags=`0x00000003`, max_contacts=`64`, nonce=`N`) | `10 00 00 00 03 00 00 00 40 N` | 41 |
+| `0x11` (`CTRL_BOUND`, lease=`L`) | `11 L` | 9 |
+| `0x12` (`CTRL_SYNC_CONTACTS`, req=`Q`, lease=`L`, rev=`V`, count=`1`, contact=`K`) | `12 Q L V 00 01 K` | 59 |
+| `0x13` (`CTRL_SYNC_ACK`, req=`Q`, lease=`L`, applied_rev=`V`, count=`1`) | `13 Q L V 00 01` | 27 |
+| `0x14` (`CTRL_ERROR`, req=`Q`, lease=`L`, rev=`V`, code=`0x0004` conflicting revision) | `14 Q L V 00 04` | 27 |
+
+Every mutation (`0x12`) carries a strictly positive monotonic `request_id(8 BE)` echoed verbatim in both `0x13 CTRL_SYNC_ACK` and `0x14 CTRL_ERROR` (including `0x0007` rate-limited responses). Control receivers never match wildcard zero request IDs, and reject responses from stale local WSS generations even if a restarted Relay assigns the same numeric `listener_lease_id`.
+
 ## 1. Blind Relay Design Principle
 
 When direct UDP connectivity is blocked by NATs or restrictive firewalls, Octoii Net endpoints can exchange encrypted QUIC datagrams through a self-hosted WebSocket-over-TLS (`wss://`) Relay (`octoii-relay`).
@@ -103,8 +115,11 @@ At least one allowed peer key is required; `-tls-cert` and `-tls-key` are mandat
 | `-path` | `/relay` | HTTP URL path mounting the WebSocket Relay handler. |
 | `-tls-cert` | *(required)* | Server TLS certificate PEM file. |
 | `-tls-key` | *(required)* | Server TLS private key PEM file. |
-| `-allow-file` | *(optional)* | File listing allowed 64-hex Ed25519 `PeerId` keys (one per line). |
-| `-allow` | *(repeatable)* | Inline allowed 64-hex Ed25519 `PeerId` key. |
+| `-allow-file` | *(optional)* | File listing statically allowed 64-hex Ed25519 `PeerId` keys (one per line). |
+| `-allow` | *(repeatable)* | Inline statically allowed 64-hex Ed25519 `PeerId` key. |
+| `-managed-host-file` | *(optional)* | File listing operator-authorized Host 64-hex Ed25519 `PeerId` keys permitted to manage contacts via `octoii-relay-control.v1`. |
+| `-managed-host` | *(repeatable)* | Inline operator-authorized managed Host 64-hex Ed25519 `PeerId` key. |
+| `-max-managed-contacts-per-host` | `1024` | Hard per-Host contact ceiling enforced on `0x12 CTRL_SYNC_CONTACTS` (clamped to protocol wire maximum `1024`). |
 | `-max-pending-upgrades` | `64` | Concurrent pending WebSocket upgrade limit (released immediately after upgrade). |
 | `-max-live-peers` | `1024` | Maximum concurrent live sessions across the Relay. |
 | `-max-sessions-per-peer` | `16` | Maximum concurrent sessions per `PeerId`. |
@@ -119,7 +134,7 @@ At least one allowed peer key is required; `-tls-cert` and `-tls-key` are mandat
 
 ### 3.3 Embedding the Go `relay` Package
 
-Go services can embed the Relay directly via `relay.NewWithConfig(relay.Config{ ... })`, configuring `AllowedPeers`, optional `AllowRoute(src, dst) bool`, rate/queue limits, and mounting the returned HTTP handler on a TLS 1.3 `http.Server` requesting client certificates (`tls.RequireAnyClientCert`, because the handler performs direct Ed25519 leaf verification rather than CA chain verification). Call `Shutdown(ctx)` to drain active sessions cleanly.
+Go services can embed the Relay directly via `relay.NewWithConfig(relay.Config{ ... })`, configuring `AllowedPeers`, `ManagedHosts`, `MaxManagedContactsPerHost`, optional `AllowRoute(src, dst) bool`, rate/queue limits, and mounting the returned HTTP handler on a TLS 1.3 `http.Server` requesting client certificates (`tls.RequireAnyClientCert`, because the handler performs direct Ed25519 leaf verification rather than CA chain verification). Operators can revoke a managed Host at runtime via `RevokeManagedHost(hostKey)`, immediately closing its control channel, listener lease, and scoped contact sessions. Call `Shutdown(ctx)` to drain active sessions cleanly.
 
 ### 3.4 Operational Diagnostics
 
@@ -209,41 +224,38 @@ Applications that explicitly enable LAN or NAT-traversal ICE must configure:
 
 ## Host-managed contact permissions
 
-**Proposal for 0.5.0.** A self-hosted operator provisions one Host identity on one Relay. The Host application then manages its own contacts without administrator edits, a Relay restart, an application-specific relay or a hosted account. The end-to-end feature is under development.
+**Status (0.5.0 slice F1 implemented; slice F2 planned).** A self-hosted operator provisions one Host identity on one Relay (`-managed-host` / `-managed-host-file`). The Host application then manages its own contacts without administrator edits, a Relay restart, an application-specific relay or a hosted account. First-contact invitations and targeted repair (slice F2) remain reserved (`X-Octoii-Relay-Invite-Claim` returns `501 Not Implemented` and capability bit `1 << 2` is unset in F1).
 
 ### Separate three kinds of access
 
 | Case | Registration and forwarding | Host responsibility |
 | --- | --- | --- |
-| Operator-provisioned contacts | The operator lists known identities. The optional route filter only narrows access. | Attach a nonempty fixed peer set. Updating address hints cannot add a Relay slot. |
-| Managed contacts, first 0.5.0 slice | An operator grants a Host the right to manage contact with itself. Start with one stable listener and zero contacts. | Restore approved peers from durable application state and reconcile changes on the live endpoint. |
-| First contact, second 0.5.0 slice | A bounded invitation permits a temporary dialer to reach one Host. The Relay cannot inspect the inner service protocol. | Verify the authenticated identity and invitation, obtain explicit local approval and persist it before enabling service. |
+| Operator-provisioned contacts | The operator lists known identities (`-allow` / `-allow-file`). The optional route filter only narrows access. | Attach a nonempty fixed peer set. Updating address hints cannot add a Relay slot. |
+| Managed contacts, first 0.5.0 slice (**Implemented**) | An operator grants a Host (`-managed-host` / `-managed-host-file`) the right to manage contact with itself. Starts with one stable listener and zero contacts (`applied_revision = 0`). | Restore approved peers from durable application state and reconcile changes on the live endpoint without rebuilding it. |
+| First contact, second 0.5.0 slice (**Planned**) | A bounded invitation permits a temporary dialer to reach one Host. The Relay cannot inspect the inner service protocol. | Verify the authenticated identity and invitation, obtain explicit local approval and persist it before enabling service. |
 
-Operator policy sets Host quotas for contacts, invitations, attempts, sessions, queued bytes and rates. Operator withdrawal overrides all Host grants. Derive the managed namespace from the authenticated Host and its current listener lease. A grant cannot authorize a listener registration, another Host or transit between clients. Check the destination on every forward, including calls from statically registered peers. Preserve exact return leases and aggregate per-identity limits. Never union a temporary grant with a broader route.
+Operator policy sets Host quotas for contacts (`-max-managed-contacts-per-host`), sessions, queued bytes and rates. Operator withdrawal (`RevokeManagedHost`) overrides all Host grants. Derive the managed namespace from the authenticated Host and its current listener lease. A grant cannot authorize a listener registration, another Host or transit between clients. Check the destination on every forward, including calls from statically registered peers (`-allow` peers cannot bypass a managed Host's contact table). Preserve exact return leases and aggregate per-identity limits. Never union a temporary grant with a broader route.
 
-### Registration and invitation exchange
+### Registration and control exchange
 
-Negotiate `octoii-relay-control.v1` explicitly on the same Relay service as `octoii-relay.v1`. A deployment must support both the control exchange and scoped dialer registration before enabling this mode. Fail explicitly against a static-only deployment. Never try a less restrictive registration. The control exchange owns no second stable listener.
+Negotiate `octoii-relay-control.v1` explicitly on the same Relay service as `octoii-relay.v1`. A deployment must advertise both the managed-contacts (`1 << 0`) and scoped-dialer (`1 << 1`) capability bits in `0x10 CTRL_HELLO` and echo `X-Octoii-Relay-Scope: <target_hex>` on `101 Switching Protocols` for every `X-Octoii-Relay-Target: <target_hex>` dialer upgrade. Clients fail closed with `error.UnsupportedCapability` against a static-only deployment or missing/mismatched scope header, and never retry with a less restrictive registration. The control exchange owns no second stable listener.
 
-1. The operator authorizes a Host public key. The Host authenticates the control channel with mutual TLS and obtains a short-lived, single-use binding nonce. Present the nonce on the listener upgrade under the same authenticated key. Bind the control channel to the resulting unique listener lease before accepting mutations. The Relay starts with no contact grants. Both peers independently verify the configured Relay TLS identity.
-2. The Host opens a short, single-use window. Net registers a random contact capability verifier, target Host, expiry, limits and optional repair target. The application shares the corresponding secret out of band alongside the expected Host identity and contact hints. Keep the application pairing proof independent. Neither secret belongs in a public address, URL, diagnostic or persistent contact entry.
-3. An unknown device proves possession of its own key via mutual TLS and presents the contact capability over that protected registration exchange. The Relay atomically checks the window, binds the claim to the authenticated device and current Host lease, and consumes it. A failed or abandoned claim requires a new invitation. Reject a wrong target or repair identity before consuming the claim. Rate-limit pending claims before allocating route state.
-4. Before forwarding, the Relay informs the Host of the device, nonzero route ID, grant kind, invitation ID and lease generation. Wait for acknowledgement that the Host installed that exact route. A control disconnect, missing acknowledgement or stale generation cannot turn an unknown route into an ordinary contact. The Host matches the inner QUIC identity and admits only the configured pairing protocol on a temporary route. Enforce this again at publication. Forbid direct promotion and ordinary service on this route.
-5. The application verifies a fresh exchange and obtains local approval. Persist the decision before requesting a normal grant. End the temporary route on approval, denial, expiry or cancellation. A durable approval may be waiting for synchronization. Only a fresh normal dial can start service after synchronization and application admission. A lost receipt never triggers automatic execution replay.
-
-A known client reconnects with its persistent identity and target Host using scoped dialer registration. It needs no invitation. A Host may have multiple simultaneous dialers with the same identity. An invitation ending must not close their independent approved routes.
+1. The operator authorizes a Host public key (`ManagedHosts`). The Host authenticates `octoii-relay-control.v1` with mutual TLS and receives `0x10 CTRL_HELLO` containing capability flags, `max_contacts`, and a 32-byte single-use binding nonce. The Host presents `X-Octoii-Relay-Control-Bind: <64-hex nonce>` on its `octoii-relay.v1` `listener` upgrade under the same authenticated key. The Relay binds the control channel to the resulting unique `listener_lease_id`, sends `0x11 CTRL_BOUND`, and starts with zero contact grants (`applied_revision = 0`).
+2. The Host submits bounded, canonically sorted ascending contact snapshots via `0x12 CTRL_SYNC_CONTACTS(request_id, listener_lease_id, revision, count, peer_ids...)` and receives `0x13 CTRL_SYNC_ACK` or structured `0x14 CTRL_ERROR` (`not_bound`, `lease_mismatch`, `stale_revision`, `conflicting_revision`, `quota_exceeded`, `invalid_contact`, `rate_limited`) carrying the exact echoed `request_id`.
+3. A known client reconnects with its persistent Ed25519 identity and target Host via `X-Octoii-Relay-Target: <host_hex>` (`attachRelayDialer` / `submitAttachRelayDialer`), requiring exact `X-Octoii-Relay-Scope: <host_hex>` confirmation on HTTP `101`. Multiple simultaneous dialers sharing the same client identity coexist cleanly on independent ephemeral `route_id`s.
+4. *(Planned for second 0.5.0 slice — F2)* Short-lived single-use invitations (`X-Octoii-Relay-Invite-Claim`) will permit an unknown device or targeted revoked device to reach a dedicated pairing admission context on the same listener without ever promoting to direct UDP or ordinary service before durable local approval.
 
 ### Endpoint operations and recovery
 
-The following are proposed operations, with names subject to implementation review. Use existing cancellable operation IDs, bounded completions and host wakes. No host-loop call waits for a remote acknowledgement.
+All F1 operations execute on the single per-Endpoint Reactor using existing cancellable `OpId` handles, bounded completions, and `HostWaker` notifications, with matching synchronous helpers for simple callers. No host-loop call waits for a remote acknowledgement.
 
-| Operation | Contract |
+| Operation | Status & Contract |
 | --- | --- |
-| `submitAttachRelayHost(config)` | Attach once with no peer tuples. Report missing capability or a duplicate listener explicitly. |
-| `submitSyncRelayContacts(revision, contacts)` | Reconcile a bounded desired set, including the empty set. Apply only the difference. Preserve unchanged leases and active streams. Removing contact removes Relay reachability. |
-| `submitOpenRelayInvite(options)` / `submitCloseRelayInvite(id)` | Bind the window to a pairing protocol, deadline and optional revoked target. Close pending claims and admitted pairing streams for this window only. |
-| `submitAttachRelayDialer(config, target, claim?)` | Bind one dialer to a verified target. Omit the claim for a previously approved contact. Continue through ordinary application dialing. |
-| `relayStatus()` and a synchronization completion | Report listener generation, desired and applied revisions, pending work and last failure. Online alone does not imply that grants are current. |
+| `attachRelayHost(config)` / `submitAttachRelayHost(config)` | **Implemented (F1).** Attach once as a managed Host with zero peer tuples and zero initial contacts. Reports missing capability (`error.UnsupportedCapability`), unauthorized Host (`error.Unauthorized`), or duplicate listener (`error.RelayAlreadyAttached` / conflict) explicitly. Composes cleanly with `PathPolicy{ .allow_direct = false, .required_interface = ... }`. |
+| `syncRelayContacts(revision, contacts, opts)` / `submitSyncRelayContacts(revision, contacts, opts)` | **Implemented (F1).** Reconcile a bounded desired contact snapshot (including the empty set `&.{}`) on the live endpoint. Preserves unchanged contacts and active streams; removing a contact prunes only that contact's ephemeral routes and revokes its Relay reachability. Returns `RelayContactsSyncResult` or structured errors (`InvalidRevision`, `StaleRevision`, `ConflictingRevision`, `QuotaExceeded`, `InvalidContact`, `SyncInProgress`, `RelayNotAttached`, `Canceled`, `DeadlineExceeded`). |
+| `attachRelayDialer(config, target)` / `submitAttachRelayDialer(config, target)` | **Implemented (F1).** Bind one scoped dialer to a verified target Host (`X-Octoii-Relay-Target` + mandatory `X-Octoii-Relay-Scope` echo). Rejects static-only relays with `error.UnsupportedCapability` and ungranted peers with `error.Unauthorized`. Continues through ordinary `connect*` / `submitConnect*`. |
+| `relayStatus()` (`RelayStatus.managed_contacts: ?ManagedContactStatus`) | **Implemented (F1).** Reports `listener_generation`, `bound_lease_id`, `max_contacts`, `desired_revision`, `desired_count`, `applied_revision`, `applied_count`, `sync_pending`, `remote_outcome_unknown`, `last_failure` (`RelayContactFailure`), and `isSynchronized()`. `phase == .online` alone never implies that grants are synchronized. |
+| `submitOpenRelayInvite(options)` / `submitCloseRelayInvite(id)` | **Planned (F2).** Bind an invitation window to a pairing protocol, deadline and optional revoked target; close pending claims and admitted pairing streams for that window only. |
 
 Use a bounded snapshot first. A stale revision cannot overwrite a newer one. Repeating an identical revision and content is idempotent. Reject conflicting content at the same revision. Acknowledgements include the listener generation and revision. A new generation starts unsynchronized, even when the desired revision is unchanged. Rebuild from the Host's durable set and invalidate old invitations. Scope grants to the live lease, expire them on control loss and deny new managed traffic until reconciled. Cancellation after dispatch can leave the remote outcome unknown. Reconcile before reporting success. Local denial takes effect independently of remote availability.
 
