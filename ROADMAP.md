@@ -10,7 +10,7 @@ An operator provisions a Host once. The application on that Host manages subsequ
 
 ### F1 · Manage known contacts on a running Host
 
-1. Specify negotiation and bounded control messages independently of the existing Relay v1 data frames. Keep static deployments working. Require an explicit capability for managed mode and reject unsupported configurations before forwarding.
+1. Define one current contract for data and control. Keep both protocol identifiers at v1. Update the Zig and Go implementations, consumers and golden vectors together. Use the same forwarding checks for operator-provisioned and Host-managed contacts. Require an explicit capability for managed mode and reject unsupported configurations before forwarding.
 2. Start a single stable listener with zero contacts. Apply a versioned snapshot, add a second device and remove the first while the second keeps its stream. Test two Host identities on one Relay and concurrent dialers sharing a device identity. Verify that operator limits and target scope apply to every route.
 3. Expose desired and applied revisions separately from transport connectivity. Exercise a lost acknowledgement, conflicting revisions, cancellation and restarts. Start each listener generation empty and restore it from the application's durable contacts. Reject stale results. Verify these transitions in replay and with an independent Relay process.
 
@@ -78,16 +78,16 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 | H · 0.7.0 | Offer opt-in nearby discovery | Opening a pairing window lets a nearby device discover a candidate. Closing it stops the associated announcements. Discovery alone never approves a peer. |
 | I · 0.7.0 | Connect an existing service | Reach a single authorized TCP service from an unmodified client. Verify destination binding, local caller isolation, backpressure and revocation. Use those results to decide whether local clients need a shared process (Octoii Net Daemon). |
 | 0.8.0 | Evaluate Zig Relay and C ABI | Require cross-implementation parity, rollback and explicit ownership across the ABI. |
-| 0.9.0 | Stabilize compatibility | Rehearse upgrades, publish compatibility guarantees and resolve performance regressions. |
+| 0.9.0 | Qualify coordinated upgrades | Rehearse matched upgrades and rollbacks, document deployment requirements and resolve performance regressions. |
 | J · Future | Add optional Control Plane integration | Resolve a service name to an expected identity and permitted routes. Reject stale authorization and silent identity replacement. Show that an independently configured local deployment still works without a hosted account. |
 
 ### 0.3.0 regression checks
 
 Verify [endpoint progress under ordinary load](rfcs/0009-deterministic-protocol-core.md#s2-follow-up-endpoint-progress-under-ordinary-load-p0). Saturate ordinary operations on a bulk connection. A separate connection on the same endpoint must still accept a stream, classify its first request and return a short reply. Cancellation and close must progress. Returning capacity must restore eligible work without polling or unrelated traffic. Test each resource separately before combining them.
 
-### S2.2 · Establish the first Relay wire baseline
+### Relay contract
 
-The Zig client and Go server now use [Relay v1](rfcs/0004-relay-and-path-selection.md#relay-v1-transition-for-030). Verify the shared wire vectors, deliberate rejection of draft clients and servers, and a coordinated upgrade or rollback. Keep independent version numbers for the software and each protocol.
+Keep a single [Relay v1 contract](rfcs/0004-relay-and-path-selection.md#relay-v1-contract). Replace superseded encodings and APIs in the same change as their consumers. Verify rejection of incomplete or ambiguous requests and rehearse coordinated upgrades and rollbacks.
 
 ## Long-term transport work
 
@@ -101,6 +101,6 @@ The [long-term architecture](rfcs/0008-long-term-architecture.md) targets a Zig 
 
 ## What would justify 1.0?
 
-An application can upgrade using documented API and wire compatibility rules. Operators can reproduce a release, identify supported platforms and diagnose failed connections. Physical network tests establish the recovery limits. Developers can choose embedding or independent processes without inheriting a mandatory hosted service.
+Operators can deploy and roll back matching builds using documented API and wire contracts. Operators can reproduce a release, identify supported platforms and diagnose failed connections. Physical network tests establish the recovery limits. Developers can choose embedding or independent processes without inheriting a mandatory hosted service.
 
 Keep [library evaluation](rfcs/0007-reactor-library-evaluation.md) tied to measured problems. Reconsider platform I/O when maintenance costs justify it, ICE ownership before promising strict egress controls, and QUIC backends only after identifying a transport bottleneck. A dependency change must preserve [reactor ownership](rfcs/0006-endpoint-reactor.md) and pass the same application tests.

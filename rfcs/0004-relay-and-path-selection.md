@@ -6,11 +6,11 @@
 
 ---
 
-## Relay v1 transition for 0.3.0
+## Relay v1 contract
 
-**Implemented for 0.3.0 (breaking cutover from 0.2.0 drafts).** The sole wire profile is now `octoii-relay.v1`. It establishes the first numbered Relay wire baseline, retaining the 8-byte `route_id` framing and single-listener / multi-dialer role semantics under an explicitly negotiated WebSocket subprotocol. Draft protocol selection (`RelayProtocol` and `RelayConfig.protocol`) and all dual-protocol server/client branches have been removed. Both client and server strictly reject missing, ambiguous, mixed, duplicate, legacy draft (`octoii-relay.draft1` / `octoii-relay.draft2`), or unknown protocol selections without automatic fallback.
+The WebSocket subprotocols `octoii-relay.v1` and `octoii-relay-control.v1` identify data and contact control respectively. Both identifiers stay fixed through breaking changes. Each has one current encoding. A software release may change fields, validation rules, configuration and APIs in place. Change both implementations, public examples and shared vectors together. Remove superseded code without aliases, legacy decoders, compatibility switches or automatic downgrade.
 
-A registration has exactly one role (`listener` or `dialer`). Each identity may hold one stable listener (`route_id = 0`) and multiple temporary dialer leases (`route_id >= 1`). Authenticated sender stamping, exact lease-bound return-route authorization, shared per-identity quotas, and WSS session-generation fencing remain strictly enforced. A fresh listener registration never inherits an old return grant. Validated direct paths survive Relay outages, and operations are never automatically replayed across a Relay restart.
+Deploy and roll back matching builds together. An identical v1 token alone cannot distinguish incompatible builds. Validate required capabilities, message shape and target scope before granting access. Reject missing, ambiguous or unsupported requirements. Never reinterpret a failed scoped request as unrestricted access. The same authorization checks apply regardless of how an operator provisions a contact.
 
 For independent codec tests, let `K` be the 32 bytes from `00` through `1f` in ascending order and `R` be the eight bytes `01 02 03 04 05 06 07 08`. Concatenation below is bytewise. These vectors exclude WebSocket framing and masking.
 
@@ -23,13 +23,6 @@ For independent codec tests, let `K` be the 32 bytes from `00` through `1f` in a
 | Unavailable | `04 K R` | 41 |
 
 Both the Go Relay and Zig SDK codecs are verified against these exact fixed bytes, including zero route IDs, the exact `65,495`-byte maximum payload (`65,536`-byte binary frame), empty and oversized (`65,496`-byte) payloads, malformed and legacy draft lengths, and incorrect directions (`0x02` rejected on client decode; `0x01`/`0x03`/`0x04` rejected on Relay ingest). Subprotocol negotiation is verified independently of payload decoding, because the identical framing layout cannot distinguish a negotiated version on its own.
-
-**Coordinated upgrade, rollback, and independent versioning:**
-
-- Upgrade the `octoii-relay` server and its SDK clients as a coordinated set. Legacy `0.1.0` / `0.2.0` draft clients cannot negotiate with an `octoii-relay.v1` server (rejected with HTTP `400 Bad Request`), and `0.3.0` `octoii-relay.v1` clients reject legacy draft servers (`error.UpgradeRejected`).
-- For a staged migration across deployments, run the `octoii-relay.v1` Relay on a separate service address from the legacy draft cohort and cut clients over by cohort.
-- To roll back, revert both the Relay binary and its client cohort together.
-- Software releases (`0.1.0`, `0.2.0`, `0.3.0`) and wire protocol identifiers (`octoii-relay.v1`) are versioned independently: historical `0.1.0` and `0.2.0` releases retain their original draft identifiers, while `PeerAddress` tickets, ICE control messages, direct probe tags, TLS exporter labels, application ALPNs, and external standards keep their own independent owners and versions. Future incompatible Relay wire extensions require a distinct negotiated subprotocol identifier.
 
 ## 1. Blind Relay Design Principle
 
@@ -212,17 +205,17 @@ Applications that explicitly enable LAN or NAT-traversal ICE must configure:
 - **`prflx` compatibility exception**: Peer-reflexive (`typ prflx`) selected candidates are rejected unless their normalized IP and port **exact-match** an already-negotiated, policy-allowed `srflx` candidate (a project-specific compatibility rule for NAT hairpins/symmetric observations, not a blanket `prflx` allowance).
 - **Upstream `libjuice` caveat**: While the SDK filters SDP exchange and fails closed before installing data paths, `libjuice` performs its own internal STUN connectivity checks on the bound socket during negotiation. Callers must therefore bind only to explicitly authorized interfaces and pass only explicitly authorized STUN targets.
 - **Protocol opt-out**: Any protocol registered with `ProtocolConfig.allow_direct_ice = false` is excluded from ICE direct routes even if the remote peer has an ICE-enabled route.
-- **VPN and multi-homed hosts**: Strict OS-level interface pinning and VPN-route-aware automatic interface selection are not yet shipped ([RFC-0005](0005-verification-and-roadmap.md#4-evolution-roadmap-and-acceptance-gates)).
+- **VPN and multi-homed hosts**: Explicit interface binding is experimental on Darwin and Linux. Automatic VPN interface selection remains future work ([RFC-0005](0005-verification-and-roadmap.md#4-evolution-roadmap-and-acceptance-gates)).
 
 ## Host-managed contact permissions
 
-**Proposal for 0.5.0.** A self-hosted operator provisions one Host identity on one Relay. The Host application then manages its own contacts without administrator edits, a Relay restart, an application-specific relay or a hosted account. This section describes a future capability. The static registration rules above still apply to 0.3.0.
+**Proposal for 0.5.0.** A self-hosted operator provisions one Host identity on one Relay. The Host application then manages its own contacts without administrator edits, a Relay restart, an application-specific relay or a hosted account. The end-to-end feature is under development.
 
 ### Separate three kinds of access
 
 | Case | Registration and forwarding | Host responsibility |
 | --- | --- | --- |
-| Static, available in 0.3.0 | The operator lists known identities. The optional route filter only narrows access. | Attach a nonempty fixed peer set. Updating address hints cannot add a Relay slot. |
+| Operator-provisioned contacts | The operator lists known identities. The optional route filter only narrows access. | Attach a nonempty fixed peer set. Updating address hints cannot add a Relay slot. |
 | Managed contacts, first 0.5.0 slice | An operator grants a Host the right to manage contact with itself. Start with one stable listener and zero contacts. | Restore approved peers from durable application state and reconcile changes on the live endpoint. |
 | First contact, second 0.5.0 slice | A bounded invitation permits a temporary dialer to reach one Host. The Relay cannot inspect the inner service protocol. | Verify the authenticated identity and invitation, obtain explicit local approval and persist it before enabling service. |
 
@@ -230,7 +223,7 @@ Operator policy sets Host quotas for contacts, invitations, attempts, sessions, 
 
 ### Registration and invitation exchange
 
-Keep the four `octoii-relay.v1` data messages unchanged. Add an explicitly negotiated, separately versioned contact-control capability on the same Relay service. A deployment must support both the control exchange and scoped dialer registration before enabling this mode. Fail explicitly against a static-only deployment. Never try a less restrictive registration. The control exchange owns no second stable listener.
+Negotiate `octoii-relay-control.v1` explicitly on the same Relay service as `octoii-relay.v1`. A deployment must support both the control exchange and scoped dialer registration before enabling this mode. Fail explicitly against a static-only deployment. Never try a less restrictive registration. The control exchange owns no second stable listener.
 
 1. The operator authorizes a Host public key. The Host authenticates the control channel with mutual TLS and obtains a short-lived, single-use binding nonce. Present the nonce on the listener upgrade under the same authenticated key. Bind the control channel to the resulting unique listener lease before accepting mutations. The Relay starts with no contact grants. Both peers independently verify the configured Relay TLS identity.
 2. The Host opens a short, single-use window. Net registers a random contact capability verifier, target Host, expiry, limits and optional repair target. The application shares the corresponding secret out of band alongside the expected Host identity and contact hints. Keep the application pairing proof independent. Neither secret belongs in a public address, URL, diagnostic or persistent contact entry.
