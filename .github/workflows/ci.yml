@@ -46,11 +46,11 @@ jobs:
         shell: bash
         run: |
           source experiments/release/deps.env
-          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "go_tested=${GO_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - name: Verify Go modules, vet, race tests, and 2x reproducible builds (native + linux/amd64 + linux/arm64)
@@ -108,7 +108,7 @@ jobs:
         run: |
           source experiments/release/deps.env
           echo "zig_version=${ZIG_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "go_tested=${GO_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -116,7 +116,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - uses: ./.github/actions/macos-openssl
@@ -139,7 +139,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash experiments/release/rehearsal.sh --openssl-prefix "$OCTOII_SSL_PREFIX"
+          bash experiments/release/rehearsal.sh --openssl-prefix "$OCTOII_SSL_PREFIX" --with-cloudflare
           bash experiments/linux/run.sh --self-test
           bash experiments/linux/vz_arm64.sh --self-test
 
@@ -159,7 +159,7 @@ jobs:
           source experiments/release/deps.env
           {
             echo "zig_version=${ZIG_TESTED_VERSION}"
-            echo "go_min=${GO_MIN_VERSION}"
+            echo "go_tested=${GO_TESTED_VERSION}"
             echo "openssl_version=${OPENSSL_VERSION}"
             echo "openssl_sha256=${OPENSSL_SHA256}"
           } >> "$GITHUB_OUTPUT"
@@ -170,7 +170,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - name: Cache pinned OpenSSL 3.5+ build (lib64 layout)
@@ -188,6 +188,22 @@ jobs:
             --build-openssl \
             --openssl-libdir lib64 \
             --openssl-out "${RUNNER_TEMP}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+
+      - name: Verify optional Worker locally with the Zig client
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          CLOUDFLARE_CF_FETCH_ENABLED: "false"
+          WRANGLER_HIDE_BANNER: "true"
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd experiments/cloudflare && npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run check)
+          zig build exp-cloudflare-relay -Doptimize=ReleaseSafe -j2 \
+            -Dopenssl-prefix="${RUNNER_TEMP}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64"
 
   # ---------------------------------------------------------------------------
   # Heavier optional checks (weekly schedule or manual workflow_dispatch)
@@ -209,7 +225,7 @@ jobs:
           source experiments/release/deps.env
           {
             echo "zig_version=${ZIG_TESTED_VERSION}"
-            echo "go_min=${GO_MIN_VERSION}"
+            echo "go_tested=${GO_TESTED_VERSION}"
             echo "libjuice_version=${LIBJUICE_VERSION}"
           } >> "$GITHUB_OUTPUT"
 
@@ -219,7 +235,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - uses: ./.github/actions/macos-openssl
@@ -252,7 +268,7 @@ jobs:
         run: |
           source experiments/release/deps.env
           echo "zig_version=${ZIG_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "go_min=${GO_MIN_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "go_tested=${GO_TESTED_VERSION}" >> "$GITHUB_OUTPUT"
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -260,7 +276,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - uses: ./.github/actions/macos-openssl
@@ -299,7 +315,7 @@ jobs:
           source experiments/release/deps.env
           {
             echo "zig_version=${ZIG_TESTED_VERSION}"
-            echo "go_min=${GO_MIN_VERSION}"
+            echo "go_tested=${GO_TESTED_VERSION}"
             echo "openssl_version=${OPENSSL_VERSION}"
             echo "openssl_sha256=${OPENSSL_SHA256}"
           } >> "$GITHUB_OUTPUT"
@@ -310,7 +326,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ">=${{ steps.deps.outputs.go_min }}.0"
+          go-version: "${{ steps.deps.outputs.go_tested }}"
           cache-dependency-path: relay/go.sum
 
       - name: Cache pinned OpenSSL 3.5+ build (${{ matrix.arch }} ${{ matrix.libdir }})
