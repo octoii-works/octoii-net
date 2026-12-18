@@ -52,6 +52,8 @@ pub const StreamState = struct {
     /// Intrusive lock-free Treiber stack link for deferred host-side `drainEvents` close handoff.
     deferred_close_next: ?*StreamState = null,
     deferred_close_queued: std.atomic.Value(bool) = .init(false),
+    /// Test-only hook signalled when a synchronous writer parks in `waitWriteCondLocked`.
+    test_write_wait_ev: if (@import("builtin").is_test) ?*std.Io.Event else void = if (@import("builtin").is_test) null else {},
 
     pub fn staleIceLocked(self: *StreamState) bool {
         const epoch = self.ice_epoch orelse return false;
@@ -226,6 +228,7 @@ pub const Stream = struct {
                 if (st.closed_local) return error.StreamClosed;
                 if (st.write_reset_local) return error.StreamReset;
                 if (st.write_concluded) return error.StreamClosed;
+                if (@import("builtin").is_test) if (st.test_write_wait_ev) |ev| ev.set(ep.io);
                 try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
             }
             st.write_in_progress = true;
@@ -396,6 +399,7 @@ pub const Stream = struct {
                     if (st.write_concluded) return error.StreamClosed;
                     if (cs.owner.ioProgressSeqLocked() != before_seq) continue;
                     // Backpressure: wait for ACKs/flow-control credit, cancellation, or deadline.
+                    if (@import("builtin").is_test) if (st.test_write_wait_ev) |ev| ev.set(ep.io);
                     try waitWriteCondLocked(ep, cs, m, deadline_ns, cancel);
                 },
             }

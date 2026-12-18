@@ -6447,12 +6447,10 @@ test "D1-B1: submitWrite bounded single-write (<=16KiB & small quota), empty-sli
             var evs: [8]endpoint.EndpointEvent = undefined;
             const dl = std.Io.Clock.awake.now(my_io).nanoseconds + timeout_ms * std.time.ns_per_ms;
             while (true) {
-                const dr = ep.drainEvents(&evs);
+                const dr = try testDrainWait(ep, &evs, dl);
                 for (evs[0..dr.count]) |ev| {
                     if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
                 }
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                try my_io.sleep(.fromMilliseconds(1), .awake);
             }
         }
     }.wait;
@@ -6948,6 +6946,10 @@ test "D1: sync writeWithOptions forced-parked cancel under pinned queue ceiling 
     const WriteRes = union(enum) { pending, written: usize, err: anyerror };
     var tok: CancelToken = .{};
     var res: WriteRes = .pending;
+    const st_ptr = c_st.state.?;
+    var parked_ev: std.Io.Event = .unset;
+    st_ptr.test_write_wait_ev = &parked_ev;
+    defer st_ptr.test_write_wait_ev = null;
     var g: std.Io.Group = .init;
     defer g.cancel(io);
     try g.concurrent(io, struct {
@@ -6960,18 +6962,16 @@ test "D1: sync writeWithOptions forced-parked cancel under pinned queue ceiling 
         }
     }.run, .{ &c_st, &tok, &res });
 
-    // Wait deterministically until the writer holds `write_in_progress` (genuinely parked!).
-    const st_ptr = c_st.state.?;
+    // Wait deterministically until the writer holds `write_in_progress` and is parked in the
+    // synchronous backpressure wait (bounded event set under `owner.mutex`).
+    parked_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
     const m = st_ptr.conn.owner.mutex();
-    const park_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (true) {
-        m.lockUncancelable(io);
-        const in_prog = st_ptr.write_in_progress;
-        m.unlock(io);
-        if (in_prog) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= park_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    m.lockUncancelable(io);
+    try std.testing.expect(st_ptr.write_in_progress);
+    m.unlock(io);
 
     // Empty-slice write MUST still return 0 immediately while the non-empty writer is forced-parked.
     try std.testing.expectEqual(@as(usize, 0), try c_st.writeWithOptions("", .{ .timeout_ms = 200 }));
@@ -7182,6 +7182,11 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
     var worker_pinned = true;
     defer if (worker_pinned) st_a.tracker.releaseWorker();
 
+    var host_evs: [8]endpoint.EndpointEvent = undefined;
+    _ = ep_a.drainEvents(&host_evs);
+    var ep_gate = TestWakeGate{ .io = io };
+    try ep_a.setHostWaker(.{ .ctx = &ep_gate, .wake_fn = TestWakeGate.wake });
+    defer ep_a.setHostWaker(null) catch {};
     endpoint.unstable_diagnostics.resetScheduleStats(&ep_a);
     drop_gen1.set(io);
 
@@ -7189,11 +7194,11 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
     // exhaustion (`ResourceExhausted`), and reschedules into `.backoff` (NOT `.offline`!).
     const dl_exhaust = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
+        _ = ep_a.drainEvents(&host_evs);
         const cur = ep_a.relayStatus().?;
         if (cur.phase == .backoff and cur.attempts >= 1 and cur.last_error == @as(?anyerror, error.ResourceExhausted)) break;
         try std.testing.expect(cur.phase != .offline);
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_exhaust) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try ep_gate.waitUntil(&ep_a, dl_exhaust);
     }
     // Verify ZERO sleeping reconnect worker thread and ZERO empty-turn busy-spin during backoff!
     try std.testing.expectEqual(@as(u32, 2), ep_a.budgetSnapshot().active_workers); // 1 Reactor + 1 pin
@@ -7209,11 +7214,11 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
 
     const dl_rec = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (true) {
+        _ = ep_a.drainEvents(&host_evs);
         const cur = ep_a.relayStatus().?;
         if (cur.phase == .online and cur.generation == 2) break;
         try std.testing.expect(cur.phase != .offline);
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_rec) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try ep_gate.waitUntil(&ep_a, dl_rec);
     }
     const st2 = ep_a.relayStatus().?;
     try std.testing.expectEqual(@as(u32, 0), st2.attempts);
@@ -7229,11 +7234,8 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
         rs.has_pending_recovery_event.store(true, .release);
         st_a.client_init_mutex.unlock(io);
         st_a.reactor_wake.signal();
-        const dl_drain = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
-        while (st_a.relay_session.?.has_pending_recovery_event.load(.acquire)) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_drain) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+        try testReactorFullTurnBarrier(st_a);
+        try std.testing.expect(!st_a.relay_session.?.has_pending_recovery_event.load(.acquire));
         const st_after = ep_a.relayStatus().?;
         try std.testing.expectEqual(@TypeOf(st_after.phase).online, st_after.phase);
         try std.testing.expectEqual(@as(u64, 2), st_after.generation);
@@ -7272,6 +7274,8 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
             .limits = .{ .max_workers = 4, .max_timers = 4 },
         });
         defer ep_init.deinit();
+        var init_worker_done: std.Io.Event = .unset;
+        ep_init.state.?.test_relay_init_worker_done_ev = &init_worker_done;
 
         const peer_b = (try Identity.fromSeed(@splat(0x7F))).peerId();
         const peers_init = [_]endpoint.RelayPeer{.{
@@ -7289,6 +7293,11 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
         }, &peers_init);
         try std.testing.expect(std.meta.isError(init_res));
         try std.testing.expectEqual(@as(?@TypeOf(ep_init.relayStatus().?), null), ep_init.relayStatus());
+        init_worker_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+        };
+        ep_init.state.?.test_relay_init_worker_done_ev = null;
         try std.testing.expectEqual(@as(u32, 1), ep_init.budgetSnapshot().active_workers);
         try std.testing.expectEqual(@as(u32, 0), ep_init.budgetSnapshot().active_timers);
     }
@@ -7437,15 +7446,20 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
     try std.testing.expectEqual(@as(u32, 2), pinned_timers);
     defer while (pinned_timers > 0) : (pinned_timers -= 1) st_t.tracker.releaseTimer();
 
+    var timer_host_evs: [8]endpoint.EndpointEvent = undefined;
+    _ = ep_t.drainEvents(&timer_host_evs);
+    var ep_t_gate = TestWakeGate{ .io = io };
+    try ep_t.setHostWaker(.{ .ctx = &ep_t_gate, .wake_fn = TestWakeGate.wake });
+    defer ep_t.setHostWaker(null) catch {};
     endpoint.unstable_diagnostics.resetScheduleStats(&ep_t);
     drop_gen1.set(io);
 
     const dl_off = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
+        _ = ep_t.drainEvents(&timer_host_evs);
         const cur = ep_t.relayStatus().?;
         if (cur.phase == .offline) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_off) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try ep_t_gate.waitUntil(&ep_t, dl_off);
     }
     const off_st = ep_t.relayStatus().?;
     try std.testing.expectEqual(@TypeOf(off_st.phase).offline, off_st.phase);
