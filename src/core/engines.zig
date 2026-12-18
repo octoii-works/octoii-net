@@ -70,7 +70,7 @@ pub const ListenerEngine = struct {
     /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
     class_upgrade_wake: std.atomic.Value(bool) = .init(false),
     /// Pre-allocated non-lossy bounded demux slots (sized `limits.max_connections` ONLY when
-    /// `enable_direct_probe_experimental == true`; empty slice when disabled).
+    /// `enable_direct_probe == true`; empty slice when disabled).
     direct_probe_demux_slots: []direct_probe.DemuxSlot = &.{},
     direct_probe_demux: direct_probe.BoundedDemuxIndex = .{},
 };
@@ -108,7 +108,7 @@ pub const ClientEngine = struct {
     /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
     class_upgrade_wake: std.atomic.Value(bool) = .init(false),
     /// Pre-allocated non-lossy bounded demux slots (sized `limits.max_connections` ONLY when
-    /// `enable_direct_probe_experimental == true`; empty slice when disabled).
+    /// `enable_direct_probe == true`; empty slice when disabled).
     direct_probe_demux_slots: []direct_probe.DemuxSlot = &.{},
     direct_probe_demux: direct_probe.BoundedDemuxIndex = .{},
 };

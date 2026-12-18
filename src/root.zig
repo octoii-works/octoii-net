@@ -51,6 +51,10 @@ pub const ConnectionWatchEvent = endpoint.ConnectionWatchEvent;
 pub const StreamWatchEvent = endpoint.StreamWatchEvent;
 pub const OpResult = endpoint.OpResult;
 pub const SubmitError = endpoint.SubmitError;
+pub const ConnectionProbeOptions = endpoint.ConnectionProbeOptions;
+pub const ConnectionProbeOutcome = endpoint.ConnectionProbeOutcome;
+pub const ConnectionProbeResult = endpoint.ConnectionProbeResult;
+pub const SubmitProbeError = endpoint.SubmitProbeError;
 
 pub const InitError = endpoint.InitError;
 pub const ConnectError = endpoint.ConnectError;
@@ -83,9 +87,8 @@ pub const AutoPathConfig = @import("routing/adaptive.zig").Config;
 pub const PathStatus = @import("routing/path.zig").Status;
 pub const PathKind = @import("routing/path.zig").Kind;
 
-// --- Explicitly unstable Reactor diagnostics & experimental 0.6.2 probe namespaces ---
+// --- Explicitly unstable Reactor diagnostics namespace ---
 pub const unstable_diagnostics = endpoint.unstable_diagnostics;
-pub const experimental_direct_probe = endpoint.experimental_direct_probe;
 
 test {
     _ = @import("identity.zig");

@@ -1,7 +1,6 @@
 // 0.6.2 P0 Feasibility Prototype:
 //   1. Empirical OpenSSL 3.5 QUIC TLS 1.3 custom extension (`SSL_CTX_add_custom_ext`)
-//      capability-negotiation test (upgraded<->upgraded, upgraded<->unmodified 0.6.1,
-//      unmodified 0.6.1<->upgraded) — WITHOUT modifying production `openssl.zig`!
+//      capability-negotiation test (both enabled, client-only enabled, server-only enabled).
 //   2. Real loopback ordinary Direct coalesced probing (1 vs 32 views) over real
 //      OpenSSL 3.5 QUIC `DgramPair` + loopback UDP sockets + TLS exporter keys
 //      (`EXPORTER-octoii-net-direct-check-v1`) + `routing/probe.zig` + `routing/direct_probe.zig`.
@@ -546,7 +545,7 @@ const LoopbackHarness = struct {
                 _ = self.srv_pair.injectDatagram(msg.data, msg.from) catch {};
                 continue;
             }
-            if (!self.responder_enabled) continue; // Simulates unmodified 0.6.1 peer!
+            if (!self.responder_enabled) continue; // Peer disabled Direct probe responder.
 
             // Non-lossy bounded demux: O(1) tuple iterator; gated unbound scan on first packet.
             var matched = false;
@@ -764,7 +763,7 @@ pub fn main(init: std.process.Init) !void {
     const cli_only = try runCustomExtCase(io, true, false);
     const srv_only = try runCustomExtCase(io, false, true);
     std.debug.print(
-        "OPENSSL_CUSTOM_EXT upgraded_both=(reg={} cli_sees={} srv_sees={}) cli_vs_061=(cli_sees={} srv_sees={}) 061_vs_srv=(cli_sees={} srv_sees={})\n",
+        "OPENSSL_CUSTOM_EXT both_enabled=(reg={} cli_sees={} srv_sees={}) cli_only=(cli_sees={} srv_sees={}) srv_only=(cli_sees={} srv_sees={})\n",
         .{
             both_up.ext_registered, both_up.cli_sees_peer, both_up.srv_sees_peer,
             cli_only.cli_sees_peer, cli_only.srv_sees_peer,
@@ -797,7 +796,7 @@ pub fn main(init: std.process.Init) !void {
     // Idle check: zero deadline, zero packets!
     if (machine.nextDeadlineNs() != null or h.cli_probes_sent != 0) return error.NonZeroIdleOverhead;
 
-    // 2A. Unconfirmed/unsupported 0.6.1 peer (capability == .unknown):
+    // 2A. Unconfirmed/disabled peer (capability == .unknown):
     //     MUST immediately report `.unsupported_or_unknown` with 0 packets sent (no downgrade, NEVER `.suspect`)!
     {
         h.responder_enabled = false;
@@ -922,8 +921,7 @@ pub fn main(init: std.process.Init) !void {
         var canceled_cnt: usize = 0;
         var ci: usize = 1;
         while (ci < 32) : (ci += 2) {
-            const comp = machine.cancelWaiter(5000 + ci, &tracker) orelse return error.CancelMissing;
-            if (comp.outcome != .canceled) return error.ExpectedCanceled;
+            if (!machine.cancelWaiter(5000 + ci, &tracker)) return error.CancelMissing;
             canceled_cnt += 1;
         }
         var wakes: u64 = 0;

@@ -195,7 +195,7 @@ pub const ConnectionState = struct {
     pub fn initDirectProbeLocked(self: *ConnectionState) void {
         const net_epoch = self.endpoint.direct_network_epoch.load(.acquire);
         self.direct_probe_synced_net_epoch = net_epoch;
-        const eligible = self.endpoint.enable_direct_probe_experimental and
+        const eligible = self.endpoint.enable_direct_probe and
             self.direct_probe_peer_supported and
             self.isOrdinaryDirectOnlyLocked();
         if (eligible) {
@@ -267,9 +267,15 @@ pub const ConnectionState = struct {
         }
         {
             const is_rev = (terminal_err != null and terminal_err.? == error.PeerRevoked) or self.revoked_atomic.load(.acquire);
+            const close_err: anyerror = if (is_rev)
+                error.PeerRevoked
+            else if (terminal_err) |e|
+                if (e == error.EndpointClosed or e == error.ConnectionLost or e == error.ConnectionClosed) e else error.ConnectionClosed
+            else
+                error.ConnectionClosed;
             const inv = self.direct_probe_machine.onClosedOrRevoked(is_rev, &self.endpoint.tracker);
             if (inv.len > 0) {
-                async_api.publishDirectProbeBatchOnReactor(self.endpoint, &inv);
+                async_api.queueDirectProbeErrorBatchOnReactor(self.endpoint, &inv, close_err);
             }
         }
         if (terminal_err) |e| self.terminal_err = e;

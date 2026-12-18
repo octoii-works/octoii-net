@@ -660,12 +660,12 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
         &st.cert_bundle,
         .{
             .require_hybrid_kex = st.require_hybrid_kex,
-            .enable_direct_probe_experimental = st.enable_direct_probe_experimental,
+            .enable_direct_probe = st.enable_direct_probe,
         },
     ) catch return error.OpenSslError;
     errdefer c.SSL_CTX_free(client_ctx);
 
-    const direct_probe_slots: []direct_probe.DemuxSlot = if (st.enable_direct_probe_experimental)
+    const direct_probe_slots: []direct_probe.DemuxSlot = if (st.enable_direct_probe)
         alloc.alloc(direct_probe.DemuxSlot, st.limits.max_connections) catch return error.OutOfMemory
     else
         &.{};

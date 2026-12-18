@@ -281,7 +281,7 @@ fn hostAcceptLoop(io: std.Io, ep: *net.Endpoint, app: *HostAppState) void {
     }
 }
 
-fn runHost(io: std.Io, alloc: std.mem.Allocator, relay_addr_str: []const u8, cert_path_z: [:0]const u8, exp_probe: bool) !void {
+fn runHost(io: std.Io, alloc: std.mem.Allocator, relay_addr_str: []const u8, cert_path_z: [:0]const u8, enable_probe: bool) !void {
     const relay_addr = try parseAddr(relay_addr_str);
     const host_id = idFromSeed(0x91);
     const client_id = idFromSeed(0x92);
@@ -301,6 +301,7 @@ fn runHost(io: std.Io, alloc: std.mem.Allocator, relay_addr_str: []const u8, cer
     const host_cfg = net.Config{
         .identity = host_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = enable_probe,
         .limits = .{
             .max_connections = 16,
             .max_connections_per_peer = 4,
@@ -309,10 +310,7 @@ fn runHost(io: std.Io, alloc: std.mem.Allocator, relay_addr_str: []const u8, cer
             .max_handshakes_per_peer = 4,
         },
     };
-    var host = if (exp_probe)
-        try net.experimental_direct_probe.initEndpointWithRuntime(.{ .allocator = alloc, .io = io }, host_cfg)
-    else
-        try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, host_cfg);
+    var host = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, host_cfg);
     defer {
         app.push_stop.store(true, .release);
     host.shutdown();
@@ -508,11 +506,9 @@ const SingleLoopClient = struct {
     mux: *HostMux,
     eps: [num_eps]*net.Endpoint,
     pending: [num_eps]std.ArrayListUnmanaged(net.EndpointEvent) = .{ .empty, .empty, .empty },
-    probe_pending: [num_eps]std.ArrayListUnmanaged(net.experimental_direct_probe.Event) = .{ .empty, .empty, .empty },
 
     fn deinit(self: *SingleLoopClient) void {
         for (0..num_eps) |idx| {
-            self.probe_pending[idx].deinit(self.alloc);
             for (self.pending[idx].items) |ev| {
                 switch (ev.op_completed.result) {
                     .stream_read => |rd| self.eps[idx].releaseEventBuffer(rd.buf),
@@ -550,8 +546,7 @@ const SingleLoopClient = struct {
     }
 
     fn pollAllOnce(self: *SingleLoopClient) !bool {
-        var scratch: [16]net.EndpointEvent = undefined;
-        var p_scratch: [32]net.experimental_direct_probe.Event = undefined;
+        var scratch: [32]net.EndpointEvent = undefined;
         var any_more = false;
         for (0..num_eps) |idx| {
             const dr = self.eps[idx].drainEvents(&scratch);
@@ -559,35 +554,8 @@ const SingleLoopClient = struct {
                 try self.pending[idx].append(self.alloc, ev);
             }
             if (dr.has_more) any_more = true;
-            const pdr = net.experimental_direct_probe.drainProbeEvents(self.eps[idx], &p_scratch);
-            for (p_scratch[0..pdr.count]) |pev| {
-                try self.probe_pending[idx].append(self.alloc, pev);
-            }
-            if (pdr.has_more) any_more = true;
         }
         return any_more;
-    }
-
-    fn takeProbePending(self: *SingleLoopClient, idx: EpIdx, target: net.OpId) ?net.experimental_direct_probe.Result {
-        const list = &self.probe_pending[@intFromEnum(idx)];
-        for (list.items, 0..) |ev, i| {
-            if (ev.op_id.eql(target)) {
-                const found = list.orderedRemove(i);
-                return found.result;
-            }
-        }
-        return null;
-    }
-
-    fn waitProbeOp(self: *SingleLoopClient, idx: EpIdx, target: net.OpId, timeout_ms: u32) !net.experimental_direct_probe.Result {
-        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
-            @as(i96, timeout_ms) * std.time.ns_per_ms;
-        while (true) {
-            if (self.takeProbePending(idx, target)) |res| return res;
-            if (try self.pollAllOnce()) continue;
-            if (self.takeProbePending(idx, target)) |res| return res;
-            try self.rearmAndWait(deadline_ns);
-        }
     }
 
     fn rearmAndWait(self: *SingleLoopClient, deadline_ns: i96) !void {
@@ -782,7 +750,7 @@ fn runClient(
     host_real_direct_str: []const u8,
     relay_addr_str: []const u8,
     cert_path_z: [:0]const u8,
-    exp_probe: bool,
+    enable_probe: bool,
 ) !void {
     const direct_proxy_addr = try parseAddr(direct_proxy_str);
     const host_real_direct_addr = try parseAddr(host_real_direct_str);
@@ -812,13 +780,11 @@ fn runClient(
     // Fixed Endpoint 1: Direct-only (same `client_id`)
     const direct_cfg = net.Config{
         .identity = client_id,
+        .enable_direct_probe = enable_probe,
         .path_policy = .{ .allow_direct = true, .allow_relay = false },
         .limits = .{ .max_connections = 8, .max_connections_per_peer = 4, .max_streams_per_connection = 16 },
     };
-    var direct_ep = if (exp_probe)
-        try net.experimental_direct_probe.initEndpointWithRuntime(.{ .allocator = alloc, .io = io }, direct_cfg)
-    else
-        try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, direct_cfg);
+    var direct_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, direct_cfg);
     defer {
         direct_ep.shutdown();
         direct_ep.deinit();
@@ -827,13 +793,11 @@ fn runClient(
     // Fixed Endpoint 2: Relay-only (EXACT SAME `client_id`, zero UDP sockets!)
     const relay_ep_cfg = net.Config{
         .identity = client_id,
+        .enable_direct_probe = enable_probe,
         .path_policy = .{ .allow_direct = false, .allow_relay = true },
         .limits = .{ .max_connections = 8, .max_connections_per_peer = 4, .max_streams_per_connection = 16 },
     };
-    var relay_ep = if (exp_probe)
-        try net.experimental_direct_probe.initEndpointWithRuntime(.{ .allocator = alloc, .io = io }, relay_ep_cfg)
-    else
-        try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, relay_ep_cfg);
+    var relay_ep = try net.Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, relay_ep_cfg);
     defer {
         relay_ep.shutdown();
         relay_ep.deinit();
@@ -1317,83 +1281,76 @@ fn runClient(
 
             try printLine(io, "HOST_REVOKE_VERIFIED direct_denied=1 relay_denied=1 sibling_ok=1", .{});
         } else if (std.mem.eql(u8, line, "PROBE_DIRECT_32_HEALTHY")) {
-            const edp = net.experimental_direct_probe;
-            const before = edp.statsSnapshot(&conn_d.?);
-            edp.setTestSendMode(&direct_ep, 1);
-            const opts = edp.Options{ .local_wait_ms = 500, .response_budget_ms = 1000 };
+            const opts = net.ConnectionProbeOptions{ .local_wait_ms = 500, .response_budget_ms = 1000 };
             var ops: [32]net.OpId = undefined;
             for (0..32) |i| {
-                ops[i] = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, opts }, 5000);
+                ops[i] = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, opts }, 5000);
             }
-            const conflict_op = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, edp.Options{ .local_wait_ms = 500, .response_budget_ms = 2000 } }, 5000);
-            const cres = try loop.waitProbeOp(.direct, conflict_op, 5000);
+            const conflict_op = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, net.ConnectionProbeOptions{ .local_wait_ms = 500, .response_budget_ms = 2000 } }, 5000);
+            const cres = try loop.waitOp(.direct, conflict_op, 5000);
             if (cres != .err or cres.err != error.ConflictingProbeOptions) return error.ExpectedConflictRejection;
 
-            edp.setTestSendMode(&direct_ep, 0);
-            for (ops) |op| {
-                const res = try loop.waitProbeOp(.direct, op, 5000);
-                if (res != .completed or res.completed.outcome != .reachable) return error.HealthyDirectProbeFailed;
+            // Cancel one waiter independently while the shared probe is in flight (delayed by proxy).
+            direct_ep.cancelOp(ops[31]);
+            const cancel_res = try loop.waitOp(.direct, ops[31], 5000);
+            const canceled_ok: u8 = if (cancel_res == .err and cancel_res.err == error.Canceled) 1 else 0;
+            if (canceled_ok != 1) return error.ExpectedIndependentCancel;
+
+            var reachable_cnt: u32 = 0;
+            for (ops[0..31]) |op| {
+                const res = try loop.waitOp(.direct, op, 5000);
+                if (res != .connection_probed or res.connection_probed.outcome != .reachable) return error.HealthyDirectProbeFailed;
+                reachable_cnt += 1;
             }
-            const after = edp.statsSnapshot(&conn_d.?);
-            try printLine(io, "PROBE_32_OK challenges={d} coalesced={d} conflicts={d} peer_supported={d}", .{
-                after.challenges_started - before.challenges_started,
-                after.waiters_coalesced - before.waiters_coalesced,
-                after.conflicts_rejected - before.conflicts_rejected,
-                @intFromBool(after.peer_supported),
+            try printLine(io, "PROBE_32_OK reachable={d} canceled={d} conflict_rejected=1", .{
+                reachable_cnt, canceled_ok,
             });
         } else if (std.mem.eql(u8, line, "PROBE_DIRECT_UNSUPPORTED")) {
-            const edp = net.experimental_direct_probe;
-            const op = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, edp.Options{ .local_wait_ms = 100, .response_budget_ms = 150 } }, 5000);
-            const res = try loop.waitProbeOp(.direct, op, 5000);
-            if (res != .completed or res.completed.outcome != .unsupported_or_unknown) return error.ExpectedUnsupportedOutcome;
-            const st = edp.statsSnapshot(&conn_d.?);
-            try printLine(io, "PROBE_UNSUPPORTED_OK outcome=unsupported_or_unknown challenges={d} peer_supported={d}", .{
-                st.challenges_started, @intFromBool(st.peer_supported),
-            });
+            const op = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, net.ConnectionProbeOptions{ .local_wait_ms = 100, .response_budget_ms = 150 } }, 5000);
+            const res = try loop.waitOp(.direct, op, 5000);
+            if (res != .connection_probed or res.connection_probed.outcome != .unsupported_or_unknown) return error.ExpectedUnsupportedOutcome;
+            try printLine(io, "PROBE_UNSUPPORTED_OK outcome=unsupported_or_unknown", .{});
+        } else if (std.mem.eql(u8, line, "PROBE_DIRECT_LOCAL_DISABLED")) {
+            const sub_res = direct_ep.submitProbeConnection(&conn_d.?, .{ .local_wait_ms = 100, .response_budget_ms = 150 });
+            if (sub_res != error.UnsupportedCapability) return error.ExpectedLocalUnsupportedCapability;
+            try printLine(io, "PROBE_LOCAL_DISABLED_OK err=UnsupportedCapability", .{});
+        } else if (std.mem.eql(u8, line, "VERIFY_DIRECT_SERVICE")) {
+            const vline = try loop.rpcLine(.direct, &conn_d.?, "VERIFY\n", &resp_buf, 5000);
+            if (!std.mem.startsWith(u8, vline, "VERIFY_OK ")) return error.VerifyDirectServiceFailed;
+            try printLine(io, "VERIFY_DIRECT_SERVICE_OK", .{});
         } else if (std.mem.eql(u8, line, "PROBE_DIRECT_BLACKHOLE_32")) {
-            const edp = net.experimental_direct_probe;
             const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-            edp.setTestSendMode(&direct_ep, 1);
-            const opts = edp.Options{ .local_wait_ms = 100, .response_budget_ms = 120 };
+            const opts = net.ConnectionProbeOptions{ .local_wait_ms = 100, .response_budget_ms = 120 };
             var ops: [32]net.OpId = undefined;
             for (0..32) |i| {
-                ops[i] = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, opts }, 5000);
+                ops[i] = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, opts }, 5000);
             }
-            edp.setTestSendMode(&direct_ep, 0);
             for (ops) |op| {
-                const res = try loop.waitProbeOp(.direct, op, 5000);
-                if (res != .completed or res.completed.outcome != .suspect) return error.ExpectedSuspectOnBlackhole;
+                const res = try loop.waitOp(.direct, op, 5000);
+                if (res != .connection_probed or res.connection_probed.outcome != .suspect) return error.ExpectedSuspectOnBlackhole;
             }
             const detect_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
             if (conn_d.?.isClosed()) return error.SuspectMustNotCloseConnection;
             try printLine(io, "PROBE_BH_SUSPECT_OK views=32 detect_ms={d} still_open=1", .{detect_ms});
         } else if (std.mem.eql(u8, line, "PROBE_RELAY_UNSUPPORTED")) {
-            const edp = net.experimental_direct_probe;
-            const op = try loop.retrySubmit(edp.submitProbeConnection, .{ &relay_ep, &conn_r.?, edp.Options{ .local_wait_ms = 100, .response_budget_ms = 150 } }, 5000);
-            const res = try loop.waitProbeOp(.relay, op, 5000);
-            if (res != .completed or res.completed.outcome != .unsupported_or_unknown) return error.ExpectedRelayProbeUnsupported;
+            const op = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &relay_ep, &conn_r.?, net.ConnectionProbeOptions{ .local_wait_ms = 100, .response_budget_ms = 150 } }, 5000);
+            const res = try loop.waitOp(.relay, op, 5000);
+            if (res != .connection_probed or res.connection_probed.outcome != .unsupported_or_unknown) return error.ExpectedRelayProbeUnsupported;
             try printLine(io, "PROBE_RELAY_UNSUPPORTED_OK outcome=unsupported_or_unknown", .{});
-        } else if (std.mem.eql(u8, line, "PROBE_LATE_REPLY_AND_RECOVER")) {
-            const edp = net.experimental_direct_probe;
-            // Proxy is currently delaying s2c by 140ms while budget is 50ms -> times out `.suspect`,
-            // then late reply arrives and MUST be ignored (`stale_replies_ignored >= 1`)!
-            const stale_before = edp.statsSnapshot(&conn_d.?).stale_replies_ignored;
-            const op_late = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, edp.Options{ .local_wait_ms = 100, .response_budget_ms = 50 } }, 5000);
-            const res_late = try loop.waitProbeOp(.direct, op_late, 5000);
-            if (res_late != .completed or res_late.completed.outcome != .suspect) return error.ExpectedSuspectOnLateReply;
-            // Wait causally (bounded watchdog) until delayed probe reply reaches Reactor and increments `stale_replies_ignored`.
-            const stale_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-            while (edp.statsSnapshot(&conn_d.?).stale_replies_ignored == stale_before) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= stale_dl) return error.StaleReplyNotSeen;
-                _ = try loop.pollAllOnce();
-                _ = try mux.waitOnce(10);
-            }
-            const stale_delta = edp.statsSnapshot(&conn_d.?).stale_replies_ignored - stale_before;
-            // Now send a probe with generous budget (500ms > 140ms delay) -> MUST return `.recovered`!
-            const op_rec = try loop.retrySubmit(edp.submitProbeConnection, .{ &direct_ep, &conn_d.?, edp.Options{ .local_wait_ms = 100, .response_budget_ms = 500 } }, 5000);
-            const res_rec = try loop.waitProbeOp(.direct, op_rec, 5000);
-            if (res_rec != .completed or res_rec.completed.outcome != .recovered) return error.ExpectedRecoveredAfterLateReply;
-            try printLine(io, "PROBE_LATE_RECOVER_OK stale_ignored={d} outcome=recovered", .{stale_delta});
+        } else if (std.mem.eql(u8, line, "PROBE_LATE_TIMEOUT")) {
+            // Proxy is currently delaying s2c by 140ms while budget is 50ms -> times out `.suspect`.
+            const op_late = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, net.ConnectionProbeOptions{ .local_wait_ms = 100, .response_budget_ms = 50 } }, 5000);
+            const res_late = try loop.waitOp(.direct, op_late, 5000);
+            if (res_late != .connection_probed or res_late.connection_probed.outcome != .suspect) return error.ExpectedSuspectOnLateReply;
+            try printLine(io, "PROBE_LATE_SUSPECT_OK outcome=suspect", .{});
+        } else if (std.mem.eql(u8, line, "PROBE_RECOVER_AFTER_LATE")) {
+            // Delayed reply from the expired round has already been forwarded by the proxy;
+            // drain any idle events then submit a generous probe (500ms > 140ms delay) -> MUST return `.recovered`!
+            _ = try loop.pollAllOnce();
+            const op_rec = try loop.retrySubmit(net.Endpoint.submitProbeConnection, .{ &direct_ep, &conn_d.?, net.ConnectionProbeOptions{ .local_wait_ms = 100, .response_budget_ms = 500 } }, 5000);
+            const res_rec = try loop.waitOp(.direct, op_rec, 5000);
+            if (res_rec != .connection_probed or res_rec.connection_probed.outcome != .recovered) return error.ExpectedRecoveredAfterLateReply;
+            try printLine(io, "PROBE_LATE_RECOVER_OK outcome=recovered", .{});
         } else if (std.mem.eql(u8, line, "QUIT")) {
             break;
         }
@@ -1430,15 +1387,15 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, role, "host")) {
         const relay_addr = args.next() orelse return error.MissingRelayAddr;
         const cert_path = args.next() orelse return error.MissingCertPath;
-        const exp_flag = if (args.next()) |f| std.mem.eql(u8, f, "--exp-direct-probe") else false;
-        try runHost(io, alloc, relay_addr, cert_path, exp_flag);
+        const enable_flag = if (args.next()) |f| std.mem.eql(u8, f, "--enable-direct-probe") else false;
+        try runHost(io, alloc, relay_addr, cert_path, enable_flag);
     } else if (std.mem.eql(u8, role, "client")) {
         const direct_proxy = args.next() orelse return error.MissingDirectProxy;
         const host_real_direct = args.next() orelse return error.MissingHostDirect;
         const relay_addr = args.next() orelse return error.MissingRelayAddr;
         const cert_path = args.next() orelse return error.MissingCertPath;
-        const exp_flag = if (args.next()) |f| std.mem.eql(u8, f, "--exp-direct-probe") else false;
-        try runClient(io, alloc, direct_proxy, host_real_direct, relay_addr, cert_path, exp_flag);
+        const enable_flag = if (args.next()) |f| std.mem.eql(u8, f, "--enable-direct-probe") else false;
+        try runClient(io, alloc, direct_proxy, host_real_direct, relay_addr, cert_path, enable_flag);
     } else {
         return error.UnknownRole;
     }

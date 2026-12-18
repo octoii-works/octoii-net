@@ -100,28 +100,26 @@ pub const AsyncRelayOpOptions = struct {
     timeout_ms: ?u32 = null,
 };
 
-/// Experimental 0.6.2 Direct-only connection probe types (not frozen public API).
-pub const DirectProbeOptions = direct_probe.Options;
-pub const DirectProbeOutcome = direct_probe.Outcome;
-pub const DirectProbeCompletion = direct_probe.Completion;
-pub const DirectProbeError = error{
-    UnsupportedCapability,
+/// Options for one-shot coalesced Direct connection probing (`Endpoint.submitProbeConnection`).
+pub const ConnectionProbeOptions = direct_probe.Options;
+
+/// Outcome of a completed ordinary Direct connection probe (`OpResult.connection_probed`).
+pub const ConnectionProbeOutcome = direct_probe.Outcome;
+
+/// Evidence record returned via `OpResult.connection_probed`.
+pub const ConnectionProbeResult = struct {
+    outcome: ConnectionProbeOutcome,
+    rtt_ns: ?u64 = null,
+    path_gen: u64,
+    revocation_epoch: u64,
+};
+
+/// Synchronous submission error set for `Endpoint.submitProbeConnection`.
+/// Budget conflicts against an active round on the same connection (`error.ConflictingProbeOptions`)
+/// are evaluated on the single-writer Reactor and delivered via `OpResult.err`.
+pub const SubmitProbeError = SubmitError || error{
     InvalidOptions,
-    ConflictingProbeOptions,
-};
-pub const SubmitDirectProbeError = SubmitError || DirectProbeError;
-pub const DirectProbeResult = union(enum) {
-    completed: DirectProbeCompletion,
-    err: anyerror,
-};
-pub const DirectProbeEvent = struct {
-    op_id: OpId,
-    result: DirectProbeResult,
-};
-pub const DirectProbeDrainResult = struct {
-    count: usize = 0,
-    has_more: bool = false,
-    contended: bool = false,
+    UnsupportedCapability,
 };
 
 pub const OpResult = union(enum) {
@@ -149,6 +147,7 @@ pub const OpResult = union(enum) {
     relay_invite_closed: void,
     direct_window_opened: types.DirectPairingWindowOpened,
     direct_window_closed: void,
+    connection_probed: ConnectionProbeResult,
     shutdown_complete: void,
     err: anyerror,
 };
@@ -243,9 +242,12 @@ const AsyncOpRecord = struct {
     invite_ttl_ms: u32 = 0,
     invite_target_peer: ?PeerId = null,
     invite_repair_rev_seq: ?u64 = null,
-    /// Experimental 0.6.2 Direct-only coalesced probe op metadata.
-    probe_opts: DirectProbeOptions = .{},
+    /// Direct-only coalesced connection probe state (owned by Reactor writer once active).
+    probe_opts: ConnectionProbeOptions = .{},
     probe_dispatched: bool = false,
+    probe_settled: bool = false,
+    probe_settled_err: ?anyerror = null,
+    probe_settled_res: ConnectionProbeResult = .{ .outcome = .unsupported_or_unknown, .path_gen = 0, .revocation_epoch = 0 },
 };
 
 // Workers can only report failure. Success requires reactor-side adoption.
@@ -326,13 +328,9 @@ pub const AsyncState = struct {
     attach_done_head: usize = 0,
     attach_done_count: usize = 0,
 
-    /// Experimental 0.6.2 Direct probe completion ring (strictly leaf-locked; shares
-    /// `Endpoint`'s `HostWaker` and `rearmHostWaker` without altering public `OpResult`).
-    direct_probe_events_mu: sync.WakeableMutex = .{},
-    direct_probe_events: [128]DirectProbeEvent = undefined,
-    direct_probe_events_head: usize = 0,
-    direct_probe_events_count: usize = 0,
-    direct_probe_events_pending: std.atomic.Value(bool) = .init(false),
+    /// Reactor-private flag indicating one or more `.direct_probe` ops in `ops[0..normal_cap]`
+    /// have queued settlements waiting to be flushed via `finishOpOnReactor` outside engine locks.
+    pending_probe_settlements_dirty: bool = false,
 
     /// Intrusive lock-free Treiber stacks handed off from host `drainEvents` (scrubbed
     /// handles and final `ConnectionState` reference drops) to the single-writer Reactor.
@@ -490,7 +488,6 @@ pub const AsyncState = struct {
         self.accept_stream_inbox.mu.setRetryWake(self, retryWakeEvents);
         self.close_inbox.mu.setRetryWake(self, retryWakeEvents);
         self.revoke_inbox_mu.setRetryWake(self, retryWakeEvents);
-        self.direct_probe_events_mu.setRetryWake(self, retryWakeEvents);
         self.shutdown_mu.setRetryWake(self, retryWakeEvents);
         ep.mutex.setRetryWake(self, retryWakeEvents);
         ep.client_init_mutex.setRetryWake(self, retryWakeEvents);
@@ -846,6 +843,9 @@ pub const AsyncState = struct {
                         }
                         entry.event.op_completed.result = .{ .err = err_out };
                     },
+                    .connection_probed => {
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
                     else => {},
                 }
                 entry.conn = null;
@@ -924,6 +924,9 @@ pub const AsyncState = struct {
                             conns_to_close[close_conn_count] = c_st;
                             close_conn_count += 1;
                         }
+                        entry.event.op_completed.result = .{ .err = err_out };
+                    },
+                    .connection_probed => {
                         entry.event.op_completed.result = .{ .err = err_out };
                     },
                     else => {},
@@ -1099,6 +1102,9 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                             }
                             ev.op_completed.result = .{ .err = se };
                         },
+                        .connection_probed => {
+                            ev.op_completed.result = .{ .err = se };
+                        },
                         else => {},
                     }
                 }
@@ -1193,6 +1199,9 @@ fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: Pee
                     }
                     entry.event.op_completed.result = .{ .err = error.PeerRevoked };
                 },
+                .connection_probed => {
+                    entry.event.op_completed.result = .{ .err = error.PeerRevoked };
+                },
                 else => {},
             }
             entry.conn = null;
@@ -1211,9 +1220,7 @@ fn scrubRevokedEventsOnReactor(ep: *EndpointState, as: *AsyncState, peer_id: Pee
 
 pub fn rearmHostWaker(ep: *EndpointState) bool {
     const as = ep.async_state_atomic.load(.acquire) orelse return !ep.status_dirty.load(.seq_cst);
-    if (!as.events.tryRearmOrArmWakeWithStatus(ep.io, &ep.status_dirty)) return false;
-    if (as.direct_probe_events_pending.load(.seq_cst)) return false;
-    return true;
+    return as.events.tryRearmOrArmWakeWithStatus(ep.io, &ep.status_dirty);
 }
 
 pub fn releaseEventBuffer(ep: *EndpointState, buf: EventBuffer) void {
@@ -1892,35 +1899,16 @@ fn stepLaneRange(
                     finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
                 }
             } else if (op.kind == .direct_probe) {
-                if (op.probe_dispatched) {
+                if (op.probe_dispatched and !op.probe_settled) {
                     if (op.conn) |cs| {
                         const m = cs.owner.mutex();
                         m.lockUncancelable(ep.io);
-                        const maybe_comp = cs.direct_probe_machine.cancelWaiter(waiterIdFromOpId(op.id), &ep.tracker);
+                        _ = cs.direct_probe_machine.cancelWaiter(waiterIdFromOpId(op.id), &ep.tracker);
                         m.unlock(ep.io);
-                        if (maybe_comp) |comp| {
-                            if (op.active and op.id.index == idx) {
-                                finishDirectProbeOpOnReactor(ep, as, op, .{ .completed = comp });
-                            }
-                        } else if (op.active and op.id.index == idx) {
-                            finishDirectProbeOpOnReactor(ep, as, op, .{ .completed = .{
-                                .waiter_id = waiterIdFromOpId(op.id),
-                                .outcome = .canceled,
-                                .path_gen = ep.direct_network_epoch.load(.acquire),
-                                .revocation_epoch = cs.started_rev_seq,
-                            } });
-                        }
-                    } else {
-                        finishDirectProbeOpOnReactor(ep, as, op, .{ .err = error.Canceled });
                     }
-                } else {
-                    const rev_ep: u64 = if (op.conn) |cs| cs.started_rev_seq else 0;
-                    finishDirectProbeOpOnReactor(ep, as, op, .{ .completed = .{
-                        .waiter_id = waiterIdFromOpId(op.id),
-                        .outcome = .canceled,
-                        .path_gen = ep.direct_network_epoch.load(.acquire),
-                        .revocation_epoch = rev_ep,
-                    } });
+                }
+                if (op.active and op.id.index == idx) {
+                    finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
                 }
             } else {
                 finishOpOnReactor(ep, as, op, .{ .err = error.Canceled });
@@ -2027,6 +2015,9 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
         res.did_work = true;
     }
     if (drained_in == max_batch) res.has_more = true;
+
+    // 0. Flush any Direct probe settlements queued while engine locks were held.
+    if (flushPendingProbeSettlementsOnReactor(ep)) res.did_work = true;
 
     // 1b. Drain failed off-Reactor managed Relay attach handshakes (`submitAttachRelayHost` /
     //     `submitAttachRelayDialer`), settling strictly matching live `OpId`s on the Reactor.
@@ -2180,7 +2171,7 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
     var retain_conn_for_event = false;
     if (ev_conn) |cs| {
         const carries_sensitive = switch (final_result) {
-            .stream_read, .stream_opened, .stream_accepted, .connected, .connection_accepted => true,
+            .stream_read, .stream_opened, .stream_accepted, .connected, .connection_accepted, .connection_probed => true,
             else => false,
         };
         if (carries_sensitive) {
@@ -2197,6 +2188,9 @@ fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, re
                     },
                     .connected, .connection_accepted => |c_val| {
                         if (c_val.state) |c_st| connection_mod.closeStateOnWriter(ep, c_st);
+                        final_result = .{ .err = fence_err };
+                    },
+                    .connection_probed => {
                         final_result = .{ .err = fence_err };
                     },
                     else => {},
@@ -2370,12 +2364,16 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
             if (op.probe_dispatched) return false;
             op.probe_dispatched = true;
             const cs = op.conn orelse {
-                finishDirectProbeOpOnReactor(ep, as, op, .{ .err = error.ConnectionClosed });
+                finishOpOnReactor(ep, as, op, .{ .err = error.ConnectionClosed });
                 return true;
             };
             const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
             if (ep.isClosing()) {
-                finishDirectProbeOpOnReactor(ep, as, op, .{ .err = error.EndpointClosed });
+                finishOpOnReactor(ep, as, op, .{ .err = error.EndpointClosed });
+                return true;
+            }
+            if (ephemeral.connFenceError(ep, cs, now_ns)) |fe| {
+                finishOpOnReactor(ep, as, op, .{ .err = fe });
                 return true;
             }
             const id = op.id;
@@ -2385,6 +2383,17 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
 
             const m = cs.owner.mutex();
             m.lockUncancelable(ep.io);
+            if (cs.closed) {
+                const close_err: anyerror = if (cs.revoked_atomic.load(.acquire))
+                    error.PeerRevoked
+                else if (cs.terminal_err) |e|
+                    if (e == error.EndpointClosed or e == error.ConnectionLost or e == error.ConnectionClosed) e else error.ConnectionClosed
+                else
+                    error.ConnectionClosed;
+                m.unlock(ep.io);
+                finishOpOnReactor(ep, as, op, .{ .err = close_err });
+                return true;
+            }
             _ = datapath.syncDirectProbeNetworkEpochLocked(ep, cs);
             var settled = direct_probe.CompletionBatch{};
             const act = cs.direct_probe_machine.submit(
@@ -2396,24 +2405,33 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                 &settled,
             );
             if (settled.len > 0) {
-                publishDirectProbeBatchOnReactor(ep, &settled);
+                queueDirectProbeCompletionBatchOnReactor(ep, &settled);
             }
             switch (act) {
                 .start_send => {
                     _ = datapath.trySendDirectProbeLocked(ep, cs, now_ns);
                     m.unlock(ep.io);
+                    _ = flushPendingProbeSettlementsOnReactor(ep);
                 },
                 .coalesced => {
                     m.unlock(ep.io);
+                    _ = flushPendingProbeSettlementsOnReactor(ep);
                 },
                 .immediate => |comp| {
                     m.unlock(ep.io);
+                    _ = flushPendingProbeSettlementsOnReactor(ep);
                     if (op.active and op.id.eql(id)) {
-                        finishDirectProbeOpOnReactor(ep, as, op, .{ .completed = comp });
+                        finishOpOnReactor(ep, as, op, .{ .connection_probed = .{
+                            .outcome = comp.outcome,
+                            .rtt_ns = comp.rtt_ns,
+                            .path_gen = comp.path_gen,
+                            .revocation_epoch = comp.revocation_epoch,
+                        } });
                     }
                 },
                 .rejected => |reason| {
                     m.unlock(ep.io);
+                    _ = flushPendingProbeSettlementsOnReactor(ep);
                     const err_val: anyerror = switch (reason) {
                         .conflicting_options => error.ConflictingProbeOptions,
                         .invalid_options => error.InvalidOptions,
@@ -2422,7 +2440,7 @@ fn advanceOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord) b
                         .duplicate_waiter => error.Busy,
                     };
                     if (op.active and op.id.eql(id)) {
-                        finishDirectProbeOpOnReactor(ep, as, op, .{ .err = err_val });
+                        finishOpOnReactor(ep, as, op, .{ .err = err_val });
                     }
                 },
             }
@@ -3310,13 +3328,7 @@ pub fn abortAllOnShutdown(ep: *EndpointState) void {
                 m.lockUncancelable(ep.io);
                 _ = cs.direct_probe_machine.cancelWaiter(waiterIdFromOpId(id), &ep.tracker);
                 m.unlock(ep.io);
-                cs.release();
             }
-            pushDirectProbeEventOnReactor(ep, as, .{
-                .op_id = id,
-                .result = .{ .err = error.EndpointClosed },
-            });
-            continue;
         }
         const term_res: OpResult = switch (kind) {
             .revoke_peer => .{ .peer_revoked = if (persist_failed) error.OutOfMemory else {} },
@@ -3372,7 +3384,6 @@ pub fn deinit(ep: *EndpointState) void {
     as.close_inbox.mu.setRetryWake(null, null);
     as.revoke_inbox_mu.setRetryWake(null, null);
     as.attach_done_mu.setRetryWake(null, null);
-    as.direct_probe_events_mu.setRetryWake(null, null);
     as.shutdown_mu.setRetryWake(null, null);
 
     // Drain any deferred closes or final releases pushed from host `drainEvents` after shutdown.
@@ -3949,74 +3960,94 @@ pub fn submitCloseDirectPairingWindow(
 }
 
 // ===========================================================================
-// Experimental 0.6.2 Direct-Only Connection Probe Async Submission & Drain
+// 0.6.2 Coalesced One-Shot Direct Connection Probe Submission & Settlement
 // ===========================================================================
 
 fn waiterIdFromOpId(id: OpId) direct_probe.WaiterId {
     return (@as(u64, id.gen) << 16) | @as(u64, id.index);
 }
 
-fn pushDirectProbeEventOnReactor(ep: *EndpointState, as: *AsyncState, ev: DirectProbeEvent) void {
-    as.direct_probe_events_mu.lockUncancelable(ep.io);
-    if (as.direct_probe_events_count < as.direct_probe_events.len) {
-        const tail = (as.direct_probe_events_head + as.direct_probe_events_count) % as.direct_probe_events.len;
-        as.direct_probe_events[tail] = ev;
-        as.direct_probe_events_count += 1;
-    }
-    as.direct_probe_events_pending.store(true, .seq_cst);
-    as.direct_probe_events_mu.unlock(ep.io);
-    // Schedule HostWaker wakeup strictly outside all SDK locks (`ep.flushStatusWake`).
-    ep.status_wake_needed.store(true, .seq_cst);
-}
-
-fn finishDirectProbeOpOnReactor(
-    ep: *EndpointState,
-    as: *AsyncState,
-    op: *AsyncOpRecord,
-    result: DirectProbeResult,
-) void {
-    ep.assertReactorWriter();
-    const id = op.id;
-    const conn_ref = op.conn;
-    op.* = .{};
-    as.slots.releaseSlotWithWake(id, ep.io);
-    pushDirectProbeEventOnReactor(ep, as, .{
-        .op_id = id,
-        .result = result,
-    });
-    if (conn_ref) |cs| {
-        if (!cs.tryReleaseNonLast()) {
-            as.pushDeferredReleaseConn(cs);
-        }
-    }
-}
-
-/// Publish a batch of pure `direct_probe.Completion` entries produced inside `ProbeMachine`
-/// (from `onReply`, `tick`, `onNetworkChanged`, `onClosedOrRevoked`, or expired-round settle).
-/// Safe to call while holding `conn.owner.mutex()` (leaf lock only; HostWaker runs outside locks).
-pub fn publishDirectProbeBatchOnReactor(ep: *EndpointState, batch: *const direct_probe.CompletionBatch) void {
+/// Queue a batch of pure `direct_probe.Completion` entries into their owning `AsyncOpRecord`s
+/// while holding `conn.owner.mutex()` (zero locks, zero allocs, zero `HostWaker` re-entrancy).
+/// Settled strictly outside engine locks by `flushPendingProbeSettlementsOnReactor`.
+pub fn queueDirectProbeCompletionBatchOnReactor(ep: *EndpointState, batch: *const direct_probe.CompletionBatch) void {
     ep.assertReactorWriter();
     if (batch.len == 0) return;
     const as = ep.async_state_atomic.load(.acquire) orelse return;
     for (batch.slice()) |comp| {
         const slot_idx: u16 = @truncate(comp.waiter_id & 0xFFFF);
         const slot_gen: u32 = @truncate(comp.waiter_id >> 16);
-        if (slot_idx >= as.ops.len) continue;
+        if (slot_idx >= as.normal_cap) continue;
         const op = &as.ops[slot_idx];
-        if (!op.active or op.kind != .direct_probe) continue;
+        if (!op.active or op.kind != .direct_probe or op.probe_settled) continue;
         if (op.id.index != slot_idx or op.id.gen != slot_gen) continue;
-        finishDirectProbeOpOnReactor(ep, as, op, .{ .completed = comp });
+        op.probe_settled = true;
+        op.probe_settled_err = null;
+        op.probe_settled_res = .{
+            .outcome = comp.outcome,
+            .rtt_ns = comp.rtt_ns,
+            .path_gen = comp.path_gen,
+            .revocation_epoch = comp.revocation_epoch,
+        };
+        as.pending_probe_settlements_dirty = true;
     }
 }
 
-/// Experimental 0.6.2 non-blocking submission of a coalesced one-shot Direct connection probe.
-/// Returns a standard `OpId` cancelable via `Endpoint.cancelOp(op_id)`.
-pub fn submitDirectProbe(
+/// Queue a terminal M2 error (e.g. `error.PeerRevoked`, `error.ConnectionClosed`,
+/// `error.ConnectionLost`, `error.EndpointClosed`) for all active probe waiters on a closing
+/// connection while holding `conn.owner.mutex()`.
+pub fn queueDirectProbeErrorBatchOnReactor(
+    ep: *EndpointState,
+    batch: *const direct_probe.CompletionBatch,
+    term_err: anyerror,
+) void {
+    ep.assertReactorWriter();
+    if (batch.len == 0) return;
+    const as = ep.async_state_atomic.load(.acquire) orelse return;
+    for (batch.slice()) |comp| {
+        const slot_idx: u16 = @truncate(comp.waiter_id & 0xFFFF);
+        const slot_gen: u32 = @truncate(comp.waiter_id >> 16);
+        if (slot_idx >= as.normal_cap) continue;
+        const op = &as.ops[slot_idx];
+        if (!op.active or op.kind != .direct_probe or op.probe_settled) continue;
+        if (op.id.index != slot_idx or op.id.gen != slot_gen) continue;
+        op.probe_settled = true;
+        op.probe_settled_err = term_err;
+        as.pending_probe_settlements_dirty = true;
+    }
+}
+
+/// Flush all queued `.direct_probe` settlements into the unified `EventRing` via standard
+/// `finishOpOnReactor` strictly OUTSIDE all engine mutexes.
+/// O(1) no-op when `pending_probe_settlements_dirty == false`.
+pub fn flushPendingProbeSettlementsOnReactor(ep: *EndpointState) bool {
+    ep.assertReactorWriter();
+    const as = ep.async_state_atomic.load(.acquire) orelse return false;
+    if (!as.pending_probe_settlements_dirty) return false;
+    as.pending_probe_settlements_dirty = false;
+    var flushed = false;
+    for (as.ops[0..as.normal_cap]) |*op| {
+        if (!op.active or op.kind != .direct_probe or !op.probe_settled) continue;
+        const res: OpResult = if (op.probe_settled_err) |e|
+            .{ .err = e }
+        else
+            .{ .connection_probed = op.probe_settled_res };
+        finishOpOnReactor(ep, as, op, res);
+        flushed = true;
+    }
+    return flushed;
+}
+
+/// Non-blocking M2 host-loop submission of a coalesced one-shot Direct connection probe.
+/// Allocates from the ordinary op lane (preserving protected interactive and close/revoke lanes),
+/// returns an `OpId` cancelable via `Endpoint.cancelOp(op_id)` (settling as `error.Canceled`),
+/// and delivers results via `Endpoint.drainEvents` as `OpResult.connection_probed` or `OpResult.err`.
+pub fn submitProbeConnection(
     ep: *EndpointState,
     conn: *Connection,
-    opts: DirectProbeOptions,
-) SubmitDirectProbeError!OpId {
-    if (!ep.enable_direct_probe_experimental) return error.UnsupportedCapability;
+    opts: ConnectionProbeOptions,
+) SubmitProbeError!OpId {
+    if (!ep.enable_direct_probe) return error.UnsupportedCapability;
     opts.validate() catch return error.InvalidOptions;
     if (!ep.beginOp()) return error.EndpointClosed;
     defer ep.endOp();
@@ -4048,25 +4079,4 @@ pub fn submitDirectProbe(
     };
     ep.reactor_wake.signal();
     return id;
-}
-
-/// Non-blocking drain of completed experimental Direct probe events.
-pub fn drainDirectProbeEvents(ep: *EndpointState, out: []DirectProbeEvent) DirectProbeDrainResult {
-    const as = ep.async_state_atomic.load(.acquire) orelse return .{};
-    if (!as.direct_probe_events_mu.tryLockOrArmWake()) {
-        return .{ .contended = true };
-    }
-    defer as.direct_probe_events_mu.unlock(ep.io);
-
-    var n: usize = 0;
-    while (n < out.len and as.direct_probe_events_count > 0) : (n += 1) {
-        out[n] = as.direct_probe_events[as.direct_probe_events_head];
-        as.direct_probe_events_head = (as.direct_probe_events_head + 1) % as.direct_probe_events.len;
-        as.direct_probe_events_count -= 1;
-    }
-    const more = as.direct_probe_events_count > 0;
-    if (!more) {
-        as.direct_probe_events_pending.store(false, .seq_cst);
-    }
-    return .{ .count = n, .has_more = more };
 }

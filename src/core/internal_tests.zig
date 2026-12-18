@@ -16645,3 +16645,356 @@ test "0.6.1 Cloudflare backend: static modes fail closed with UnsupportedCapabil
     try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialer(zero_port_cfg, peer_id));
     try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(zero_port_cfg, peer_id, secret));
 }
+
+test "0.6.2 white-box Direct probe: 32-view coalescing, conflicting budgets, independent cancel, and local send deferral/failure never mark suspect" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xC1));
+    const cli_id = try Identity.fromSeed(@splat(0xC2));
+    const alpn = "octoii.062.wb-coalesce/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = true,
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .enable_direct_probe = true,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wg = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wg, .wake_fn = TestWakeGate.wake });
+
+    var c_cli = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c_cli.close();
+    var c_srv = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer c_srv.close();
+
+    // Hold local UDP send in transient EAGAIN so all 32 views + 2 conflicts + 4 cancels coalesce deterministically.
+    cli.state.?.test_direct_probe_send_mode.store(1, .release);
+    defer cli.state.?.test_direct_probe_send_mode.store(0, .release);
+
+    const opts = endpoint.ConnectionProbeOptions{ .local_wait_ms = 500, .response_budget_ms = 800 };
+    var ops: [32]endpoint.OpId = undefined;
+    for (0..32) |i| {
+        ops[i] = try cli.submitProbeConnection(&c_cli, opts);
+    }
+    const conf_resp = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 500, .response_budget_ms = 900 });
+    const conf_wait = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 250, .response_budget_ms = 800 });
+
+    // Ensure all 32 waiters + 2 conflicting submissions have been admitted on the Reactor
+    // before canceling 4 waiters in-flight!
+    try testReactorFullTurnBarrier(cli.state.?);
+
+    // Independently cancel 4 waiters while local send is still deferred.
+    for (0..4) |ci| {
+        cli.cancelOp(ops[28 + ci]);
+    }
+
+    // Wait for both conflicts and all 4 cancels before releasing local send.
+    var got_conf_resp = false;
+    var got_conf_wait = false;
+    var canceled_count: usize = 0;
+    var reachable_count: usize = 0;
+    var evs: [64]endpoint.EndpointEvent = undefined;
+    const dl1 = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!got_conf_resp or !got_conf_wait or canceled_count < 4) {
+        const dr = cli.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id.eql(conf_resp)) {
+                try std.testing.expectEqual(@as(anyerror, error.ConflictingProbeOptions), oc.result.err);
+                got_conf_resp = true;
+            } else if (oc.op_id.eql(conf_wait)) {
+                try std.testing.expectEqual(@as(anyerror, error.ConflictingProbeOptions), oc.result.err);
+                got_conf_wait = true;
+            } else {
+                var is_canceled_op = false;
+                for (28..32) |idx| {
+                    if (oc.op_id.eql(ops[idx])) {
+                        try std.testing.expectEqual(@as(anyerror, error.Canceled), oc.result.err);
+                        canceled_count += 1;
+                        is_canceled_op = true;
+                        break;
+                    }
+                }
+                if (!is_canceled_op) return error.UnexpectedEarlyCompletion;
+            }
+        }
+        if (got_conf_resp and got_conf_wait and canceled_count == 4) break;
+        if (dr.has_more) continue;
+        try wg.waitUntil(&cli, dl1);
+    }
+
+    // Release local send -> Reactor retries and delivers `.reachable` to all 28 remaining views on 1 challenge!
+    cli.state.?.test_direct_probe_send_mode.store(0, .release);
+    cli.state.?.reactor_wake.signal();
+    const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (reachable_count < 28) {
+        const dr = cli.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const res = ev.op_completed.result;
+            try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, res.connection_probed.outcome);
+            try std.testing.expect(res.connection_probed.rtt_ns != null);
+            reachable_count += 1;
+        }
+        if (reachable_count == 28) break;
+        if (dr.has_more) continue;
+        try wg.waitUntil(&cli, dl2);
+    }
+
+    const cs = c_cli.state.?;
+    cs.owner.mutex().lockUncancelable(io);
+    const m = cs.direct_probe_machine;
+    cs.owner.mutex().unlock(io);
+    try std.testing.expectEqual(@as(u64, 1), m.challenges_started);
+    try std.testing.expectEqual(@as(u64, 31), m.waiters_coalesced);
+    try std.testing.expectEqual(@as(u64, 2), m.conflicts_rejected);
+    try std.testing.expect(!m.was_suspect);
+
+    // Sustained local EAGAIN -> `.local_deferred`, NEVER `.suspect`, connection remains open.
+    cli.state.?.test_direct_probe_send_mode.store(1, .release);
+    const def_op = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 40, .response_budget_ms = 300 });
+    const def_res = try wg.awaitOp(&cli, def_op, 2000);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_deferred, def_res.connection_probed.outcome);
+    try std.testing.expect(!c_cli.isClosed());
+
+    // Hard local UDP send error -> `.local_send_failed`, NEVER `.suspect`, connection remains open.
+    cli.state.?.test_direct_probe_send_mode.store(2, .release);
+    const fail_op = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 300 });
+    const fail_res = try wg.awaitOp(&cli, fail_op, 2000);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_send_failed, fail_res.connection_probed.outcome);
+    try std.testing.expect(!c_cli.isClosed());
+
+    cs.owner.mutex().lockUncancelable(io);
+    try std.testing.expect(!cs.direct_probe_machine.was_suspect);
+    cs.owner.mutex().unlock(io);
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
+}
+
+test "0.6.2 white-box Direct probe: expired round settles first before next budget, cancel race settles once, and undrained completion scrubbed on revoke" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xC3));
+    const cli_id = try Identity.fromSeed(@splat(0xC4));
+    const alpn = "octoii.062.wb-scrub/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = true,
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .enable_direct_probe = true,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wg = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wg, .wake_fn = TestWakeGate.wake });
+
+    var c_cli = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c_cli.close();
+    var c_srv = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer c_srv.close();
+
+    const async_api_mod = @import("async_api.zig");
+    const as = try async_api_mod.ensureAsyncState(cli.state.?);
+
+    // 1. Expired round MUST settle FIRST before admitting a new round with a different budget!
+    // Hold round 1 in local-wait (30ms), let Reactor admit it, then pause Reactor async-step
+    // until round 1's deadline has elapsed, enqueue round 2 with DIFFERENT budget, and resume.
+    cli.state.?.test_direct_probe_send_mode.store(1, .release);
+    const op_r1 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 30, .response_budget_ms = 100 });
+    try testReactorFullTurnBarrier(cli.state.?);
+    as.test_pause_step.store(true, .release);
+    defer as.test_pause_step.store(false, .release);
+    _ = io.sleep(.fromMilliseconds(45), .awake) catch {};
+    cli.state.?.test_direct_probe_send_mode.store(0, .release);
+    const op_r2 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 200, .response_budget_ms = 500 });
+    as.test_pause_step.store(false, .release);
+    cli.state.?.reactor_wake.signal();
+
+    var got_r1 = false;
+    var got_r2 = false;
+    var evs: [16]endpoint.EndpointEvent = undefined;
+    const dl_exp = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!got_r1 or !got_r2) {
+        const dr = cli.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id.eql(op_r1)) {
+                try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_deferred, oc.result.connection_probed.outcome);
+                got_r1 = true;
+            } else if (oc.op_id.eql(op_r2)) {
+                // MUST NOT fail with ConflictingProbeOptions — round 1 expired and settled first!
+                try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, oc.result.connection_probed.outcome);
+                got_r2 = true;
+            }
+        }
+        if (got_r1 and got_r2) break;
+        if (dr.has_more) continue;
+        try wg.waitUntil(&cli, dl_exp);
+    }
+
+    // 2. Cancel racing live completion settles EXACTLY ONCE (either `.reachable` or `error.Canceled`), zero timer leaks.
+    for (0..8) |_| {
+        const op_race = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 });
+        cli.cancelOp(op_race);
+        const res = try wg.awaitOp(&cli, op_race, 2000);
+        switch (res) {
+            .connection_probed => |pr| try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, pr.outcome),
+            .err => |e| try std.testing.expectEqual(@as(anyerror, error.Canceled), e),
+            else => return error.UnexpectedRaceResult,
+        }
+    }
+    try testReactorFullTurnBarrier(cli.state.?);
+    try std.testing.expectEqual(@as(usize, 0), cli.drainEvents(&evs).count);
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
+
+    // 3. Queued-but-undrained `.connection_probed(.reachable)` MUST be scrubbed to `error.PeerRevoked`
+    //    when `revokePeer` fires before `drainEvents`!
+    const op_scrub = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 });
+    try testWaitEventRingCount(cli.state.?, 1, 3000);
+    try cli.revokePeer(srv_id.peerId());
+    const scrubbed = try wg.awaitOp(&cli, op_scrub, 2000);
+    try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), scrubbed.err);
+}
+
+test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConnection yields ConnectionClosed, submitShutdown yields EndpointClosed" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xC5));
+    const cli_id = try Identity.fromSeed(@splat(0xC6));
+    const alpn = "octoii.062.wb-term/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = true,
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .enable_direct_probe = true,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wg = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wg, .wake_fn = TestWakeGate.wake });
+
+    var c1 = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    var s1 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s1.close();
+    var c2 = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c2.close();
+    var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s2.close();
+
+    // 1. networkChanged invalidates in-flight probe (`.invalidated`), then foreground recheck succeeds on bumped path_gen!
+    cli.state.?.test_direct_probe_send_mode.store(1, .release);
+    const op_net = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    try testReactorFullTurnBarrier(cli.state.?);
+    cli.networkChanged();
+    const res_net = try wg.awaitOp(&cli, op_net, 2000);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.invalidated, res_net.connection_probed.outcome);
+
+    cli.state.?.test_direct_probe_send_mode.store(0, .release);
+    const op_recheck = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 200, .response_budget_ms = 500 });
+    const res_recheck = try wg.awaitOp(&cli, op_recheck, 2000);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, res_recheck.connection_probed.outcome);
+
+    // 2. submitCloseConnection settles in-flight probe with `error.ConnectionClosed`!
+    cli.state.?.test_direct_probe_send_mode.store(1, .release);
+    const op_close_probe = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    try testReactorFullTurnBarrier(cli.state.?);
+    const op_close = try cli.submitCloseConnection(&c1);
+    var got_cp = false;
+    var got_cl = false;
+    var evs: [16]endpoint.EndpointEvent = undefined;
+    const dl_cl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!got_cp or !got_cl) {
+        const dr = cli.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id.eql(op_close_probe)) {
+                try std.testing.expectEqual(@as(anyerror, error.ConnectionClosed), oc.result.err);
+                got_cp = true;
+            } else if (oc.op_id.eql(op_close)) {
+                try std.testing.expect(oc.result == .connection_closed);
+                got_cl = true;
+            }
+        }
+        if (got_cp and got_cl) break;
+        if (dr.has_more) continue;
+        try wg.waitUntil(&cli, dl_cl);
+    }
+
+    // 3. submitShutdown settles in-flight probe with `error.EndpointClosed`!
+    const op_sd_probe = try cli.submitProbeConnection(&c2, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    try testReactorFullTurnBarrier(cli.state.?);
+    const op_sd = try cli.submitShutdown();
+    var got_sp = false;
+    var got_sd = false;
+    const dl_sd = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+    while (!got_sp or !got_sd) {
+        const dr = cli.drainEvents(&evs);
+        for (evs[0..dr.count]) |ev| {
+            const oc = ev.op_completed;
+            if (oc.op_id.eql(op_sd_probe)) {
+                try std.testing.expectEqual(@as(anyerror, error.EndpointClosed), oc.result.err);
+                got_sp = true;
+            } else if (oc.op_id.eql(op_sd)) {
+                try std.testing.expect(oc.result == .shutdown_complete);
+                got_sd = true;
+            }
+        }
+        if (got_sp and got_sd) break;
+        if (dr.has_more) continue;
+        try wg.waitUntil(&cli, dl_sd);
+    }
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
+}

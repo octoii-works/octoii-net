@@ -79,6 +79,10 @@ pub const ConnectionWatchEvent = async_api.ConnectionWatchEvent;
 pub const StreamWatchEvent = async_api.StreamWatchEvent;
 pub const OpResult = async_api.OpResult;
 pub const SubmitError = async_api.SubmitError;
+pub const ConnectionProbeOptions = async_api.ConnectionProbeOptions;
+pub const ConnectionProbeOutcome = async_api.ConnectionProbeOutcome;
+pub const ConnectionProbeResult = async_api.ConnectionProbeResult;
+pub const SubmitProbeError = async_api.SubmitProbeError;
 pub const RelayContactsSyncResult = async_api.RelayContactsSyncResult;
 pub const RelayInviteOptions = relay_session.RelayInviteOptions;
 pub const RelayInviteOpened = relay_session.RelayInviteOpened;
@@ -99,14 +103,14 @@ pub const Endpoint = struct {
         const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
         const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
         errdefer owned_rt.destroy();
-        return try initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, .{}, false);
+        return try initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, .{});
     }
 
     /// Host-integration constructor borrowing caller `Allocator` and `std.Io`.
     pub fn initWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
         try config.limits.validate();
         const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
-        return try initInternal(runtime, config, null, owned_policy, .{}, false);
+        return try initInternal(runtime, config, null, owned_policy, .{});
     }
 
     fn initInternal(
@@ -115,7 +119,6 @@ pub const Endpoint = struct {
         owned_rt: ?*OwnedRuntime,
         owned_policy: path_policy.OwnedPathPolicy,
         cert_spec: openssl.CertSpec,
-        enable_direct_probe_experimental: bool,
     ) InitError!Endpoint {
         if (@sizeOf(EndpointState) > config.limits.max_tracked_memory) {
             return error.ResourceExhausted;
@@ -143,7 +146,7 @@ pub const Endpoint = struct {
             .id = id,
             .cert_bundle = cert_bundle,
             .require_hybrid_kex = config.require_hybrid_kex,
-            .enable_direct_probe_experimental = enable_direct_probe_experimental,
+            .enable_direct_probe = config.enable_direct_probe,
             .limits = config.limits,
             .path_policy = owned_policy,
             .reactor_wake = reactor_wake,
@@ -451,6 +454,17 @@ pub const Endpoint = struct {
         return async_api.submitWatchConnection(st, conn);
     }
 
+    /// Submit a non-blocking, coalesced one-shot Direct connection health probe.
+    /// Requires `Config.enable_direct_probe = true` on this Endpoint (otherwise returns
+    /// `error.UnsupportedCapability`). Results arrive via `drainEvents` as
+    /// `OpResult.connection_probed` or `OpResult.err` (including `error.Canceled`,
+    /// `error.ConflictingProbeOptions`, `error.PeerRevoked`, `error.ConnectionClosed`,
+    /// `error.ConnectionLost`, and `error.EndpointClosed`).
+    pub fn submitProbeConnection(self: *Endpoint, conn: *Connection, opts: ConnectionProbeOptions) SubmitProbeError!OpId {
+        const st = self.state orelse return error.EndpointClosed;
+        return async_api.submitProbeConnection(st, conn, opts);
+    }
+
     pub fn submitWatchStream(self: *Endpoint, stream: *Stream) SubmitError!OpId {
         const st = self.state orelse return error.EndpointClosed;
         return async_api.submitWatchStream(st, stream);
@@ -532,7 +546,7 @@ pub const Endpoint = struct {
 pub fn initWithCertSpecForTest(runtime: Runtime, config: Config, cert_spec: openssl.CertSpec) InitError!Endpoint {
     try config.limits.validate();
     const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
-    return try Endpoint.initInternal(runtime, config, null, owned_policy, cert_spec, false);
+    return try Endpoint.initInternal(runtime, config, null, owned_policy, cert_spec);
 }
 
 /// Package-internal owned-runtime test constructor allowing synthetic certificate fault injection.
@@ -541,75 +555,8 @@ pub fn initOwnedWithCertSpecForTest(config: Config, cert_spec: openssl.CertSpec)
     const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
     const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
     errdefer owned_rt.destroy();
-    return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, cert_spec, false);
+    return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, cert_spec);
 }
-
-/// Explicitly unstable/experimental 0.6.2 Direct-only connection probe entry points.
-/// NOT frozen public API; production defaults (`Endpoint.init` / `initWithRuntime`) are unchanged.
-pub const experimental_direct_probe = struct {
-    pub const Options = async_api.DirectProbeOptions;
-    pub const Outcome = async_api.DirectProbeOutcome;
-    pub const Completion = async_api.DirectProbeCompletion;
-    pub const Result = async_api.DirectProbeResult;
-    pub const Event = async_api.DirectProbeEvent;
-    pub const DrainResult = async_api.DirectProbeDrainResult;
-    pub const SubmitError = async_api.SubmitDirectProbeError;
-
-    pub fn initEndpoint(config: Config) InitError!Endpoint {
-        try config.limits.validate();
-        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
-        const owned_rt = try OwnedRuntime.create(config.limits.max_workers);
-        errdefer owned_rt.destroy();
-        return try Endpoint.initInternal(owned_rt.runtime(), config, owned_rt, owned_policy, .{}, true);
-    }
-
-    pub fn initEndpointWithRuntime(runtime: Runtime, config: Config) InitError!Endpoint {
-        try config.limits.validate();
-        const owned_policy = try path_policy.validateInit(config.path_policy, config.listen_address != null, net_if.supports_interface_pinning);
-        return try Endpoint.initInternal(runtime, config, null, owned_policy, .{}, true);
-    }
-
-    pub fn submitProbeConnection(ep: *Endpoint, conn: *Connection, opts: Options) async_api.SubmitDirectProbeError!OpId {
-        const st = ep.state orelse return error.EndpointClosed;
-        return async_api.submitDirectProbe(st, conn, opts);
-    }
-
-    pub fn drainProbeEvents(ep: *Endpoint, out: []Event) async_api.DirectProbeDrainResult {
-        const st = ep.state orelse return .{};
-        return async_api.drainDirectProbeEvents(st, out);
-    }
-
-    /// Test-only local send fault injection: 0 = normal, 1 = transient would_block/slow send, 2 = hard failure.
-    pub fn setTestSendMode(ep: *Endpoint, mode: u8) void {
-        const st = ep.state orelse return;
-        st.test_direct_probe_send_mode.store(mode, .release);
-        if (mode == 0) st.reactor_wake.signal();
-    }
-
-    pub const StatsSnapshot = struct {
-        challenges_started: u64 = 0,
-        waiters_coalesced: u64 = 0,
-        conflicts_rejected: u64 = 0,
-        stale_replies_ignored: u64 = 0,
-        peer_supported: bool = false,
-        path_gen: u64 = 0,
-    };
-
-    pub fn statsSnapshot(conn: *const Connection) StatsSnapshot {
-        const cs = conn.state orelse return .{};
-        const m = cs.owner.mutex();
-        m.lockUncancelable(cs.endpoint.io);
-        defer m.unlock(cs.endpoint.io);
-        return .{
-            .challenges_started = cs.direct_probe_machine.challenges_started,
-            .waiters_coalesced = cs.direct_probe_machine.waiters_coalesced,
-            .conflicts_rejected = cs.direct_probe_machine.conflicts_rejected,
-            .stale_replies_ignored = cs.direct_probe_machine.stale_replies_ignored,
-            .peer_supported = cs.direct_probe_peer_supported,
-            .path_gen = cs.direct_probe_machine.path_gen,
-        };
-    }
-};
 
 /// Explicitly unstable Reactor scheduling & wake diagnostics.
 /// Intended for benchmarks and regression telemetry; fields and counters may change

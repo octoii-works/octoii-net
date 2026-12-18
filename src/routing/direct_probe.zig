@@ -83,9 +83,7 @@ pub const Outcome = enum(u8) {
     local_deferred,
     /// Local transport explicitly rejected submission (policy/interface pin/socket failure).
     local_send_failed,
-    /// This waiter was independently canceled via `cancelWaiter` before completion.
-    canceled,
-    /// Invalidated by connection close, replacement, revocation, or `networkChanged`.
+    /// Invalidated by a path generation change (`Endpoint.networkChanged()`).
     invalidated,
 };
 
@@ -274,20 +272,17 @@ pub const ProbeMachine = struct {
     }
 
     /// Cancel one specific waiter without affecting sibling waiters in the active round.
-    /// Releases the shared challenge & timer ONLY when the final active waiter leaves.
-    pub fn cancelWaiter(self: *ProbeMachine, waiter_id: WaiterId, tracker: *Tracker) ?Completion {
-        const idx = self.findWaiter(waiter_id) orelse return null;
+    /// Returns `true` iff the waiter was active and removed; releases the shared challenge
+    /// & timer ONLY when the final active waiter leaves. Callers settle the canceled waiter
+    /// with `error.Canceled` per the M2 async op contract.
+    pub fn cancelWaiter(self: *ProbeMachine, waiter_id: WaiterId, tracker: *Tracker) bool {
+        const idx = self.findWaiter(waiter_id) orelse return false;
         self.waiters[idx] = .{};
         self.active_waiters -= 1;
         if (self.active_waiters == 0) {
             self.clearChallenge(tracker);
         }
-        return .{
-            .waiter_id = waiter_id,
-            .outcome = .canceled,
-            .path_gen = self.path_gen,
-            .revocation_epoch = self.revocation_epoch,
-        };
+        return true;
     }
 
     /// Record confirmed local UDP socket submission of `tx` at `sent_ns`.
@@ -491,8 +486,8 @@ pub const ProbeMachine = struct {
 /// UDP socket / NAT tuple NEVER starve each other's responder replies, AND an immediate
 /// foreground recheck after `networkChanged` is not dropped behind an invalidated probe.
 pub const ConnReplyLimiter = struct {
-    pub const burst_cap: u8 = 2;
-    pub const refill_interval_ns: i96 = 50 * ms;
+    pub const burst_cap: u8 = 8;
+    pub const refill_interval_ns: i96 = 20 * ms;
 
     tokens: u8 = burst_cap,
     last_refill_ns: i96 = 0,
@@ -858,8 +853,7 @@ test "direct_probe: matching budgets coalesce (32 views -> 1 challenge), conflic
     // Independent cancel of 16 odd waiters leaves 16 even waiters alive on the SAME round!
     var cw: u64 = 1;
     while (cw <= max_waiters) : (cw += 2) {
-        const comp = m.cancelWaiter(cw, &tracker).?;
-        try std.testing.expectEqual(Outcome.canceled, comp.outcome);
+        try std.testing.expect(m.cancelWaiter(cw, &tracker));
     }
     try std.testing.expectEqual(@as(usize, 16), m.active_waiters);
     try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
@@ -989,7 +983,7 @@ test "direct_probe: equal-timestamp dual orderings across deadline, cancel, loca
         const tx: probe.Tx = @splat(0x44);
         try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        try std.testing.expectEqual(Outcome.canceled, m.cancelWaiter(1, &tracker).?.outcome);
+        try std.testing.expect(m.cancelWaiter(1, &tracker));
         try std.testing.expectEqual(@as(usize, 0), m.onReply(20 * ms, tx, 1, 1, &tracker).len);
     }
     {
@@ -998,7 +992,7 @@ test "direct_probe: equal-timestamp dual orderings across deadline, cancel, loca
         try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
         try std.testing.expectEqual(Outcome.reachable, m.onReply(20 * ms, tx, 1, 1, &tracker).items[0].outcome);
-        try std.testing.expect(m.cancelWaiter(1, &tracker) == null);
+        try std.testing.expect(!m.cancelWaiter(1, &tracker));
     }
 
     // 3. Equal-timestamp local_send_confirmed vs local_wait_deadline at exact T = 100ms (BOTH orders -> `.local_deferred`).
@@ -1103,14 +1097,15 @@ test "direct_probe: non-lossy BoundedDemuxIndex supports 8 connections on same t
     try std.testing.expectEqual(@as(u64, 1), demux.rebind_scans);
     try std.testing.expectEqual(@as(u64, 49), demux.spoof_throttled);
 
-    // Per-connection reply limiter: 2-token burst, 50ms refill; two connections on same tuple never starve each other!
+    // Per-connection reply limiter: bounded burst + steady refill; two connections on same tuple never starve each other!
     var lim_a = ConnReplyLimiter{};
     var lim_b = ConnReplyLimiter{};
-    try std.testing.expect(lim_a.allow(1000 * ms));
-    try std.testing.expect(lim_a.allow(1000 * ms)); // 2nd burst token (e.g. immediate recheck after networkChanged!)
-    try std.testing.expect(!lim_a.allow(1000 * ms)); // 3rd immediate burst throttled
+    for (0..ConnReplyLimiter.burst_cap) |_| {
+        try std.testing.expect(lim_a.allow(1000 * ms));
+    }
+    try std.testing.expect(!lim_a.allow(1000 * ms)); // burst exhausted -> throttled
     try std.testing.expect(lim_b.allow(1000 * ms)); // sibling on SAME tuple completely unaffected!
-    try std.testing.expect(lim_a.allow(1050 * ms)); // 1 token refilled after 50ms!
+    try std.testing.expect(lim_a.allow(1000 * ms + ConnReplyLimiter.refill_interval_ns)); // 1 token refilled!
 
     // Clean unregister releases every slot back to 0.
     for (slot_ids) |sid| demux.unregister(sid);

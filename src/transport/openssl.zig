@@ -71,9 +71,9 @@ pub const AlpnPolicy = struct {
 var ssl_ex_verify_idx: std.atomic.Value(c_int) = .init(-1);
 var ssl_ex_direct_probe_cap_idx: std.atomic.Value(c_int) = .init(-1);
 
-/// Experimental private-use TLS 1.3 extension ID (IANA Private Use 0xFF00..0xFFFF,
+/// Private-use TLS 1.3 extension ID (IANA Private Use 0xFF00..0xFFFF,
 /// non-GREASE, outside 0xFF01 renegotiation_info and 0xFFA5 legacy QUIC draft TP).
-/// Registered ONLY on opt-in experimental endpoints (`CtxOptions.enable_direct_probe_experimental`).
+/// Registered ONLY when `Config.enable_direct_probe == true`.
 pub const direct_probe_cap_ext_type: c_uint = 0xFF62;
 const direct_probe_cap_payload = [4]u8{ 'O', 'P', 0x01, 0x01 };
 
@@ -380,8 +380,8 @@ fn alpnSelectCallback(
 
 pub const CtxOptions = struct {
     require_hybrid_kex: bool = false,
-    /// Experimental 0.6.2 opt-in only. Defaults to `false` (zero TLS extension changes).
-    enable_direct_probe_experimental: bool = false,
+    /// Opt-in bidirectional TLS capability negotiation for ordinary Direct probes (`Config.enable_direct_probe`).
+    enable_direct_probe: bool = false,
 };
 
 fn parsePeerIdHex(ptr: [*c]const u8) ?PeerId {
@@ -499,7 +499,7 @@ fn configureCommonCtx(ctx: *c.SSL_CTX, bundle: *const CertBundle, opts: CtxOptio
         if (c.SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") != 1) return error.OpenSslError;
     }
 
-    if (opts.enable_direct_probe_experimental) {
+    if (opts.enable_direct_probe) {
         _ = try getDirectProbeCapExIdx();
         if (c.SSL_CTX_add_custom_ext(
             ctx,

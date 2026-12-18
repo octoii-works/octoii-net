@@ -86,6 +86,11 @@ pub const Config = struct {
     /// Local path and egress constraints enforced on every socket, candidate, probe,
     /// address export, Relay connection, reconnect, and wakeup owned by this Endpoint.
     path_policy: PathPolicy = .{},
+    /// Opt-in explicit bidirectional TLS capability negotiation and responder support for
+    /// coalesced one-shot Direct connection health probes (`Endpoint.submitProbeConnection`).
+    /// Defaults to `false` (no TLS capability extension, no probe responder, zero probe traffic,
+    /// and zero added wakeups).
+    enable_direct_probe: bool = false,
 };
 
 /// Immutable initial connection provenance established from actual ingress (inbound)

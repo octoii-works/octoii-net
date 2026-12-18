@@ -89,7 +89,7 @@ fn startListenerInternal(
     } else null;
     errdefer if (maybe_sock) |s| s.close(state.io);
 
-    const direct_probe_slots: []direct_probe.DemuxSlot = if (state.enable_direct_probe_experimental)
+    const direct_probe_slots: []direct_probe.DemuxSlot = if (state.enable_direct_probe)
         try alloc.alloc(direct_probe.DemuxSlot, state.limits.max_connections)
     else
         &.{};
@@ -122,7 +122,7 @@ fn startListenerInternal(
         &eng.alpn_policy,
         .{
             .require_hybrid_kex = state.require_hybrid_kex,
-            .enable_direct_probe_experimental = state.enable_direct_probe_experimental,
+            .enable_direct_probe = state.enable_direct_probe,
         },
     );
     errdefer c.SSL_CTX_free(eng.server_ctx);

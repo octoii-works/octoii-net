@@ -38,7 +38,7 @@ pub fn receiveDirect(ep: *EndpointState, engine: anytype, msg: std.Io.net.Incomi
     const port = &engine.port;
     if (!probe.isProbe(msg.data)) return port.inject(&engine.dgram_pair, msg, source);
     const route = source orelse {
-        if (ep.enable_direct_probe_experimental) {
+        if (ep.enable_direct_probe) {
             receiveOrdinaryDirectProbeLocked(ep, engine, msg);
         }
         return;
@@ -238,7 +238,7 @@ fn handleAuthenticatedDirectProbeLocked(
                 &ep.tracker,
             );
             if (batch.len > 0) {
-                async_api.publishDirectProbeBatchOnReactor(ep, &batch);
+                async_api.queueDirectProbeCompletionBatchOnReactor(ep, &batch);
             }
         },
     }
@@ -308,7 +308,7 @@ pub fn syncDirectProbeNetworkEpochLocked(ep: *EndpointState, conn: *ConnectionSt
     const inv = conn.direct_probe_machine.onNetworkChanged(&ep.tracker);
     conn.direct_probe_machine.path_gen = cur_epoch;
     if (inv.len > 0) {
-        async_api.publishDirectProbeBatchOnReactor(ep, &inv);
+        async_api.queueDirectProbeCompletionBatchOnReactor(ep, &inv);
     }
     return true;
 }
@@ -322,26 +322,26 @@ pub fn trySendDirectProbeLocked(ep: *EndpointState, conn: *ConnectionState, now_
     const tx = conn.direct_probe_machine.tx;
     const dest = conn.direct_remote_addr orelse {
         const b = conn.direct_probe_machine.onLocalSendFailed(tx, false, &ep.tracker);
-        if (b.len > 0) async_api.publishDirectProbeBatchOnReactor(ep, &b);
+        if (b.len > 0) async_api.queueDirectProbeCompletionBatchOnReactor(ep, &b);
         return true;
     };
     if (!portAllowsDirectProbeTo(port, dest)) {
         const b = conn.direct_probe_machine.onLocalSendFailed(tx, false, &ep.tracker);
-        if (b.len > 0) async_api.publishDirectProbeBatchOnReactor(ep, &b);
+        if (b.len > 0) async_api.queueDirectProbeCompletionBatchOnReactor(ep, &b);
         return true;
     }
     const sock = port.socket orelse {
         const b = conn.direct_probe_machine.onLocalSendFailed(tx, false, &ep.tracker);
-        if (b.len > 0) async_api.publishDirectProbeBatchOnReactor(ep, &b);
+        if (b.len > 0) async_api.queueDirectProbeCompletionBatchOnReactor(ep, &b);
         return true;
     };
     const keys = conn.connProbeKeys() orelse {
         const b = conn.direct_probe_machine.onLocalSendFailed(tx, false, &ep.tracker);
-        if (b.len > 0) async_api.publishDirectProbeBatchOnReactor(ep, &b);
+        if (b.len > 0) async_api.queueDirectProbeCompletionBatchOnReactor(ep, &b);
         return true;
     };
 
-    const fault_mode = ep.test_direct_probe_send_mode.load(.acquire);
+    const fault_mode: u8 = if (@import("builtin").is_test) ep.test_direct_probe_send_mode.load(.acquire) else 0;
     const send_status: wake.UdpSendStatus = switch (fault_mode) {
         1 => .would_block,
         2 => .failed,
@@ -370,7 +370,7 @@ pub fn trySendDirectProbeLocked(ep: *EndpointState, conn: *ConnectionState, now_
         },
         .failed => {
             const b = conn.direct_probe_machine.onLocalSendFailed(tx, false, &ep.tracker);
-            if (b.len > 0) async_api.publishDirectProbeBatchOnReactor(ep, &b);
+            if (b.len > 0) async_api.queueDirectProbeCompletionBatchOnReactor(ep, &b);
             return true;
         },
     }
@@ -383,7 +383,7 @@ pub const DirectProbeTickResult = struct {
 
 pub fn tickDirectProbesLocked(ep: *EndpointState, engine: anytype, now_ns: i96) DirectProbeTickResult {
     var out: DirectProbeTickResult = .{};
-    if (!ep.enable_direct_probe_experimental) return out;
+    if (!ep.enable_direct_probe) return out;
     for (engine.connections.items) |conn| {
         if (conn.closed) continue;
         if (syncDirectProbeNetworkEpochLocked(ep, conn)) out.did_work = true;
@@ -393,7 +393,7 @@ pub fn tickDirectProbesLocked(ep: *EndpointState, engine: anytype, now_ns: i96) 
         if (conn.direct_probe_machine.phase != .idle) {
             const batch = conn.direct_probe_machine.tick(now_ns, &ep.tracker);
             if (batch.len > 0) {
-                async_api.publishDirectProbeBatchOnReactor(ep, &batch);
+                async_api.queueDirectProbeCompletionBatchOnReactor(ep, &batch);
                 out.did_work = true;
             }
         }

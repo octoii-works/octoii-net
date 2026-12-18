@@ -80,15 +80,12 @@ pub const EndpointState = struct {
     id: Identity,
     cert_bundle: openssl.CertBundle,
     require_hybrid_kex: bool,
-    /// Experimental 0.6.2 opt-in flag for ordinary Direct coalesced probing & TLS capability
-    /// negotiation. Defaults to `false` (production default behavior unchanged, 0 extra wakes).
-    enable_direct_probe_experimental: bool = false,
+    /// Explicit opt-in from `Config.enable_direct_probe`. Defaults to `false` (no TLS
+    /// negotiation, no probe responder, zero probe packets, zero extra wakeups).
+    enable_direct_probe: bool = false,
     /// Monotonic network-change generation bumped on every `Endpoint.networkChanged()` call
     /// (including Direct-only endpoints without an attached Relay session).
     direct_network_epoch: std.atomic.Value(u64) = .init(0),
-    /// Internal test/validation fault-injection mode for Direct probe UDP sends:
-    /// 0 = normal, 1 = transient slow send / EAGAIN, 2 = hard local send failure.
-    test_direct_probe_send_mode: std.atomic.Value(u8) = .init(0),
     limits: Limits,
     path_policy: path_policy_mod.OwnedPathPolicy = .{},
 
@@ -183,6 +180,9 @@ pub const EndpointState = struct {
     test_after_relay_adopt_ctx: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
     test_relay_init_worker_done_ev: if (@import("builtin").is_test) ?*std.Io.Event else void = if (@import("builtin").is_test) null else {},
     test_admission_worker_done_ev: if (@import("builtin").is_test) ?*std.Io.Event else void = if (@import("builtin").is_test) null else {},
+    /// Test-only fault-injection mode for Direct probe UDP sends (inaccessible outside `builtin.is_test`):
+    /// 0 = normal, 1 = transient slow send / EAGAIN, 2 = hard local send failure.
+    test_direct_probe_send_mode: if (@import("builtin").is_test) std.atomic.Value(u8) else void = if (@import("builtin").is_test) .init(0) else {},
 
     pub fn signalRelayWake(self: *const EndpointState) void {
         if (self.relay_wake_sig.load(.acquire)) |w| w.signal();
