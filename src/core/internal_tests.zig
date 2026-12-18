@@ -7663,6 +7663,7 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
 
     var drop_gen1 = std.Io.Event.unset;
     var close_gen2 = std.Io.Event.unset;
+    var server_ctl: TestServerAbortCtl = .{ .io = io };
 
     const WsHelper = struct {
         fn handshakeAndRegister(ssl: *c.SSL) !void {
@@ -7711,40 +7712,67 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
 
     var srv_group: std.Io.Group = .init;
     try srv_group.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ev_drop1: *std.Io.Event, ev_close2: *std.Io.Event) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ctl: *TestServerAbortCtl, ev_drop1: *std.Io.Event, ev_close2: *std.Io.Event) void {
+            defer ctl.worker_done.set(my_io);
             // Connection 1 (generation 1): register, wait for drop trigger, then close socket.
             {
                 const conn1 = ts.accept(my_io) catch return;
-                defer conn1.close(my_io);
+                if (!ctl.register(0, conn1)) {
+                    conn1.close(my_io);
+                    return;
+                }
+                defer ctl.unregisterAndClose(0, &conn1);
                 const ssl1 = c.SSL_new(ctx) orelse return;
                 defer c.SSL_free(ssl1);
                 const fd1: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn1.socket.handle)) else conn1.socket.handle;
                 if (c.SSL_set_fd(ssl1, fd1) != 1) return;
                 if (c.SSL_accept(ssl1) != 1) return;
                 WsHelper.handshakeAndRegister(ssl1) catch return;
-                ev_drop1.waitUncancelable(my_io);
+                ctl.waitGate(ev_drop1, 5 * std.time.ns_per_s) catch return;
                 _ = c.SSL_shutdown(ssl1);
             }
             // Connection 2 (generation 2): accept reconnect once capacity is restored.
             {
                 const conn2 = ts.accept(my_io) catch return;
-                defer conn2.close(my_io);
+                if (!ctl.register(1, conn2)) {
+                    conn2.close(my_io);
+                    return;
+                }
+                defer ctl.unregisterAndClose(1, &conn2);
                 const ssl2 = c.SSL_new(ctx) orelse return;
                 defer c.SSL_free(ssl2);
                 const fd2: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn2.socket.handle)) else conn2.socket.handle;
                 if (c.SSL_set_fd(ssl2, fd2) != 1) return;
                 if (c.SSL_accept(ssl2) != 1) return;
                 WsHelper.handshakeAndRegister(ssl2) catch return;
-                ev_close2.waitUncancelable(my_io);
+                ctl.waitGate(ev_close2, 5 * std.time.ns_per_s) catch return;
                 _ = c.SSL_shutdown(ssl2);
             }
         }
-    }.run, .{ &tcp_srv, io, sctx, &drop_gen1, &close_gen2 });
-    defer {
-        drop_gen1.set(io);
-        close_gen2.set(io);
-        srv_group.cancel(io);
-    }
+    }.run, .{ &tcp_srv, io, sctx, &server_ctl, &drop_gen1, &close_gen2 });
+    const cleanupMockServer = struct {
+        fn call(my_io: std.Io, ctl: *TestServerAbortCtl, group: *std.Io.Group, listener: *std.Io.net.Server, g1: *std.Io.Event, g2: *std.Io.Event) !void {
+            ctl.abortIo(listener);
+            g1.set(my_io);
+            g2.set(my_io);
+            if (!ctl.worker_done.isSet()) {
+                ctl.worker_done.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+                    group.cancel(my_io);
+                    return switch (err) {
+                        error.Timeout => error.TestServerCleanupTimeout,
+                        error.Canceled => error.Canceled,
+                    };
+                };
+            }
+            group.cancel(my_io);
+        }
+    }.call;
+    var server_cleaned = false;
+    defer if (!server_cleaned) {
+        cleanupMockServer(io, &server_ctl, &srv_group, &tcp_srv, &drop_gen1, &close_gen2) catch |cleanup_err| {
+            std.debug.print("S1+S2 mock server cleanup failed: {s}\n", .{@errorName(cleanup_err)});
+        };
+    };
 
     const id_a = try Identity.fromSeed(@splat(0xA9));
     const id_peer = try Identity.fromSeed(@splat(0xB9));
@@ -7848,6 +7876,8 @@ test "S1+S2: production Reactor Relay recovery reschedules under worker capacity
     ep_a.shutdown();
     try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_workers);
     try std.testing.expectEqual(@as(u32, 0), ep_a.budgetSnapshot().active_timers);
+    try cleanupMockServer(io, &server_ctl, &srv_group, &tcp_srv, &drop_gen1, &close_gen2);
+    server_cleaned = true;
 }
 
 test "S1+S2: production Reactor Relay total timer exhaustion fails closed to terminal offline and initial failure never retries" {
@@ -7956,11 +7986,17 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
     const srv_addr = tcp_srv.socket.address;
 
     var drop_gen1 = std.Io.Event.unset;
+    var server_ctl: TestServerAbortCtl = .{ .io = io };
     var srv_group: std.Io.Group = .init;
     try srv_group.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ev_drop: *std.Io.Event) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ctl: *TestServerAbortCtl, ev_drop: *std.Io.Event) void {
+            defer ctl.worker_done.set(my_io);
             const conn1 = ts.accept(my_io) catch return;
-            defer conn1.close(my_io);
+            if (!ctl.register(0, conn1)) {
+                conn1.close(my_io);
+                return;
+            }
+            defer ctl.unregisterAndClose(0, &conn1);
             const ssl1 = c.SSL_new(ctx) orelse return;
             defer c.SSL_free(ssl1);
             const fd1: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn1.socket.handle)) else conn1.socket.handle;
@@ -8006,14 +8042,32 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
                 if (c.SSL_write_ex(ssl1, frame[off..].ptr, frame.len - off, &nw) != 1 or nw == 0) return;
                 off += nw;
             }
-            ev_drop.waitUncancelable(my_io);
+            ctl.waitGate(ev_drop, 5 * std.time.ns_per_s) catch return;
             _ = c.SSL_shutdown(ssl1);
         }
-    }.run, .{ &tcp_srv, io, sctx, &drop_gen1 });
-    defer {
-        drop_gen1.set(io);
-        srv_group.cancel(io);
-    }
+    }.run, .{ &tcp_srv, io, sctx, &server_ctl, &drop_gen1 });
+    const cleanupMockServer2 = struct {
+        fn call(my_io: std.Io, ctl: *TestServerAbortCtl, group: *std.Io.Group, listener: *std.Io.net.Server, g1: *std.Io.Event) !void {
+            ctl.abortIo(listener);
+            g1.set(my_io);
+            if (!ctl.worker_done.isSet()) {
+                ctl.worker_done.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+                    group.cancel(my_io);
+                    return switch (err) {
+                        error.Timeout => error.TestServerCleanupTimeout,
+                        error.Canceled => error.Canceled,
+                    };
+                };
+            }
+            group.cancel(my_io);
+        }
+    }.call;
+    var server_cleaned = false;
+    defer if (!server_cleaned) {
+        cleanupMockServer2(io, &server_ctl, &srv_group, &tcp_srv, &drop_gen1) catch |cleanup_err| {
+            std.debug.print("S1+S2 timer mock server cleanup failed: {s}\n", .{@errorName(cleanup_err)});
+        };
+    };
 
     var ep_t = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0x8E)),
@@ -8084,6 +8138,8 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
     ep_t.shutdown();
     try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_workers);
     try std.testing.expectEqual(@as(u32, 0), ep_t.budgetSnapshot().active_timers);
+    try cleanupMockServer2(io, &server_ctl, &srv_group, &tcp_srv, &drop_gen1);
+    server_cleaned = true;
 }
 
 test "S2.1: Stream.setClass, Stream.class, and Connection.isClosed are lock-free nonblocking under owner.mutex hold" {
@@ -9432,8 +9488,41 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
         srv_ssl: ?*c.SSL = null,
         cli_ssl: ?*c.SSL = null,
         both_ready: std.Io.Event = .unset,
+        mu: std.Io.Mutex = .init,
+        abort: std.atomic.Value(bool) = .init(false),
+        active_streams: [2]?std.Io.net.Stream = .{ null, null },
+        done_ev: std.Io.Event = .unset,
         probe_reply_acked: std.atomic.Value(bool) = .init(false),
         probe_reply_acked_ev: std.Io.Event = .unset,
+
+        fn registerStream(self: *@This(), slot: usize, stream: std.Io.net.Stream) bool {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (self.abort.load(.acquire)) return false;
+            self.active_streams[slot] = stream;
+            return true;
+        }
+        fn unregisterAndClose(self: *@This(), slot: usize, stream: *const std.Io.net.Stream) void {
+            self.mu.lockUncancelable(self.io);
+            self.active_streams[slot] = null;
+            stream.close(self.io);
+            self.mu.unlock(self.io);
+        }
+        fn abortStreams(self: *@This(), listener: *std.Io.net.Server) void {
+            self.abort.store(true, .release);
+            self.stop.store(true, .release);
+            self.both_ready.set(self.io);
+            var listen_stream = std.Io.net.Stream{ .socket = listener.socket };
+            listen_stream.shutdown(self.io, .both) catch {};
+            self.mu.lockUncancelable(self.io);
+            for (self.active_streams) |maybe_stream| {
+                if (maybe_stream) |s| {
+                    var stream = s;
+                    stream.shutdown(self.io, .both) catch {};
+                }
+            }
+            self.mu.unlock(self.io);
+        }
 
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
@@ -9475,27 +9564,24 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
             return true;
         }
 
-        fn acceptAndUpgrade(self: *@This(), assigned_route_id: u64) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+        fn acceptAndUpgrade(self: *@This(), assigned_route_id: u64, slot: usize) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
             const conn = self.ts.accept(self.io) catch return null;
-            const ssl = c.SSL_new(self.ctx) orelse {
-                conn.close(self.io);
-                return null;
-            };
-            const fd: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
-            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
-                c.SSL_free(ssl);
+            if (!self.registerStream(slot, conn)) {
                 conn.close(self.io);
                 return null;
             }
+            var keep_stream = false;
+            defer if (!keep_stream) self.unregisterAndClose(slot, &conn);
+            const ssl = c.SSL_new(self.ctx) orelse return null;
+            var keep_ssl = false;
+            defer if (!keep_ssl) c.SSL_free(ssl);
+            const fd: c_int = if (builtin.os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) return null;
             var req: [4096]u8 = undefined;
             var req_len: usize = 0;
             while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
                 var r: usize = 0;
-                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
-                    c.SSL_free(ssl);
-                    conn.close(self.io);
-                    return null;
-                }
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return null;
                 req_len += r;
             }
             var ws_key: []const u8 = "";
@@ -9512,30 +9598,21 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
             w.print(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: " ++ relay_ws.subprotocol ++ "\r\n\r\n",
                 .{accept_key},
-            ) catch {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            };
-            if (!tlsWriteAll(ssl, w.buffered())) {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            }
+            ) catch return null;
+            if (!tlsWriteAll(ssl, w.buffered())) return null;
             var reg: [9]u8 = undefined;
             reg[0] = relay_ws.frame_registered;
             std.mem.writeInt(u64, reg[1..9], assigned_route_id, .big);
             var dummy_mu: std.Io.Mutex = .init;
-            if (!sendServerWsBinary(ssl, &dummy_mu, self.io, &reg)) {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            }
+            if (!sendServerWsBinary(ssl, &dummy_mu, self.io, &reg)) return null;
+            keep_stream = true;
+            keep_ssl = true;
             return .{ .conn = conn, .ssl = ssl };
         }
 
         fn pumpFrom(self: *@This(), src_ssl: *c.SSL, from_srv: bool) void {
-            self.both_ready.waitUncancelable(self.io);
+            self.both_ready.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch return;
+            if (self.abort.load(.acquire) or self.stop.load(.acquire)) return;
             var payload_buf: [4096]u8 = undefined;
             var deliver_buf: [4096]u8 = undefined;
             while (!self.stop.load(.acquire)) {
@@ -9611,20 +9688,23 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
         }
 
         fn run(self: *@This()) void {
-            defer self.probe_reply_acked_ev.set(self.io);
-            const s1 = self.acceptAndUpgrade(0) orelse return;
+            defer {
+                self.done_ev.set(self.io);
+                self.probe_reply_acked_ev.set(self.io);
+            }
+            const s1 = self.acceptAndUpgrade(0, 0) orelse return;
             defer {
                 _ = c.SSL_shutdown(s1.ssl);
                 c.SSL_free(s1.ssl);
-                s1.conn.close(self.io);
+                self.unregisterAndClose(0, &s1.conn);
             }
             self.srv_ssl = s1.ssl;
 
-            const s2 = self.acceptAndUpgrade(self.route_id) orelse return;
+            const s2 = self.acceptAndUpgrade(self.route_id, 1) orelse return;
             defer {
                 _ = c.SSL_shutdown(s2.ssl);
                 c.SSL_free(s2.ssl);
-                s2.conn.close(self.io);
+                self.unregisterAndClose(1, &s2.conn);
             }
             self.cli_ssl = s2.ssl;
             self.both_ready.set(self.io);
@@ -9647,11 +9727,27 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     };
     var relay_grp: std.Io.Group = .init;
     try relay_grp.concurrent(io, MockRelay.run, .{&mock});
-    defer {
-        mock.stop.store(true, .release);
-        mock.both_ready.set(io);
-        relay_grp.cancel(io);
-    }
+    const cleanupMockRelay = struct {
+        fn call(my_io: std.Io, m: *MockRelay, group: *std.Io.Group, listener: *std.Io.net.Server) !void {
+            m.abortStreams(listener);
+            if (!m.done_ev.isSet()) {
+                m.done_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+                    group.cancel(my_io);
+                    return switch (err) {
+                        error.Timeout => error.TestServerCleanupTimeout,
+                        error.Canceled => error.Canceled,
+                    };
+                };
+            }
+            group.cancel(my_io);
+        }
+    }.call;
+    var relay_cleaned = false;
+    defer if (!relay_cleaned) {
+        cleanupMockRelay(io, &mock, &relay_grp, &tcp_srv) catch |cleanup_err| {
+            std.debug.print("E1 mock relay cleanup failed: {s}\n", .{@errorName(cleanup_err)});
+        };
+    };
 
     const alpn = "octoii.e1.liveness-flush/1";
     var ep_srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -9804,9 +9900,13 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     // Event-driven causal wait: MockRelay follows the forwarded retry reply with a FIFO WS PING
     // fence (`"rply"`), so `PONG("rply")` proves `ep_srv` has processed probe #2's reply.
     mock.probe_reply_acked_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
-        error.Timeout => return error.DeadlineExceeded,
-        else => return err,
+        error.Timeout => return if (mock.done_ev.isSet()) error.MockRelayExitedBeforeProbeAck else error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
     };
+    if (!mock.probe_reply_acked.load(.acquire)) {
+        if (mock.done_ev.isSet()) return error.MockRelayExitedBeforeProbeAck;
+        return error.DeadlineExceeded;
+    }
     try std.testing.expect(mock.probe_reply_acked.load(.acquire));
     try std.testing.expect(mock.srv_probes_seen.load(.acquire) >= 2);
     {
@@ -9837,6 +9937,8 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     try std.testing.expect(srv_conn.isClosed());
     try std.testing.expectEqual(@as(usize, 0), ep_srv.budgetSnapshot().queued_bytes);
     try std.testing.expectEqual(@as(u32, 0), ep_srv.budgetSnapshot().active_timers);
+    try cleanupMockRelay(io, &mock, &relay_grp, &tcp_srv);
+    relay_cleaned = true;
 }
 
 test "E1 carrier local send rejection distinguishes transient retry vs persistent local-unavailable fallback on static and ephemeral routes" {
@@ -10754,6 +10856,51 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
         } else |_| {}
     }
 }
+
+const TestServerAbortCtl = struct {
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    abort: std.atomic.Value(bool) = .init(false),
+    streams: [4]?std.Io.net.Stream = .{ null, null, null, null },
+    worker_done: std.Io.Event = .unset,
+
+    fn register(self: *@This(), slot: usize, stream: std.Io.net.Stream) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.abort.load(.acquire)) return false;
+        self.streams[slot] = stream;
+        return true;
+    }
+    fn unregisterAndClose(self: *@This(), slot: usize, stream: *const std.Io.net.Stream) void {
+        self.mu.lockUncancelable(self.io);
+        self.streams[slot] = null;
+        stream.close(self.io);
+        self.mu.unlock(self.io);
+    }
+    fn abortIo(self: *@This(), listener: *std.Io.net.Server) void {
+        self.abort.store(true, .release);
+        var listen_stream = std.Io.net.Stream{ .socket = listener.socket };
+        listen_stream.shutdown(self.io, .both) catch {};
+        self.mu.lockUncancelable(self.io);
+        for (self.streams) |maybe_stream| {
+            if (maybe_stream) |s| {
+                var stream = s;
+                stream.shutdown(self.io, .both) catch {};
+            }
+        }
+        self.mu.unlock(self.io);
+    }
+    fn waitGate(self: *@This(), ev: *std.Io.Event, timeout_ns: i96) error{ TestServerAborted, TestServerGateTimeout }!void {
+        if (self.abort.load(.acquire)) return error.TestServerAborted;
+        if (!ev.isSet()) {
+            ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(timeout_ns)), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return if (self.abort.load(.acquire)) error.TestServerAborted else error.TestServerGateTimeout,
+                error.Canceled => return error.TestServerAborted,
+            };
+        }
+        if (self.abort.load(.acquire)) return error.TestServerAborted;
+    }
+};
 
 const TestPathExpect = struct {
     c: ?*const Connection = null,
