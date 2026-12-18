@@ -172,6 +172,8 @@ Keep the application pairing proof separate from the Relay claim. Persist approv
 
 **Upgrade or roll back the Relay and its clients together.** Octoii Net maintains one current implementation with zero compatibility layers or downgrade paths. Public APIs, configuration, handshake requirements and frame layouts may change in place. Both Relay protocol identifiers (`octoii-relay.v1` and `octoii-relay-control.v1`) stay fixed at v1. Matching identifiers alone do not guarantee interoperability across releases. Use the [current Relay contract](rfcs/0004-relay-and-path-selection.md#relay-v1-contract) and test both ends of the deployment together.
 
+For a minimal self-hosted Linux VPS, verify the `CGO_ENABLED=0` static ELF64 `linux-amd64` or `linux-arm64` binary against `SHA256SUMS` and `manifest.txt`, provision only the Host key via `-managed-host-file` with TLS 1.3 credentials, and follow the empty-table startup, health-check, and graceful `SIGTERM`/`SIGINT` upgrade and rollback steps in the [minimal VPS deployment guide](rfcs/0004-relay-and-path-selection.md#35-minimal-provision-host-once-linux-vps-deployment).
+
 ### Local path policy
 
 - For Relay-only operation, set `.path_policy = .{ .allow_direct = false }`, leave `listen_address` unset and attach a Relay. The endpoint exports its identity only.
