@@ -760,3 +760,107 @@ test "contact_sync distinguishes unsent staged cancel/timeout vs handed-to-trans
     try std.testing.expect(!m.status().remote_outcome_unknown);
     try std.testing.expect(m.status().isSynchronized());
 }
+
+test "Sans-I/O virtual clock: exact deadline boundary (dl-1 vs dl) and same-instant dual orderings" {
+    const host = PeerId{ .bytes = @splat(0x71) };
+    const peer_a = PeerId{ .bytes = @splat(0x72) };
+    const peer_b = PeerId{ .bytes = @splat(0x73) };
+    const ns_ms = std.time.ns_per_ms;
+
+    // 1. Exact boundary dl - 1 does NOT expire; handed-to-transport ACK at dl - 1 succeeds cleanly.
+    {
+        var m = Machine.init(host);
+        _ = m.onBound(1, 30, 8);
+        const t0: i96 = 10_000 * ns_ms;
+        const dl: i96 = t0 + 25 * ns_ms;
+        const s1 = try m.onSubmitSync(1, 1, &.{peer_a}, t0, 25 * ns_ms);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl - 1));
+        try std.testing.expect(m.isUnsentInFlight(1, s1.send_sync.request_id));
+        try std.testing.expect(m.markTransmitted(s1.send_sync.request_id));
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl - 1));
+        const ok = m.onSyncAck(1, .{
+            .request_id = s1.send_sync.request_id,
+            .listener_lease_id = 30,
+            .applied_revision = 1,
+            .contact_count = 1,
+        });
+        try std.testing.expectEqual(@as(u64, 1), ok.complete_ok.applied_revision);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl));
+        try std.testing.expect(m.status().isSynchronized());
+    }
+
+    // 2. Unsent staged frame at exact deadline `now == dl`: BOTH dual orderings (cancel-first vs tick-first).
+    {
+        // Order A: cancel before tick at `now == dl` -> Canceled exact-once, remote_outcome_unknown == false, retry allowed.
+        var m = Machine.init(host);
+        _ = m.onBound(1, 30, 8);
+        const t0: i96 = 20_000 * ns_ms;
+        const dl: i96 = t0 + 25 * ns_ms;
+        const s = try m.onSubmitSync(10, 1, &.{peer_a}, t0, 25 * ns_ms);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl - 1));
+        const c_res = m.onCancel(10);
+        try std.testing.expectEqual(error.Canceled, c_res.complete_err.err);
+        try std.testing.expect(!m.isUnsentInFlight(10, s.send_sync.request_id));
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl));
+        try std.testing.expect(!m.status().remote_outcome_unknown);
+        // Same-revision retry succeeds cleanly after unsent cancel.
+        const retry = try m.onSubmitSync(11, 1, &.{peer_a}, dl, 25 * ns_ms);
+        try std.testing.expect(retry.send_sync.request_id != s.send_sync.request_id);
+    }
+    {
+        // Order B: tick before cancel at `now == dl` -> DeadlineExceeded exact-once, remote_outcome_unknown == false, retry allowed.
+        var m = Machine.init(host);
+        _ = m.onBound(1, 30, 8);
+        const t0: i96 = 20_000 * ns_ms;
+        const dl: i96 = t0 + 25 * ns_ms;
+        const s = try m.onSubmitSync(12, 1, &.{peer_a}, t0, 25 * ns_ms);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl - 1));
+        const t_res = m.onTick(dl);
+        try std.testing.expectEqual(error.DeadlineExceeded, t_res.complete_err.err);
+        try std.testing.expect(!m.isUnsentInFlight(12, s.send_sync.request_id));
+        try std.testing.expectEqual(TransitionOutcome.none, m.onCancel(12));
+        try std.testing.expect(!m.status().remote_outcome_unknown);
+        const retry = try m.onSubmitSync(13, 1, &.{peer_a}, dl, 25 * ns_ms);
+        try std.testing.expect(retry.send_sync.request_id != s.send_sync.request_id);
+    }
+
+    // 3. Handed-to-transport frame at exact deadline `now == dl`: BOTH dual orderings (ACK-first vs tick-first).
+    {
+        // Order A: ACK arrives at `now == dl` before tick -> complete_ok, tick is no-op, certainty preserved.
+        var m = Machine.init(host);
+        _ = m.onBound(1, 30, 8);
+        const t0: i96 = 30_000 * ns_ms;
+        const dl: i96 = t0 + 25 * ns_ms;
+        const s = try m.onSubmitSync(20, 1, &.{peer_b}, t0, 25 * ns_ms);
+        try std.testing.expect(m.markTransmitted(s.send_sync.request_id));
+        const ack_res = m.onSyncAck(1, .{
+            .request_id = s.send_sync.request_id,
+            .listener_lease_id = 30,
+            .applied_revision = 1,
+            .contact_count = 1,
+        });
+        try std.testing.expectEqual(@as(u64, 1), ack_res.complete_ok.applied_revision);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onTick(dl));
+        try std.testing.expect(!m.status().remote_outcome_unknown);
+        try std.testing.expect(m.status().isSynchronized());
+    }
+    {
+        // Order B: tick fires at `now == dl` before ACK -> DeadlineExceeded, remote_outcome_unknown == true, late ACK no double-settle.
+        var m = Machine.init(host);
+        _ = m.onBound(1, 30, 8);
+        const t0: i96 = 30_000 * ns_ms;
+        const dl: i96 = t0 + 25 * ns_ms;
+        const s = try m.onSubmitSync(21, 1, &.{peer_b}, t0, 25 * ns_ms);
+        try std.testing.expect(m.markTransmitted(s.send_sync.request_id));
+        const t_res = m.onTick(dl);
+        try std.testing.expectEqual(error.DeadlineExceeded, t_res.complete_err.err);
+        try std.testing.expect(m.status().remote_outcome_unknown);
+        try std.testing.expectEqual(TransitionOutcome.none, m.onSyncAck(1, .{
+            .request_id = s.send_sync.request_id,
+            .listener_lease_id = 30,
+            .applied_revision = 1,
+            .contact_count = 1,
+        }));
+        try std.testing.expectEqual(TransitionOutcome.none, m.onCancel(21));
+    }
+}

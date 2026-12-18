@@ -1358,3 +1358,106 @@ test "F2 invite_window.Machine: conservative expiry from TX time, expired ACK re
     try std.testing.expectEqual(error.ConnectionLost, lost.actions()[1].complete_open_err.err);
     try std.testing.expectEqual(@as(usize, 0), m.activeCount());
 }
+
+test "Sans-I/O virtual clock: exact TTL expiry boundary (exp-1 vs exp) and same-instant dual orderings" {
+    const ns_ms = std.time.ns_per_ms;
+    const host = PeerId{ .bytes = @splat(0x81) };
+    const peer_a = PeerId{ .bytes = @splat(0x82) };
+    const hash_a = rc.hashInviteClaimSecret(@splat(0xa1));
+    const hash_b = rc.hashInviteClaimSecret(@splat(0xa2));
+    const hash_c = rc.hashInviteClaimSecret(@splat(0xa3));
+    var cleanup_seq: u64 = request_id_flag | 900;
+
+    // 1. Relay invite `Machine`: exact boundary `exp - 1` active vs `exp` expired,
+    //    plus same-instant Order A (tick before close/revoke) and Order B (revoke before tick),
+    //    plus claim arriving at exact `exp` rejected.
+    {
+        // Order A: onTick(exp) BEFORE close/revoke -> tears down once, subsequent close/revoke are no-ops.
+        var m = Machine.init(host);
+        _ = m.onBound(1, 300, true);
+        const t0: i96 = 10_000 * ns_ms;
+        const s = try m.onOpenInvite(1, request_id_flag | 1, "pair/1", 500, peer_a, 1, hash_a, t0, 2000 * ns_ms);
+        const iid = s.actions()[0].send_open_invite.invite_id;
+        try std.testing.expect(m.markRequestTransmitted(request_id_flag | 1, t0));
+        _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 1, .listener_lease_id = 300, .invite_id = iid, .effective_ttl_ms = 500 }, t0 + 10 * ns_ms, 0);
+        const rid = ws.route_id_invite_flag | 11;
+        const cl = m.onInviteClaimed(1, .{ .listener_lease_id = 300, .invite_id = iid, .dialer_route_id = rid, .dialer_peer = peer_a }, request_id_flag | 2, t0 + 20 * ns_ms, true);
+        const exp = cl.actions()[0].install_pairing_route_and_ack.expires_ns;
+        try std.testing.expectEqual(t0 + 500 * ns_ms, exp);
+
+        // At `exp - 1`: still active, zero teardown.
+        try std.testing.expect(m.isActiveClaimedRoute(iid, peer_a, rid, exp - 1));
+        try std.testing.expectEqual(@as(usize, 0), m.onTick(exp - 1, &cleanup_seq).actions().len);
+
+        // At exact `exp`: `isActiveClaimedRoute` is false and `onTick(exp)` tears down once!
+        try std.testing.expect(!m.isActiveClaimedRoute(iid, peer_a, rid, exp));
+        const tk = m.onTick(exp, &cleanup_seq);
+        try std.testing.expectEqual(@as(usize, 1), tk.actions().len);
+        try std.testing.expectEqual(iid, tk.actions()[0].teardown_pairing_route.invite_id);
+        try std.testing.expectEqual(rid, tk.actions()[0].teardown_pairing_route.dialer_route_id);
+        try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+        // Same-instant follow-up close / second revoke cannot double-teardown or resurrect.
+        try std.testing.expectError(error.InviteNotFound, m.onCloseInvite(2, request_id_flag | 3, iid, exp, 1000 * ns_ms));
+        try std.testing.expectEqual(@as(usize, 0), m.onPeerRevoked(peer_a, 2, &cleanup_seq).actions().len);
+    }
+    {
+        // Order B: second `onPeerRevoked` BEFORE `onTick(exp)` at exact `exp` -> revokes once, tick is no-op!
+        var m = Machine.init(host);
+        _ = m.onBound(1, 300, true);
+        const t0: i96 = 20_000 * ns_ms;
+        const s = try m.onOpenInvite(1, request_id_flag | 1, "pair/1", 500, peer_a, 1, hash_b, t0, 2000 * ns_ms);
+        const iid = s.actions()[0].send_open_invite.invite_id;
+        try std.testing.expect(m.markRequestTransmitted(request_id_flag | 1, t0));
+        _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 1, .listener_lease_id = 300, .invite_id = iid, .effective_ttl_ms = 500 }, t0 + 10 * ns_ms, 0);
+        const rid = ws.route_id_invite_flag | 12;
+        const cl = m.onInviteClaimed(1, .{ .listener_lease_id = 300, .invite_id = iid, .dialer_route_id = rid, .dialer_peer = peer_a }, request_id_flag | 2, t0 + 20 * ns_ms, true);
+        const exp = cl.actions()[0].install_pairing_route_and_ack.expires_ns;
+
+        const rv = m.onPeerRevoked(peer_a, 2, &cleanup_seq);
+        try std.testing.expectEqual(@as(usize, 2), rv.actions().len);
+        try std.testing.expectEqual(iid, rv.actions()[0].teardown_pairing_route.invite_id);
+        try std.testing.expectEqual(iid, rv.actions()[1].send_close_invite.invite_id);
+        try std.testing.expectEqual(@as(usize, 0), m.activeCount());
+        try std.testing.expectEqual(@as(usize, 0), m.onTick(exp, &cleanup_seq).actions().len);
+    }
+    {
+        // Order C: unclaimed invite receiving `0x24` claim at exact `now == exp` MUST reject!
+        var m = Machine.init(host);
+        _ = m.onBound(1, 300, true);
+        const t0: i96 = 30_000 * ns_ms;
+        const s = try m.onOpenInvite(1, request_id_flag | 1, "pair/1", 500, null, 0, hash_c, t0, 2000 * ns_ms);
+        const iid = s.actions()[0].send_open_invite.invite_id;
+        try std.testing.expect(m.markRequestTransmitted(request_id_flag | 1, t0));
+        _ = m.onInviteAck(1, .{ .request_id = request_id_flag | 1, .listener_lease_id = 300, .invite_id = iid, .effective_ttl_ms = 500 }, t0 + 10 * ns_ms, 0);
+        const exp = t0 + 500 * ns_ms;
+        const rej = m.onInviteClaimed(1, .{ .listener_lease_id = 300, .invite_id = iid, .dialer_route_id = ws.route_id_invite_flag | 13, .dialer_peer = peer_a }, request_id_flag | 2, exp, true);
+        try std.testing.expectEqual(@as(usize, 1), rej.actions().len);
+        try std.testing.expectEqual(ws.route_id_invite_flag | 13, rej.actions()[0].send_claim_reject.dialer_route_id);
+    }
+
+    // 2. Direct pairing window `DirectWindowMachine`: exact `exp - 1` vs `exp` and dual orderings (expire vs close).
+    {
+        var dm = DirectWindowMachine{};
+        const t0: i96 = 40_000 * ns_ms;
+        const w = try dm.open(host, "pair/1", 1, 500, peer_a, 1, t0);
+        const exp = w.expires_ns;
+        try std.testing.expectEqual(t0 + 500 * ns_ms, exp);
+        try std.testing.expect(dm.matchInbound(peer_a, "pair/1", 1, exp - 1, true, 1) != null);
+        try std.testing.expect(dm.matchInbound(peer_a, "pair/1", 1, exp, true, 1) == null);
+
+        var ids: [max_local_invites]u64 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), dm.invalidateExpired(exp - 1, &ids));
+        // Order A: invalidateExpired(exp) BEFORE close(w) -> expires once, close returns InviteNotFound.
+        try std.testing.expectEqual(@as(usize, 1), dm.invalidateExpired(exp, &ids));
+        try std.testing.expectEqual(w.window_id, ids[0]);
+        try std.testing.expectError(error.InviteNotFound, dm.close(w.window_id));
+
+        // Order B: close(w2) BEFORE invalidateExpired(exp2) -> closes once, expire returns 0.
+        const w2 = try dm.open(host, "pair/1", 1, 500, peer_a, 1, exp);
+        const exp2 = w2.expires_ns;
+        const closed_w2 = try dm.close(w2.window_id);
+        try std.testing.expectEqual(w2.window_id, closed_w2.window_id);
+        try std.testing.expectEqual(@as(usize, 0), dm.invalidateExpired(exp2, &ids));
+        try std.testing.expect(dm.matchInbound(peer_a, "pair/1", 1, exp2 - 1, true, 1) == null);
+    }
+}

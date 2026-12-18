@@ -1025,3 +1025,83 @@ test "F1 recovery.Machine: scoped-dialer target revocation suppresses attempts a
         try std.testing.expectEqual(@FieldType(Status, "phase").offline, m.status.phase);
     }
 }
+
+test "Sans-I/O virtual clock: exact backoff deadline (dl-1 vs dl), revocation suppression, and same-instant dual orderings" {
+    const ns_ms = std.time.ns_per_ms;
+    const pol = Policy{ .initial_ms = 25, .max_ms = 50, .max_attempts = 10 };
+
+    // 1. Normal backoff exact boundary: `dl - 1` emits 0 actions; `dl` emits exactly one `start_attempt`.
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        const lost = m.onLinkLost(error.ConnectionLost, 100 * ns_ms, 0);
+        const dl = lost.next_deadline_ns.?;
+        try std.testing.expectEqual(@as(i96, 125 * ns_ms), dl);
+        try std.testing.expectEqual(@as(usize, 0), m.onDeadline(dl - 1).actions().len);
+        try std.testing.expectEqual(@as(?i96, dl), m.nextDeadlineNs());
+        const fired = m.onDeadline(dl);
+        try std.testing.expectEqual(@as(usize, 1), fired.actions().len);
+        try std.testing.expectEqual(@as(u32, 1), fired.actions()[0].start_attempt.attempt);
+        try std.testing.expectEqual(@as(?i96, null), m.nextDeadlineNs());
+    }
+
+    // 2. Revocation suppresses backoff timers & repeated networkChanged across >4x initial_ms (exact F1 race 3A policy).
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        _ = m.onTargetRevoked();
+        const lost = m.onLinkLost(error.ConnectionLost, 100 * ns_ms, 0);
+        try std.testing.expectEqual(@FieldType(Status, "phase").backoff, m.status.phase);
+        try std.testing.expectEqual(@as(?i96, null), lost.next_deadline_ns);
+        try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), m.status.last_error);
+
+        for ([_]i96{ 124 * ns_ms, 125 * ns_ms, 160 * ns_ms, 220 * ns_ms, 10_000 * ns_ms }) |t| {
+            try std.testing.expectEqual(@as(usize, 0), m.onNetworkChanged(t).actions().len);
+            try std.testing.expectEqual(@as(usize, 0), m.onDeadline(t).actions().len);
+            try std.testing.expectEqual(@as(?i96, null), m.nextDeadlineNs());
+            try std.testing.expectEqual(@as(u32, 0), m.status.attempts);
+        }
+    }
+
+    // 3. Same-instant dual orderings at exact backoff deadline `t == dl`:
+    //    Order A: revoke BEFORE deadline at `t == dl` -> zero attempt, zero timer; re-enroll at `t == dl` resumes!
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        const dl = m.onLinkLost(error.ConnectionLost, 100 * ns_ms, 0).next_deadline_ns.?;
+        try std.testing.expectEqual(@as(?i96, null), m.onTargetRevoked().next_deadline_ns);
+        try std.testing.expectEqual(@as(usize, 0), m.onDeadline(dl).actions().len);
+        try std.testing.expectEqual(@as(usize, 0), m.onNetworkChanged(dl).actions().len);
+        try std.testing.expectEqual(@as(u32, 0), m.status.attempts);
+        const re = m.onTargetReenrolled(dl);
+        try std.testing.expectEqual(@as(usize, 1), re.actions().len);
+        try std.testing.expect(m.canAcceptAttempt(re.actions()[0].start_attempt.token));
+    }
+    //    Order B: deadline fires BEFORE revoke at `t == dl` -> attempt fenced (`canAcceptAttempt == false`),
+    //    `onAttemptTargetRevoked` returns to suppressed `.backoff` with zero timer/attempts!
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        const dl = m.onLinkLost(error.ConnectionLost, 100 * ns_ms, 0).next_deadline_ns.?;
+        const fired = m.onDeadline(dl);
+        try std.testing.expectEqual(@as(usize, 1), fired.actions().len);
+        const tok = fired.actions()[0].start_attempt.token;
+        _ = m.onTargetRevoked();
+        try std.testing.expect(!m.canAcceptAttempt(tok));
+        const rev_s = m.onAttemptTargetRevoked(tok);
+        try std.testing.expectEqual(@FieldType(Status, "phase").backoff, m.status.phase);
+        try std.testing.expectEqual(@as(?i96, null), rev_s.next_deadline_ns);
+        try std.testing.expectEqual(@as(u32, 0), m.status.attempts);
+        try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), m.status.last_error);
+    }
+    //    Order C: `onNetworkChanged(dl)` BEFORE `onDeadline(dl)` at exact `dl` -> single attempt (no duplicate).
+    {
+        var m = Machine.init(pol);
+        _ = m.onAttemptSucceeded(Machine.initial_attempt_token, 0);
+        const dl = m.onLinkLost(error.ConnectionLost, 100 * ns_ms, 0).next_deadline_ns.?;
+        const nc = m.onNetworkChanged(dl);
+        try std.testing.expectEqual(@as(usize, 1), nc.actions().len);
+        try std.testing.expectEqual(@as(usize, 0), m.onDeadline(dl).actions().len);
+        try std.testing.expectEqual(@as(u32, 1), m.status.attempts);
+    }
+}
