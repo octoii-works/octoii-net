@@ -36,7 +36,7 @@ REPO_ROOT_PHYS="$(cd -P "$REPO_ROOT" && pwd -P)"
 # shellcheck source=../release/deps.env
 source "$REPO_ROOT/experiments/release/deps.env"
 
-MODE="full" # smoke | multi-process | path-policy | e4 | managed-relay | full
+MODE="full" # smoke | multi-process | path-policy | e4 | managed-relay | relay-dist | full
 GIT_REF="HEAD"
 OVERLAY_WORKTREE="false"
 OVERLAY_FILES=()
@@ -119,12 +119,13 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<'USAGE'
 Usage: experiments/linux/vz_arm64.sh [options]
-  --mode smoke|multi-process|path-policy|e4|managed-relay|full
+  --mode smoke|multi-process|path-policy|e4|managed-relay|relay-dist|full
                           Verification scope inside ARM64 Linux VM (default: full;
                           multi-process runs Stage 5F multi-process zero-ICE & ICE + Go race;
                           path-policy runs 0.4.0 E2 Linux SO_BINDTODEVICE + real interface deletion/recovery;
                           e4 runs 0.4.0 E4 cross-interface acceptance rehearsal + multi-interface octoii0/octoii1 + minimal consumer + unit tests;
-                          managed-relay runs 0.5.0/0.6.0 F1/F2 + origin/direct-repair/status standalone Go Relay + exp-relay-managed + exp-relay-invite + exp-origin-repair + exp-sim + epoll host-loop + ReleaseSafe unit tests + out-of-tree consumers)
+                          managed-relay runs 0.5.0/0.6.0 F1/F2 + origin/direct-repair/status standalone Go Relay + exp-relay-managed + exp-relay-invite + exp-origin-repair + exp-sim + epoll host-loop + ReleaseSafe unit tests + out-of-tree consumers;
+                          relay-dist runs 0.6.0 Linux amd64/arm64 CGO_ENABLED=0 release rehearsal + ELF readelf audit + --verify-bundle --smoke-matching-relay + minimal VPS managed-host-file startup & restart lifecycle on native linux/arm64)
   --ref GIT_REF           Committed Git ref for guest repo snapshot (default: HEAD)
   --overlay-worktree      Explicitly overlay ONLY the allowlisted Stage 5E verification
                           scripts/docs from the working tree onto the --ref snapshot
@@ -151,8 +152,8 @@ USAGE
     esac
 done
 
-if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "e4" && "$MODE" != "managed-relay" && "$MODE" != "full" ]]; then
-    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', 'e4', 'managed-relay', or 'full', got '$MODE'" >&2
+if [[ "$MODE" != "smoke" && "$MODE" != "multi-process" && "$MODE" != "path-policy" && "$MODE" != "e4" && "$MODE" != "managed-relay" && "$MODE" != "relay-dist" && "$MODE" != "full" ]]; then
+    echo "ERROR: --mode must be 'smoke', 'multi-process', 'path-policy', 'e4', 'managed-relay', 'relay-dist', or 'full', got '$MODE'" >&2
     exit 2
 fi
 
@@ -1083,6 +1084,164 @@ if [[ "${MODE}" == "managed-relay" ]]; then
 
     rm -rf "\$OSSL_CACHE" "\$F1F2_LOG_DIR"
     echo "ALL_LINUX_ARM64_VM_MANAGED_RELAY_CHECKS_PASSED"
+    exit 0
+fi
+
+if [[ "${MODE}" == "relay-dist" ]]; then
+    echo "=== [RELAY-DIST-VM] Native Linux ARM64 VM 0.6.0 Dual-Arch Linux Relay Release & Minimal VPS Rehearsal ==="
+    OSSL_CACHE="/tmp/octoii-ossl-lib64"
+    OSSL_BUILD="/tmp/octoii-ossl-build"
+    DIST_OUT="/tmp/octoii-dist-vm"
+    VPS_TMP="/tmp/octoii-vps-rehearsal"
+    rm -rf "\$OSSL_CACHE" "\$OSSL_BUILD" "\$DIST_OUT" "\$VPS_TMP"
+    mkdir -p "\$OSSL_CACHE" "\$OSSL_BUILD" "\$VPS_TMP"
+    echo "${OPENSSL_SHA256}  /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c -
+    tar -xzf /work/src-cache/openssl-${OPENSSL_VERSION}.tar.gz -C "\$OSSL_BUILD"
+    (
+        cd "\$OSSL_BUILD/openssl-${OPENSSL_VERSION}"
+        ./Configure linux-aarch64 --prefix="\$OSSL_CACHE" --libdir=lib64 no-tests no-docs "-Wl,-rpath,\$OSSL_CACHE/lib64" >/dev/null
+        make -j"${CPUS}" >/dev/null
+        make install_sw >/dev/null
+    )
+    rm -rf "\$OSSL_BUILD"
+    echo "[ok] Built pinned OpenSSL ${OPENSSL_VERSION} into \$OSSL_CACHE (\$("\$OSSL_CACHE/bin/openssl" version))"
+
+    echo "=== [RELAY-DIST-VM.1] Full Stage 5D release rehearsal on native Linux aarch64 (2x repro linux/amd64+arm64, epoll consumers, Negatives 1-10) ==="
+    bash experiments/release/rehearsal.sh --ref HEAD --out "\$DIST_OUT" --openssl-prefix "\$OSSL_CACHE"
+
+    echo "=== [RELAY-DIST-VM.2] Independent GNU readelf ELF64 arch & static (zero INTERP/DYNAMIC) check ==="
+    AMD64_BIN="\$(awk -F= '\$1=="relay_linux_amd64_binary"{print \$2; exit}' "\$DIST_OUT/manifest.txt")"
+    ARM64_BIN="\$(awk -F= '\$1=="relay_linux_arm64_binary"{print \$2; exit}' "\$DIST_OUT/manifest.txt")"
+    for spec in "\${AMD64_BIN}:Advanced Micro Devices X86-64" "\${ARM64_BIN}:AArch64"; do
+        bname="\${spec%%:*}"
+        bmach="\${spec#*:}"
+        echo "--- readelf -h \$bname ---"
+        readelf -h "\$DIST_OUT/\$bname" | grep -E 'Class:|Data:|Type:|Machine:'
+        readelf -h "\$DIST_OUT/\$bname" | grep -q "Class:.*ELF64"
+        readelf -h "\$DIST_OUT/\$bname" | grep -q "Machine:.*\${bmach}"
+        if readelf -l "\$DIST_OUT/\$bname" | grep -Eq 'INTERP|DYNAMIC'; then
+            echo "FAIL: dynamic INTERP/DYNAMIC segment found in \$bname" >&2
+            exit 1
+        fi
+        echo "[ok] GNU readelf verified static ELF64 (\${bmach}): \$bname"
+    done
+
+    echo "=== [RELAY-DIST-VM.3] Standalone --verify-bundle --smoke-matching-relay on native Linux aarch64 ==="
+    bash experiments/release/rehearsal.sh --verify-bundle "\$DIST_OUT" --ref HEAD --smoke-matching-relay --openssl-prefix "\$OSSL_CACHE"
+
+    echo "=== [RELAY-DIST-VM.4] Minimal VPS operator lifecycle (-managed-host-file only, empty table, SIGTERM upgrade/rollback restart) ==="
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" ecparam -name prime256v1 -genkey -noout -out "\$VPS_TMP/server.key"
+    chmod 600 "\$VPS_TMP/server.key"
+    cat > "\$VPS_TMP/srv.cnf" <<'VEOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+[dn]
+CN = relay.example.invalid
+[v3_ext]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyCertSign
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:relay.example.invalid,IP:127.0.0.1
+VEOF
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -new -x509 -key "\$VPS_TMP/server.key" -out "\$VPS_TMP/server.crt" -days 1 -config "\$VPS_TMP/srv.cnf" 2>/dev/null
+    cat > "\$VPS_TMP/cli.cnf" <<'VEOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+[dn]
+CN = host-device
+[v3_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
+VEOF
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$VPS_TMP/host.key" 2>/dev/null
+    chmod 600 "\$VPS_TMP/host.key"
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -new -x509 -key "\$VPS_TMP/host.key" -out "\$VPS_TMP/host.crt" -days 1 -config "\$VPS_TMP/cli.cnf" 2>/dev/null
+    HOST_HEX="\$(LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" x509 -in "\$VPS_TMP/host.crt" -pubkey -noout | LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" pkey -pubin -outform DER 2>/dev/null | python3 -c 'import sys; d=sys.stdin.buffer.read(); assert len(d)==44; print(d[12:].hex())')"
+    printf '# Provision Host once (no -allow file needed)\n%s\n' "\$HOST_HEX" > "\$VPS_TMP/managed-hosts.txt"
+    VPS_PORT="\$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+    # Start generation 1 with ONLY -managed-host-file, verify CTRL_HELLO + graceful SIGTERM, then restart generation 2 on same port/files!
+    for gen in 1 2; do
+        "\$DIST_OUT/\$ARM64_BIN" \
+            -listen "127.0.0.1:\$VPS_PORT" \
+            -path /relay \
+            -tls-cert "\$VPS_TMP/server.crt" \
+            -tls-key "\$VPS_TMP/server.key" \
+            -managed-host-file "\$VPS_TMP/managed-hosts.txt" \
+            2>"\$VPS_TMP/relay_gen\${gen}.log" &
+        VPID=\$!
+        VOK="false"
+        for _ in \$(seq 1 60); do
+            kill -0 "\$VPID" 2>/dev/null || break
+            if python3 -E - "\$VPS_PORT" "\$VPS_TMP/server.crt" "\$VPS_TMP/host.crt" "\$VPS_TMP/host.key" "\$HOST_HEX" <<'PY' 2>/dev/null
+import base64, hashlib, os, socket, ssl, struct, sys
+port = int(sys.argv[1])
+ca, hcrt, hkey, hhex = sys.argv[2:6]
+ctx = ssl.create_default_context(cafile=ca)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.check_hostname = True
+ctx.verify_mode = ssl.CERT_REQUIRED
+ctx.load_cert_chain(certfile=hcrt, keyfile=hkey)
+# 1. Empty-table readiness: dialer targeting configured-but-unsynced Host receives 503
+with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
+    with ctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
+        tls.sendall((f"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-WebSocket-Protocol: octoii-relay.v1\r\nX-Octoii-Relay-Role: dialer\r\nX-Octoii-Relay-Target: {hhex}\r\nConnection: close\r\n\r\n").encode())
+        assert tls.recv(256).startswith(b"HTTP/1.1 503")
+# 2. Managed Host control channel connects and receives 41B 0x10 CTRL_HELLO
+k = base64.b64encode(os.urandom(16)).decode()
+with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
+    with ctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
+        tls.sendall((f"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: octoii-relay-control.v1\r\n\r\n").encode())
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            c = tls.recv(1024)
+            if not c: raise EOFError()
+            raw.extend(c)
+        i = raw.index(b"\r\n\r\n")
+        assert raw[:i].startswith(b"HTTP/1.1 101")
+        rest = bytearray(raw[i+4:])
+        while len(rest) < 43:
+            c = tls.recv(256)
+            if not c: raise EOFError()
+            rest.extend(c)
+        assert rest[0] == 0x82 and rest[1] == 41 and rest[2] == 0x10
+PY
+            then
+                VOK="true"
+                break
+            fi
+            sleep 0.05
+        done
+        kill -TERM "\$VPID" 2>/dev/null || true
+        wait "\$VPID"
+        if [[ "\$VOK" != "true" ]]; then
+            echo "FAIL: minimal VPS gen \${gen} check failed" >&2
+            cat "\$VPS_TMP/relay_gen\${gen}.log" >&2 || true
+            exit 1
+        fi
+        grep -q "allowed_peers=0 managed_hosts=1" "\$VPS_TMP/relay_gen\${gen}.log"
+        grep -q "octoii-relay shutting down" "\$VPS_TMP/relay_gen\${gen}.log"
+        echo "[ok] Minimal VPS gen \${gen} verified (managed-host-file only, allowed_peers=0 managed_hosts=1, empty-table 503, CTRL_HELLO, graceful SIGTERM)"
+    done
+
+    echo "=== [RELAY-DIST-VM.5] Residual process & kernel fault audit ==="
+    if ps aux | grep -E 'octoii-relay|octoii-consumer' | grep -v grep >/dev/null 2>&1; then
+        echo "FAIL: residual octoii process found after relay-dist run" >&2
+        exit 1
+    fi
+    if dmesg 2>/dev/null | grep -Eiq '(segfault at|unhandled.*fault|Out of memory: Killed process|traps:.*general protection)'; then
+        echo "FAIL: kernel fault/OOM signature detected in dmesg" >&2
+        exit 1
+    fi
+    echo "[ok] Cleanup audit: 0 residual octoii processes, 0 kernel fault/OOM signatures in dmesg"
+
+    rm -rf "\$OSSL_CACHE" "\$DIST_OUT" "\$VPS_TMP"
+    echo "ALL_LINUX_ARM64_VM_RELAY_DIST_CHECKS_PASSED"
     exit 0
 fi
 

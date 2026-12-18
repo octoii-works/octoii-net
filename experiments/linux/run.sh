@@ -883,12 +883,14 @@ fi
 # 4. Standalone Go Relay + Stage 5D Local Release Rehearsal
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_RELAY" != "true" ]]; then
-    echo ">>> [4/5] Standalone Go Relay + Stage 5D local release rehearsal (static_only=${STATIC_ONLY})"
+    echo ">>> [4/5] Standalone Go Relay (Linux amd64/arm64) + Stage 5D local release rehearsal (static_only=${STATIC_ONLY})"
     REHEARSAL_EXTRA=()
     if [[ "$WITH_ICE" == "true" ]]; then
         REHEARSAL_EXTRA+=(--libjuice-prefix "$LIBJUICE_PREFIX")
     fi
-    bash experiments/release/rehearsal.sh --ref HEAD "${REHEARSAL_SSL_ARGS[@]}" "${REHEARSAL_EXTRA[@]}"
+    REHEARSAL_BUNDLE_DIR="$WORK_DIR_PHYS/release_bundle"
+    bash experiments/release/rehearsal.sh --ref HEAD --out "$REHEARSAL_BUNDLE_DIR" "${REHEARSAL_SSL_ARGS[@]}" "${REHEARSAL_EXTRA[@]}"
+    bash experiments/release/rehearsal.sh --verify-bundle "$REHEARSAL_BUNDLE_DIR" --ref HEAD --smoke-matching-relay "${REHEARSAL_SSL_ARGS[@]}"
 else
     echo ">>> [4/5] Go Relay & release rehearsal: SKIPPED (--skip-relay)"
 fi

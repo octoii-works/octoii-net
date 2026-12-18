@@ -53,7 +53,7 @@ jobs:
           go-version: ">=${{ steps.deps.outputs.go_min }}.0"
           cache-dependency-path: relay/go.sum
 
-      - name: Verify Go modules, vet, race tests, and 2x reproducible build
+      - name: Verify Go modules, vet, race tests, and 2x reproducible builds (native + linux/amd64 + linux/arm64)
         shell: bash
         run: |
           set -euo pipefail
@@ -63,15 +63,35 @@ jobs:
           go test -race -count=1 ./...
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay1" ./cmd/octoii-relay
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay2" ./cmd/octoii-relay
-          s1="$(shasum -a 256 "$tmp/relay1" | awk '{print $1}')"
-          s2="$(shasum -a 256 "$tmp/relay2" | awk '{print $1}')"
-          echo "relay_sha256_1=$s1 relay_sha256_2=$s2"
-          if [[ "$s1" != "$s2" ]]; then
-            echo "ERROR: Go Relay 2x reproducible build hash mismatch ($s1 != $s2)" >&2
-            exit 1
-          fi
+          host_os="$(go env GOOS)"
+          host_arch="$(go env GOARCH)"
+          for pair in "${host_os}/${host_arch}" "linux/amd64" "linux/arm64"; do
+            tos="${pair%/*}"
+            tarch="${pair#*/}"
+            CGO_ENABLED=0 GOOS="$tos" GOARCH="$tarch" go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay1-${tos}-${tarch}" ./cmd/octoii-relay
+            CGO_ENABLED=0 GOOS="$tos" GOARCH="$tarch" go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$tmp/relay2-${tos}-${tarch}" ./cmd/octoii-relay
+            s1="$(shasum -a 256 "$tmp/relay1-${tos}-${tarch}" | awk '{print $1}')"
+            s2="$(shasum -a 256 "$tmp/relay2-${tos}-${tarch}" | awk '{print $1}')"
+            echo "relay_${tos}_${tarch}_sha256_1=$s1 relay_${tos}_${tarch}_sha256_2=$s2"
+            if [[ "$s1" != "$s2" ]]; then
+              echo "ERROR: Go Relay 2x reproducible build hash mismatch for ${pair} ($s1 != $s2)" >&2
+              exit 1
+            fi
+          done
+          python3 - "$tmp/relay1-linux-amd64" "$tmp/relay1-linux-arm64" <<'PY'
+          import struct, sys
+          for path, exp_m in ((sys.argv[1], 62), (sys.argv[2], 183)):
+              data = open(path, "rb").read()
+              assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"not 64-bit LE ELF: {path}"
+              e_type, e_machine = struct.unpack_from("<HH", data, 16)
+              assert e_type in (2, 3) and e_machine == exp_m, f"bad e_type={e_type} e_machine={e_machine} for {path}"
+              e_phoff = struct.unpack_from("<Q", data, 32)[0]
+              e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+              for i in range(e_phnum):
+                  p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+                  assert p_type not in (2, 3), f"unexpected dynamic/interp ELF segment {p_type} in {path}"
+          print("OK: linux/amd64 (EM_X86_64) and linux/arm64 (EM_AARCH64) static CGO_ENABLED=0 ELF64 verified")
+          PY
 
   sdk-fast:
     name: Zig SDK (tests, minimal + contract consumers, release rehearsal)
