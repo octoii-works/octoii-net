@@ -100,8 +100,8 @@ Build `octoii-relay` with Go `1.26+` (`CGO_ENABLED=0`), provision a TLS 1.3 serv
 octoii-relay \
   -listen :8443 \
   -path /relay \
-  -tls-cert <server-cert-pem> \
-  -tls-key <server-key-pem> \
+  -tls-cert "${RELAY_CERT:?set RELAY_CERT}" \
+  -tls-key "${RELAY_KEY:?set RELAY_KEY}" \
   -allow-file <allowed-peers-file>
 ```
 
@@ -153,26 +153,26 @@ For a minimal self-hosted Linux VPS where the Host application manages device ap
 
 1. **Verify downloaded release artifacts.** Obtain the matching statically linked `CGO_ENABLED=0` Linux ELF64 executable (`octoii-relay-<version>-<sha>-linux-amd64` for `x86_64` or `octoii-relay-<version>-<sha>-linux-arm64` for `arm64`), `SHA256SUMS`, and `manifest.txt`. Verify every file against `SHA256SUMS`, confirm `manifest.txt` matches the expected version, commit, and target binary digest, and confirm the binary is a statically linked ELF64 executable matching the server architecture (zero dynamic interpreter or shared-library dependency). `SHA256SUMS` and `manifest.txt` check artifact integrity and internal consistency only; verify download origin through the release channel.
 2. **Provision server TLS 1.3 credentials.** Supply a server certificate chain (`-tls-cert`) and private key (`-tls-key`, mode `0600`) whose Subject Alternative Name matches the DNS hostname or IP address configured by clients. Because the Relay verifies each client's self-signed Ed25519 leaf key directly (`tls.RequireAnyClientCert`), no client CA bundle is required.
-3. **Provision the Host once (`-managed-host-file` only).** Place the Host device's 64-character hexadecimal Ed25519 `PeerId` in a read-only file (one key per line) and launch `octoii-relay` without `-allow` or `-allow-file`:
+3. **Provision the Host once (`-managed-host-file` only).** Place the Host device's 64-character hexadecimal Ed25519 `PeerId` in a read-only file (one key per line) and launch `octoii-relay` as a dedicated unprivileged user without `-allow` or `-allow-file`. Set `RELAY_CERT`, `RELAY_KEY` and `MANAGED_HOSTS` to the respective file locations. Allow inbound TCP on the chosen port.
 
 ```bash
 octoii-relay \
   -listen :8443 \
   -path /relay \
-  -tls-cert <server-cert-pem> \
-  -tls-key <server-key-pem> \
-  -managed-host-file <managed-hosts-file>
+  -tls-cert "${RELAY_CERT:?set RELAY_CERT}" \
+  -tls-key "${RELAY_KEY:?set RELAY_KEY}" \
+  -managed-host-file "${MANAGED_HOSTS:?set MANAGED_HOSTS}"
 ```
 
 4. **Empty-table startup and Host reconciliation.** The Relay starts with zero static contacts and an empty managed contact table (`allowed_peers=0 managed_hosts=1`), allocating zero forwarding routes. Until the Host attaches (`attachRelayHost` / `submitAttachRelayHost`), binds its listener lease, and submits its desired contact snapshot (`syncRelayContacts` / `submitSyncRelayContacts`, including an empty set), scoped dialers targeting that configured Host receive HTTP `503 Service Unavailable`. Unknown targets and unauthorized clients receive HTTP `403 Forbidden`.
 5. **Health and readiness checks.** Confirm three independent signals before reporting the deployment ready:
    - **TLS listener reachability**: the configured TCP port completes a TLS 1.3 handshake presenting the expected server certificate and matching hostname or IP SAN.
-   - **Fail-closed gate**: an unauthenticated client or a request omitting `Sec-WebSocket-Protocol` is rejected (`400`, `401`, or `403`) with zero forwarding routes opened.
+   - **Fail-closed gate**: a client without a certificate fails the TLS handshake. With a valid client certificate, omitting `Sec-WebSocket-Protocol` returns HTTP 400. Neither opens a forwarding route.
    - **Host readiness**: the Host endpoint reports `phase == .online`, a non-zero `bound_lease_id`, `managed_contacts.isSynchronized() == true`, and a verified end-to-end service response from an approved device.
 6. **Coordinated matched upgrade and rollback.** Upgrade or roll back `octoii-relay` and its clients as matching builds:
    - Send `SIGTERM` or `SIGINT` to drain active sessions cleanly (bounded 5-second graceful shutdown, exit status `0`).
    - Replace the `octoii-relay` executable while keeping the existing `-managed-host-file` and TLS certificate/key files intact, and start the new binary.
-   - The restarted Relay begins with an empty contact table; the Host automatically reconnects onto a new listener generation and reconciles its durable contacts with zero allowlist edits.
+   - The restarted Relay begins with an empty contact table. Enable the reconnect policy or reattach explicitly. The Host application must resubmit its durable contacts for the new generation, even for an empty set. No server allowlist edits are required.
    - To roll back, repeat the exact same stop, swap, and start sequence with the previous verified matching binary (and matching client build when wire contracts differ).
 7. **Verification boundary.** The static ELF64 `linux-amd64` and `linux-arm64` packaging, checksum/manifest verification, native `linux-arm64` TLS 1.3 / mTLS / managed-host empty-table startup / `SIGTERM` restart rehearsal, and negative controls have been verified on macOS loopback and inside an isolated airgapped ARM64 Linux virtual machine; native `linux-amd64` runtime smoke runs on Linux `x86_64` CI runners. Real public VPS deployments, internet firewalls, DNS/TLS renewal automation, and physical cross-network trials are not yet executed by these controlled checks.
 
