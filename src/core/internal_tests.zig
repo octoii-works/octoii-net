@@ -6155,12 +6155,133 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
     }
 }
 
-test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader TX backpressure fairness with sibling direct UDP and timers" {
+const PhaseCFault = enum {
+    none,
+    exit_before_phase1_tail,
+    exit_before_phase2_first_ping,
+    exit_after_partial_pongs,
+    abort_before_phase1_gate,
+};
+
+fn runPhaseCTest(io: std.Io, alloc: std.mem.Allocator, fault: PhaseCFault) !void {
     const builtin = @import("builtin");
     const relay_ws = @import("../transport/ws.zig");
     const relay_client = @import("../transport/relay_client.zig");
-    const io = std.testing.io;
-    const alloc = std.testing.allocator;
+    const phase_c_milestone_timeout_ns: i96 = 5 * std.time.ns_per_s;
+    const server_gate_timeout_ns: i96 = 5 * std.time.ns_per_s;
+
+    const PhaseMilestone = enum(u8) { pending, success, worker_exited };
+    const PhaseWaitOutcome = enum { success, worker_exited, timeout };
+    const PhaseCtl = struct {
+        io: std.Io,
+        mu: std.Io.Mutex = .init,
+        accepted_active: bool = false,
+        accepted_stream: std.Io.net.Stream = undefined,
+        abort: std.atomic.Value(bool) = .init(false),
+        phase1_tail_status: std.atomic.Value(PhaseMilestone) = .init(.pending),
+        phase2_first_ping_status: std.atomic.Value(PhaseMilestone) = .init(.pending),
+        all_pongs_status: std.atomic.Value(PhaseMilestone) = .init(.pending),
+        p1_go: std.Io.Event = .unset,
+        p1_tail_written: std.Io.Event = .unset,
+        p2_go: std.Io.Event = .unset,
+        p2_first_written: std.Io.Event = .unset,
+        resume_read: std.Io.Event = .unset,
+        all_pongs_seen: std.Io.Event = .unset,
+        close_ev: std.Io.Event = .unset,
+        worker_done: std.Io.Event = .unset,
+
+        fn registerAccepted(self: *@This(), stream: std.Io.net.Stream) void {
+            self.mu.lockUncancelable(self.io);
+            self.accepted_stream = stream;
+            self.accepted_active = true;
+            self.mu.unlock(self.io);
+        }
+        fn unregisterAndClose(self: *@This(), stream: *const std.Io.net.Stream) void {
+            self.mu.lockUncancelable(self.io);
+            self.accepted_active = false;
+            stream.close(self.io);
+            self.mu.unlock(self.io);
+        }
+        fn abortIo(self: *@This(), listener: *std.Io.net.Server) void {
+            var listen_stream = std.Io.net.Stream{ .socket = listener.socket };
+            listen_stream.shutdown(self.io, .both) catch {};
+            self.mu.lockUncancelable(self.io);
+            if (self.accepted_active) self.accepted_stream.shutdown(self.io, .both) catch {};
+            self.mu.unlock(self.io);
+        }
+        fn waitGate(self: *@This(), ev: *std.Io.Event, timeout_ns: i96) !void {
+            if (self.abort.load(.acquire)) return error.PhaseServerAborted;
+            if (!ev.isSet()) {
+                ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(timeout_ns)), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => return if (self.abort.load(.acquire)) error.PhaseServerAborted else error.PhaseServerGateTimeout,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+            if (self.abort.load(.acquire)) return error.PhaseServerAborted;
+        }
+        fn setSuccess(self: *@This(), status: *std.atomic.Value(PhaseMilestone), ev: *std.Io.Event) void {
+            status.store(.success, .release);
+            ev.set(self.io);
+        }
+        fn failPending(self: *@This(), status: *std.atomic.Value(PhaseMilestone), ev: *std.Io.Event) void {
+            if (status.cmpxchgStrong(.pending, .worker_exited, .acq_rel, .acquire) == null) ev.set(self.io);
+        }
+        fn workerExit(self: *@This()) void {
+            self.failPending(&self.phase1_tail_status, &self.p1_tail_written);
+            self.failPending(&self.phase2_first_ping_status, &self.p2_first_written);
+            self.failPending(&self.all_pongs_status, &self.all_pongs_seen);
+            self.worker_done.set(self.io);
+        }
+    };
+    const waitMilestone = struct {
+        fn call(
+            my_io: std.Io,
+            status: *std.atomic.Value(PhaseMilestone),
+            ev: *std.Io.Event,
+            deadline_ns: i96,
+        ) !PhaseWaitOutcome {
+            while (true) {
+                switch (status.load(.acquire)) {
+                    .success => return .success,
+                    .worker_exited => return .worker_exited,
+                    .pending => {},
+                }
+                const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                if (now_ns >= deadline_ns) return .timeout;
+                const rem_ns: u64 = @intCast(deadline_ns - now_ns);
+                ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {
+                        return switch (status.load(.acquire)) {
+                            .success => .success,
+                            .worker_exited => .worker_exited,
+                            .pending => .timeout,
+                        };
+                    },
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }.call;
+    const serverCleanup = struct {
+        fn call(my_io: std.Io, ctl: *PhaseCtl, group: *std.Io.Group, listener: *std.Io.net.Server) !void {
+            ctl.abort.store(true, .release);
+            ctl.p1_go.set(my_io);
+            ctl.p2_go.set(my_io);
+            ctl.resume_read.set(my_io);
+            ctl.close_ev.set(my_io);
+            ctl.abortIo(listener);
+            if (!ctl.worker_done.isSet()) {
+                ctl.worker_done.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+                    group.cancel(my_io);
+                    return switch (err) {
+                        error.Timeout => error.PhaseServerCleanupTimeout,
+                        error.Canceled => error.Canceled,
+                    };
+                };
+            }
+            group.cancel(my_io);
+        }
+    }.call;
 
     // 1. Self-signed TLS 1.3 cert for loopback mock WSS Relay (SAN = DNS:localhost).
     var tmp = std.testing.tmpDir(.{});
@@ -6230,13 +6351,7 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
         }
     };
 
-    var phase1_go = std.Io.Event.unset;
-    var phase1_sent_tail = std.Io.Event.unset;
-    var phase2_burst_go = std.Io.Event.unset;
-    var phase2_written = std.Io.Event.unset;
-    var server_resume_read = std.Io.Event.unset;
-    var server_can_close = std.Io.Event.unset;
-    var all_pongs_seen = std.Io.Event.unset;
+    var phase_ctl: PhaseCtl = .{ .io = io };
     var server_pongs_seen = std.atomic.Value(usize).init(0);
 
     const buildWsFrame = struct {
@@ -6278,17 +6393,14 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             my_io: std.Io,
             ctx: *c.SSL_CTX,
             relay_peer: PeerId,
-            p1_go: *std.Io.Event,
-            p1_tail: *std.Io.Event,
-            p2_go: *std.Io.Event,
-            p2_written: *std.Io.Event,
-            resume_ev: *std.Io.Event,
-            close_ev: *std.Io.Event,
-            pongs_seen_ev: *std.Io.Event,
+            ctl: *PhaseCtl,
+            fault_mode: PhaseCFault,
             pongs_seen: *std.atomic.Value(usize),
         ) void {
+            defer ctl.workerExit();
             const conn = ts.accept(my_io) catch return;
-            defer conn.close(my_io);
+            ctl.registerAccepted(conn);
+            defer ctl.unregisterAndClose(&conn);
             if (wake.is_posix) {
                 var rcv_sz: c_int = 4096;
                 _ = std.c.setsockopt(conn.socket.handle, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&rcv_sz), @sizeOf(c_int));
@@ -6333,7 +6445,8 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_binary, &reg)) catch return;
 
             // Phase 1: Split a 160-byte 0x02 frame header across 3 delayed TLS records!
-            p1_go.waitUncancelable(my_io);
+            ctl.waitGate(&ctl.p1_go, server_gate_timeout_ns) catch return;
+            if (fault_mode == .exit_before_phase1_tail) return;
             var body: [41 + 160]u8 = undefined;
             body[0] = relay_ws.frame_deliver;
             @memcpy(body[1..33], &relay_peer.bytes);
@@ -6345,22 +6458,28 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             buildWsFrame.tlsWrite(ssl, frame[1..3]) catch return;
             my_io.sleep(.fromMilliseconds(90), .awake) catch {};
             buildWsFrame.tlsWrite(ssl, frame[3..]) catch return;
-            p1_tail.set(my_io);
+            if (ctl.abort.load(.acquire)) return;
+            ctl.setSuccess(&ctl.phase1_tail_status, &ctl.p1_tail_written);
 
             // Phase 2: Wait until client TCP TX is backed up, then blast 1024 max-size Pings
             // + 40 unmatched Pongs while STILL pausing server reads!
-            p2_go.waitUncancelable(my_io);
+            ctl.waitGate(&ctl.p2_go, server_gate_timeout_ns) catch return;
+            if (fault_mode == .exit_before_phase2_first_ping) return;
             const ping_payload: [125]u8 = @splat('Q');
             for (0..1024) |i| {
                 buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_ping, &ping_payload)) catch return;
-                if (i == 0) p2_written.set(my_io);
+                if (i == 0) {
+                    if (ctl.abort.load(.acquire)) return;
+                    ctl.setSuccess(&ctl.phase2_first_ping_status, &ctl.p2_first_written);
+                }
             }
             for (0..40) |_| {
                 buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_pong, "noise")) catch return;
             }
 
-            resume_ev.waitUncancelable(my_io);
-            while (true) {
+            ctl.waitGate(&ctl.resume_read, server_gate_timeout_ns) catch return;
+            var pongs_complete = false;
+            while (!pongs_complete) {
                 var hdr: [2]u8 = undefined;
                 buildWsFrame.tlsReadExact(ssl, &hdr) catch break;
                 const op: u4 = @truncate(hdr[0] & 0x0F);
@@ -6382,24 +6501,25 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
                 }
                 if (left > 0) break;
                 if (op == relay_ws.opcode_pong) {
-                    if (pongs_seen.fetchAdd(1, .release) + 1 >= 1024) {
-                        pongs_seen_ev.set(my_io);
-                        break;
+                    const seen = pongs_seen.fetchAdd(1, .release) + 1;
+                    if (fault_mode == .exit_after_partial_pongs and seen >= 4) return;
+                    if (seen >= 1024) {
+                        if (ctl.abort.load(.acquire)) return;
+                        ctl.setSuccess(&ctl.all_pongs_status, &ctl.all_pongs_seen);
+                        pongs_complete = true;
                     }
                 }
             }
-            close_ev.waitUncancelable(my_io);
+            if (!pongs_complete) return;
+            ctl.waitGate(&ctl.close_ev, server_gate_timeout_ns) catch return;
         }
-    }.run, .{ &tcp_srv, io, sctx, id_relay_peer.peerId(), &phase1_go, &phase1_sent_tail, &phase2_burst_go, &phase2_written, &server_resume_read, &server_can_close, &all_pongs_seen, &server_pongs_seen });
-    defer {
-        phase1_go.set(io);
-        phase2_burst_go.set(io);
-        phase2_written.set(io);
-        server_resume_read.set(io);
-        server_can_close.set(io);
-        all_pongs_seen.set(io);
-        srv_group.cancel(io);
-    }
+    }.run, .{ &tcp_srv, io, sctx, id_relay_peer.peerId(), &phase_ctl, fault, &server_pongs_seen });
+    var server_cleaned = false;
+    defer if (!server_cleaned) {
+        serverCleanup(io, &phase_ctl, &srv_group, &tcp_srv) catch |cleanup_err| {
+            std.debug.print("Phase C server cleanup failed: {s}\n", .{@errorName(cleanup_err)});
+        };
+    };
 
     var ep_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = id_a,
@@ -6428,8 +6548,13 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     const s1_before = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a);
     const d1_before = s1_before.reactor;
     const r1_before = s1_before.relay_link;
-    phase1_go.set(io);
-    phase1_sent_tail.waitUncancelable(io);
+    if (fault == .abort_before_phase1_gate) return error.PhaseAbortBeforeGateInjected;
+    phase_ctl.p1_go.set(io);
+    switch (try waitMilestone(io, &phase_ctl.phase1_tail_status, &phase_ctl.p1_tail_written, std.Io.Clock.awake.now(io).nanoseconds + phase_c_milestone_timeout_ns)) {
+        .success => {},
+        .worker_exited => return error.PhaseServerExitedBeforePhase1Tail,
+        .timeout => return error.PhasePhase1TailTimeout,
+    }
     // Give Reactor up to 300ms to deliver the completed tail frame.
     const p1_dl = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
     const l_a = ep_a.state.?.listener.?;
@@ -6549,8 +6674,12 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
 
     // Trigger the 1024-Ping + 40-Pong flood from the slow-reading Relay server and wait until
     // at least one frame is actually on the wire before fencing Reactor turns.
-    phase2_burst_go.set(io);
-    phase2_written.waitUncancelable(io);
+    phase_ctl.p2_go.set(io);
+    switch (try waitMilestone(io, &phase_ctl.phase2_first_ping_status, &phase_ctl.p2_first_written, std.Io.Clock.awake.now(io).nanoseconds + phase_c_milestone_timeout_ns)) {
+        .success => {},
+        .worker_exited => return error.PhaseServerExitedBeforePhase2FirstPing,
+        .timeout => return error.PhasePhase2FirstPingTimeout,
+    }
 
     // Wait until `rx_blocked == .want_write` (`!wantsRead()`) engages on the Reactor.
     const stall_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
@@ -6613,14 +6742,30 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     try std.testing.expect(t_ms >= 20 and t_ms < 400);
 
     // Resume the slow-reading Relay server -> all 1024 Pongs flush cleanly & Relay stays online!
-    server_resume_read.set(io);
-    all_pongs_seen.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
-        error.Timeout => return error.DeadlineExceeded,
-        error.Canceled => return error.Canceled,
-    };
+    phase_ctl.resume_read.set(io);
+    switch (try waitMilestone(io, &phase_ctl.all_pongs_status, &phase_ctl.all_pongs_seen, std.Io.Clock.awake.now(io).nanoseconds + phase_c_milestone_timeout_ns)) {
+        .success => {},
+        .worker_exited => return error.PhaseServerExitedBeforeAllPongs,
+        .timeout => return error.PhaseAllPongsTimeout,
+    }
     try std.testing.expectEqual(@as(usize, 1024), server_pongs_seen.load(.acquire));
     const final_st = ep_a.relayStatus().?;
     try std.testing.expectEqual(@TypeOf(final_st.phase).online, final_st.phase);
+    try serverCleanup(io, &phase_ctl, &srv_group, &tcp_srv);
+    server_cleaned = true;
+}
+
+test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader TX backpressure fairness with sibling direct UDP and timers" {
+    try runPhaseCTest(std.testing.io, std.testing.allocator, .none);
+}
+
+test "Phase C bounded fault injection diagnoses worker exit, gate wakeup, and task join" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.PhaseServerExitedBeforePhase1Tail, runPhaseCTest(io, alloc, .exit_before_phase1_tail));
+    try std.testing.expectError(error.PhaseServerExitedBeforePhase2FirstPing, runPhaseCTest(io, alloc, .exit_before_phase2_first_ping));
+    try std.testing.expectError(error.PhaseServerExitedBeforeAllPongs, runPhaseCTest(io, alloc, .exit_after_partial_pongs));
+    try std.testing.expectError(error.PhaseAbortBeforeGateInjected, runPhaseCTest(io, alloc, .abort_before_phase1_gate));
 }
 
 test "D1-C2: real certificate profile negative cases (CA:TRUE, expired, tampered, missing KU/EKU, critical ext) and 5-way ClientEngine isolation" {
