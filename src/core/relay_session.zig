@@ -1564,6 +1564,10 @@ pub fn abortPendingRegistrationOnShutdown(ep: *EndpointState) void {
 /// and exits immediately (zero steady-state relay worker thread).
 pub fn relayConnectInitialWorker(ep: *EndpointState, session: *RelaySession, registration: *RelayRegistration) void {
     const io = ep.io;
+    // LIFO defer order: signals ONLY after `tracker.releaseWorker()` and `openssl.threadStop()` complete.
+    defer if (@import("builtin").is_test) {
+        if (ep.test_relay_init_worker_done_ev) |ev| ev.set(io);
+    };
     defer openssl.threadStop();
     defer ep.tracker.releaseWorker();
 
@@ -2317,6 +2321,11 @@ pub fn stepRelayRecoveryOnReactor(ep: *EndpointState, session: *RelaySession, no
                     }
                 } else {
                     // Static / Managed Host adoption path.
+                    if (@import("builtin").is_test) {
+                        if (ep.test_before_relay_adopt_fn) |hook| {
+                            hook(ep.test_before_relay_adopt_ctx, res.registration != null);
+                        }
+                    }
                     if (res.registration) |reg| {
                         if (reg.async_op_id) |op_id| {
                             const canceled_now = (reg.async_is_canceled != null and reg.async_is_canceled.?(ep, op_id)) or

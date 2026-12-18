@@ -10560,220 +10560,61 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
     if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
 
-    const WakeCounter = struct {
+    const WakeGate = struct {
+        io: std.Io,
         count: std.atomic.Value(u32) = .init(0),
+        ev: std.Io.Event = .unset,
+
         fn wake(ctx: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             _ = self.count.fetchAdd(1, .acq_rel);
+            self.ev.set(self.io);
+        }
+
+        fn waitUntil(self: *@This(), ep: *Endpoint, dl_ns: i96) !void {
+            self.ev.reset();
+            if (!ep.rearmHostWaker()) return;
+            const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now >= dl_ns) return error.DeadlineExceeded;
+            const rem_ns: u64 = @intCast(dl_ns - now);
+            self.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return error.DeadlineExceeded,
+                error.Canceled => return error.Canceled,
+            };
         }
     };
 
     const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+        fn f(ep: *Endpoint, gate: *WakeGate, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
+            const dl = std.Io.Clock.awake.now(gate.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
             var evs: [16]endpoint.EndpointEvent = undefined;
             while (true) {
                 const dr = ep.drainEvents(&evs);
                 for (evs[0..dr.count]) |ev| switch (ev) {
                     .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
                 };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                if (dr.has_more) continue;
+                try gate.waitUntil(ep, dl);
             }
         }
     }.f;
 
-    const host_id = try Identity.fromSeed(@splat(0xe5));
-    const peer_a = (try Identity.fromSeed(@splat(0xe6))).peerId();
-
-    // -----------------------------------------------------------------------
-    // 1. M2 Non-Blocking Host Submission: Lock-held `Busy` + unlock wake +
-    //    capacity saturation `CapacityUnavailable` + zero partial state!
-    // -----------------------------------------------------------------------
-    {
-        var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
-            .identity = host_id,
-            .path_policy = .{ .allow_direct = false, .allow_relay = true },
-        });
-        defer {
-            ep.shutdown();
-            ep.deinit();
-        }
-        var wc = WakeCounter{};
-        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = WakeCounter.wake });
-        const st = ep.state.?;
-        const as = st.async_state_atomic.load(.acquire).?;
-        const relay_client = @import("../transport/relay_client.zig");
-        const dummy_cfg = relay_client.Config{
-            .address = .{ .ip4 = .loopback(1) },
-            .server_name = "localhost",
-            .ca_file = ca_path_z,
-            .timeout_ms = 500,
-        };
-
-        // 1d. Hold `st.client_init_mutex` BEFORE Reactor starts on a fresh Endpoint ->
-        //     `submitAttachRelayHost` / `submitAttachRelayDialer` MUST return `error.Busy`
-        //     immediately (< 20ms) with zero partial state!
-        {
-            var ep_pre = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
-                .identity = host_id,
-                .path_policy = .{ .allow_direct = false, .allow_relay = true },
-            });
-            defer {
-                ep_pre.shutdown();
-                ep_pre.deinit();
+    // 4 consecutive single-writer Reactor command barriers guarantee at least one complete
+    // Reactor turn (pre/post `stepRelayRecoveryOnReactor`, `stepRelayControlOnReactor`,
+    // `stepRelayIngressOnReactor`, QUIC step, `async_api.stepOnReactor`, `flushRelayEgressOnReactor`)
+    // executed strictly AFTER this call began, regardless of whether barrier #1 landed in
+    // `drained_pre` or `drained_post`.
+    const reactorFullTurnBarrier = struct {
+        fn noop(_: *cmd.CmdNode) void {}
+        fn f(st: *EndpointState) !void {
+            for (0..4) |_| {
+                var node: cmd.CmdNode = .{ .exec = noop };
+                if (!st.submitReactorCmd(&node)) return error.ReactorStopped;
             }
-            const pre_st = ep_pre.state.?;
-            var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
-            var grp: std.Io.Group = .init;
-            try grp.concurrent(io, struct {
-                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
-                    s.client_init_mutex.lockUncancelable(my_io);
-                    h.set(my_io);
-                    r.waitUncancelable(my_io);
-                    s.client_init_mutex.unlock(my_io);
-                }
-            }.run, .{ pre_st, io, &held, &release_ev });
-            held.waitUncancelable(io);
-
-            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-            try std.testing.expectError(error.Busy, ep_pre.submitAttachRelayHost(dummy_cfg));
-            try std.testing.expectError(error.Busy, ep_pre.submitAttachRelayDialer(dummy_cfg, peer_a));
-            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
-            try std.testing.expect(elapsed_ms < 20);
-            try std.testing.expect(pre_st.relay_session == null);
-
-            release_ev.set(io);
-            grp.await(io) catch {};
         }
+    }.f;
 
-        // 1a. Hold `as.inbox_mu` for 60ms on another thread -> BOTH host & dialer submit MUST return
-        //     `error.Busy` immediately (< 20ms), arm unlock wake, and leave ZERO partial state!
-        {
-            var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
-            var grp: std.Io.Group = .init;
-            try grp.concurrent(io, struct {
-                fn run(a: *async_api.AsyncState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
-                    a.inbox_mu.lockUncancelable(my_io);
-                    h.set(my_io);
-                    r.waitUncancelable(my_io);
-                    a.inbox_mu.unlock(my_io);
-                }
-            }.run, .{ as, io, &held, &release_ev });
-            held.waitUncancelable(io);
-
-            const before_wake = wc.count.load(.acquire);
-            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-            try std.testing.expectError(error.Busy, ep.submitAttachRelayHost(dummy_cfg));
-            try std.testing.expectError(error.Busy, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
-            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
-            try std.testing.expect(elapsed_ms < 20);
-            try std.testing.expect(st.relay_session == null);
-
-            release_ev.set(io);
-            grp.await(io) catch {};
-            try std.testing.expect(wc.count.load(.acquire) > before_wake);
-        }
-
-        // 1b. Hold `st.mutex` -> `submitAttachRelayDialer` MUST return `error.Busy` immediately!
-        {
-            var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
-            var grp: std.Io.Group = .init;
-            try grp.concurrent(io, struct {
-                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
-                    s.mutex.lockUncancelable(my_io);
-                    h.set(my_io);
-                    r.waitUncancelable(my_io);
-                    s.mutex.unlock(my_io);
-                }
-            }.run, .{ st, io, &held, &release_ev });
-            held.waitUncancelable(io);
-
-            const before_wake = wc.count.load(.acquire);
-            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
-            try std.testing.expectError(error.Busy, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
-            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
-            try std.testing.expect(elapsed_ms < 20);
-            try std.testing.expect(st.relay_session == null);
-
-            release_ev.set(io);
-            grp.await(io) catch {};
-            try std.testing.expect(wc.count.load(.acquire) > before_wake);
-        }
-
-        // 1c. Saturate all ordinary op slots -> `submitAttachRelayHost` & `submitAttachRelayDialer`
-        //     return `error.CapacityUnavailable` with zero partial state and arm capacity-return wake!
-        {
-            as.test_pause_step.store(true, .release);
-            defer as.test_pause_step.store(false, .release);
-
-            var filled: [512]endpoint.OpId = undefined;
-            var filled_n: usize = 0;
-            while (filled_n < filled.len) {
-                const op = ep.submitSyncRelayContacts(1, &.{}, .{ .timeout_ms = 5000 }) catch |err| switch (err) {
-                    error.CapacityUnavailable => break,
-                    else => return err,
-                };
-                filled[filled_n] = op;
-                filled_n += 1;
-            }
-            try std.testing.expect(filled_n > 0);
-            const before_wake = wc.count.load(.acquire);
-            try std.testing.expectError(error.CapacityUnavailable, ep.submitAttachRelayHost(dummy_cfg));
-            try std.testing.expectError(error.CapacityUnavailable, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
-            try std.testing.expect(st.relay_session == null);
-
-            // Cancel all filled ops and unpause Reactor -> capacity wake fires & drains cleanly!
-            for (filled[0..filled_n]) |op| ep.cancelOp(op);
-            as.test_pause_step.store(false, .release);
-            st.reactor_wake.signal();
-            var drained: usize = 0;
-            var evs: [32]endpoint.EndpointEvent = undefined;
-            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-            while (drained < filled_n and std.Io.Clock.awake.now(io).nanoseconds < dl) {
-                const dr = ep.drainEvents(&evs);
-                drained += dr.count;
-                if (dr.count == 0) io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-            try std.testing.expectEqual(filled_n, drained);
-            try std.testing.expect(wc.count.load(.acquire) > before_wake);
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // 2. Slow-handshake cancel wins -> ZERO late mount, ZERO residual state,
-    //    IMMEDIATE retry on the EXACT SAME Endpoint succeeds, AND post-adoption
-    //    cancel delivers ONLY success!
-    // -----------------------------------------------------------------------
-    var slow_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
-    defer slow_srv.deinit(io);
-    const slow_addr = slow_srv.socket.address;
-    var slow_accepted: std.Io.Event = .unset;
-    var slow_release: std.Io.Event = .unset;
-    var slow_grp: std.Io.Group = .init;
-    try slow_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, acc: *std.Io.Event, rel: *std.Io.Event) void {
-            const conn = ts.accept(my_io) catch return;
-            defer conn.close(my_io);
-            acc.set(my_io);
-            rel.waitUncancelable(my_io);
-        }
-    }.run, .{ &slow_srv, io, &slow_accepted, &slow_release });
-    defer {
-        slow_release.set(io);
-        slow_grp.cancel(io);
-    }
-
-    // Good local managed TLS/WS server for immediate same-Endpoint retry.
-    var good_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
-    defer good_srv.deinit(io);
-    const good_addr = good_srv.socket.address;
-    var good_stop = std.atomic.Value(bool).init(false);
-    var good_grp: std.Io.Group = .init;
-    try good_grp.concurrent(io, struct {
+    const MockWs = struct {
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
             while (off < data.len) {
@@ -10845,8 +10686,212 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             }
             return .{ .conn = conn, .ssl = ssl };
         }
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop: *std.atomic.Value(bool)) void {
-            const ctrl = acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+    };
+
+    const host_id = try Identity.fromSeed(@splat(0xe5));
+    const peer_a = (try Identity.fromSeed(@splat(0xe6))).peerId();
+
+    // -----------------------------------------------------------------------
+    // 1. M2 Non-Blocking Host Submission: Lock-held `Busy` + unlock wake +
+    //    capacity saturation `CapacityUnavailable` + zero partial state!
+    // -----------------------------------------------------------------------
+    {
+        var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+            .identity = host_id,
+            .path_policy = .{ .allow_direct = false, .allow_relay = true },
+        });
+        defer {
+            ep.shutdown();
+            ep.deinit();
+        }
+        var wc = WakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = WakeGate.wake });
+        const st = ep.state.?;
+        const as = st.async_state_atomic.load(.acquire).?;
+        const relay_client = @import("../transport/relay_client.zig");
+        const dummy_cfg = relay_client.Config{
+            .address = .{ .ip4 = .loopback(1) },
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .timeout_ms = 500,
+        };
+
+        // 1d. Hold `st.client_init_mutex` BEFORE Reactor starts on a fresh Endpoint ->
+        //     `submitAttachRelayHost` / `submitAttachRelayDialer` MUST return `error.Busy`
+        //     immediately (< 20ms) with zero partial state!
+        {
+            var ep_pre = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+                .identity = host_id,
+                .path_policy = .{ .allow_direct = false, .allow_relay = true },
+            });
+            defer {
+                ep_pre.shutdown();
+                ep_pre.deinit();
+            }
+            const pre_st = ep_pre.state.?;
+            var held: std.Io.Event = .unset;
+            var release_ev: std.Io.Event = .unset;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(io, struct {
+                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                    s.client_init_mutex.lockUncancelable(my_io);
+                    defer s.client_init_mutex.unlock(my_io);
+                    h.set(my_io);
+                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                }
+            }.run, .{ pre_st, io, &held, &release_ev });
+            defer {
+                release_ev.set(io);
+                grp.await(io) catch {};
+            }
+            try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            try std.testing.expectError(error.Busy, ep_pre.submitAttachRelayHost(dummy_cfg));
+            try std.testing.expectError(error.Busy, ep_pre.submitAttachRelayDialer(dummy_cfg, peer_a));
+            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+            try std.testing.expect(elapsed_ms < 20);
+            try std.testing.expect(pre_st.relay_session == null);
+        }
+
+        // 1a. Hold `as.inbox_mu` on another thread -> BOTH host & dialer submit MUST return
+        //     `error.Busy` immediately (< 20ms), arm unlock wake, and leave ZERO partial state!
+        {
+            var held: std.Io.Event = .unset;
+            var release_ev: std.Io.Event = .unset;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(io, struct {
+                fn run(a: *async_api.AsyncState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                    a.inbox_mu.lockUncancelable(my_io);
+                    defer a.inbox_mu.unlock(my_io);
+                    h.set(my_io);
+                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                }
+            }.run, .{ as, io, &held, &release_ev });
+            defer {
+                release_ev.set(io);
+                grp.await(io) catch {};
+            }
+            try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+
+            const before_wake = wc.count.load(.acquire);
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            try std.testing.expectError(error.Busy, ep.submitAttachRelayHost(dummy_cfg));
+            try std.testing.expectError(error.Busy, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
+            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+            try std.testing.expect(elapsed_ms < 20);
+            try std.testing.expect(st.relay_session == null);
+
+            release_ev.set(io);
+            grp.await(io) catch {};
+            try std.testing.expect(wc.count.load(.acquire) > before_wake);
+        }
+
+        // 1b. Hold `st.mutex` -> `submitAttachRelayDialer` MUST return `error.Busy` immediately!
+        {
+            var held: std.Io.Event = .unset;
+            var release_ev: std.Io.Event = .unset;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(io, struct {
+                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                    s.mutex.lockUncancelable(my_io);
+                    defer s.mutex.unlock(my_io);
+                    h.set(my_io);
+                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                }
+            }.run, .{ st, io, &held, &release_ev });
+            defer {
+                release_ev.set(io);
+                grp.await(io) catch {};
+            }
+            try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+
+            const before_wake = wc.count.load(.acquire);
+            const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+            try std.testing.expectError(error.Busy, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
+            const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+            try std.testing.expect(elapsed_ms < 20);
+            try std.testing.expect(st.relay_session == null);
+
+            release_ev.set(io);
+            grp.await(io) catch {};
+            try std.testing.expect(wc.count.load(.acquire) > before_wake);
+        }
+
+        // 1c. Saturate all ordinary op slots -> `submitAttachRelayHost` & `submitAttachRelayDialer`
+        //     return `error.CapacityUnavailable` with zero partial state and arm capacity-return wake!
+        {
+            as.test_pause_step.store(true, .release);
+            defer as.test_pause_step.store(false, .release);
+
+            var filled: [512]endpoint.OpId = undefined;
+            var filled_n: usize = 0;
+            while (filled_n < filled.len) {
+                const op = ep.submitSyncRelayContacts(1, &.{}, .{ .timeout_ms = 5000 }) catch |err| switch (err) {
+                    error.CapacityUnavailable => break,
+                    else => return err,
+                };
+                filled[filled_n] = op;
+                filled_n += 1;
+            }
+            try std.testing.expect(filled_n > 0);
+            const before_wake = wc.count.load(.acquire);
+            try std.testing.expectError(error.CapacityUnavailable, ep.submitAttachRelayHost(dummy_cfg));
+            try std.testing.expectError(error.CapacityUnavailable, ep.submitAttachRelayDialer(dummy_cfg, peer_a));
+            try std.testing.expect(st.relay_session == null);
+
+            // Cancel all filled ops and unpause Reactor -> capacity wake fires & drains cleanly via HostWaker!
+            for (filled[0..filled_n]) |op| ep.cancelOp(op);
+            as.test_pause_step.store(false, .release);
+            st.reactor_wake.signal();
+            var drained: usize = 0;
+            var evs: [32]endpoint.EndpointEvent = undefined;
+            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+            while (drained < filled_n) {
+                const dr = ep.drainEvents(&evs);
+                drained += dr.count;
+                if (drained >= filled_n) break;
+                if (dr.has_more) continue;
+                try wc.waitUntil(&ep, dl);
+            }
+            try std.testing.expectEqual(filled_n, drained);
+            try std.testing.expect(wc.count.load(.acquire) > before_wake);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Slow-handshake cancel wins -> ZERO late mount, ZERO residual state,
+    //    IMMEDIATE retry on the EXACT SAME Endpoint succeeds, AND post-adoption
+    //    cancel delivers ONLY success!
+    // -----------------------------------------------------------------------
+    var slow_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer slow_srv.deinit(io);
+    const slow_addr = slow_srv.socket.address;
+    var slow_accepted: std.Io.Event = .unset;
+    var slow_release: std.Io.Event = .unset;
+    var slow_grp: std.Io.Group = .init;
+    try slow_grp.concurrent(io, struct {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, acc: *std.Io.Event, rel: *std.Io.Event) void {
+            const conn = ts.accept(my_io) catch return;
+            defer conn.close(my_io);
+            acc.set(my_io);
+            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+        }
+    }.run, .{ &slow_srv, io, &slow_accepted, &slow_release });
+    defer {
+        slow_release.set(io);
+        slow_grp.cancel(io);
+    }
+
+    // Good local managed TLS/WS server for immediate same-Endpoint retry.
+    var good_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer good_srv.deinit(io);
+    const good_addr = good_srv.socket.address;
+    var good_stop: std.Io.Event = .unset;
+    var good_grp: std.Io.Group = .init;
+    try good_grp.concurrent(io, struct {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *std.Io.Event) void {
+            const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
             defer {
                 _ = c.SSL_shutdown(ctrl.ssl);
                 c.SSL_free(ctrl.ssl);
@@ -10858,9 +10903,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 .max_contacts = 8,
                 .binding_nonce = @splat(0x77),
             }) catch return;
-            if (!sendWsBinary(ctrl.ssl, hello)) return;
+            if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
 
-            const data = acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+            const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
             defer {
                 _ = c.SSL_shutdown(data.ssl);
                 c.SSL_free(data.ssl);
@@ -10869,23 +10914,22 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             var rbuf: [9]u8 = undefined;
             rbuf[0] = relay_ws.frame_registered;
             std.mem.writeInt(u64, rbuf[1..9], 0, .big);
-            if (!sendWsBinary(data.ssl, &rbuf)) return;
+            if (!MockWs.sendWsBinary(data.ssl, &rbuf)) return;
 
             var bbuf: [relay_control.bound_frame_bytes]u8 = undefined;
             const bound = relay_control.encodeBound(&bbuf, 55) catch return;
-            if (!sendWsBinary(ctrl.ssl, bound)) return;
+            if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
 
-            while (!stop.load(.acquire)) {
-                my_io.sleep(.fromMilliseconds(5), .awake) catch break;
-            }
+            _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
         }
     }.run, .{ &good_srv, io, sctx, &good_stop });
     defer {
-        good_stop.store(true, .release);
+        good_stop.set(io);
         good_grp.cancel(io);
     }
 
     {
+        var worker_done_2a: std.Io.Event = .unset;
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = host_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -10894,27 +10938,38 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             ep.shutdown();
             ep.deinit();
         }
-        var wc = WakeCounter{};
-        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = WakeCounter.wake });
+        var wc = WakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = WakeGate.wake });
+        const st = ep.state.?;
+        const base_workers = ep.budgetSnapshot().active_workers;
+        st.test_relay_init_worker_done_ev = &worker_done_2a;
 
-        // 2a. Start slow attach -> wait until TCP accepted -> cancelOp(op1)!
+        // 2a. Start slow attach -> wait (bounded) until TCP accepted -> cancelOp(op1)!
         const op1 = try ep.submitAttachRelayHost(.{
             .address = slow_addr,
             .server_name = "localhost",
             .ca_file = ca_path_z,
             .timeout_ms = 5000,
         });
-        slow_accepted.waitUncancelable(io);
+        try slow_accepted.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         ep.cancelOp(op1);
-        const r1 = try awaitOp(&ep, io, op1, 2000);
+        const r1 = try awaitOp(&ep, &wc, op1, 2000);
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r1));
         try std.testing.expectEqual(@as(anyerror, error.Canceled), r1.err);
         // Zero residual relay_session immediately after cancel settles!
         try std.testing.expect(ep.relayStatus() == null);
-        // Unblock slow server and ensure ZERO late mount!
+        // Unblock slow server, wait causally for the canceled worker to finish unwinding
+        // (budget released + session freed), then step a full Reactor turn to prove ZERO late mount!
         slow_release.set(io);
-        io.sleep(.fromMilliseconds(40), .awake) catch {};
+        try worker_done_2a.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        try reactorFullTurnBarrier(st);
+        var evs_2a: [8]endpoint.EndpointEvent = undefined;
+        try std.testing.expectEqual(@as(usize, 0), ep.drainEvents(&evs_2a).count);
         try std.testing.expect(ep.relayStatus() == null);
+        const snap_2a = ep.budgetSnapshot();
+        try std.testing.expectEqual(base_workers, snap_2a.active_workers);
+        try std.testing.expectEqual(@as(usize, 0), snap_2a.active_timers);
+        st.test_relay_init_worker_done_ev = null;
 
         // 2b. Immediate retry on the EXACT SAME Endpoint succeeds cleanly!
         const op2 = try ep.submitAttachRelayHost(.{
@@ -10923,19 +10978,23 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             .ca_file = ca_path_z,
             .timeout_ms = 3000,
         });
-        const r2 = try awaitOp(&ep, io, op2, 3000);
+        const r2 = try awaitOp(&ep, &wc, op2, 3000);
         try std.testing.expect(r2 == .relay_host_attached);
         try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
 
         // 2c. Late cancelOp(op2) AFTER adoption published MUST be a pure no-op (no Canceled, no teardown)!
+        //     Full Reactor turn barrier proves the cancel inbox and relay loops processed it cleanly.
         ep.cancelOp(op2);
-        io.sleep(.fromMilliseconds(20), .awake) catch {};
+        try reactorFullTurnBarrier(st);
         var evs: [8]endpoint.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 0), ep.drainEvents(&evs).count);
         try std.testing.expectEqual(.online, ep.relayStatus().?.phase);
+        try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
 
-        // 2e. Cancel AFTER worker finishes CTRL_BOUND, BEFORE Reactor adoption ->
-        //     ZERO late mount, control+data sockets closed cleanly, exact-once `Canceled`!
+        // 2e-A. Pre-adoption cancel — Order A (Reactor cancel wins `client_init_mutex` BEFORE worker
+        //       receives `0x11 CTRL_BOUND` and enters `client_init_mutex`):
+        //       cancel settles `Canceled` immediately, then `CTRL_BOUND` arrives at the already-canceled
+        //       worker which MUST unwind cleanly with ZERO late mount, ZERO stray events, ZERO leaks!
         {
             var race_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
             defer race_srv.deinit(io);
@@ -10943,80 +11002,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             var ready_to_bind: std.Io.Event = .unset;
             var release_bound: std.Io.Event = .unset;
             var bound_sent: std.Io.Event = .unset;
+            var race_stop_ev: std.Io.Event = .unset;
             var race_stop = std.atomic.Value(bool).init(false);
             var race_grp: std.Io.Group = .init;
             try race_grp.concurrent(io, struct {
-                fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
-                    var off: usize = 0;
-                    while (off < data.len) {
-                        var nw: usize = 0;
-                        if (c.SSL_write_ex(ssl, data.ptr + off, data.len - off, &nw) != 1 or nw == 0) return false;
-                        off += nw;
-                    }
-                    return true;
-                }
-                fn sendWsBinary(ssl: *c.SSL, payload: []const u8) bool {
-                    var hdr: [4]u8 = undefined;
-                    var hlen: usize = 2;
-                    hdr[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
-                    if (payload.len < 126) {
-                        hdr[1] = @intCast(payload.len);
-                    } else {
-                        hdr[1] = 126;
-                        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
-                        hlen = 4;
-                    }
-                    return tlsWriteAll(ssl, hdr[0..hlen]) and tlsWriteAll(ssl, payload);
-                }
-                fn acceptWs(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, proto: []const u8) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
-                    const conn = ts.accept(my_io) catch return null;
-                    const ssl = c.SSL_new(ctx) orelse {
-                        conn.close(my_io);
-                        return null;
-                    };
-                    const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
-                    if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
-                        c.SSL_free(ssl);
-                        conn.close(my_io);
-                        return null;
-                    }
-                    var req: [4096]u8 = undefined;
-                    var req_len: usize = 0;
-                    while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
-                        var r: usize = 0;
-                        if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
-                            c.SSL_free(ssl);
-                            conn.close(my_io);
-                            return null;
-                        }
-                        req_len += r;
-                    }
-                    var ws_key: []const u8 = "";
-                    var lines = std.mem.splitSequence(u8, req[0..req_len], "\r\n");
-                    while (lines.next()) |line| {
-                        if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
-                            ws_key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
-                            break;
-                        }
-                    }
-                    const accept_key = relay_ws.computeAcceptKey(ws_key);
-                    var resp_buf: [512]u8 = undefined;
-                    var w: std.Io.Writer = .fixed(&resp_buf);
-                    w.print(
-                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
-                        .{ accept_key, proto },
-                    ) catch {
-                        c.SSL_free(ssl);
-                        conn.close(my_io);
-                        return null;
-                    };
-                    if (!tlsWriteAll(ssl, w.buffered())) {
-                        c.SSL_free(ssl);
-                        conn.close(my_io);
-                        return null;
-                    }
-                    return .{ .conn = conn, .ssl = ssl };
-                }
                 fn run(
                     ts: *std.Io.net.Server,
                     my_io: std.Io,
@@ -11024,9 +11013,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     ready_ev: *std.Io.Event,
                     release_ev: *std.Io.Event,
                     sent_ev: *std.Io.Event,
+                    stop_ev: *std.Io.Event,
                     stop: *std.atomic.Value(bool),
                 ) void {
-                    const ctrl = acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
                     defer {
                         _ = c.SSL_shutdown(ctrl.ssl);
                         c.SSL_free(ctrl.ssl);
@@ -11038,9 +11028,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                         .max_contacts = 8,
                         .binding_nonce = @splat(0x88),
                     }) catch return;
-                    if (!sendWsBinary(ctrl.ssl, hello)) return;
+                    if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
 
-                    const data = acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
                     defer {
                         _ = c.SSL_shutdown(data.ssl);
                         c.SSL_free(data.ssl);
@@ -11049,37 +11039,30 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     var rbuf: [9]u8 = undefined;
                     rbuf[0] = relay_ws.frame_registered;
                     std.mem.writeInt(u64, rbuf[1..9], 0, .big);
-                    if (!sendWsBinary(data.ssl, &rbuf)) return;
+                    if (!MockWs.sendWsBinary(data.ssl, &rbuf)) return;
 
-                    // Pause deterministically BEFORE sending `0x11 CTRL_BOUND` so the test
-                    // thread acquires `client_init_mutex` before adoption can possibly run.
+                    // Pause deterministically BEFORE sending `0x11 CTRL_BOUND` so Reactor cancel
+                    // runs and settles while the worker is parked in `waitForControlBound`.
                     ready_ev.set(my_io);
-                    while (!stop.load(.acquire)) {
-                        if (release_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } })) |_| {
-                            break;
-                        } else |err| switch (err) {
-                            error.Timeout => continue,
-                            error.Canceled => return,
-                        }
-                    }
+                    _ = release_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return;
                     if (stop.load(.acquire)) return;
 
                     var bbuf: [relay_control.bound_frame_bytes]u8 = undefined;
                     const bound = relay_control.encodeBound(&bbuf, 99) catch return;
-                    if (!sendWsBinary(ctrl.ssl, bound)) return;
+                    if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
                     sent_ev.set(my_io);
 
-                    while (!stop.load(.acquire)) {
-                        my_io.sleep(.fromMilliseconds(5), .awake) catch break;
-                    }
+                    _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
                 }
-            }.run, .{ &race_srv, io, sctx, &ready_to_bind, &release_bound, &bound_sent, &race_stop });
+            }.run, .{ &race_srv, io, sctx, &ready_to_bind, &release_bound, &bound_sent, &race_stop_ev, &race_stop });
             defer {
                 race_stop.store(true, .release);
                 release_bound.set(io);
+                race_stop_ev.set(io);
                 race_grp.cancel(io);
             }
 
+            var worker_done_a: std.Io.Event = .unset;
             var ep_race = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
                 .identity = host_id,
                 .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -11088,9 +11071,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 ep_race.shutdown();
                 ep_race.deinit();
             }
-            var wc_r = WakeCounter{};
-            try ep_race.setHostWaker(.{ .ctx = &wc_r, .wake_fn = WakeCounter.wake });
+            var wc_r = WakeGate{ .io = io };
+            try ep_race.setHostWaker(.{ .ctx = &wc_r, .wake_fn = WakeGate.wake });
             const st_r = ep_race.state.?;
+            const base_workers_a = ep_race.budgetSnapshot().active_workers;
+            st_r.test_relay_init_worker_done_ev = &worker_done_a;
 
             const op_r = try ep_race.submitAttachRelayHost(.{
                 .address = race_addr,
@@ -11098,41 +11083,148 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 .ca_file = ca_path_z,
                 .timeout_ms = 3000,
             });
-            // Wait (bounded) until mock server sent `0x01 REGISTERED` and paused BEFORE `0x11 CTRL_BOUND`:
-            // Reactor has already spawned `relayConnectInitialWorker` (`relay_session != null`),
-            // and the worker is deterministically parked in `waitForControlBound`.
+            // Wait (bounded) until mock sent `0x01 REGISTERED` and paused BEFORE `0x11 CTRL_BOUND`.
             try ready_to_bind.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
-            {
-                st_r.client_init_mutex.lockUncancelable(io);
-                defer st_r.client_init_mutex.unlock(io);
-                try std.testing.expect(st_r.relay_session != null);
-
-                // Release `0x11 CTRL_BOUND` while holding `client_init_mutex`, wait (bounded)
-                // until sent, then issue `cancelOp(op_r)` BEFORE releasing `client_init_mutex`
-                // so pre-adoption cancel deterministically wins without relying on sleeps.
-                release_bound.set(io);
-                try bound_sent.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
-                ep_race.cancelOp(op_r);
-            }
-
-            const r_res = try awaitOp(&ep_race, io, op_r, 3000);
+            // Cancel BEFORE releasing `CTRL_BOUND` so Reactor deterministically wins `client_init_mutex`
+            // and settles `op_r` with `Canceled` first.
+            ep_race.cancelOp(op_r);
+            const r_res = try awaitOp(&ep_race, &wc_r, op_r, 3000);
             try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_res));
             try std.testing.expectEqual(@as(anyerror, error.Canceled), r_res.err);
-            io.sleep(.fromMilliseconds(30), .awake) catch {};
-            // ZERO late mount, ZERO stray events, ZERO leaked budgets!
+
+            // Now deliver `0x11 CTRL_BOUND` to the already-canceled worker and wait causally for
+            // worker exit + full Reactor turn to prove ZERO late mount and ZERO stray events!
+            release_bound.set(io);
+            try bound_sent.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+            try worker_done_a.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+            try reactorFullTurnBarrier(st_r);
+
             try std.testing.expect(ep_race.relayStatus() == null);
             var evs_r: [8]endpoint.EndpointEvent = undefined;
             try std.testing.expectEqual(@as(usize, 0), ep_race.drainEvents(&evs_r).count);
+            try std.testing.expectEqual(base_workers_a, ep_race.budgetSnapshot().active_workers);
+            try std.testing.expectEqual(@as(usize, 0), ep_race.budgetSnapshot().active_timers);
             ep_race.shutdown();
             const snap_r = ep_race.budgetSnapshot();
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_workers);
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_timers);
         }
 
+        // 2e-B. Pre-adoption cancel — Order B (Worker wins `client_init_mutex`, publishes
+        //       `pending_result = .succeeded` & exits BEFORE Reactor processes cancel / adopts):
+        //       `test_before_relay_adopt_fn` deterministically pauses Reactor after popping `.succeeded`
+        //       and strictly before adoption; cancel MUST abort adoption, close control+data sockets,
+        //       free session/reg, and settle exact-once `Canceled` with ZERO late mount!
+        {
+            var race_b_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+            defer race_b_srv.deinit(io);
+            const race_b_addr = race_b_srv.socket.address;
+            var race_b_stop: std.Io.Event = .unset;
+            var race_b_grp: std.Io.Group = .init;
+            try race_b_grp.concurrent(io, struct {
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *std.Io.Event) void {
+                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+                    defer {
+                        _ = c.SSL_shutdown(ctrl.ssl);
+                        c.SSL_free(ctrl.ssl);
+                        ctrl.conn.close(my_io);
+                    }
+                    var hbuf: [relay_control.hello_frame_bytes]u8 = undefined;
+                    const hello = relay_control.encodeHello(&hbuf, .{
+                        .flags = relay_control.cap_required_f1,
+                        .max_contacts = 8,
+                        .binding_nonce = @splat(0x89),
+                    }) catch return;
+                    if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
+
+                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+                    defer {
+                        _ = c.SSL_shutdown(data.ssl);
+                        c.SSL_free(data.ssl);
+                        data.conn.close(my_io);
+                    }
+                    var rbuf: [9]u8 = undefined;
+                    rbuf[0] = relay_ws.frame_registered;
+                    std.mem.writeInt(u64, rbuf[1..9], 0, .big);
+                    if (!MockWs.sendWsBinary(data.ssl, &rbuf)) return;
+
+                    var bbuf: [relay_control.bound_frame_bytes]u8 = undefined;
+                    const bound = relay_control.encodeBound(&bbuf, 100) catch return;
+                    if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
+
+                    _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+                }
+            }.run, .{ &race_b_srv, io, sctx, &race_b_stop });
+            defer {
+                race_b_stop.set(io);
+                race_b_grp.cancel(io);
+            }
+
+            const BeforeAdoptGate = struct {
+                io: std.Io,
+                entered: std.Io.Event = .unset,
+                release: std.Io.Event = .unset,
+                fn hook(ctx: ?*anyopaque, is_initial: bool) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                    if (!is_initial) return;
+                    self.entered.set(self.io);
+                    _ = self.release.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                }
+            };
+            var worker_done_b: std.Io.Event = .unset;
+            var adopt_gate = BeforeAdoptGate{ .io = io };
+            var ep_race_b = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+                .identity = host_id,
+                .path_policy = .{ .allow_direct = false, .allow_relay = true },
+            });
+            defer {
+                ep_race_b.shutdown();
+                ep_race_b.deinit();
+            }
+            // LIFO defer: unblocks Reactor BEFORE `ep_race_b.shutdown()` joins it on any error path.
+            defer adopt_gate.release.set(io);
+            var wc_rb = WakeGate{ .io = io };
+            try ep_race_b.setHostWaker(.{ .ctx = &wc_rb, .wake_fn = WakeGate.wake });
+            const st_rb = ep_race_b.state.?;
+            const base_workers_b = ep_race_b.budgetSnapshot().active_workers;
+            st_rb.test_relay_init_worker_done_ev = &worker_done_b;
+            st_rb.test_before_relay_adopt_fn = BeforeAdoptGate.hook;
+            st_rb.test_before_relay_adopt_ctx = &adopt_gate;
+
+            const op_rb = try ep_race_b.submitAttachRelayHost(.{
+                .address = race_b_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                .timeout_ms = 3000,
+            });
+            // Causal proof of Order B: Worker ALREADY won `client_init_mutex`, published `.succeeded`,
+            // and exited; Reactor popped `.succeeded` and is paused strictly BEFORE adoption!
+            try adopt_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+            try worker_done_b.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+            ep_race_b.cancelOp(op_rb);
+            adopt_gate.release.set(io);
+
+            const rb_res = try awaitOp(&ep_race_b, &wc_rb, op_rb, 3000);
+            try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(rb_res));
+            try std.testing.expectEqual(@as(anyerror, error.Canceled), rb_res.err);
+            try reactorFullTurnBarrier(st_rb);
+
+            try std.testing.expect(ep_race_b.relayStatus() == null);
+            var evs_rb: [8]endpoint.EndpointEvent = undefined;
+            try std.testing.expectEqual(@as(usize, 0), ep_race_b.drainEvents(&evs_rb).count);
+            try std.testing.expectEqual(base_workers_b, ep_race_b.budgetSnapshot().active_workers);
+            try std.testing.expectEqual(@as(usize, 0), ep_race_b.budgetSnapshot().active_timers);
+            ep_race_b.shutdown();
+            const snap_rb = ep_race_b.budgetSnapshot();
+            try std.testing.expectEqual(@as(usize, 0), snap_rb.active_workers);
+            try std.testing.expectEqual(@as(usize, 0), snap_rb.active_timers);
+        }
+
         // 2d. Non-blocking submitShutdown settles cleanly with zero leaks!
         const sd_op = try ep.submitShutdown();
-        const sd_res = try awaitOp(&ep, io, sd_op, 3000);
+        const sd_res = try awaitOp(&ep, &wc, sd_op, 3000);
         try std.testing.expect(sd_res == .shutdown_complete);
+        ep.shutdown();
         const snap = ep.budgetSnapshot();
         try std.testing.expectEqual(@as(usize, 0), snap.active_connections);
         try std.testing.expectEqual(@as(usize, 0), snap.active_streams);
@@ -11158,12 +11250,12 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             defer c1.close(my_io);
             a1.set(my_io);
             const c2 = ts.accept(my_io) catch {
-                rel.waitUncancelable(my_io);
+                _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
                 return;
             };
             defer c2.close(my_io);
             a2.set(my_io);
-            rel.waitUncancelable(my_io);
+            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
         }
     }.run, .{ &stall2, io, &stall2_acc1, &stall2_acc2, &stall2_rel });
     defer {
@@ -11195,8 +11287,12 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 }
             }
         }.run, .{ &ep_sync, stall2_addr, ca_path_z, &sync_err });
+        defer {
+            ep_sync.shutdown();
+            g.await(io) catch {};
+        }
 
-        stall2_acc1.waitUncancelable(io);
+        try stall2_acc1.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         ep_sync.shutdown();
         g.await(io) catch {};
         try std.testing.expectEqual(@as(?anyerror, error.EndpointClosed), sync_err);
@@ -11207,11 +11303,18 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
 
     // 3b. Async `submitAttachRelayHost` interrupted by `submitShutdown()` -> EXACT-ONCE settlement!
     {
+        var worker_done_3b: std.Io.Event = .unset;
         var ep_async = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = host_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
         });
-        defer ep_async.deinit();
+        defer {
+            ep_async.shutdown();
+            ep_async.deinit();
+        }
+        var wc_3b = WakeGate{ .io = io };
+        try ep_async.setHostWaker(.{ .ctx = &wc_3b, .wake_fn = WakeGate.wake });
+        ep_async.state.?.test_relay_init_worker_done_ev = &worker_done_3b;
 
         const op_a = try ep_async.submitAttachRelayHost(.{
             .address = stall2_addr,
@@ -11219,7 +11322,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             .ca_file = ca_path_z,
             .timeout_ms = 5000,
         });
-        stall2_acc2.waitUncancelable(io);
+        try stall2_acc2.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         const sd_op = try ep_async.submitShutdown();
 
         var op_a_count: usize = 0;
@@ -11227,7 +11330,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         var sd_count: usize = 0;
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
         var evs: [16]endpoint.EndpointEvent = undefined;
-        while ((op_a_count == 0 or sd_count == 0) and std.Io.Clock.awake.now(io).nanoseconds < dl) {
+        while (op_a_count == 0 or sd_count == 0) {
             const dr = ep_async.drainEvents(&evs);
             for (evs[0..dr.count]) |ev| switch (ev) {
                 .op_completed => |done| {
@@ -11241,13 +11344,17 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     }
                 },
             };
-            if (dr.count == 0) io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (op_a_count > 0 and sd_count > 0) break;
+            if (dr.has_more) continue;
+            try wc_3b.waitUntil(&ep_async, dl);
         }
         try std.testing.expectEqual(@as(usize, 1), op_a_count);
         try std.testing.expectEqual(@as(?anyerror, error.EndpointClosed), op_a_err);
         try std.testing.expectEqual(@as(usize, 1), sd_count);
-        // Zero stray duplicate events after drain!
-        io.sleep(.fromMilliseconds(20), .awake) catch {};
+        // Causal proof of full teardown: worker joined before `.shutdown_complete`, and
+        // idempotent `ep_async.shutdown()` joins `reactor_group` so no producer remains alive!
+        try worker_done_3b.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        ep_async.shutdown();
         try std.testing.expectEqual(@as(usize, 0), ep_async.drainEvents(&evs).count);
         const snap = ep_async.budgetSnapshot();
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);

@@ -172,6 +172,7 @@ pub const EndpointState = struct {
     test_before_relay_adopt_ctx: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
     test_after_relay_adopt_fn: if (@import("builtin").is_test) ?*const fn (?*anyopaque, bool) void else void = if (@import("builtin").is_test) null else {},
     test_after_relay_adopt_ctx: if (@import("builtin").is_test) ?*anyopaque else void = if (@import("builtin").is_test) null else {},
+    test_relay_init_worker_done_ev: if (@import("builtin").is_test) ?*std.Io.Event else void = if (@import("builtin").is_test) null else {},
 
     pub fn signalRelayWake(self: *const EndpointState) void {
         if (self.relay_wake_sig.load(.acquire)) |w| w.signal();
