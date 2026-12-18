@@ -262,6 +262,27 @@ pub fn build(b: *std.Build) void {
         "Verify 0.6.0 mixed Direct+Relay admission origin, same-port Direct pairing/repair window, and non-blocking observation",
     ).dependOn(&origin_repair_run.step);
 
+    const early_handover_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/relay/early_handover.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii_net", .module = mod }},
+    });
+    const early_handover_exe = b.addExecutable(.{
+        .name = "exp-early-handover",
+        .root_module = early_handover_mod,
+    });
+    const early_handover_run = b.addSystemCommand(&.{
+        "go", "test", "-count=1", "-v", "-run", "^TestEarlyHandoverTwoProcessStandalone$", ".", "-args", "-early-handover-bin",
+    });
+    early_handover_run.setCwd(b.path("experiments/relay"));
+    early_handover_run.addArtifactArg(early_handover_exe);
+    b.step(
+        "exp-early-handover",
+        "Verify 0.6.1 two-process early handover across fixed Direct+Relay endpoints against standalone octoii-relay",
+    ).dependOn(&early_handover_run.step);
+
     const if_disappear_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/if_disappear.zig"),
         .target = target,
