@@ -151,7 +151,7 @@ zig build exp-pairing-isolation
 # Six-scenario deterministic virtual-clock simulation and SHA-256 replay (zero sockets/sleeps)
 zig build exp-sim -Doptimize=ReleaseSafe
 
-# F1 Host-managed contacts, F2 single-use Relay invite, and 0.6.0 origin/Direct repair/status suites
+# F1 Host-managed contacts, F2 single-use Relay invite, and 0.6.1 origin/Direct repair/status suites
 zig build exp-relay-managed -Doptimize=ReleaseSafe
 zig build exp-relay-invite -Doptimize=ReleaseSafe
 zig build exp-origin-repair -Doptimize=ReleaseSafe
@@ -162,7 +162,15 @@ zig build exp-e4-accept -Doptimize=ReleaseSafe
 
 To run the standalone Go Relay test suite with the race detector, run `go test -race` from the Relay Go module directory.
 
-### Upgrading to 0.5.0
+### Upgrading to `0.6.1`
+
+**Source change.** Admission callbacks now receive a context pointer and one `AdmissionInfo` value. Read the authenticated peer, ALPN and immutable entry origin from it. Review exhaustive completion switches for `.direct_window_opened` and `.direct_window_closed`. Set `allowed_origin` on pairing protocols. Use `tryPathStatus()` and `tryRelayStatus()` in an event loop and recheck after a status wake.
+
+Direct pairing and repair can share the existing UDP port. Restore persisted revocations before opening the listener to applications. Open a fresh window for the exact revoked peer and persist approval before re-enrollment. Existing sessions for other peers can stay active.
+
+**Deployment.** The default VPS Relay requires no JavaScript tooling. For an opt-in managed deployment without a Go process, see the [Cloudflare backend](rfcs/0004-relay-and-path-selection.md#optional-cloudflare-relay). Use the separate Worker archive with matching SDK clients. Hosted edge behavior has not been verified.
+
+### Managed contacts
 
 For managed deployments, provision the Host public key with `-managed-host` or `-managed-host-file`. Attach the Host once and synchronize its approved contacts after each new listener registration. An empty initial contact set needs an explicit synchronization too. Check the applied revision before reporting that the route is ready.
 

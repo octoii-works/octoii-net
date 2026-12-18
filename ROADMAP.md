@@ -4,17 +4,17 @@
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
-## 0.6.0 · Application integration and Relay deployment
+## 0.6.1 · Application integration and Relay deployment
 
-**In development.** Prioritize application admission and self-hosting the standalone Go Relay on a Linux VPS. Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) describes the deployment boundaries.
+**0.6.1** prioritizes application admission and the standalone Go Relay on Linux VPS hosts. Cloudflare Workers and Durable Objects are an optional deployment target. Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) describes the deployment boundaries.
 
 | Priority | Target | Exit condition |
 | --- | --- | --- |
-| P0 | 0.6.0 admission and observation | Re-pair a revoked identity on the existing Direct port without restoring service access. Enforce the selected entry path before delivery. Observe connection origin, current path and current Relay synchronization from one nonblocking host loop. |
-| P0 | 0.6.0 standalone distribution | Publish verified Linux amd64 and arm64 Relay binaries with checksums. Leave deployment to the operator. |
-| P0 | 0.6.0 VPS setup | Verify the release binary, configure TLS and authorize the Host once. Add and revoke devices through the application without editing the Relay configuration. Document startup, diagnosis, upgrades and rollback. |
+| P0 | 0.6.1 admission and observation | Re-pair a revoked identity on the existing Direct port without restoring service access. Enforce the selected entry path before delivery. Observe connection origin, current path and current Relay synchronization from one nonblocking host loop. |
+| P0 | 0.6.1 standalone distribution | Publish verified Linux amd64 and arm64 Relay binaries with checksums. Leave deployment to the operator. |
+| P0 | 0.6.1 VPS setup | Verify the release binary, configure TLS and authorize the Host once. Add and revoke devices through the application without editing the Relay configuration. Document startup, diagnosis, upgrades and rollback. |
 | P1 | 0.6.x operations | Reload certificate and Host policy safely. Validate key rotation, optional ACME and a domain-free trust path. |
-| Conditional | 0.6.x or later | Evaluate UDP Relay after measuring WSS under impairment. The Cloudflare Workers and Durable Objects study is paused and does not gate a release. |
+| Conditional | 0.6.x or later | Evaluate UDP Relay after measuring WSS under impairment. Validate hosted Worker behavior separately from local emulation. |
 
 ### First acceptance checkpoints
 
@@ -93,7 +93,7 @@ Each milestone has a user-visible acceptance test. Start real-device trials as s
 | S · 0.3.0 | [Deterministic protocol core](rfcs/0009-deterministic-protocol-core.md) | Replay network changes, cancellation and recovery with explicit time and bounded actions. Use the same logic in production. ICE and QUIC replacement trials remain independent. |
 | E · 0.4.0 | Enforce local network policy | A Relay-only endpoint emits no direct probes or STUN. A restricted endpoint uses the specified interface across reconnects and wake. Unsupported restrictions fail explicitly. Test ordinary VPN reachability separately from strict interface enforcement. |
 | F · 0.5.0 | [Pair through a self-hosted Relay](rfcs/0004-relay-and-path-selection.md#host-managed-contact-permissions) | Provision only the Host. Start with zero contacts, reconcile approved devices without a restart, then pair an unknown phone with direct UDP blocked. Close the invitation, restart both sides and reconnect. Revoke the phone, then allow only a targeted re-pairing attempt through the same stable listener. Execution remains denied until fresh approval is durable. |
-| G · 0.6.0 | Verify real networks and evaluate UDP Relay | Compare UDP and WSS under impairment. Use separate devices on LAN, home broadband, cellular, CGNAT, existing VPNs and IPv4/IPv6 networks. Record the actual path, interruption duration, stream continuity and recovery after sleep. Account for Windows, iOS and Android results independently. |
+| G · Follow-up | Verify real networks and evaluate UDP Relay | Compare UDP and WSS under impairment. Use separate devices on LAN, home broadband, cellular, CGNAT, existing VPNs and IPv4/IPv6 networks. Record the actual path, interruption duration, stream continuity and recovery after sleep. Account for Windows, iOS and Android results independently. |
 | H · 0.7.0 | Offer opt-in nearby discovery | Opening a pairing window lets a nearby device discover a candidate. Closing it stops the associated announcements. Discovery alone never approves a peer. |
 | I · 0.7.0 | Connect an existing service | Reach a single authorized TCP service from an unmodified client. Verify destination binding, local caller isolation, backpressure and revocation. Use those results to decide whether local clients need a shared process (Octoii Net Daemon). |
 | 0.8.0 | Evaluate Zig Relay and C ABI | Require cross-implementation parity, rollback and explicit ownership across the ABI. |

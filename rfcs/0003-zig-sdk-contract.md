@@ -264,9 +264,9 @@ Additional scoped error sets: `SubmitError` governs non-blocking `submit*` calls
 6. **Transport handshake vs. service admission readiness**: Do not treat a successful `connect*` / `.connected` result as proof of application admission, and do not assert a fixed `error.AdmissionDenied` vs. `error.ConnectionLost` race on denied peers (see §3.2).
 7. **Documentation layout**: The `0.1.0` single-file API reference has been superseded by the root `README`, the `ROADMAP`, and the RFC collection shipped inside the Zig package.
 
-### 8.3 Breaking Changes from `0.5.0` to `0.6.0` (Batch 1)
+### 8.3 Breaking Changes from `0.5.0` to `0.6.1`
 
-With zero compatibility shims or legacy callback aliases, `0.6.0` updates the following public contracts in place:
+With zero compatibility shims or legacy callback aliases, `0.6.1` updates the following public contracts in place:
 
 1. **`AdmissionFn` signature takes `AdmissionInfo`**: `AdmissionFn` changed from `fn (?*anyopaque, PeerId, []const u8) AdmissionDecision` to `fn (?*anyopaque, AdmissionInfo) AdmissionDecision`, delivering `info.peer_id`, `info.alpn`, and trusted immutable `info.origin: ConnectionOrigin` with zero secrets.
 2. **Entry origin enforcement on `ProtocolConfig`**: `ProtocolConfig.allowed_origin: AllowedOrigin` (default `.any`) restricts inbound ALPN admission to `.direct_only`, `.direct_window_only`, `.relay_only`, or `.relay_invite_only` before `AdmissionFn` runs and re-checks at publication and delivery.
