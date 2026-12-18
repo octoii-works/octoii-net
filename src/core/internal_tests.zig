@@ -2704,6 +2704,13 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
     });
     defer cli_ep.deinit();
 
+    var wake_gate = TestWakeGate{ .io = io };
+    try srv_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer srv_ep.setHostWaker(null) catch {};
+    try cli_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_ep.setHostWaker(null) catch {};
+    const waker_eps = [_]*Endpoint{ &srv_ep, &cli_ep };
+
     const srv_peer = srv_id.peerId();
     const cli_peer = cli_id.peerId();
     const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47333) };
@@ -2821,12 +2828,17 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
 
     try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
 
+    var bridge_wake = try wake.WakeSignal.init();
+    defer bridge_wake.deinit();
+    st_srv.relay_wake_sig.store(&bridge_wake, .release);
+    cl.port.relay_wake.store(&bridge_wake, .release);
     var stop_bridge = std.atomic.Value(bool).init(false);
     var active_r = std.atomic.Value(*EphemeralRelayRoute).init(r);
     var relay_c2s_sent = std.atomic.Value(usize).init(0);
     const Bridge = struct {
         io: std.Io,
         stop: *std.atomic.Value(bool),
+        wake_sig: *wake.WakeSignal,
         cl: *ClientEngine,
         cr: *path.Route,
         l: *ListenerEngine,
@@ -2866,15 +2878,21 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
                     }
                     self.cl.mutex.unlock(self.io);
                 }
-                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+                if (!moved and !self.stop.load(.acquire)) {
+                    _ = self.wake_sig.waitControl(self.io, 4000);
+                }
             }
         }
     };
-    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .active_r = &active_r, .c2s_count = &relay_c2s_sent };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .wake_sig = &bridge_wake, .cl = cl, .cr = &cr, .l = l, .active_r = &active_r, .c2s_count = &relay_c2s_sent };
     var bg: std.Io.Group = .init;
     try bg.concurrent(io, Bridge.run, .{&bridge});
     defer {
+        st_srv.relay_wake_sig.store(null, .release);
+        cl.port.relay_wake.store(null, .release);
+        testReactorFullTurnBarrier(cli_ep.state.?) catch {};
         stop_bridge.store(true, .release);
+        bridge_wake.signal();
         bg.await(io) catch {};
     }
 
@@ -2895,9 +2913,9 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
     l.reactor_wake.signal();
     l.mutex.unlock(io);
 
-    for (0..150) |_| {
-        if (cli_conn.pathStatus().?.active == .direct and srv_conn.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+    {
+        const expects = [_]TestPathExpect{.{ .c = &cli_conn, .s = &srv_conn, .want_c = .direct, .want_s = .direct }};
+        try testWaitPathStatus(io, &wake_gate, &waker_eps, &expects, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.direct, cli_conn.pathStatus().?.active);
     try std.testing.expectEqual(path.Kind.direct, srv_conn.pathStatus().?.active);
@@ -2930,9 +2948,9 @@ test "octoii-relay.v1 dialer 0x04(target, 0) fences direct_relay_lost on active 
     activateRelay(st_cli, &cli_sess, false, 2);
     const c2s_before_fail = relay_c2s_sent.load(.acquire);
     pipe.blackhole.store(true, .release);
-    for (0..150) |_| {
-        if (cli_conn.isClosed()) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]TestPathExpect{.{ .closed = &cli_conn }};
+        try testWaitPathStatus(io, &wake_gate, &waker_eps, &expects, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expect(cli_conn.isClosed());
     try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), cli_conn.state.?.terminal_err);
@@ -10501,6 +10519,66 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
             var pfd = [1]std.posix.pollfd{.{ .fd = trap_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
             try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 40));
         } else |_| {}
+    }
+}
+
+const TestPathExpect = struct {
+    c: ?*const Connection = null,
+    s: ?*const Connection = null,
+    want_c: ?path.Kind = null,
+    want_s: ?path.Kind = null,
+    want_s_reason: ?adaptive.Reason = null,
+    closed: ?*const Connection = null,
+};
+
+fn testPathExpectsMet(expects: []const TestPathExpect) bool {
+    for (expects) |item| {
+        if (item.c) |conn| {
+            if (item.want_c) |want| {
+                const st = conn.pathStatus() orelse return false;
+                if (st.active != want) return false;
+            }
+        }
+        if (item.s) |conn| {
+            const st = conn.pathStatus() orelse return false;
+            if (item.want_s) |want| {
+                if (st.active != want) return false;
+            }
+            if (item.want_s_reason) |reason| {
+                if (st.reason != reason) return false;
+            }
+        }
+        if (item.closed) |conn| {
+            if (!conn.isClosed()) return false;
+        }
+    }
+    return true;
+}
+
+fn testWaitPathStatus(
+    io: std.Io,
+    gate: *TestWakeGate,
+    eps: []const *Endpoint,
+    expects: []const TestPathExpect,
+    deadline_ns: i96,
+) !void {
+    var events: [32]endpoint.EndpointEvent = undefined;
+    while (!testPathExpectsMet(expects)) {
+        gate.ev.reset();
+        for (eps) |ep| _ = ep.drainEvents(&events);
+        var armed = true;
+        for (eps) |ep| {
+            if (!ep.rearmHostWaker()) armed = false;
+        }
+        if (testPathExpectsMet(expects)) return;
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now_ns >= deadline_ns) return error.DeadlineExceeded;
+        if (!armed) continue;
+        const rem_ns: u64 = @intCast(deadline_ns - now_ns);
+        gate.ev.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+        };
     }
 }
 
