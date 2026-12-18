@@ -3226,6 +3226,11 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
 
     var tok = CancelToken{};
     var waiter_err: ?AcceptError = null;
+    const st = srv.state.?;
+    const l = st.listener.?;
+    var accept_wait_ev: std.Io.Event = .unset;
+    st.cond.test_wait_registered_ev = &accept_wait_ev;
+    defer st.cond.test_wait_registered_ev = null;
     var g: std.Io.Group = .init;
     defer g.cancel(io);
 
@@ -3240,28 +3245,31 @@ test "RFC-0006 M1: CancelToken.cancel() is strictly non-blocking while Endpoint 
         }
     }.run, .{ &srv, &tok, &waiter_err });
 
-    // Let acceptConnection enter its event-driven wait.
-    try io.sleep(.fromMilliseconds(25), .awake);
+    // Wait until acceptConnection has registered its cancel link and entered the event-driven wait.
+    accept_wait_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
+    st.cond.test_wait_registered_ev = null;
 
     // Hold BOTH `l.mutex` and `st.mutex` on another task for 150ms (strict lock order `l.mutex -> st.mutex`).
     // Under the old `CancelWaiter.broadcastToken` path that acquired `w.mutex`, `tok.cancel()` would block 150ms!
-    const st = srv.state.?;
-    const l = st.listener.?;
-    var lock_acquired = std.atomic.Value(bool).init(false);
+    var lock_ready_ev: std.Io.Event = .unset;
     try g.concurrent(io, struct {
-        fn hold(my_io: std.Io, listener: *ListenerEngine, ep_st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+        fn hold(my_io: std.Io, listener: *ListenerEngine, ep_st: *EndpointState, ready: *std.Io.Event) void {
             listener.mutex.lockUncancelable(my_io);
             defer listener.mutex.unlock(my_io);
             ep_st.mutex.lockUncancelable(my_io);
             defer ep_st.mutex.unlock(my_io);
-            ready.store(true, .release);
+            ready.set(my_io);
             my_io.sleep(.fromMilliseconds(150), .awake) catch {};
         }
-    }.hold, .{ io, l, st, &lock_acquired });
+    }.hold, .{ io, l, st, &lock_ready_ev });
 
-    while (!lock_acquired.load(.acquire)) {
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    lock_ready_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     const c0 = std.Io.Clock.awake.now(io).nanoseconds;
     tok.cancel();
@@ -3382,9 +3390,16 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
     var c_late = try cli.connect(srv.peerId(), alpn_late);
     defer c_late.close();
     late_gate.entered.waitUncancelable(io);
+    var late_worker_done: std.Io.Event = .unset;
+    srv.state.?.test_admission_worker_done_ev = &late_worker_done;
+    defer srv.state.?.test_admission_worker_done_ev = null;
     srv.unregisterProtocol(alpn_late);
     late_gate.release.set(io);
-    try io.sleep(.fromMilliseconds(40), .awake);
+    late_worker_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
+    srv.state.?.test_admission_worker_done_ev = null;
 
     // 3. Concurrent cascading close: race `Stream.close()`, `Connection.close()`, and `revokePeer()`
     //    simultaneously across multiple streams and connections without duplicate cleanup or recursion.
@@ -3597,8 +3612,8 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
     var s_conn = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
     defer s_conn.close();
 
-    // Let handshake settle so Reactor is idle in infinite sleep.
-    try io.sleep(.fromMilliseconds(60), .awake);
+    // Let handshake settle through a bounded Reactor turn barrier so the Reactor is idle.
+    try testReactorFullTurnBarrier(srv.state.?);
 
     const st = srv.state.?;
     const l = st.listener.?;
@@ -3651,8 +3666,22 @@ test "Reactor keepalive-spanning idle window wakes on exact ephemeral liveness d
     if (setup.err) |e| return e;
     const r = setup.route.?;
 
-    // Sleep 230ms spanning the exact 150ms liveness quiet period (well before 150+400=550ms expiry).
-    try io.sleep(.fromMilliseconds(230), .awake);
+    // Event-driven wait until the exact 150ms liveness quiet period expires and the
+    // authenticated probe is queued (well before the 150+400ms expiry).
+    const wait_queued_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        const queued = (r.liveness.phase == .queued and r.liveness_pending_pkt != null);
+        l.mutex.unlock(io);
+        if (queued) break;
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        while (l.io_progress_seq == seq_before) {
+            const timed_out = try l.cond.waitCancelable(io, &l.mutex, wait_queued_dl, null, null, null, null);
+            if (timed_out) return error.DeadlineExceeded;
+        }
+    }
     const snap = endpoint.unstable_diagnostics.scheduleSnapshot(&srv);
 
     // Detach synthetic link on the Reactor thread before `s_conn.close()`.
@@ -4095,19 +4124,22 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
     // executes async hot-path calls (`submitOpenStream`, `submitRead`, `submitWrite`,
     // `cancelOp`, `drainEvents`, `rearmHostWaker`). None may stall on those locks!
     const srv_st = srv.state.?;
-    var locks_held = std.atomic.Value(bool).init(false);
+    var locks_ready_ev: std.Io.Event = .unset;
     var g: std.Io.Group = .init;
     try g.concurrent(io, struct {
-        fn hold(my_io: std.Io, ep_st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+        fn hold(my_io: std.Io, ep_st: *EndpointState, ready: *std.Io.Event) void {
             ep_st.client_init_mutex.lockUncancelable(my_io);
             defer ep_st.client_init_mutex.unlock(my_io);
             ep_st.mutex.lockUncancelable(my_io);
             defer ep_st.mutex.unlock(my_io);
-            ready.store(true, .release);
+            ready.set(my_io);
             my_io.sleep(.fromMilliseconds(80), .awake) catch {};
         }
-    }.hold, .{ io, srv_st, &locks_held });
-    while (!locks_held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }.hold, .{ io, srv_st, &locks_ready_ev });
+    locks_ready_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     const op_r = try srv.submitRead(&s_st, 64);
@@ -4129,7 +4161,7 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
     const dl_a = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     var drained_a: usize = 0;
     while (drained_a < 3) {
-        const dr = srv.drainEvents(&scratch);
+        const dr = try testDrainWait(&srv, &scratch, dl_a);
         for (scratch[0..dr.count]) |ev| {
             drained_a += 1;
             switch (ev.op_completed.result) {
@@ -4141,10 +4173,6 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
                 else => {},
             }
         }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
     }
 
     // Part B: Waker unregister callback barrier.
@@ -4152,11 +4180,11 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
     // `setHostWaker(null)` MUST wait until `wake_fn` returns so freeing `ctx` cannot UAF!
     const BarrierCtx = struct {
         io: std.Io,
-        entered: std.atomic.Value(bool) = .init(false),
+        entered_ev: std.Io.Event = .unset,
         exited: std.atomic.Value(bool) = .init(false),
         fn wakeFn(raw: ?*anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.entered.store(true, .release);
+            self.entered_ev.set(self.io);
             self.io.sleep(.fromMilliseconds(60), .awake) catch {};
             self.exited.store(true, .release);
         }
@@ -4166,11 +4194,10 @@ test "P0-4: host async hot path does not stall on ep.mutex/client_init_mutex hol
 
     // Trigger a completion on `srv` so the Reactor invokes `BarrierCtx.wakeFn`.
     _ = try srv.submitWrite(&s_st, "trigger-waker");
-    const dl_enter = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (!bctx.entered.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl_enter) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    bctx.entered_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     // Unregistering while `wake_fn` is in-flight MUST block until `wake_fn` has returned!
     try srv.setHostWaker(null);
@@ -5320,18 +5347,14 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
 
     // Queue a completion on `cli_a` first so `cli_a`'s ring has a real unread event!
     const op_a = try cli_a.submitWrite(&st_a, "held-a");
+    try testWaitEventRingCount(cli_a.state.?, 1, 2000);
     const cli_a_as = cli_a.state.?.async_state_atomic.load(.acquire).?;
-    const wait_a_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (cli_a_as.events.count == 0) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_a_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
 
     // Hold `cli_a.events.mu` for 80ms while the real OS mux loop:
     //  1) drives sibling `cli_b` + `srv` write/read completion DURING the 80ms hold,
     //  2) sleeps in kernel `kqueue`/`epoll` WITHOUT busy-spinning during the rest of the 80ms hold,
     //  3) wakes IMMEDIATELY upon unlock (zero 50ms timeout!) and drains `op_a`!
-    var held = std.atomic.Value(bool).init(false);
+    var ready_ev: std.Io.Event = .unset;
     var unlocked = std.atomic.Value(bool).init(false);
     var unlock_ns = std.atomic.Value(i64).init(0);
     var g: std.Io.Group = .init;
@@ -5339,19 +5362,22 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
         fn hold(
             my_io: std.Io,
             as_ptr: *AsyncStateType,
-            ready: *std.atomic.Value(bool),
+            ready: *std.Io.Event,
             done: *std.atomic.Value(bool),
             done_ts: *std.atomic.Value(i64),
         ) void {
             as_ptr.events.mu.lockUncancelable(my_io);
-            ready.store(true, .release);
+            ready.set(my_io);
             my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             done_ts.store(@intCast(std.Io.Clock.awake.now(my_io).nanoseconds), .release);
             done.store(true, .release);
             as_ptr.events.mu.unlock(my_io);
         }
-    }.hold, .{ io, cli_a_as, &held, &unlocked, &unlock_ns });
-    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }.hold, .{ io, cli_a_as, &ready_ev, &unlocked, &unlock_ns });
+    ready_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     // Submit sibling work on `cli_b` & `srv` during the 80ms hold!
     const op_b_w = try cli_b.submitWrite(&st_b, "sib-ok");
@@ -5431,12 +5457,7 @@ test "M2-3c: real OS mux (kqueue/epoll) sleeps without busy-spin while events.mu
         };
     }
     // Let all 10 complete in `cli_b`'s ring so `has_more` stays true across 5 budgeted batches.
-    const cli_b_as = cli_b.state.?.async_state_atomic.load(.acquire).?;
-    const fill_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (cli_b_as.events.count < 10) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= fill_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try testWaitEventRingCount(cli_b.state.?, 10, 2000);
     var drained_burst: usize = 0;
     var host_yield_ticks: usize = 0;
     var small_buf: [2]endpoint.EndpointEvent = undefined;

@@ -322,6 +322,8 @@ pub const WakeableMutex = struct {
 /// Supports zero-timeout idle waits, exact user deadlines, and per-token `CancelToken` wakes.
 pub const NotifyCond = struct {
     waiters: WaitList = .{},
+    /// Test-only hook signalled after a cancelable waiter and its token links are registered.
+    test_wait_registered_ev: if (@import("builtin").is_test) ?*std.Io.Event else void = if (@import("builtin").is_test) null else {},
 
     pub fn broadcast(self: *NotifyCond, _: std.Io) void {
         self.waiters.notifyAll();
@@ -356,6 +358,9 @@ pub const NotifyCond = struct {
         self.waiters.push(&waiter);
         link_a.register(cancel_a, &waiter, reactor_wake);
         link_b.register(cancel_b, &waiter, reactor_wake);
+        if (@import("builtin").is_test) {
+            if (self.test_wait_registered_ev) |ev| ev.set(io);
+        }
 
         mutex.unlock(io);
 
