@@ -11023,6 +11023,23 @@ const TestBoundedRelease = struct {
     }
 };
 
+fn testWakeBlockedAccept(address: std.Io.net.IpAddress) void {
+    const ip4 = switch (address) {
+        .ip4 => |v| v,
+        else => return,
+    };
+    const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    var sa: std.c.sockaddr.in = .{
+        .family = std.posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, ip4.port),
+        .addr = @bitCast(ip4.bytes),
+    };
+    if (@hasField(std.c.sockaddr.in, "len")) sa.len = @sizeOf(std.c.sockaddr.in);
+    _ = std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.c.sockaddr.in));
+}
+
 const TestServerAbortCtl = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
@@ -11062,10 +11079,16 @@ const TestServerAbortCtl = struct {
         // macOS rejects `shutdown` on a listening socket and blocking `accept` does
         // not observe cancelation; a loopback wake connection unblocks accept so the
         // worker observes `abort` in `register` and closes the wake stream exactly once.
-        if (listener.socket.address.connect(self.io, .{ .mode = .stream })) |wake_conn| {
-            var stream = wake_conn;
-            stream.close(self.io);
-        } else |_| {}
+        // Use the raw socket API so an interrupted connect retry (`EISCONN`) is treated
+        // as the already-established wake connection instead of panicking in the Io layer.
+        if (@import("builtin").os.tag == .windows) {
+            if (listener.socket.address.connect(self.io, .{ .mode = .stream })) |wake_conn| {
+                var stream = wake_conn;
+                stream.close(self.io);
+            } else |_| {}
+        } else {
+            testWakeBlockedAccept(listener.socket.address);
+        }
     }
     fn waitGate(self: *@This(), ev: *std.Io.Event, timeout_ns: i96) error{ TestServerAborted, TestServerGateTimeout }!void {
         if (self.abort.load(.acquire)) return error.TestServerAborted;
@@ -11111,6 +11134,221 @@ fn testAbortServerAndJoin(
         };
     }
     group.cancel(io);
+}
+
+const TestAbortFault = enum {
+    early_exit,
+    stuck_accept,
+    stuck_handshake,
+    stuck_read,
+    stuck_write,
+    ignore_abort,
+};
+
+const TestAbortFaultArgs = struct {
+    listener: *std.Io.net.Server,
+    io: std.Io,
+    ctx: *c.SSL_CTX,
+    ctl: *TestServerAbortCtl,
+    mode: TestAbortFault,
+    accepted_ev: *std.Io.Event,
+    handshake_ev: *std.Io.Event,
+    write_loop_ev: *std.Io.Event,
+    big: []const u8,
+};
+
+fn runTestAbortFaultWorker(args: TestAbortFaultArgs) void {
+    defer args.ctl.worker_done.set(args.io);
+    if (args.mode == .ignore_abort) {
+        var never: std.Io.Event = .unset;
+        never.waitTimeout(args.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout, error.Canceled => return,
+        };
+        return;
+    }
+    const conn = args.listener.accept(args.io) catch return;
+    if (!args.ctl.register(0, conn)) {
+        conn.close(args.io);
+        return;
+    }
+    defer args.ctl.unregisterAndClose(0, &conn);
+    if (args.mode == .stuck_accept or args.mode == .early_exit) {
+        if (args.mode == .early_exit) args.accepted_ev.set(args.io);
+        return;
+    }
+    if (args.mode == .stuck_write and @import("builtin").os.tag != .windows) {
+        var snd_sz: c_int = 4096;
+        _ = std.c.setsockopt(conn.socket.handle, std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&snd_sz), @sizeOf(c_int));
+    }
+    const ssl = c.SSL_new(args.ctx) orelse return;
+    defer c.SSL_free(ssl);
+    const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+    if (c.SSL_set_fd(ssl, fd) != 1) return;
+    args.accepted_ev.set(args.io);
+    if (c.SSL_accept(ssl) != 1) return;
+    args.handshake_ev.set(args.io);
+    if (args.mode == .stuck_read) {
+        var buf: [64]u8 = undefined;
+        var nr: usize = 0;
+        _ = c.SSL_read_ex(ssl, &buf, buf.len, &nr);
+        return;
+    }
+    if (args.mode == .stuck_write) {
+        if (c.SSL_write(ssl, "x", 1) <= 0) return;
+        args.write_loop_ev.set(args.io);
+        _ = c.SSL_write(ssl, args.big.ptr, @intCast(args.big.len));
+        return;
+    }
+}
+
+const TestOuterWatchdog = struct {
+    io: std.Io,
+    done_ev: std.Io.Event = .unset,
+    fired: std.atomic.Value(bool) = .init(false),
+    group: std.Io.Group = .init,
+
+    fn start(self: *@This(), io: std.Io) !void {
+        self.io = io;
+        try self.group.concurrent(io, run, .{self});
+    }
+    fn run(self: *@This()) void {
+        self.done_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {
+                self.fired.store(true, .release);
+                std.debug.print("OUTER_WATCHDOG: negative cleanup test exceeded 5s bound\n", .{});
+                std.process.exit(124);
+            },
+            error.Canceled => return,
+        };
+    }
+    fn finish(self: *@This()) void {
+        self.done_ev.set(self.io);
+        self.group.await(self.io) catch {};
+    }
+};
+
+test "TestServerAbortCtl bounded cleanup handles early exit, stuck accept/TLS I/O, and stuck worker timeout" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const pkey = c.EVP_PKEY_Q_keygen(null, null, "ED25519") orelse return error.OpenSslError;
+    defer c.EVP_PKEY_free(pkey);
+    const cert = c.X509_new() orelse return error.OpenSslError;
+    defer c.X509_free(cert);
+    _ = c.X509_set_version(cert, 2);
+    _ = c.ASN1_INTEGER_set(c.X509_get_serialNumber(cert), 1);
+    _ = c.X509_gmtime_adj(c.X509_getm_notBefore(cert), -60);
+    _ = c.X509_gmtime_adj(c.X509_getm_notAfter(cert), 3600);
+    _ = c.X509_set_pubkey(cert, pkey);
+    const subj = c.X509_get_subject_name(cert);
+    _ = c.X509_NAME_add_entry_by_txt(subj, "CN", c.MBSTRING_ASC, "localhost", -1, -1, 0);
+    _ = c.X509_set_issuer_name(cert, subj);
+    if (c.X509_sign(cert, pkey, null) <= 0) return error.OpenSslError;
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    if (c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_certificate(sctx, cert) != 1) return error.OpenSslError;
+    if (c.SSL_CTX_use_PrivateKey(sctx, pkey) != 1) return error.OpenSslError;
+
+    const cctx = c.SSL_CTX_new(c.TLS_client_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(cctx);
+    if (c.SSL_CTX_set_min_proto_version(cctx, c.TLS1_3_VERSION) != 1) return error.OpenSslError;
+    c.SSL_CTX_set_verify(cctx, 0, null);
+
+    const big = try alloc.alloc(u8, 4 * 1024 * 1024);
+    defer alloc.free(big);
+    @memset(big, 0x5a);
+
+    var watchdog = TestOuterWatchdog{ .io = io };
+    try watchdog.start(io);
+    defer watchdog.finish();
+
+    const runCase = struct {
+        fn f(
+            my_io: std.Io,
+            server_ctx: *c.SSL_CTX,
+            client_ctx: *c.SSL_CTX,
+            mode: TestAbortFault,
+            big_buf: []const u8,
+        ) !void {
+            var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(my_io, .{ .reuse_address = true });
+            defer listener.deinit(my_io);
+            var ctl: TestServerAbortCtl = .{ .io = my_io };
+            var accepted_ev: std.Io.Event = .unset;
+            var handshake_ev: std.Io.Event = .unset;
+            var write_loop_ev: std.Io.Event = .unset;
+            var grp: std.Io.Group = .init;
+            try grp.concurrent(my_io, runTestAbortFaultWorker, .{TestAbortFaultArgs{
+                .listener = &listener,
+                .io = my_io,
+                .ctx = server_ctx,
+                .ctl = &ctl,
+                .mode = mode,
+                .accepted_ev = &accepted_ev,
+                .handshake_ev = &handshake_ev,
+                .write_loop_ev = &write_loop_ev,
+                .big = big_buf,
+            }});
+            var cleaned = false;
+            defer if (!cleaned) {
+                testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{}) catch |err| {
+                    std.debug.print("TestAbortFault cleanup failed: {s}\n", .{@errorName(err)});
+                };
+            };
+            switch (mode) {
+                .stuck_accept => {},
+                .ignore_abort => {},
+                .early_exit, .stuck_handshake, .stuck_read, .stuck_write => {
+                    var client = try listener.socket.address.connect(my_io, .{ .mode = .stream });
+                    defer client.close(my_io);
+                    if (mode == .early_exit or mode == .stuck_handshake) {
+                        try accepted_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+                    } else {
+                        try accepted_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+                        const cssl = c.SSL_new(client_ctx) orelse return error.OpenSslError;
+                        defer c.SSL_free(cssl);
+                        const client_fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(client.socket.handle)) else client.socket.handle;
+                        if (c.SSL_set_fd(cssl, client_fd) != 1) return error.OpenSslError;
+                        if (c.SSL_connect(cssl) != 1) return error.OpenSslError;
+                        try handshake_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+                        if (mode == .stuck_write) {
+                            try write_loop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+                        }
+                    }
+                    if (mode == .early_exit) {
+                        try testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{});
+                        cleaned = true;
+                        try std.testing.expect(ctl.worker_done.isSet());
+                        try std.testing.expect(ctl.streams[0] == null);
+                        var buf: [1]u8 = undefined;
+                        var bufs = [_][]u8{buf[0..]};
+                        try std.testing.expectEqual(@as(usize, 0), try client.read(my_io, &bufs));
+                        return;
+                    }
+                },
+            }
+            if (mode == .ignore_abort) {
+                try std.testing.expectError(error.TestServerCleanupTimeout, testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{}));
+                cleaned = true;
+            } else {
+                try testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{});
+                cleaned = true;
+            }
+            try std.testing.expect(ctl.worker_done.isSet());
+            if (mode != .ignore_abort) try std.testing.expect(ctl.streams[0] == null);
+        }
+    }.f;
+
+    try runCase(io, sctx, cctx, .early_exit, big);
+    try runCase(io, sctx, cctx, .stuck_accept, big);
+    try runCase(io, sctx, cctx, .stuck_handshake, big);
+    try runCase(io, sctx, cctx, .stuck_read, big);
+    try runCase(io, sctx, cctx, .stuck_write, big);
+    try runCase(io, sctx, cctx, .ignore_abort, big);
+    // Recovery: after the timeout diagnostic, a fresh mock server cleans up and joins normally.
+    try runCase(io, sctx, cctx, .stuck_accept, big);
+    try std.testing.expect(!watchdog.fired.load(.acquire));
 }
 
 const TestPathExpect = struct {
