@@ -10122,6 +10122,113 @@ fn testWaitEventRingCount(ep: *EndpointState, want: usize, timeout_ms: u32) !voi
     }
 }
 
+/// Event-driven in-memory Relay packet bridge for white-box F2 invite tests:
+/// wires the production `srv_ep.relay_wake_sig` and `c_eng.port.relay_wake` hooks to a
+/// dedicated `wake.WakeSignal` so idle waits block in the kernel (`pipe`/`eventfd`) with
+/// zero 1ms polling sleeps, zero busy-spin, and RCU-clean Reactor quiescent teardown.
+const TestMemBridge = struct {
+    io: std.Io,
+    stop: std.atomic.Value(bool) = .init(false),
+    wake_sig: wake.WakeSignal,
+    srv_ep: *EndpointState,
+    l: *ListenerEngine,
+    r: *EphemeralRelayRoute,
+    cli_ep: *EndpointState,
+    ce: *ClientEngine,
+    c_route: *path.Route,
+    thread: ?std.Thread = null,
+    stopped: bool = false,
+
+    fn start(
+        self: *TestMemBridge,
+        io_v: std.Io,
+        srv_ep: *EndpointState,
+        l: *ListenerEngine,
+        r: *EphemeralRelayRoute,
+        cli_ep: *EndpointState,
+        ce: *ClientEngine,
+        c_route: *path.Route,
+    ) !void {
+        self.* = .{
+            .io = io_v,
+            .wake_sig = try wake.WakeSignal.init(),
+            .srv_ep = srv_ep,
+            .l = l,
+            .r = r,
+            .cli_ep = cli_ep,
+            .ce = ce,
+            .c_route = c_route,
+        };
+        errdefer self.wake_sig.deinit();
+        srv_ep.relay_wake_sig.store(&self.wake_sig, .release);
+        ce.port.relay_wake.store(&self.wake_sig, .release);
+        errdefer {
+            srv_ep.relay_wake_sig.store(null, .release);
+            ce.port.relay_wake.store(null, .release);
+            testReactorFullTurnBarrier(srv_ep) catch {};
+            testReactorFullTurnBarrier(cli_ep) catch {};
+        }
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *TestMemBridge) void {
+        const io_v = self.io;
+        while (!self.stop.load(.acquire)) {
+            var moved = false;
+            self.ce.mutex.lockUncancelable(io_v);
+            if (self.c_route.pop()) |p| {
+                self.ce.mutex.unlock(io_v);
+                self.l.mutex.lockUncancelable(io_v);
+                if (self.r.receiveRelay()) {
+                    _ = self.r.dgram_pair.injectDatagram(p.bytes[0..p.len], self.r.logical) catch {};
+                    self.l.io_progress_seq +%= 1;
+                    self.l.cond.broadcast(io_v);
+                }
+                self.l.mutex.unlock(io_v);
+                self.srv_ep.reactor_wake.signal();
+                moved = true;
+            } else {
+                self.ce.mutex.unlock(io_v);
+            }
+            self.l.mutex.lockUncancelable(io_v);
+            if (self.r.popPacket()) |p| {
+                self.l.mutex.unlock(io_v);
+                self.ce.mutex.lockUncancelable(io_v);
+                if (self.c_route.receiveRelay()) {
+                    _ = self.ce.dgram_pair.injectDatagram(p.bytes[0..p.len], self.c_route.logical) catch {};
+                    self.ce.io_progress_seq +%= 1;
+                    self.ce.cond.broadcast(io_v);
+                }
+                self.ce.mutex.unlock(io_v);
+                self.cli_ep.reactor_wake.signal();
+                moved = true;
+            } else {
+                self.l.mutex.unlock(io_v);
+            }
+            if (!moved and !self.stop.load(.acquire)) {
+                _ = self.wake_sig.waitControl(io_v, 4000);
+            }
+        }
+    }
+
+    fn stopAndJoin(self: *TestMemBridge) void {
+        if (self.stopped) return;
+        self.stopped = true;
+        // Detach production wake pointers and quiesce both Reactors BEFORE closing `wake_sig`.
+        self.srv_ep.relay_wake_sig.store(null, .release);
+        self.ce.port.relay_wake.store(null, .release);
+        testReactorFullTurnBarrier(self.srv_ep) catch {};
+        testReactorFullTurnBarrier(self.cli_ep) catch {};
+        self.stop.store(true, .release);
+        self.wake_sig.signal();
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        self.wake_sig.deinit();
+    }
+};
+
 /// Causal TCP+TLS FIFO wire-flush fence for `active_control`:
 /// 1. Executes `testReactorFullTurnBarrier` so any control-channel egress scheduled before this
 ///    call has already been queued/flushed on the Reactor.
@@ -13889,51 +13996,13 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     try cli.enrollPeer(host_peer, &.{.{ .address = logical }});
     const cr = &cr_val;
 
-    const pumpBridge = struct {
-        fn run(io_v: std.Io, stop: *std.atomic.Value(bool), srv_ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, cli_ep: *EndpointState, ce: *ClientEngine, c_route: *path.Route) void {
-            while (!stop.load(.acquire)) {
-                var moved = false;
-                ce.mutex.lockUncancelable(io_v);
-                if (c_route.pop()) |p| {
-                    ce.mutex.unlock(io_v);
-                    l.mutex.lockUncancelable(io_v);
-                    if (r.receiveRelay()) {
-                        _ = r.dgram_pair.injectDatagram(p.bytes[0..p.len], r.logical) catch {};
-                        l.io_progress_seq +%= 1;
-                        l.cond.broadcast(io_v);
-                    }
-                    l.mutex.unlock(io_v);
-                    srv_ep.reactor_wake.signal();
-                    moved = true;
-                } else {
-                    ce.mutex.unlock(io_v);
-                }
-                l.mutex.lockUncancelable(io_v);
-                if (r.popPacket()) |p| {
-                    l.mutex.unlock(io_v);
-                    ce.mutex.lockUncancelable(io_v);
-                    if (c_route.receiveRelay()) {
-                        _ = ce.dgram_pair.injectDatagram(p.bytes[0..p.len], c_route.logical) catch {};
-                        ce.io_progress_seq +%= 1;
-                        ce.cond.broadcast(io_v);
-                    }
-                    ce.mutex.unlock(io_v);
-                    cli_ep.reactor_wake.signal();
-                    moved = true;
-                } else {
-                    l.mutex.unlock(io_v);
-                }
-                if (!moved) io_v.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
-        }
-    }.run;
-
     // --- Part A: Unclaimed connection in `accept_queue` purged immediately on invite teardown ---
     const inv_r1 = try installInvite(st_srv, l_srv, cli_peer, ws.route_id_invite_flag | 101, 101);
     inv_r1.retain();
     defer inv_r1.release();
-    var stop_a: std.atomic.Value(bool) = .init(false);
-    var bridge_a = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop_a, st_srv, l_srv, inv_r1, st_cli, c_eng, cr });
+    var bridge_a: TestMemBridge = undefined;
+    try bridge_a.start(io, st_srv, l_srv, inv_r1, st_cli, c_eng, cr);
+    defer bridge_a.stopAndJoin();
     var conn_a = try cli.connect(host_peer, "octoii.pair/1");
     defer conn_a.close();
 
@@ -13949,8 +14018,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     }
 
     // Tear down invite BEFORE application calls accept -> unclaimed connection MUST vanish immediately!
-    stop_a.store(true, .release);
-    bridge_a.join();
+    bridge_a.stopAndJoin();
     teardownInvite(st_srv, l_srv, 101);
 
     st_srv.mutex.lockUncancelable(io);
@@ -13982,8 +14050,9 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     const inv_r2 = try installInvite(st_srv, l_srv, cli_peer, ws.route_id_invite_flag | 102, 102);
     inv_r2.retain();
     defer inv_r2.release();
-    var stop_b: std.atomic.Value(bool) = .init(false);
-    var bridge_b = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop_b, st_srv, l_srv, inv_r2, st_cli, c_eng, cr });
+    var bridge_b: TestMemBridge = undefined;
+    try bridge_b.start(io, st_srv, l_srv, inv_r2, st_cli, c_eng, cr);
+    defer bridge_b.stopAndJoin();
     var conn_b = try cli.connect(host_peer, "octoii.pair/1");
     defer conn_b.close();
 
@@ -13991,8 +14060,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     try gate.entered_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
     // Close the invite while `AdmissionFn` is still blocked!
-    stop_b.store(true, .release);
-    bridge_b.join();
+    bridge_b.stopAndJoin();
     teardownInvite(st_srv, l_srv, 102);
     // Now release the slow AdmissionFn so it returns `.admit` late.
     gate.release_ev.set(io);
@@ -14190,45 +14258,6 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         }
     }.f;
 
-    const pumpBridge = struct {
-        fn run(io_v: std.Io, stop: *std.atomic.Value(bool), srv_ep: *EndpointState, l: *ListenerEngine, r: *EphemeralRelayRoute, cli_ep: *EndpointState, ce: *ClientEngine, c_route: *path.Route) void {
-            while (!stop.load(.acquire)) {
-                var moved = false;
-                ce.mutex.lockUncancelable(io_v);
-                if (c_route.pop()) |p| {
-                    ce.mutex.unlock(io_v);
-                    l.mutex.lockUncancelable(io_v);
-                    if (r.receiveRelay()) {
-                        _ = r.dgram_pair.injectDatagram(p.bytes[0..p.len], r.logical) catch {};
-                        l.io_progress_seq +%= 1;
-                        l.cond.broadcast(io_v);
-                    }
-                    l.mutex.unlock(io_v);
-                    srv_ep.reactor_wake.signal();
-                    moved = true;
-                } else {
-                    ce.mutex.unlock(io_v);
-                }
-                l.mutex.lockUncancelable(io_v);
-                if (r.popPacket()) |p| {
-                    l.mutex.unlock(io_v);
-                    ce.mutex.lockUncancelable(io_v);
-                    if (c_route.receiveRelay()) {
-                        _ = ce.dgram_pair.injectDatagram(p.bytes[0..p.len], c_route.logical) catch {};
-                        ce.io_progress_seq +%= 1;
-                        ce.cond.broadcast(io_v);
-                    }
-                    ce.mutex.unlock(io_v);
-                    cli_ep.reactor_wake.signal();
-                    moved = true;
-                } else {
-                    l.mutex.unlock(io_v);
-                }
-                if (!moved) io_v.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
-        }
-    }.run;
-
     const waitEventRingCount = struct {
         fn f(ep: *EndpointState, want: usize) !void {
             return testWaitEventRingCount(ep, want, 3000);
@@ -14239,8 +14268,9 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
     {
         const r1 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 201, 201, 0, 30_000);
         defer r1.release();
-        var stop1: std.atomic.Value(bool) = .init(false);
-        var br1 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop1, st_srv, l_srv, r1, st_cli, c_eng, &cr_val });
+        var br1: TestMemBridge = undefined;
+        try br1.start(io, st_srv, l_srv, r1, st_cli, c_eng, &cr_val);
+        defer br1.stopAndJoin();
 
         const acc_op = try srv.submitAcceptConnection("octoii.pair/1");
         const sib_rd_op = try srv.submitRead(&sib_srv_st, 64);
@@ -14253,8 +14283,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         try waitEventRingCount(st_srv, 2);
 
         // Tear down invite BEFORE host calls `drainEvents`!
-        stop1.store(true, .release);
-        br1.join();
+        br1.stopAndJoin();
         teardownInvite(st_srv, l_srv, 201, error.ConnectionLost);
 
         var evs: [8]endpoint.EndpointEvent = undefined;
@@ -14281,8 +14310,9 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
     {
         const r2 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 202, 202, 0, 30_000);
         defer r2.release();
-        var stop2: std.atomic.Value(bool) = .init(false);
-        var br2 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop2, st_srv, l_srv, r2, st_cli, c_eng, &cr_val });
+        var br2: TestMemBridge = undefined;
+        try br2.start(io, st_srv, l_srv, r2, st_cli, c_eng, &cr_val);
+        defer br2.stopAndJoin();
 
         var c2 = try inv_cli.connect(host_peer, "octoii.pair/1");
         defer c2.close();
@@ -14337,8 +14367,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         }
         try std.testing.expect(got_rd_err and got_as_err and got_sib_ok);
 
-        stop2.store(true, .release);
-        br2.join();
+        br2.stopAndJoin();
         teardownInvite(st_srv, l_srv, 202, error.ConnectionLost);
     }
 
@@ -14346,8 +14375,9 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
     {
         const r3 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 203, 203, 0, 180);
         defer r3.release();
-        var stop3: std.atomic.Value(bool) = .init(false);
-        var br3 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop3, st_srv, l_srv, r3, st_cli, c_eng, &cr_val });
+        var br3: TestMemBridge = undefined;
+        try br3.start(io, st_srv, l_srv, r3, st_cli, c_eng, &cr_val);
+        defer br3.stopAndJoin();
 
         var c3 = try inv_cli.connect(host_peer, "octoii.pair/1");
         defer c3.close();
@@ -14362,9 +14392,11 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         const exp_rd_op = try srv.submitRead(&srv_s3, 64);
         try waitEventRingCount(st_srv, 1);
 
-        // Wait past exact `invite_expires_ns` BEFORE draining!
-        while (std.Io.Clock.awake.now(io).nanoseconds < r3.invite_expires_ns) {
-            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        // Genuine real-clock TTL expiry wait: advance Clock.awake past `r3.invite_expires_ns` BEFORE draining!
+        while (true) {
+            const rem_ns = r3.invite_expires_ns - std.Io.Clock.awake.now(io).nanoseconds;
+            if (rem_ns <= 0) break;
+            io.sleep(.fromNanoseconds(@intCast(rem_ns + std.time.ns_per_ms)), .awake) catch {};
         }
 
         var evs: [8]endpoint.EndpointEvent = undefined;
@@ -14373,8 +14405,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         try std.testing.expectEqual(exp_rd_op, evs[0].op_completed.op_id);
         try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), evs[0].op_completed.result.err);
 
-        stop3.store(true, .release);
-        br3.join();
+        br3.stopAndJoin();
         teardownInvite(st_srv, l_srv, 203, error.ConnectionLost);
     }
 
@@ -14388,8 +14419,9 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
 
         const r4 = try installInvite(st_srv, l_srv, inv_peer, ws.route_id_invite_flag | 204, 204, rev1, 30_000);
         defer r4.release();
-        var stop4: std.atomic.Value(bool) = .init(false);
-        var br4 = try std.Thread.spawn(.{}, pumpBridge, .{ io, &stop4, st_srv, l_srv, r4, st_cli, c_eng, &cr_val });
+        var br4: TestMemBridge = undefined;
+        try br4.start(io, st_srv, l_srv, r4, st_cli, c_eng, &cr_val);
+        defer br4.stopAndJoin();
 
         // Pure M2 async accept + acceptStream + read on targeted repair invite WITHOUT enrollPeer!
         const rep_acc = try srv.submitAcceptConnection("octoii.pair/1");
@@ -14423,8 +14455,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         // SECOND `revokePeer(inv_peer)` BEFORE `drainEvents` -> MUST scrub repair read to `PeerRevoked`!
         const rev2_op = try srv.submitRevokePeer(inv_peer);
         _ = rev2_op;
-        stop4.store(true, .release);
-        br4.join();
+        br4.stopAndJoin();
         teardownInvite(st_srv, l_srv, 204, error.PeerRevoked);
 
         // Drain all events via HostWaker (rep_rd, sib_rd, and rev2_op completion).
