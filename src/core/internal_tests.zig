@@ -11003,6 +11003,26 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
     }
 }
 
+const TestBoundedRelease = struct {
+    io: std.Io,
+    ev: std.Io.Event = .unset,
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    fn waitRelease(self: *@This(), timeout_s: i64) bool {
+        self.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(timeout_s), .clock = .awake } }) catch |err| {
+            if (err == error.Timeout) self.timed_out.store(true, .release);
+            return false;
+        };
+        return true;
+    }
+    fn release(self: *@This()) void {
+        self.ev.set(self.io);
+    }
+    fn check(self: *const @This()) !void {
+        if (self.timed_out.load(.acquire)) return error.TestReleaseWaitTimedOut;
+    }
+};
+
 const TestServerAbortCtl = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
@@ -12142,18 +12162,18 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             }
             const pre_st = ep_pre.state.?;
             var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
+            var release_gate = TestBoundedRelease{ .io = io };
             var grp: std.Io.Group = .init;
             try grp.concurrent(io, struct {
-                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *TestBoundedRelease) void {
                     s.client_init_mutex.lockUncancelable(my_io);
                     defer s.client_init_mutex.unlock(my_io);
                     h.set(my_io);
-                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                    _ = r.waitRelease(4);
                 }
-            }.run, .{ pre_st, io, &held, &release_ev });
+            }.run, .{ pre_st, io, &held, &release_gate });
             defer {
-                release_ev.set(io);
+                release_gate.release();
                 grp.await(io) catch {};
             }
             try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
@@ -12164,24 +12184,27 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
             try std.testing.expect(elapsed_ms < 20);
             try std.testing.expect(pre_st.relay_session == null);
+            release_gate.release();
+            try grp.await(io);
+            try release_gate.check();
         }
 
         // 1a. Hold `as.inbox_mu` on another thread -> BOTH host & dialer submit MUST return
         //     `error.Busy` immediately (< 20ms), arm unlock wake, and leave ZERO partial state!
         {
             var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
+            var release_gate = TestBoundedRelease{ .io = io };
             var grp: std.Io.Group = .init;
             try grp.concurrent(io, struct {
-                fn run(a: *async_api.AsyncState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                fn run(a: *async_api.AsyncState, my_io: std.Io, h: *std.Io.Event, r: *TestBoundedRelease) void {
                     a.inbox_mu.lockUncancelable(my_io);
                     defer a.inbox_mu.unlock(my_io);
                     h.set(my_io);
-                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                    _ = r.waitRelease(4);
                 }
-            }.run, .{ as, io, &held, &release_ev });
+            }.run, .{ as, io, &held, &release_gate });
             defer {
-                release_ev.set(io);
+                release_gate.release();
                 grp.await(io) catch {};
             }
             try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
@@ -12194,26 +12217,27 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             try std.testing.expect(elapsed_ms < 20);
             try std.testing.expect(st.relay_session == null);
 
-            release_ev.set(io);
-            grp.await(io) catch {};
+            release_gate.release();
+            try grp.await(io);
+            try release_gate.check();
             try std.testing.expect(wc.count.load(.acquire) > before_wake);
         }
 
         // 1b. Hold `st.mutex` -> `submitAttachRelayDialer` MUST return `error.Busy` immediately!
         {
             var held: std.Io.Event = .unset;
-            var release_ev: std.Io.Event = .unset;
+            var release_gate = TestBoundedRelease{ .io = io };
             var grp: std.Io.Group = .init;
             try grp.concurrent(io, struct {
-                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *std.Io.Event) void {
+                fn run(s: *EndpointState, my_io: std.Io, h: *std.Io.Event, r: *TestBoundedRelease) void {
                     s.mutex.lockUncancelable(my_io);
                     defer s.mutex.unlock(my_io);
                     h.set(my_io);
-                    _ = r.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                    _ = r.waitRelease(4);
                 }
-            }.run, .{ st, io, &held, &release_ev });
+            }.run, .{ st, io, &held, &release_gate });
             defer {
-                release_ev.set(io);
+                release_gate.release();
                 grp.await(io) catch {};
             }
             try held.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
@@ -12225,8 +12249,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             try std.testing.expect(elapsed_ms < 20);
             try std.testing.expect(st.relay_session == null);
 
-            release_ev.set(io);
-            grp.await(io) catch {};
+            release_gate.release();
+            try grp.await(io);
+            try release_gate.check();
             try std.testing.expect(wc.count.load(.acquire) > before_wake);
         }
 
@@ -12280,18 +12305,18 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     defer slow_srv.deinit(io);
     const slow_addr = slow_srv.socket.address;
     var slow_accepted: std.Io.Event = .unset;
-    var slow_release: std.Io.Event = .unset;
+    var slow_release = TestBoundedRelease{ .io = io };
     var slow_grp: std.Io.Group = .init;
     try slow_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, acc: *std.Io.Event, rel: *std.Io.Event) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, acc: *std.Io.Event, rel: *TestBoundedRelease) void {
             const conn = ts.accept(my_io) catch return;
             defer conn.close(my_io);
             acc.set(my_io);
-            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+            _ = rel.waitRelease(10);
         }
     }.run, .{ &slow_srv, io, &slow_accepted, &slow_release });
     defer {
-        slow_release.set(io);
+        slow_release.release();
         slow_grp.cancel(io);
     }
 
@@ -12299,10 +12324,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     var good_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
     defer good_srv.deinit(io);
     const good_addr = good_srv.socket.address;
-    var good_stop: std.Io.Event = .unset;
+    var good_stop = TestBoundedRelease{ .io = io };
     var good_grp: std.Io.Group = .init;
     try good_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *std.Io.Event) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *TestBoundedRelease) void {
             const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
             defer {
                 _ = c.SSL_shutdown(ctrl.ssl);
@@ -12332,11 +12357,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             const bound = relay_control.encodeBound(&bbuf, 55) catch return;
             if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
 
-            _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+            _ = stop_ev.waitRelease(10);
         }
     }.run, .{ &good_srv, io, sctx, &good_stop });
     defer {
-        good_stop.set(io);
+        good_stop.release();
         good_grp.cancel(io);
     }
 
@@ -12372,8 +12397,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         try std.testing.expect(ep.relayStatus() == null);
         // Unblock slow server, wait causally for the canceled worker to finish unwinding
         // (budget released + session freed), then step a full Reactor turn to prove ZERO late mount!
-        slow_release.set(io);
+        slow_release.release();
         try worker_done_2a.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        try slow_release.check();
         try reactorFullTurnBarrier(st);
         var evs_2a: [8]endpoint.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 0), ep.drainEvents(&evs_2a).count);
@@ -12412,9 +12438,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             defer race_srv.deinit(io);
             const race_addr = race_srv.socket.address;
             var ready_to_bind: std.Io.Event = .unset;
-            var release_bound: std.Io.Event = .unset;
+            var release_bound = TestBoundedRelease{ .io = io };
             var bound_sent: std.Io.Event = .unset;
-            var race_stop_ev: std.Io.Event = .unset;
+            var race_stop_ev = TestBoundedRelease{ .io = io };
             var race_stop = std.atomic.Value(bool).init(false);
             var race_grp: std.Io.Group = .init;
             try race_grp.concurrent(io, struct {
@@ -12423,9 +12449,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     my_io: std.Io,
                     ctx: *c.SSL_CTX,
                     ready_ev: *std.Io.Event,
-                    release_ev: *std.Io.Event,
+                    release_ev: *TestBoundedRelease,
                     sent_ev: *std.Io.Event,
-                    stop_ev: *std.Io.Event,
+                    stop_ev: *TestBoundedRelease,
                     stop: *std.atomic.Value(bool),
                 ) void {
                     const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
@@ -12456,7 +12482,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     // Pause deterministically BEFORE sending `0x11 CTRL_BOUND` so Reactor cancel
                     // runs and settles while the worker is parked in `waitForControlBound`.
                     ready_ev.set(my_io);
-                    _ = release_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return;
+                    if (!release_ev.waitRelease(10)) return;
                     if (stop.load(.acquire)) return;
 
                     var bbuf: [relay_control.bound_frame_bytes]u8 = undefined;
@@ -12464,13 +12490,13 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
                     sent_ev.set(my_io);
 
-                    _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+                    _ = stop_ev.waitRelease(10);
                 }
             }.run, .{ &race_srv, io, sctx, &ready_to_bind, &release_bound, &bound_sent, &race_stop_ev, &race_stop });
             defer {
                 race_stop.store(true, .release);
-                release_bound.set(io);
-                race_stop_ev.set(io);
+                release_bound.release();
+                race_stop_ev.release();
                 race_grp.cancel(io);
             }
 
@@ -12506,7 +12532,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
 
             // Now deliver `0x11 CTRL_BOUND` to the already-canceled worker and wait causally for
             // worker exit + full Reactor turn to prove ZERO late mount and ZERO stray events!
-            release_bound.set(io);
+            release_bound.release();
             try bound_sent.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
             try worker_done_a.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
             try reactorFullTurnBarrier(st_r);
@@ -12520,6 +12546,12 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             const snap_r = ep_race.budgetSnapshot();
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_workers);
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_timers);
+            race_stop.store(true, .release);
+            release_bound.release();
+            race_stop_ev.release();
+            race_grp.cancel(io);
+            try release_bound.check();
+            try race_stop_ev.check();
         }
 
         // 2e-B. Pre-adoption cancel — Order B (Worker wins `client_init_mutex`, publishes
@@ -12531,10 +12563,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             var race_b_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
             defer race_b_srv.deinit(io);
             const race_b_addr = race_b_srv.socket.address;
-            var race_b_stop: std.Io.Event = .unset;
+            var race_b_stop = TestBoundedRelease{ .io = io };
             var race_b_grp: std.Io.Group = .init;
             try race_b_grp.concurrent(io, struct {
-                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *std.Io.Event) void {
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *TestBoundedRelease) void {
                     const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
                     defer {
                         _ = c.SSL_shutdown(ctrl.ssl);
@@ -12564,27 +12596,27 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     const bound = relay_control.encodeBound(&bbuf, 100) catch return;
                     if (!MockWs.sendWsBinary(ctrl.ssl, bound)) return;
 
-                    _ = stop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+                    _ = stop_ev.waitRelease(10);
                 }
             }.run, .{ &race_b_srv, io, sctx, &race_b_stop });
             defer {
-                race_b_stop.set(io);
+                race_b_stop.release();
                 race_b_grp.cancel(io);
             }
 
             const BeforeAdoptGate = struct {
                 io: std.Io,
                 entered: std.Io.Event = .unset,
-                release: std.Io.Event = .unset,
+                release: TestBoundedRelease,
                 fn hook(ctx: ?*anyopaque, is_initial: bool) void {
                     const self: *@This() = @ptrCast(@alignCast(ctx.?));
                     if (!is_initial) return;
                     self.entered.set(self.io);
-                    _ = self.release.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                    _ = self.release.waitRelease(4);
                 }
             };
             var worker_done_b: std.Io.Event = .unset;
-            var adopt_gate = BeforeAdoptGate{ .io = io };
+            var adopt_gate = BeforeAdoptGate{ .io = io, .release = .{ .io = io } };
             var ep_race_b = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
                 .identity = host_id,
                 .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -12594,7 +12626,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 ep_race_b.deinit();
             }
             // LIFO defer: unblocks Reactor BEFORE `ep_race_b.shutdown()` joins it on any error path.
-            defer adopt_gate.release.set(io);
+            defer adopt_gate.release.release();
             var wc_rb = WakeGate{ .io = io };
             try ep_race_b.setHostWaker(.{ .ctx = &wc_rb, .wake_fn = WakeGate.wake });
             const st_rb = ep_race_b.state.?;
@@ -12614,12 +12646,13 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             try adopt_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
             try worker_done_b.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
             ep_race_b.cancelOp(op_rb);
-            adopt_gate.release.set(io);
+            adopt_gate.release.release();
 
             const rb_res = try awaitOp(&ep_race_b, &wc_rb, op_rb, 3000);
             try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(rb_res));
             try std.testing.expectEqual(@as(anyerror, error.Canceled), rb_res.err);
             try reactorFullTurnBarrier(st_rb);
+            try adopt_gate.release.check();
 
             try std.testing.expect(ep_race_b.relayStatus() == null);
             var evs_rb: [8]endpoint.EndpointEvent = undefined;
@@ -12630,6 +12663,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             const snap_rb = ep_race_b.budgetSnapshot();
             try std.testing.expectEqual(@as(usize, 0), snap_rb.active_workers);
             try std.testing.expectEqual(@as(usize, 0), snap_rb.active_timers);
+            race_b_stop.release();
+            race_b_grp.cancel(io);
+            try race_b_stop.check();
         }
 
         // 2d. Non-blocking submitShutdown settles cleanly with zero leaks!
@@ -12644,6 +12680,12 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
     }
+    good_stop.release();
+    good_grp.cancel(io);
+    try good_stop.check();
+    slow_release.release();
+    slow_grp.cancel(io);
+    try slow_release.check();
 
     // -----------------------------------------------------------------------
     // 3. Shutdown during slow sync AND slow async attach -> EXACT-ONCE
@@ -12654,24 +12696,24 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     const stall2_addr = stall2.socket.address;
     var stall2_acc1: std.Io.Event = .unset;
     var stall2_acc2: std.Io.Event = .unset;
-    var stall2_rel: std.Io.Event = .unset;
+    var stall2_rel = TestBoundedRelease{ .io = io };
     var stall2_grp: std.Io.Group = .init;
     try stall2_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, a1: *std.Io.Event, a2: *std.Io.Event, rel: *std.Io.Event) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, a1: *std.Io.Event, a2: *std.Io.Event, rel: *TestBoundedRelease) void {
             const c1 = ts.accept(my_io) catch return;
             defer c1.close(my_io);
             a1.set(my_io);
             const c2 = ts.accept(my_io) catch {
-                _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+                _ = rel.waitRelease(10);
                 return;
             };
             defer c2.close(my_io);
             a2.set(my_io);
-            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+            _ = rel.waitRelease(10);
         }
     }.run, .{ &stall2, io, &stall2_acc1, &stall2_acc2, &stall2_rel });
     defer {
-        stall2_rel.set(io);
+        stall2_rel.release();
         stall2_grp.cancel(io);
     }
 
@@ -12772,6 +12814,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     }
+    stall2_rel.release();
+    stall2_grp.cancel(io);
+    try stall2_rel.check();
 }
 
 test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under async lane backlog never transmits" {
@@ -13061,11 +13106,11 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         node: cmd.CmdNode,
         my_io: std.Io,
         entered: *std.Io.Event,
-        release: *std.Io.Event,
+        release: *TestBoundedRelease,
         fn exec(n: *cmd.CmdNode) void {
             const self: *@This() = @fieldParentPtr("node", n);
             self.entered.set(self.my_io);
-            _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            _ = self.release.waitRelease(4);
         }
     };
 
@@ -13082,10 +13127,10 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
 
     {
         var gate_entered: std.Io.Event = .unset;
-        var gate_release: std.Io.Event = .unset;
+        var gate_release = TestBoundedRelease{ .io = io };
         var pause_grp: std.Io.Group = .init;
         try pause_grp.concurrent(io, struct {
-            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *TestBoundedRelease) void {
                 var pc = PauseCmd{
                     .node = .{ .exec = PauseCmd.exec },
                     .my_io = my_io,
@@ -13096,7 +13141,7 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }
         }.run, .{ ep_st, io, &gate_entered, &gate_release });
         defer {
-            gate_release.set(io);
+            gate_release.release();
             pause_grp.await(io) catch {};
         }
         try gate_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
@@ -13105,8 +13150,9 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         // Cancel op2a (returns immediately, NOT awaited!), restore TX writability, and release turn!
         h1.cancelOp(op2a);
         rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-        gate_release.set(io);
-        pause_grp.await(io) catch {};
+        gate_release.release();
+        try pause_grp.await(io);
+        try gate_release.check();
     }
 
     const r2a = try wc.awaitOp(&h1, op2a, 2000);
@@ -13175,10 +13221,10 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     try std.testing.expect(h1.relayStatus().?.managed_contacts.?.sync_pending);
     {
         var exp_entered: std.Io.Event = .unset;
-        var exp_release: std.Io.Event = .unset;
+        var exp_release = TestBoundedRelease{ .io = io };
         var exp_grp: std.Io.Group = .init;
         try exp_grp.concurrent(io, struct {
-            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *TestBoundedRelease) void {
                 var pc = PauseCmd{
                     .node = .{ .exec = PauseCmd.exec },
                     .my_io = my_io,
@@ -13189,15 +13235,16 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }
         }.run, .{ ep_st, io, &exp_entered, &exp_release });
         defer {
-            exp_release.set(io);
+            exp_release.release();
             exp_grp.await(io) catch {};
         }
         try exp_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         // Genuine real-clock deadline-expiry wait: advance Clock.awake past op3_exp's 25ms timeout while Reactor is paused.
         io.sleep(.fromMilliseconds(40), .awake) catch {};
         rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-        exp_release.set(io);
-        exp_grp.await(io) catch {};
+        exp_release.release();
+        try exp_grp.await(io);
+        try exp_release.check();
     }
 
     const r3_exp = try wc.awaitOp(&h1, op3_exp, 2000);
@@ -13239,10 +13286,10 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     }
     {
         var sc_entered: std.Io.Event = .unset;
-        var sc_release: std.Io.Event = .unset;
+        var sc_release = TestBoundedRelease{ .io = io };
         var sc_grp: std.Io.Group = .init;
         try sc_grp.concurrent(io, struct {
-            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *TestBoundedRelease) void {
                 var pc = PauseCmd{
                     .node = .{ .exec = PauseCmd.exec },
                     .my_io = my_io,
@@ -13253,14 +13300,15 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }
         }.run, .{ ep_st, io, &sc_entered, &sc_release });
         defer {
-            sc_release.set(io);
+            sc_release.release();
             sc_grp.await(io) catch {};
         }
         try sc_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         sync_tok.cancel();
         rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-        sc_release.set(io);
-        sc_grp.await(io) catch {};
+        sc_release.release();
+        try sc_grp.await(io);
+        try sc_release.check();
     }
     sync_grp.await(io) catch {};
 
@@ -13621,21 +13669,21 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         // Pause Reactor right BEFORE `stepRelayRecoveryOnReactor`, then let 0x01 complete
         // so `relayConnectInitialWorker` publishes `relay_session_atomic` + `pending_result`!
         var gate_entered: std.Io.Event = .unset;
-        var gate_release: std.Io.Event = .unset;
+        var gate_release = TestBoundedRelease{ .io = io };
         const PauseCmd = struct {
             node: cmd.CmdNode,
             my_io: std.Io,
             entered: *std.Io.Event,
-            release: *std.Io.Event,
+            release: *TestBoundedRelease,
             fn exec(n: *cmd.CmdNode) void {
                 const self: *@This() = @fieldParentPtr("node", n);
                 self.entered.set(self.my_io);
-                _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                _ = self.release.waitRelease(4);
             }
         };
         var pause_grp: std.Io.Group = .init;
         try pause_grp.concurrent(io, struct {
-            fn run(st: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+            fn run(st: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *TestBoundedRelease) void {
                 var pc = PauseCmd{
                     .node = .{ .exec = PauseCmd.exec },
                     .my_io = my_io,
@@ -13646,7 +13694,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             }
         }.run, .{ ep.state.?, io, &gate_entered, &gate_release });
         defer {
-            gate_release.set(io);
+            gate_release.release();
             pause_grp.await(io) catch {};
         }
         try gate_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
@@ -13661,8 +13709,9 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         // target BEFORE releasing `stepRelayRecoveryOnReactor`!
         const rev_op = try ep.submitRevokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
-        gate_release.set(io);
-        pause_grp.await(io) catch {};
+        gate_release.release();
+        try pause_grp.await(io);
+        try gate_release.check();
 
         var got_op1: ?endpoint.OpResult = null;
         var got_rev = false;
@@ -14200,7 +14249,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         my_io: std.Io,
         fired: std.atomic.Value(bool) = .init(false),
         entered: std.Io.Event = .unset,
-        release: std.Io.Event = .unset,
+        release: TestBoundedRelease,
         saw_initial: bool = false,
 
         fn onHook(ctx: ?*anyopaque, is_initial: bool) void {
@@ -14208,7 +14257,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             if (self.fired.swap(true, .acq_rel)) return;
             self.saw_initial = is_initial;
             self.entered.set(self.my_io);
-            _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            _ = self.release.waitRelease(4);
         }
     };
 
@@ -14226,7 +14275,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
     // -> initial attach MUST fail `PeerRevoked` and NEVER mount!
     // -----------------------------------------------------------------------
     {
-        var gate = HookGate{ .my_io = io };
+        var gate = HookGate{ .my_io = io, .release = .{ .io = io } };
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = dialer_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -14235,7 +14284,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             ep.shutdown();
             ep.deinit();
         }
-        defer gate.release.set(io);
+        defer gate.release.release();
         var wc = TestWakeGate{ .io = io };
         try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
         try ep.enrollPeer(target_peer, &.{});
@@ -14250,7 +14299,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         const rev_op = try ep.submitRevokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
         ep.state.?.test_before_relay_adopt_fn = null;
-        gate.release.set(io);
+        gate.release.release();
 
         var got_op1: ?endpoint.OpResult = null;
         var got_rev = false;
@@ -14270,6 +14319,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(got_op1.?));
         try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), got_op1.?.err);
         try std.testing.expect(ep.relayStatus() == null);
+        try gate.release.check();
     }
 
     // -----------------------------------------------------------------------
@@ -14279,9 +14329,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
     // Then Order 2A & 2B prove BOTH orders at RECONNECT adoption on the SAME Endpoint!
     // -----------------------------------------------------------------------
     {
-        var after_init_gate = HookGate{ .my_io = io };
-        var before_reconn_gate = HookGate{ .my_io = io };
-        var after_reconn_gate = HookGate{ .my_io = io };
+        var after_init_gate = HookGate{ .my_io = io, .release = .{ .io = io } };
+        var before_reconn_gate = HookGate{ .my_io = io, .release = .{ .io = io } };
+        var after_reconn_gate = HookGate{ .my_io = io, .release = .{ .io = io } };
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = dialer_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -14291,9 +14341,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             ep.deinit();
         }
         defer {
-            after_init_gate.release.set(io);
-            before_reconn_gate.release.set(io);
-            after_reconn_gate.release.set(io);
+            after_init_gate.release.release();
+            before_reconn_gate.release.release();
+            after_reconn_gate.release.release();
         }
         var wc = TestWakeGate{ .io = io };
         try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
@@ -14308,7 +14358,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         // Concurrent host thread calls `submitRevokePeer` right AFTER atomic adoption!
         const rev1 = try ep.submitRevokePeer(target_peer);
         ep.state.?.test_after_relay_adopt_fn = null;
-        after_init_gate.release.set(io);
+        after_init_gate.release.release();
 
         var got_op1: ?endpoint.OpResult = null;
         var got_rev1 = false;
@@ -14329,6 +14379,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
         // Newly active route MUST now be revoked (zero un-revoked zombie route)!
         try std.testing.expectError(error.PeerRevoked, ep.connectWithOptions(target_peer, "test/1", .{ .timeout_ms = 200 }));
+        try after_init_gate.release.check();
 
         // Re-enroll target so we can prove Order 2A & 2B at RECONNECT adoption!
         try ep.enrollPeer(target_peer, &.{});
@@ -14345,7 +14396,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         const rev2 = try ep.submitRevokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
         ep.state.?.test_before_relay_adopt_fn = null;
-        before_reconn_gate.release.set(io);
+        before_reconn_gate.release.release();
 
         _ = try wc.awaitOp(&ep, rev2, 3000);
         {
@@ -14360,6 +14411,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         }
         // Stale attempt was discarded and a second fresh attempt installed gen 2 (+2 upgrades)!
         try std.testing.expectEqual(before_reconn_count + 2, srv.upgraded_count.load(.acquire));
+        try before_reconn_gate.release.check();
 
         // Order 2B (Reconnect adoption): adoption commits gen 3 atomically BEFORE `submitRevokePeer`
         // -> gen 3 becomes online AND subsequent `submitRevokePeer` deterministically revokes gen 3!
@@ -14371,11 +14423,12 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         try std.testing.expect(!after_reconn_gate.saw_initial);
         const rev3 = try ep.submitRevokePeer(target_peer);
         ep.state.?.test_after_relay_adopt_fn = null;
-        after_reconn_gate.release.set(io);
+        after_reconn_gate.release.release();
 
         _ = try wc.awaitOp(&ep, rev3, 3000);
         try std.testing.expectEqual(@as(u64, 3), ep.relayStatus().?.generation);
         try std.testing.expectError(error.PeerRevoked, ep.connectWithOptions(target_peer, "test/1", .{ .timeout_ms = 200 }));
+        try after_reconn_gate.release.check();
 
         ep.shutdown();
         const snap = ep.budgetSnapshot();
@@ -15079,20 +15132,20 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     const Gate = struct {
         pause_enabled: std.atomic.Value(bool) = .init(false),
         entered_ev: std.Io.Event = .unset,
-        release_ev: std.Io.Event = .unset,
+        release: TestBoundedRelease,
         io: std.Io,
 
         fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (self.pause_enabled.load(.acquire)) {
                 self.entered_ev.set(self.io);
-                _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+                if (!self.release.waitRelease(4)) return .deny;
             }
             return .admit;
         }
     };
     var admission_done_ev: std.Io.Event = .unset;
-    var gate = Gate{ .io = io };
+    var gate = Gate{ .io = io, .release = .{ .io = io } };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = host_id,
         .listen_address = .{ .ip4 = .loopback(0) },
@@ -15102,7 +15155,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
         srv.deinit();
     }
     // LIFO defer: unblocks slow AdmissionFn BEFORE `srv.shutdown()` joins admission workers.
-    defer gate.release_ev.set(io);
+    defer gate.release.release();
     var wc_srv = TestWakeGate{ .io = io };
     try srv.setHostWaker(.{ .ctx = &wc_srv, .wake_fn = TestWakeGate.wake });
 
@@ -15295,10 +15348,11 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     bridge_b.stopAndJoin();
     teardownInvite(st_srv, l_srv, 102);
     // Now release the slow AdmissionFn so it returns `.admit` late.
-    gate.release_ev.set(io);
+    gate.release.release();
 
     // Causal proof: admission worker finished rejecting, released worker budget, and exited!
     try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    try gate.release.check();
     st_srv.test_admission_worker_done_ev = null;
     try std.testing.expectEqual(base_workers, srv.budgetSnapshot().active_workers);
     try testReactorFullTurnBarrier(st_srv);
@@ -15725,7 +15779,7 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
     const Gate = struct {
         io: std.Io,
         entered_ev: std.Io.Event = .unset,
-        release_ev: std.Io.Event = .unset,
+        release: TestBoundedRelease,
         saw_direct: std.atomic.Value(bool) = .init(false),
         calls: std.atomic.Value(u32) = .init(0),
 
@@ -15734,12 +15788,12 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
             _ = self.calls.fetchAdd(1, .acq_rel);
             if (info.origin == .direct) self.saw_direct.store(true, .release);
             self.entered_ev.set(self.io);
-            _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            if (!self.release.waitRelease(4)) return .deny;
             return .admit;
         }
     };
     var admission_done_ev: std.Io.Event = .unset;
-    var gate = Gate{ .io = io };
+    var gate = Gate{ .io = io, .release = .{ .io = io } };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = srv_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
@@ -15748,7 +15802,7 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
         srv.shutdown();
         srv.deinit();
     }
-    defer gate.release_ev.set(io);
+    defer gate.release.release();
     srv.state.?.test_admission_worker_done_ev = &admission_done_ev;
     try srv.registerProtocol(alpn, .{
         .admission_fn = Gate.admit,
@@ -15780,7 +15834,7 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, DialCtx.run, .{&dctx});
     defer {
-        gate.release_ev.set(io);
+        gate.release.release();
         grp.await(io) catch {};
     }
 
@@ -15794,8 +15848,9 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
         .admission_ctx = &gate,
         .allowed_origin = .relay_only,
     });
-    gate.release_ev.set(io);
+    gate.release.release();
     try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    try gate.release.check();
     srv.state.?.test_admission_worker_done_ev = null;
     grp.await(io) catch {};
     try testReactorFullTurnBarrier(srv.state.?);
@@ -15822,7 +15877,7 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
     const Gate = struct {
         io: std.Io,
         entered_ev: std.Io.Event = .unset,
-        release_ev: std.Io.Event = .unset,
+        release: TestBoundedRelease,
         saw_targeted: std.atomic.Value(bool) = .init(false),
 
         fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
@@ -15831,12 +15886,12 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
                 self.saw_targeted.store(true, .release);
             }
             self.entered_ev.set(self.io);
-            _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            if (!self.release.waitRelease(4)) return .deny;
             return .admit;
         }
     };
     var admission_done_ev: std.Io.Event = .unset;
-    var gate = Gate{ .io = io };
+    var gate = Gate{ .io = io, .release = .{ .io = io } };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = srv_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
@@ -15845,7 +15900,7 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
         srv.shutdown();
         srv.deinit();
     }
-    defer gate.release_ev.set(io);
+    defer gate.release.release();
     srv.state.?.test_admission_worker_done_ev = &admission_done_ev;
     try srv.registerProtocol(pair_alpn, .{
         .admission_fn = Gate.admit,
@@ -15884,7 +15939,7 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, DialCtx.run, .{&dctx});
     defer {
-        gate.release_ev.set(io);
+        gate.release.release();
         grp.await(io) catch {};
     }
 
@@ -15893,8 +15948,9 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
 
     // Close the Direct repair window while callback is still in flight.
     try srv.closeDirectPairingWindow(opened.window_id);
-    gate.release_ev.set(io);
+    gate.release.release();
     try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    try gate.release.check();
     srv.state.?.test_admission_worker_done_ev = null;
     grp.await(io) catch {};
     try testReactorFullTurnBarrier(srv.state.?);
@@ -16095,10 +16151,10 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
     const st = srv.state.?;
     const l = st.listener_atomic.load(.acquire).?;
     var locks_held_ev: std.Io.Event = .unset;
-    var release_locks_ev: std.Io.Event = .unset;
+    var release_locks = TestBoundedRelease{ .io = io };
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, struct {
-        fn hold(my_io: std.Io, ep_s: *EndpointState, l_s: *@TypeOf(l.*), held: *std.Io.Event, rel: *std.Io.Event) void {
+        fn hold(my_io: std.Io, ep_s: *EndpointState, l_s: *@TypeOf(l.*), held: *std.Io.Event, rel: *TestBoundedRelease) void {
             ep_s.client_init_mutex.lockUncancelable(my_io);
             defer ep_s.client_init_mutex.unlock(my_io);
             l_s.mutex.lockUncancelable(my_io);
@@ -16106,11 +16162,11 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
             ep_s.mutex.lockUncancelable(my_io);
             defer ep_s.mutex.unlock(my_io);
             held.set(my_io);
-            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            _ = rel.waitRelease(4);
         }
-    }.hold, .{ io, st, l, &locks_held_ev, &release_locks_ev });
+    }.hold, .{ io, st, l, &locks_held_ev, &release_locks });
     defer {
-        release_locks_ev.set(io);
+        release_locks.release();
         grp.await(io) catch {};
     }
 
@@ -16127,8 +16183,9 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 50);
 
-    release_locks_ev.set(io);
-    grp.await(io) catch {};
+    release_locks.release();
+    try grp.await(io);
+    try release_locks.check();
 
     // 2. Coalesced HostWaker wake + reliable `rearmHostWaker() == false` on pending status change.
     _ = srv.drainEvents(&evs);
