@@ -652,6 +652,7 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
     const Gate = struct {
         io: std.Io,
         calls: std.atomic.Value(u32) = .init(0),
+        timed_out: std.atomic.Value(bool) = .init(false),
         first_entered: std.Io.Event = .unset,
         release_first: std.Io.Event = .unset,
 
@@ -660,7 +661,10 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
             const n = self.calls.fetchAdd(1, .acq_rel);
             if (n == 0) {
                 self.first_entered.set(self.io);
-                self.release_first.waitUncancelable(self.io);
+                self.release_first.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| {
+                    if (err == error.Timeout) self.timed_out.store(true, .release);
+                    return .deny;
+                };
             }
             return .admit;
         }
@@ -673,6 +677,7 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
         .limits = .{ .max_workers = 8, .dial_timeout_ms = 3000 },
     });
     defer srv_ep.deinit();
+    defer gate.release_first.set(io);
     try srv_ep.registerProtocol(alpn, .{
         .admission_fn = Gate.admit,
         .admission_ctx = &gate,
@@ -841,6 +846,7 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
 
     // Rogue was rejected before admission -> only 2 admission calls ever occurred (A and B).
     try std.testing.expectEqual(@as(u32, 2), gate.calls.load(.acquire));
+    try std.testing.expect(!gate.timed_out.load(.acquire));
 
     // Verify per-instance return routing: writing on `conn_a` drains ONLY into `r1.packets`,
     // writing on `conn_b` drains ONLY into `r2.packets`, and ZERO packets leak to UDP `canary_sock`!
@@ -3009,6 +3015,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     const Gate = struct {
         io: std.Io,
         call_num: std.atomic.Value(u32) = .init(0),
+        timed_out: std.atomic.Value(bool) = .init(false),
         entered_delayed: std.Io.Event = .unset,
         release_delayed: std.Io.Event = .unset,
 
@@ -3018,7 +3025,10 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
             if (n == 3) {
                 // 3rd inbound connection blocks in admission_fn across WSS gen loss + restart!
                 self.entered_delayed.set(self.io);
-                self.release_delayed.waitUncancelable(self.io);
+                self.release_delayed.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| {
+                    if (err == error.Timeout) self.timed_out.store(true, .release);
+                    return .deny;
+                };
             }
             return .admit;
         }
@@ -3031,6 +3041,7 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
         .limits = .{ .max_workers = 12, .max_connections = 8, .max_timers = 32, .admission_timeout_ms = 5000 },
     });
     defer srv_ep.deinit();
+    defer gate.release_delayed.set(io);
     try srv_ep.registerProtocol(alpn, .{ .admission_fn = Gate.admit, .admission_ctx = &gate });
 
     var cli_ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -3277,7 +3288,11 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     defer st_srv.test_admission_worker_done_ev = null;
     var c3 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
     defer c3.close();
-    gate.entered_delayed.waitUncancelable(io);
+    gate.entered_delayed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
+    try std.testing.expect(!gate.timed_out.load(.acquire));
 
     // 4. Trigger `markRelayLost` while `r.active == .direct`, then advance Server S to gen 2!
     var srv_sess = RelaySession{ .role = .listener, .listener = l };
@@ -3689,12 +3704,16 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
 
     const LateGate = struct {
         io: std.Io,
+        timed_out: std.atomic.Value(bool) = .init(false),
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
         fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.entered.set(self.io);
-            self.release.waitUncancelable(self.io);
+            self.release.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| {
+                if (err == error.Timeout) self.timed_out.store(true, .release);
+                return .deny;
+            };
             return .admit;
         }
     };
@@ -3736,6 +3755,7 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
         .limits = .{ .max_workers = 12, .max_connections = 16, .max_streams_per_connection = 16 },
     });
     defer srv.deinit();
+    defer late_gate.release.set(io);
     try srv.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit });
     try srv.registerProtocol(alpn_late, .{ .admission_fn = LateGate.admit, .admission_ctx = &late_gate });
     try srv.registerProtocol(alpn_handler, .{
@@ -3782,7 +3802,11 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
     //    rejected inbound SSL must be closed strictly on the Reactor thread with zero leak.
     var c_late = try cli.connect(srv.peerId(), alpn_late);
     defer c_late.close();
-    late_gate.entered.waitUncancelable(io);
+    late_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
+    try std.testing.expect(!late_gate.timed_out.load(.acquire));
     var late_worker_done: std.Io.Event = .unset;
     srv.state.?.test_admission_worker_done_ev = &late_worker_done;
     defer srv.state.?.test_admission_worker_done_ev = null;
@@ -3792,6 +3816,7 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
         error.Timeout => return error.DeadlineExceeded,
         error.Canceled => return error.Canceled,
     };
+    try std.testing.expect(!late_gate.timed_out.load(.acquire));
     srv.state.?.test_admission_worker_done_ev = null;
 
     // 3. Concurrent cascading close: race `Stream.close()`, `Connection.close()`, and `revokePeer()`
@@ -3843,7 +3868,10 @@ test "single-writer Reactor enforces thread ownership across cascading close, re
     var st_ch = try c_h.openStream();
     defer st_ch.close();
     try st_ch.writeAllWithOptions("hold-open", .{ .timeout_ms = 2000 });
-    handler_gate.ready.waitUncancelable(io);
+    handler_gate.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     srv.shutdown();
     try std.testing.expect(handler_gate.exited.load(.acquire));
