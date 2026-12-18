@@ -6,26 +6,50 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import WebSocket from "ws";
 
 import {
-  ROLE_DIALER,
-  ROLE_LISTENER,
+  HEADER_CONTROL_BIND,
+  HEADER_INVITE_CLAIM,
+  HEADER_ROLE,
+  HEADER_SCOPE,
+  HEADER_TARGET,
+  ROLE_CONTROL,
+  ROLE_INVITE_DIALER,
+  ROLE_MANAGED_LISTENER,
+  ROLE_SCOPED_DIALER,
+  ROLE_VALUE_DIALER,
+  ROLE_VALUE_LISTENER,
+  SUBPROTOCOL_CONTROL,
+  SUBPROTOCOL_DATA,
   asBytes,
   bytesToHex,
   canonicalAuthTranscript,
+  compareBytes,
   decodeAuthChallenge,
+  decodeCtrlBound,
+  decodeCtrlError,
+  decodeCtrlHello,
+  decodeCtrlInviteAck,
+  decodeCtrlInviteClaimed,
+  decodeCtrlInviteClosed,
+  decodeCtrlSyncAck,
   decodeDeliver,
+  decodeRegisterError,
   decodeRegistered,
   decodeUnavailable,
   encodeAuthProof,
-  encodeSend,
+  encodeCtrlSyncContacts,
+  hashInviteClaimSecret,
 } from "../src/protocol.mjs";
 
-export const SUBPROTOCOL = "octoii-cloudflare-feasibility.v1";
+export const ZERO_CONTEXT = new Uint8Array(32);
+
 export const DEFAULT_CONFIG = Object.freeze({
-  deploymentId: "octoii-cf-feasibility-local-v1",
-  authority: "cf-feasibility.local",
-  protocol: "octoii-relay.v1",
+  authority: "localhost:9443",
   authTtlMs: 5000,
+  bindTimeoutMs: 10000,
+  inviteConfirmTimeoutMs: 5000,
   bufferLimitBytes: 262144,
+  maxContacts: 4,
+  maxOpenInvites: 2,
 });
 
 export { bytesToHex } from "../src/protocol.mjs";
@@ -59,31 +83,43 @@ export async function signWithIdentity(identity, message) {
   );
 }
 
+export function sortPeers(peers) {
+  return [...peers].sort(compareBytes);
+}
+
+export function hostRelayPath(hostHex) {
+  return `/v1/hosts/${hostHex}/relay`;
+}
+
 export async function buildProofFrame({
-  role,
+  roleCode,
+  subprotocol,
+  path: reqPath,
+  authority,
   identity,
   signIdentity = identity,
   claimedPeerId = identity.publicKey,
   targetHost,
   challenge,
   deadlineMs,
-  config = DEFAULT_CONFIG,
+  context = ZERO_CONTEXT,
   transcriptOverrides = {},
 }) {
   const transcript = canonicalAuthTranscript({
-    deploymentId: config.deploymentId,
-    authority: config.authority,
-    protocol: config.protocol,
-    role,
+    path: reqPath,
+    authority,
+    subprotocol,
+    roleCode,
     targetHost,
     challenge,
     devicePeerId: claimedPeerId,
     deadlineMs,
+    context,
     ...transcriptOverrides,
   });
   const signature = await signWithIdentity(signIdentity, transcript);
   return encodeAuthProof({
-    role,
+    roleCode,
     devicePeerId: claimedPeerId,
     deadlineMs,
     signature,
@@ -103,18 +139,33 @@ async function getFreePort() {
   });
 }
 
-export function sockAddrToWsUrl(host) {
-  return `ws://${host}`;
-}
-
 export async function startRelay({
   hostPublicKeyHex,
-  config = DEFAULT_CONFIG,
+  hostPublicKeys,
+  config = {},
   persistPath,
-  scriptName = "octoii-cloudflare-feasibility",
+  scriptName = "octoii-relay",
   enableDebugStats = true,
+  localTestOnly = true,
+  rawBindings = {},
 }) {
+  const merged = { ...DEFAULT_CONFIG, ...config };
+  const hostKeysList = hostPublicKeys ?? (hostPublicKeyHex ? [hostPublicKeyHex] : []);
   const port = await getFreePort();
+  const bindings = {
+    HOST_PUBLIC_KEY: hostKeysList.join(","),
+    AUTHORITY: merged.authority,
+    AUTH_TTL_MS: String(merged.authTtlMs),
+    BIND_TIMEOUT_MS: String(merged.bindTimeoutMs),
+    INVITE_CONFIRM_TIMEOUT_MS: String(merged.inviteConfirmTimeoutMs),
+    RECEIVER_BUFFER_LIMIT_BYTES: String(merged.bufferLimitBytes),
+    MAX_CONTACTS: String(merged.maxContacts),
+    MAX_OPEN_INVITES: String(merged.maxOpenInvites),
+    ENABLE_DEBUG_STATS: enableDebugStats ? "1" : "0",
+    ...(localTestOnly ? { LOCAL_TEST_ONLY: "1" } : {}),
+    ...rawBindings,
+  };
+
   const options = convertV4MiniflareOptions({
     name: scriptName,
     rootPath: PROJECT_ROOT,
@@ -125,21 +176,14 @@ export async function startRelay({
     compatibilityDate: "2026-12-16",
     host: "127.0.0.1",
     port,
+    cf: false,
     telemetry: { enabled: false },
     unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],
     ...(persistPath ? { resourcePersistencePath: persistPath } : {}),
     durableObjects: {
       RELAY: { className: "HostRelay", useSQLite: true },
     },
-    bindings: {
-      HOST_PUBLIC_KEY: hostPublicKeyHex,
-      DEPLOYMENT_ID: config.deploymentId,
-      AUTHORITY: config.authority,
-      PROTOCOL: config.protocol,
-      AUTH_TTL_MS: String(config.authTtlMs),
-      RECEIVER_BUFFER_LIMIT_BYTES: String(config.bufferLimitBytes),
-      ENABLE_DEBUG_STATS: enableDebugStats ? "1" : "0",
-    },
+    bindings,
   });
   options.enableDevRegistry = false;
   const mf = new Miniflare(options);
@@ -148,21 +192,24 @@ export async function startRelay({
   const directUrl = await mf.unsafeGetDirectURL();
   const origin = directUrl.origin;
   const wsOrigin = `ws://${directUrl.host}`;
-  const proxyOrigin = `http://127.0.0.1:${port}`;
+  const primaryHostHex = hostKeysList[0] || "";
   return {
     mf,
     port,
     ready,
     directUrl,
     origin,
-    proxyOrigin,
     wsOrigin,
     scriptName,
-    hostPublicKeyHex,
-    config,
-    relayPath: `/v1/hosts/${hostPublicKeyHex}/relay`,
-    async stats() {
-      const response = await mf.dispatchFetch(`${origin}/__debug/stats`);
+    hostPublicKeyHex: primaryHostHex,
+    hostPublicKeys: hostKeysList,
+    config: merged,
+    relayPath: primaryHostHex ? hostRelayPath(primaryHostHex) : "",
+    pathForHost(hostHex) {
+      return hostRelayPath(hostHex);
+    },
+    async stats(hostHex = primaryHostHex) {
+      const response = await mf.dispatchFetch(`${origin}/__debug/stats?host=${hostHex}`);
       if (!response.ok) {
         throw new Error(`stats failed: ${response.status} ${await response.text()}`);
       }
@@ -179,16 +226,22 @@ export async function startRelay({
 }
 
 export class WsClient {
-  constructor(url, { subprotocol = SUBPROTOCOL, headers } = {}) {
+  constructor(url, { subprotocol = SUBPROTOCOL_DATA, headers } = {}) {
     this.url = url;
     this.messages = [];
     this.waiters = [];
     this.closed = null;
     this.errors = [];
     this.open = false;
+    this.upgradeHeaders = null;
+    this.negotiatedProtocol = "";
     this.ws = new WebSocket(url, subprotocol, { headers });
+    this.ws.on("upgrade", (res) => {
+      this.upgradeHeaders = res.headers;
+    });
     this.ws.on("open", () => {
       this.open = true;
+      this.negotiatedProtocol = this.ws.protocol;
       this._wakeWaiters();
     });
     this.ws.on("message", (data, isBinary) => {
@@ -238,6 +291,7 @@ export class WsClient {
     if (this.open) return;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        cleanup();
         reject(new Error("timed out waiting for websocket open"));
       }, timeoutMs);
       const onOpen = () => {
@@ -286,10 +340,11 @@ export class WsClient {
 
   async waitClosed(timeoutMs = 3000) {
     if (this.closed) return this.closed;
+    const callerErr = new Error("timed out waiting for websocket close");
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error("timed out waiting for websocket close"));
+        reject(callerErr);
       }, timeoutMs);
       const onClose = () => {
         cleanup();
@@ -338,93 +393,223 @@ export class WsClient {
   }
 }
 
-export async function connectWebSocket(relay, identity, { role, proofBuilder, headers } = {}) {
-  const client = new WsClient(`${relay.wsOrigin}${relay.relayPath}`, { headers });
+export async function openAndReceiveChallenge(relay, {
+  hostHex = relay.hostPublicKeyHex,
+  subprotocol = SUBPROTOCOL_DATA,
+  headers = {},
+} = {}) {
+  const reqPath = hostRelayPath(hostHex);
+  const client = new WsClient(`${relay.wsOrigin}${reqPath}`, { subprotocol, headers });
   await client.opened();
-  const challengeMsg = await client.nextMessage();
-  if (challengeMsg.isBinary !== true) {
-    throw new Error("expected binary AUTH_CHALLENGE");
-  }
-  const challenge = decodeAuthChallenge(challengeMsg.data);
-  return { client, challenge, role, identity, proofBuilder };
+  const msg = await client.nextMessage();
+  if (msg.isBinary !== true) throw new Error("expected binary AUTH_CHALLENGE");
+  const challenge = decodeAuthChallenge(msg.data);
+  return { client, challenge, path: reqPath, subprotocol };
 }
 
-export async function authenticate(client, {
-  role,
-  identity,
-  targetHost,
-  challenge,
-  config,
-  signIdentity,
-  claimedPeerId,
-  transcriptOverrides,
-}) {
+export async function expectRegistered(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  if (msg.isBinary !== true) throw new Error("expected binary REGISTERED");
+  return decodeRegistered(msg.data);
+}
+
+export async function expectRegisterError(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  if (msg.isBinary !== true) throw new Error("expected binary REGISTER_ERROR");
+  return decodeRegisterError(msg.data);
+}
+
+export async function expectDeliver(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  if (msg.isBinary !== true) throw new Error("expected binary DELIVER");
+  return decodeDeliver(msg.data);
+}
+
+export async function expectUnavailable(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  if (msg.isBinary !== true) throw new Error("expected binary UNAVAILABLE");
+  return decodeUnavailable(msg.data);
+}
+
+export async function expectCtrlHello(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlHello(msg.data);
+}
+
+export async function expectCtrlBound(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlBound(msg.data);
+}
+
+export async function expectCtrlSyncAck(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlSyncAck(msg.data);
+}
+
+export async function expectCtrlError(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlError(msg.data);
+}
+
+export async function expectCtrlInviteAck(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlInviteAck(msg.data);
+}
+
+export async function expectCtrlInviteClaimed(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlInviteClaimed(msg.data);
+}
+
+export async function expectCtrlInviteClosed(client, timeoutMs = 3000) {
+  const msg = await client.nextMessage(timeoutMs);
+  return decodeCtrlInviteClosed(msg.data);
+}
+
+export async function connectControl(relay, hostId) {
+  const opened = await openAndReceiveChallenge(relay, {
+    hostHex: hostId.publicKeyHex,
+    subprotocol: SUBPROTOCOL_CONTROL,
+    headers: {},
+  });
   const proof = await buildProofFrame({
-    role,
-    identity,
-    signIdentity,
-    claimedPeerId,
-    targetHost,
-    challenge: challenge.challenge,
-    deadlineMs: challenge.deadlineMs,
-    config,
-    transcriptOverrides,
+    roleCode: ROLE_CONTROL,
+    subprotocol: SUBPROTOCOL_CONTROL,
+    path: opened.path,
+    authority: relay.config.authority,
+    identity: hostId,
+    targetHost: hostId.publicKey,
+    challenge: opened.challenge.challenge,
+    deadlineMs: opened.challenge.deadlineMs,
+    context: ZERO_CONTEXT,
   });
-  client.send(proof);
-  return proof;
+  opened.client.send(proof);
+  const hello = await expectCtrlHello(opened.client);
+  return { client: opened.client, hello, challenge: opened.challenge };
 }
 
-export async function connectAuthenticated(relay, hostPublicKey, {
-  identity,
-  role,
-}) {
-  const { client, challenge } = await connectWebSocket(relay, identity, { role });
-  await authenticate(client, {
-    role,
-    identity,
-    targetHost: hostPublicKey,
-    challenge,
-    config: relay.config,
+export async function connectManagedListener(relay, hostId, bindNonce) {
+  const opened = await openAndReceiveChallenge(relay, {
+    hostHex: hostId.publicKeyHex,
+    subprotocol: SUBPROTOCOL_DATA,
+    headers: {
+      [HEADER_ROLE]: ROLE_VALUE_LISTENER,
+      [HEADER_CONTROL_BIND]: bytesToHex(bindNonce),
+    },
   });
-  const { routeId } = await expectRegistered(client);
-  return { client, challenge, routeId };
+  const proof = await buildProofFrame({
+    roleCode: ROLE_MANAGED_LISTENER,
+    subprotocol: SUBPROTOCOL_DATA,
+    path: opened.path,
+    authority: relay.config.authority,
+    identity: hostId,
+    targetHost: hostId.publicKey,
+    challenge: opened.challenge.challenge,
+    deadlineMs: opened.challenge.deadlineMs,
+    context: bindNonce,
+  });
+  opened.client.send(proof);
+  const reg = await expectRegistered(opened.client);
+  return { client: opened.client, routeId: reg.routeId, challenge: opened.challenge };
 }
 
-export async function waitForStats(relay, predicate, timeoutMs = 4000) {
+export async function connectManagedHost(relay, hostId) {
+  const ctrl = await connectControl(relay, hostId);
+  const listener = await connectManagedListener(relay, hostId, ctrl.hello.nonce);
+  const bound = await expectCtrlBound(ctrl.client);
+  return {
+    control: ctrl.client,
+    listener: listener.client,
+    leaseId: bound.listenerLeaseId,
+    hello: ctrl.hello,
+  };
+}
+
+export async function syncContacts(controlClient, leaseId, requestId, revision, contacts) {
+  const sorted = sortPeers(contacts);
+  controlClient.send(encodeCtrlSyncContacts(requestId, leaseId, revision, sorted));
+  return await expectCtrlSyncAck(controlClient);
+}
+
+export async function connectScopedDialer(relay, hostId, dialerId, { expectSuccess = true } = {}) {
+  const opened = await openAndReceiveChallenge(relay, {
+    hostHex: hostId.publicKeyHex,
+    subprotocol: SUBPROTOCOL_DATA,
+    headers: {
+      [HEADER_ROLE]: ROLE_VALUE_DIALER,
+      [HEADER_TARGET]: hostId.publicKeyHex,
+    },
+  });
+  const scopeHeader = opened.client.upgradeHeaders?.[HEADER_SCOPE.toLowerCase()];
+  if (scopeHeader !== hostId.publicKeyHex) {
+    throw new Error(`expected ${HEADER_SCOPE}=${hostId.publicKeyHex}, got ${scopeHeader}`);
+  }
+  const proof = await buildProofFrame({
+    roleCode: ROLE_SCOPED_DIALER,
+    subprotocol: SUBPROTOCOL_DATA,
+    path: opened.path,
+    authority: relay.config.authority,
+    identity: dialerId,
+    targetHost: hostId.publicKey,
+    challenge: opened.challenge.challenge,
+    deadlineMs: opened.challenge.deadlineMs,
+    context: ZERO_CONTEXT,
+  });
+  opened.client.send(proof);
+  if (!expectSuccess) {
+    return { client: opened.client, challenge: opened.challenge };
+  }
+  const reg = await expectRegistered(opened.client);
+  return { client: opened.client, routeId: reg.routeId, challenge: opened.challenge };
+}
+
+export async function connectInviteDialer(
+  relay,
+  hostId,
+  dialerId,
+  claimSecret,
+  { waitRegistered = true } = {},
+) {
+  const opened = await openAndReceiveChallenge(relay, {
+    hostHex: hostId.publicKeyHex,
+    subprotocol: SUBPROTOCOL_DATA,
+    headers: {
+      [HEADER_ROLE]: ROLE_VALUE_DIALER,
+      [HEADER_TARGET]: hostId.publicKeyHex,
+      [HEADER_INVITE_CLAIM]: bytesToHex(claimSecret),
+    },
+  });
+  const scopeHeader = opened.client.upgradeHeaders?.[HEADER_SCOPE.toLowerCase()];
+  if (scopeHeader !== hostId.publicKeyHex) {
+    throw new Error(`expected ${HEADER_SCOPE}=${hostId.publicKeyHex}, got ${scopeHeader}`);
+  }
+  const claimHash = await hashInviteClaimSecret(claimSecret);
+  const proof = await buildProofFrame({
+    roleCode: ROLE_INVITE_DIALER,
+    subprotocol: SUBPROTOCOL_DATA,
+    path: opened.path,
+    authority: relay.config.authority,
+    identity: dialerId,
+    targetHost: hostId.publicKey,
+    challenge: opened.challenge.challenge,
+    deadlineMs: opened.challenge.deadlineMs,
+    context: claimHash,
+  });
+  opened.client.send(proof);
+  if (!waitRegistered) {
+    return { client: opened.client, challenge: opened.challenge };
+  }
+  const reg = await expectRegistered(opened.client);
+  return { client: opened.client, routeId: reg.routeId, challenge: opened.challenge };
+}
+
+export async function waitForStats(relay, predicate, timeoutMs = 4000, hostHex = relay.hostPublicKeyHex) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
   while (Date.now() < deadline) {
-    last = await relay.stats();
+    last = await relay.stats(hostHex);
     if (predicate(last)) return last;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error(`timed out waiting for stats: ${JSON.stringify(last)}`);
+  throw new Error(`timed out waiting for stats predicate; last=${JSON.stringify(last)}`);
 }
-
-export async function expectRegistered(client) {
-  const message = await client.nextMessage();
-  if (!message.isBinary) throw new Error("expected binary REGISTERED");
-  const registered = decodeRegistered(message.data);
-  return registered;
-}
-
-export async function expectDeliver(client) {
-  const message = await client.nextMessage();
-  if (!message.isBinary) throw new Error("expected binary DELIVER");
-  return decodeDeliver(message.data);
-}
-
-export async function expectUnavailable(client) {
-  const message = await client.nextMessage();
-  if (!message.isBinary) throw new Error("expected binary PEER_UNAVAILABLE");
-  return decodeUnavailable(message.data);
-}
-
-export const HEX_HOST_A = "a".repeat(64);
-export const HEX_HOST_B = "b".repeat(64);
-
-// Placeholder host key kept only for schema tests; real tests generate keys.
-export const ROLE_CODES = Object.freeze({
-  listener: ROLE_LISTENER,
-  dialer: ROLE_DIALER,
-});

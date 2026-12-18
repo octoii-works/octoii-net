@@ -404,6 +404,7 @@ export class HostRelay extends DurableObject {
     );
     this.maxLiveSessions = parseIntSetting(env.MAX_LIVE_SESSIONS, 256, 4, 4096);
     this.maxSessionsPerPeer = parseIntSetting(env.MAX_SESSIONS_PER_PEER, 16, 1, 256);
+    this.debugStatsEnabled = String(env.ENABLE_DEBUG_STATS ?? "") === "1";
 
     this.ready = false;
     this.epoch = 0;
@@ -502,13 +503,15 @@ export class HostRelay extends DurableObject {
     );
   }
 
-  incMetaInt(key, delta = 1) {
+  incDebugStat(key, delta = 1) {
+    if (!this.debugStatsEnabled) return 0;
     const next = this.getMetaInt(key, 0) + delta;
     this.setMeta(key, next);
     return next;
   }
 
-  maxMetaInt(key, candidate) {
+  maxDebugStat(key, candidate) {
+    if (!this.debugStatsEnabled) return 0;
     const cur = this.getMetaInt(key, 0);
     if (candidate > cur) {
       this.setMeta(key, candidate);
@@ -603,7 +606,7 @@ export class HostRelay extends DurableObject {
   ensureInitialized() {
     if (this.ready) return;
     this.ready = true;
-    this.incMetaInt("do_instances", 1);
+    this.incDebugStat("do_instances", 1);
 
     const liveSockets = this.ctx.getWebSockets();
     const prevEpoch = this.getMetaInt("epoch", 0);
@@ -616,7 +619,7 @@ export class HostRelay extends DurableObject {
       this.epoch = prevEpoch + 1;
       this.setMeta("epoch", this.epoch);
       if (prevEpoch > 0 || staleConns > 0 || staleChallenges > 0 || staleInvites > 0 || staleContacts > 0) {
-        this.incMetaInt("restart_invalidations", Math.max(1, staleConns + staleChallenges + staleInvites));
+        this.incDebugStat("restart_invalidations", Math.max(1, staleConns + staleChallenges + staleInvites));
       }
       this.ctx.storage.sql.exec("DELETE FROM connections");
       this.ctx.storage.sql.exec("DELETE FROM used_challenges");
@@ -627,7 +630,7 @@ export class HostRelay extends DurableObject {
     // Hibernation wakeup: keep epoch, verify all SQLite connections still have live WebSockets.
     this.epoch = prevEpoch > 0 ? prevEpoch : 1;
     this.setMeta("epoch", this.epoch);
-    this.incMetaInt("hibernation_recoveries", 1);
+    this.incDebugStat("hibernation_recoveries", 1);
     this.ensureHostBound();
 
     const liveIds = new Set();
@@ -662,7 +665,7 @@ export class HostRelay extends DurableObject {
     const authRow = sql
       .exec("SELECT MIN(challenge_deadline_ms) AS m FROM connections WHERE state = 'pending_auth'")
       .toArray()[0];
-    if (authRow?.m) consider(Number(authRow.m));
+    if (authRow?.m) consider(Number(authRow.m) + 250);
 
     const cs = this.getControlState();
     if (cs.ctrl_conn_id && !cs.listener_conn_id && cs.bind_nonce_expires_ms > 0) {
@@ -701,9 +704,9 @@ export class HostRelay extends DurableObject {
   pruneExpired(now) {
     const sql = this.ctx.storage.sql;
 
-    // 1. Expired pre-auth sockets.
+    // 1. Expired pre-auth sockets (`now >= challenge_deadline_ms`).
     const expiredAuth = sql
-      .exec("SELECT conn_id FROM connections WHERE state = 'pending_auth' AND challenge_deadline_ms < ?", now)
+      .exec("SELECT conn_id FROM connections WHERE state = 'pending_auth' AND challenge_deadline_ms <= ?", now)
       .toArray();
     for (const row of expiredAuth) {
       const ws = this.getSocketByConnId(row.conn_id);
@@ -714,8 +717,8 @@ export class HostRelay extends DurableObject {
       }
     }
 
-    // 2. Prune old consumed/expired challenge records.
-    sql.exec("DELETE FROM used_challenges WHERE expires_ms < ?", now - 60000);
+    // 2. Prune expired challenge records (`now >= expires_ms`) so `used_challenges` never grows unboundedly.
+    sql.exec("DELETE FROM used_challenges WHERE expires_ms <= ?", now);
 
     // 3. Unbound control channel whose binding nonce expired.
     const cs = this.getControlState();
@@ -960,6 +963,16 @@ export class HostRelay extends DurableObject {
     const now = Date.now();
     this.pruneExpired(now);
 
+    // Bound pending pre-auth sockets & challenge rows to prevent unauthenticated table growth.
+    const pendingAuthCount = Number(
+      this.ctx.storage.sql
+        .exec("SELECT COUNT(*) AS n FROM connections WHERE state = 'pending_auth'")
+        .toArray()[0]?.n ?? 0,
+    );
+    if (pendingAuthCount >= this.maxLiveSessions) {
+      return jsonResponse({ error: "relay_capacity_reached" }, HTTP_EQUIV_SERVICE_UNAVAILABLE);
+    }
+
     let contextHex = ZERO_HEX_32;
     if (classified.roleCode === ROLE_MANAGED_LISTENER) {
       contextHex = classified.bindNonceHex;
@@ -1034,13 +1047,19 @@ export class HostRelay extends DurableObject {
     }
 
     const connId = att.connId;
-    const now = Date.now();
-    this.pruneExpired(now);
-
-    const conn = this.getConnection(connId);
+    let conn = this.getConnection(connId);
     if (!conn || conn.epoch !== this.epoch) {
       safeClose(ws, closeCodeFor(ERROR_REASONS.restartFenced), ERROR_REASONS.restartFenced);
       return;
+    }
+
+    if (conn.state !== "pending_auth") {
+      this.pruneExpired(Date.now());
+      conn = this.getConnection(connId);
+      if (!conn || conn.epoch !== this.epoch) {
+        safeClose(ws, closeCodeFor(ERROR_REASONS.restartFenced), ERROR_REASONS.restartFenced);
+        return;
+      }
     }
 
     if (typeof message === "string") {
@@ -1093,13 +1112,14 @@ export class HostRelay extends DurableObject {
     this.handleDataMessage(ws, conn, bytes);
   }
 
-  async webSocketClose(ws) {
+  async webSocketClose(ws, code, reason) {
     this.ensureInitialized();
     const att = ws.deserializeAttachment();
     if (att && typeof att.connId === "string") {
       this.teardownConnection(att.connId, "peer_closed");
       await this.scheduleNextAlarm();
     }
+    safeClose(ws, typeof code === "number" && code >= 1000 ? code : 1000, reason || "closed");
   }
 
   async webSocketError(ws) {
@@ -1109,11 +1129,12 @@ export class HostRelay extends DurableObject {
       this.teardownConnection(att.connId, "socket_error");
       await this.scheduleNextAlarm();
     }
+    safeClose(ws, 1011, "socket_error");
   }
 
   async handleAuthProof(ws, conn, bytes) {
     if (bytes[0] !== FRAME_AUTH_PROOF) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.preauth);
       return;
     }
@@ -1122,29 +1143,30 @@ export class HostRelay extends DurableObject {
     try {
       proof = decodeAuthProof(bytes);
     } catch {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.malformed);
       return;
     }
 
     const nowBeforeVerify = Date.now();
-    if (nowBeforeVerify > Number(conn.challenge_deadline_ms)) {
-      this.incMetaInt("auth_failed", 1);
+    if (nowBeforeVerify >= Number(conn.challenge_deadline_ms)) {
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.expired);
+      this.pruneExpired(nowBeforeVerify);
       return;
     }
     if (proof.roleCode !== conn.role_code) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongRole);
       return;
     }
     if (proof.deadlineMs !== Number(conn.challenge_deadline_ms)) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.authFailed);
       return;
     }
     if (!this.ensureHostBound()) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongTarget);
       return;
     }
@@ -1164,7 +1186,7 @@ export class HostRelay extends DurableObject {
     // Async crypto verify runs BEFORE the synchronous SQLite critical section.
     const sigOk = await verifyEd25519(proof.devicePeerId, proof.signature, transcript);
     if (!sigOk) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.authFailed);
       return;
     }
@@ -1175,12 +1197,12 @@ export class HostRelay extends DurableObject {
 
     const freshConn = this.getConnection(conn.conn_id);
     if (!freshConn || freshConn.state !== "pending_auth" || freshConn.epoch !== this.epoch) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.replay);
       return;
     }
-    if (now > Number(freshConn.challenge_deadline_ms)) {
-      this.incMetaInt("auth_failed", 1);
+    if (now >= Number(freshConn.challenge_deadline_ms)) {
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.expired);
       return;
     }
@@ -1194,7 +1216,7 @@ export class HostRelay extends DurableObject {
       )
       .toArray();
     if (chRows.length === 0 || chRows[0].state !== "pending") {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.replay);
       return;
     }
@@ -1210,7 +1232,7 @@ export class HostRelay extends DurableObject {
       sql.exec("SELECT COUNT(*) AS n FROM connections WHERE state != 'pending_auth'").toArray()[0]?.n ?? 0,
     );
     if (activeTotal >= this.maxLiveSessions) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_SERVICE_UNAVAILABLE, ERROR_REASONS.unavailable);
       return;
     }
@@ -1223,7 +1245,7 @@ export class HostRelay extends DurableObject {
         .toArray()[0]?.n ?? 0,
     );
     if (peerSessions >= this.maxSessionsPerPeer) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_SERVICE_UNAVAILABLE, ERROR_REASONS.unavailable);
       return;
     }
@@ -1237,20 +1259,20 @@ export class HostRelay extends DurableObject {
     } else if (freshConn.role_code === ROLE_INVITE_DIALER) {
       this.completeInviteDialerRegistrationSync(ws, freshConn, proof.devicePeerId, devicePeerHex, now);
     } else {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongRole);
     }
   }
 
   completeControlRegistrationSync(ws, conn, devicePeerHex, now) {
     if (devicePeerHex !== this.hostHex) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongPeer);
       return;
     }
     const cs = this.getControlState();
     if (cs.ctrl_conn_id && this.getSocketByConnId(cs.ctrl_conn_id)) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_CONFLICT, ERROR_REASONS.listenerConflict);
       return;
     }
@@ -1281,20 +1303,20 @@ export class HostRelay extends DurableObject {
       conn.conn_id,
     );
 
-    this.incMetaInt("auth_ok", 1);
+    this.incDebugStat("auth_ok", 1);
     trySend(ws, encodeCtrlHello(CAP_REQUIRED_F2, this.maxContacts, bindNonce));
   }
 
   completeManagedListenerRegistrationSync(ws, conn, devicePeerHex, now) {
     if (devicePeerHex !== this.hostHex) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongPeer);
       return;
     }
     const cs = this.getControlState();
     const ctrlWs = cs.ctrl_conn_id ? this.getSocketByConnId(cs.ctrl_conn_id) : null;
     if (!ctrlWs) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.authFailed);
       return;
     }
@@ -1306,12 +1328,12 @@ export class HostRelay extends DurableObject {
     ) {
       const code = cs.listener_conn_id !== null ? HTTP_EQUIV_CONFLICT : HTTP_EQUIV_FORBIDDEN;
       const reason = cs.listener_conn_id !== null ? ERROR_REASONS.listenerConflict : ERROR_REASONS.authFailed;
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, code, reason);
       return;
     }
     if (!bytesEqual(hexToBytes(cs.bind_nonce_hex), hexToBytes(conn.context_hex))) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.authFailed);
       return;
     }
@@ -1343,7 +1365,7 @@ export class HostRelay extends DurableObject {
       conn.conn_id,
     );
 
-    this.incMetaInt("auth_ok", 1);
+    this.incDebugStat("auth_ok", 1);
     if (!trySend(ws, encodeRegistered(0n))) {
       this.teardownConnection(conn.conn_id, "register_write_failed");
       return;
@@ -1355,7 +1377,7 @@ export class HostRelay extends DurableObject {
 
   completeScopedDialerRegistrationSync(ws, conn, devicePeerHex) {
     if (devicePeerHex === this.hostHex) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongPeer);
       return;
     }
@@ -1363,12 +1385,12 @@ export class HostRelay extends DurableObject {
     const ctrlLive = cs.ctrl_conn_id && this.getSocketByConnId(cs.ctrl_conn_id);
     const listenerLive = cs.listener_conn_id && this.getSocketByConnId(cs.listener_conn_id);
     if (!ctrlLive || !listenerLive || cs.listener_lease_id === "0" || cs.applied_revision === "0") {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_SERVICE_UNAVAILABLE, ERROR_REASONS.unavailable);
       return;
     }
     if (!this.hasContact(devicePeerHex)) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongTarget);
       return;
     }
@@ -1383,7 +1405,7 @@ export class HostRelay extends DurableObject {
       conn.conn_id,
     );
 
-    this.incMetaInt("auth_ok", 1);
+    this.incDebugStat("auth_ok", 1);
     if (!trySend(ws, encodeRegistered(routeId))) {
       this.teardownConnection(conn.conn_id, "register_write_failed");
     }
@@ -1391,7 +1413,7 @@ export class HostRelay extends DurableObject {
 
   completeInviteDialerRegistrationSync(ws, conn, devicePeerBytes, devicePeerHex, now) {
     if (devicePeerHex === this.hostHex) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongPeer);
       return;
     }
@@ -1399,7 +1421,7 @@ export class HostRelay extends DurableObject {
     const ctrlWs = cs.ctrl_conn_id ? this.getSocketByConnId(cs.ctrl_conn_id) : null;
     const listenerLive = cs.listener_conn_id && this.getSocketByConnId(cs.listener_conn_id);
     if (!ctrlWs || !listenerLive || cs.listener_lease_id === "0") {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongTarget);
       return;
     }
@@ -1413,20 +1435,20 @@ export class HostRelay extends DurableObject {
       )
       .toArray();
     if (rows.length === 0) {
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongTarget);
       return;
     }
     const inv = rows[0];
     if (now >= Number(inv.expires_ms)) {
       this.pruneExpired(now);
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.expired);
       return;
     }
     if (inv.target_peer_hex !== null && inv.target_peer_hex !== devicePeerHex) {
       // Targeted repair invite for a different peer: reject WITHOUT consuming the invite!
-      this.incMetaInt("auth_failed", 1);
+      this.incDebugStat("auth_failed", 1);
       this.failAndClose(ws, conn.conn_id, HTTP_EQUIV_FORBIDDEN, ERROR_REASONS.wrongPeer);
       return;
     }
@@ -1468,7 +1490,7 @@ export class HostRelay extends DurableObject {
       conn.conn_id,
     );
 
-    this.incMetaInt("auth_ok", 1);
+    this.incDebugStat("auth_ok", 1);
     const claimedFrame = encodeCtrlInviteClaimed(
       BigInt(cs.listener_lease_id),
       BigInt(inv.invite_id),
@@ -1824,7 +1846,7 @@ export class HostRelay extends DurableObject {
         ack.ackedBytes,
         src.conn_id,
       );
-      this.incMetaInt("delivery_acks", 1);
+      this.incDebugStat("delivery_acks", 1);
       return;
     }
 
@@ -1963,8 +1985,8 @@ export class HostRelay extends DurableObject {
     // Bounded receiver backpressure enforced via `0x83` cumulative payload credit.
     const inFlight = Number(dst.delivered_bytes) - Number(dst.acked_bytes);
     if (inFlight + payload.length > this.bufferLimit) {
-      this.incMetaInt("backpressure_rejects", 1);
-      this.incMetaInt("backpressure_rejected_bytes", payload.length);
+      this.incDebugStat("backpressure_rejects", 1);
+      this.incDebugStat("backpressure_rejected_bytes", payload.length);
       this.sendUnavailable(ws, dstPeer, dstRouteId);
       return;
     }
@@ -1983,9 +2005,9 @@ export class HostRelay extends DurableObject {
       nextDelivered,
       dst.conn_id,
     );
-    this.incMetaInt("forwarded_frames", 1);
-    this.incMetaInt("forwarded_bytes", payload.length);
-    this.maxMetaInt("max_in_flight_bytes", nextInFlight);
+    this.incDebugStat("forwarded_frames", 1);
+    this.incDebugStat("forwarded_bytes", payload.length);
+    this.maxDebugStat("max_in_flight_bytes", nextInFlight);
   }
 
   hasConfirmedInvite(inviteIdStr, leaseIdStr, routeIdStr, peerHex, now) {
@@ -2004,7 +2026,7 @@ export class HostRelay extends DurableObject {
   }
 
   sendUnavailable(ws, dstPeer, dstRouteId) {
-    this.incMetaInt("unavailable_sent", 1);
+    this.incDebugStat("unavailable_sent", 1);
     trySend(ws, encodeUnavailable(dstPeer, dstRouteId));
   }
 }
