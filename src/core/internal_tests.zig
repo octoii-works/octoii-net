@@ -10907,6 +10907,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         slow_accepted.waitUncancelable(io);
         ep.cancelOp(op1);
         const r1 = try awaitOp(&ep, io, op1, 2000);
+        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r1));
         try std.testing.expectEqual(@as(anyerror, error.Canceled), r1.err);
         // Zero residual relay_session immediately after cancel settles!
         try std.testing.expect(ep.relayStatus() == null);
@@ -10939,6 +10940,8 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             var race_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
             defer race_srv.deinit(io);
             const race_addr = race_srv.socket.address;
+            var ready_to_bind: std.Io.Event = .unset;
+            var release_bound: std.Io.Event = .unset;
             var bound_sent: std.Io.Event = .unset;
             var race_stop = std.atomic.Value(bool).init(false);
             var race_grp: std.Io.Group = .init;
@@ -11014,7 +11017,15 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     }
                     return .{ .conn = conn, .ssl = ssl };
                 }
-                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, sent_ev: *std.Io.Event, stop: *std.atomic.Value(bool)) void {
+                fn run(
+                    ts: *std.Io.net.Server,
+                    my_io: std.Io,
+                    ctx: *c.SSL_CTX,
+                    ready_ev: *std.Io.Event,
+                    release_ev: *std.Io.Event,
+                    sent_ev: *std.Io.Event,
+                    stop: *std.atomic.Value(bool),
+                ) void {
                     const ctrl = acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
                     defer {
                         _ = c.SSL_shutdown(ctrl.ssl);
@@ -11040,6 +11051,19 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     std.mem.writeInt(u64, rbuf[1..9], 0, .big);
                     if (!sendWsBinary(data.ssl, &rbuf)) return;
 
+                    // Pause deterministically BEFORE sending `0x11 CTRL_BOUND` so the test
+                    // thread acquires `client_init_mutex` before adoption can possibly run.
+                    ready_ev.set(my_io);
+                    while (!stop.load(.acquire)) {
+                        if (release_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } })) |_| {
+                            break;
+                        } else |err| switch (err) {
+                            error.Timeout => continue,
+                            error.Canceled => return,
+                        }
+                    }
+                    if (stop.load(.acquire)) return;
+
                     var bbuf: [relay_control.bound_frame_bytes]u8 = undefined;
                     const bound = relay_control.encodeBound(&bbuf, 99) catch return;
                     if (!sendWsBinary(ctrl.ssl, bound)) return;
@@ -11049,9 +11073,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                         my_io.sleep(.fromMilliseconds(5), .awake) catch break;
                     }
                 }
-            }.run, .{ &race_srv, io, sctx, &bound_sent, &race_stop });
+            }.run, .{ &race_srv, io, sctx, &ready_to_bind, &release_bound, &bound_sent, &race_stop });
             defer {
                 race_stop.store(true, .release);
+                release_bound.set(io);
                 race_grp.cancel(io);
             }
 
@@ -11073,27 +11098,25 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 .ca_file = ca_path_z,
                 .timeout_ms = 3000,
             });
-            // Wait until Reactor has spawned the worker (`st_r.relay_session != null`), then hold
-            // `client_init_mutex` so the worker completes `CTRL_BOUND` and parks before publishing!
+            // Wait (bounded) until mock server sent `0x01 REGISTERED` and paused BEFORE `0x11 CTRL_BOUND`:
+            // Reactor has already spawned `relayConnectInitialWorker` (`relay_session != null`),
+            // and the worker is deterministically parked in `waitForControlBound`.
+            try ready_to_bind.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
             {
-                const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-                while (true) {
-                    st_r.client_init_mutex.lockUncancelable(io);
-                    const has_s = (st_r.relay_session != null);
-                    if (has_s) break;
-                    st_r.client_init_mutex.unlock(io);
-                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                    io.sleep(.fromMilliseconds(1), .awake) catch {};
-                }
+                st_r.client_init_mutex.lockUncancelable(io);
+                defer st_r.client_init_mutex.unlock(io);
+                try std.testing.expect(st_r.relay_session != null);
+
+                // Release `0x11 CTRL_BOUND` while holding `client_init_mutex`, wait (bounded)
+                // until sent, then issue `cancelOp(op_r)` BEFORE releasing `client_init_mutex`
+                // so pre-adoption cancel deterministically wins without relying on sleeps.
+                release_bound.set(io);
+                try bound_sent.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+                ep_race.cancelOp(op_r);
             }
-            // Wait until server sent `0x11 CTRL_BOUND`, give worker 15ms to reach `client_init_mutex`,
-            // then issue `cancelOp(op_r)` BEFORE releasing `client_init_mutex`!
-            bound_sent.waitUncancelable(io);
-            io.sleep(.fromMilliseconds(15), .awake) catch {};
-            ep_race.cancelOp(op_r);
-            st_r.client_init_mutex.unlock(io);
 
             const r_res = try awaitOp(&ep_race, io, op_r, 3000);
+            try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_res));
             try std.testing.expectEqual(@as(anyerror, error.Canceled), r_res.err);
             io.sleep(.fromMilliseconds(30), .awake) catch {};
             // ZERO late mount, ZERO stray events, ZERO leaked budgets!
