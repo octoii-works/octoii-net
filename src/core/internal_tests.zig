@@ -14649,3 +14649,60 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
     try std.testing.expect(dr2.status_changed);
     try std.testing.expect(srv.rearmHostWaker());
 }
+
+test "0.6.1 Cloudflare backend: static modes fail closed with UnsupportedCapability and custom path rejects InvalidConfig" {
+    const relay = @import("../transport/relay_client.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const host_id = try Identity.fromSeed(@splat(0x71));
+    const peer_id = (try Identity.fromSeed(@splat(0x72))).peerId();
+    const secret: [32]u8 = @splat(0x73);
+
+    var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = host_id,
+        .path_policy = .{ .allow_direct = false, .allow_relay = true },
+    });
+    defer ep.deinit();
+
+    const cf_cfg = relay.Config{
+        .address = .{ .ip4 = .loopback(9443) },
+        .server_name = "localhost",
+        .backend = .cloudflare,
+    };
+    const default_cfg = relay.Config{
+        .address = .{ .ip4 = .loopback(9443) },
+        .server_name = "localhost",
+    };
+    try std.testing.expectEqual(relay.Backend.standalone, default_cfg.backend);
+
+    // Static Relay APIs MUST fail closed immediately with UnsupportedCapability in .cloudflare mode.
+    try std.testing.expectError(error.UnsupportedCapability, ep.attachRelay(cf_cfg, .{
+        .role = .listener,
+        .remote = peer_id,
+        .logical = .{ .ip4 = .loopback(10001) },
+        .initial = .relay,
+    }));
+    try std.testing.expectError(error.UnsupportedCapability, ep.attachRelayPeers(cf_cfg, &.{.{
+        .remote = peer_id,
+        .listen_address = .{ .ip4 = .loopback(10002) },
+        .dial_address = .{ .ip4 = .loopback(10003) },
+        .initial = .relay,
+    }}));
+
+    // Managed Host / Scoped Dialer / Invite Dialer (both sync and async) MUST reject non-default path and port 0.
+    var bad_path_cfg = cf_cfg;
+    bad_path_cfg.path = "/custom";
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayHost(bad_path_cfg));
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayDialer(bad_path_cfg, peer_id));
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayDialerInvite(bad_path_cfg, peer_id, secret));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayHost(bad_path_cfg));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialer(bad_path_cfg, peer_id));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(bad_path_cfg, peer_id, secret));
+
+    var zero_port_cfg = cf_cfg;
+    zero_port_cfg.address = .{ .ip4 = .loopback(0) };
+    try std.testing.expectError(error.InvalidConfig, ep.attachRelayHost(zero_port_cfg));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayHost(zero_port_cfg));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialer(zero_port_cfg, peer_id));
+    try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(zero_port_cfg, peer_id, secret));
+}

@@ -316,3 +316,257 @@ pub fn verifyAuthProofForTest(
     }
     return device_peer_id;
 }
+
+// ===========================================================================
+// Unit tests: wire codec, canonical transcript golden layout, and Ed25519 auth
+// ===========================================================================
+
+test "cloudflare_auth: path, authority, challenge, credit, and 0x84 error mapping" {
+    try validateConfigPath("/relay");
+    try std.testing.expectError(error.InvalidConfig, validateConfigPath("/"));
+    try std.testing.expectError(error.InvalidConfig, validateConfigPath("/custom"));
+    try std.testing.expectError(error.InvalidConfig, validateConfigPath("/v1/hosts/abc/relay"));
+
+    const target = PeerId{ .bytes = .{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    } };
+    var path_buf: [host_path_bytes]u8 = undefined;
+    const p = formatHostPath(&path_buf, target);
+    try std.testing.expectEqualStrings(
+        "/v1/hosts/00112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210/relay",
+        p,
+    );
+
+    var auth_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("localhost:9443", try formatAuthority(&auth_buf, "LocalHost", 9443));
+    try std.testing.expectEqualStrings("example.com:443", try formatAuthority(&auth_buf, "Example.COM", 443));
+    try std.testing.expectEqualStrings("[::1]:9443", try formatAuthority(&auth_buf, "::1", 9443));
+    try std.testing.expectEqualStrings("[::1]:443", try formatAuthority(&auth_buf, "[::1]", 443));
+    try std.testing.expectError(error.InvalidConfig, formatAuthority(&auth_buf, "localhost", 0));
+
+    // Valid 0x81 challenge
+    var ch_frame: [auth_challenge_frame_bytes]u8 = undefined;
+    ch_frame[0] = frame_auth_challenge;
+    @memset(ch_frame[1..33], 0x5a);
+    std.mem.writeInt(u64, ch_frame[33..41], 1_777_000_000_123, .big);
+    const decoded = try decodeAuthChallenge(&ch_frame);
+    try std.testing.expectEqual(@as(u64, 1_777_000_000_123), decoded.deadline_ms);
+    const expected_ch: [32]u8 = @splat(0x5a);
+    try std.testing.expectEqualSlices(u8, &expected_ch, &decoded.challenge);
+
+    // Malformed 0x81 challenges
+    try std.testing.expectError(error.ProtocolError, decodeAuthChallenge(ch_frame[0..40]));
+    ch_frame[0] = 0x82;
+    try std.testing.expectError(error.ProtocolError, decodeAuthChallenge(&ch_frame));
+    ch_frame[0] = frame_auth_challenge;
+    @memset(ch_frame[1..33], 0);
+    try std.testing.expectError(error.ProtocolError, decodeAuthChallenge(&ch_frame));
+    @memset(ch_frame[1..33], 0x5a);
+    std.mem.writeInt(u64, ch_frame[33..41], 0, .big);
+    try std.testing.expectError(error.ProtocolError, decodeAuthChallenge(&ch_frame));
+
+    // 0x84 error mapping (all fail closed)
+    const cases = [_]struct { code: u16, expected: ws.WsError }{
+        .{ .code = 401, .expected = error.Unauthorized },
+        .{ .code = 403, .expected = error.Unauthorized },
+        .{ .code = 409, .expected = error.DuplicateRegistration },
+        .{ .code = 501, .expected = error.UnsupportedCapability },
+        .{ .code = 503, .expected = error.RelayUnavailable },
+        .{ .code = 418, .expected = error.UpgradeRejected },
+    };
+    for (cases) |tc| {
+        var f: [3]u8 = .{ frame_reg_error, 0, 0 };
+        std.mem.writeInt(u16, f[1..3], tc.code, .big);
+        try std.testing.expectEqual(tc.expected, decodeAndMapRegError(&f));
+    }
+    try std.testing.expectEqual(error.ProtocolError, decodeAndMapRegError(&.{ frame_reg_error, 0x01 }));
+    try std.testing.expectEqual(error.ProtocolError, decodeAndMapRegError(&.{ 0x85, 0x01, 0x93 }));
+
+    // 0x83 deliver credit round-trip
+    var cr_buf: [deliver_credit_frame_bytes]u8 = undefined;
+    const cr = encodeDeliverCredit(&cr_buf, 0x0102030405060708);
+    try std.testing.expectEqual(@as(usize, 9), cr.len);
+    try std.testing.expectEqual(@as(u8, frame_deliver_credit), cr[0]);
+    try std.testing.expectEqual(@as(u64, 0x0102030405060708), try decodeDeliverCredit(cr));
+    try std.testing.expectError(error.ProtocolError, decodeDeliverCredit(cr[0..8]));
+}
+
+test "cloudflare_auth: canonical transcript layout and Ed25519 sign/verify for all 4 roles + negatives" {
+    const host_id = try identity.Identity.fromSeed(@splat(0x11));
+    const dev_id = try identity.Identity.fromSeed(@splat(0x22));
+    var dev_bundle = try openssl.createSelfSignedCert(dev_id, .{});
+    defer dev_bundle.deinit();
+
+    const extracted = try extractRawPublicKey(&dev_bundle);
+    try std.testing.expect(extracted.eql(dev_id.peerId()));
+
+    var path_buf: [host_path_bytes]u8 = undefined;
+    const host_path = formatHostPath(&path_buf, host_id.peerId());
+    const challenge: [32]u8 = @splat(0x3c);
+    const deadline_ms: u64 = 1_800_000_000_999;
+    const bind_nonce: [32]u8 = @splat(0x7d);
+    const claim_secret: [32]u8 = @splat(0x9e);
+    const claim_hash = relay_control.hashInviteClaimSecret(claim_secret);
+
+    const role_cases = [_]struct {
+        role: Role,
+        context: [32]u8,
+        expected_subproto: []const u8,
+        server_name: []const u8,
+        port: u16,
+        expected_authority: []const u8,
+    }{
+        .{
+            .role = .managed_listener,
+            .context = bind_nonce,
+            .expected_subproto = ws.subprotocol,
+            .server_name = "LocalHost",
+            .port = 9443,
+            .expected_authority = "localhost:9443",
+        },
+        .{
+            .role = .scoped_dialer,
+            .context = @splat(0),
+            .expected_subproto = ws.subprotocol,
+            .server_name = "Relay.Example.COM",
+            .port = 443,
+            .expected_authority = "relay.example.com:443",
+        },
+        .{
+            .role = .control,
+            .context = @splat(0),
+            .expected_subproto = relay_control.control_subprotocol,
+            .server_name = "Example.COM",
+            .port = 443,
+            .expected_authority = "example.com:443",
+        },
+        .{
+            .role = .invite_dialer,
+            .context = claim_hash,
+            .expected_subproto = ws.subprotocol,
+            .server_name = "127.0.0.1",
+            .port = 8787,
+            .expected_authority = "127.0.0.1:8787",
+        },
+    };
+
+    for (role_cases) |rc| {
+        // Verify exact byte-by-byte canonical transcript layout.
+        var tbuf: [1024]u8 = undefined;
+        const t = try buildAuthTranscript(&tbuf, .{
+            .path = host_path,
+            .authority = rc.expected_authority,
+            .subprotocol = rc.expected_subproto,
+            .role = rc.role,
+            .target_host = host_id.peerId(),
+            .challenge = challenge,
+            .device_peer_id = dev_id.peerId(),
+            .deadline_ms = deadline_ms,
+            .context = rc.context,
+        });
+        const expected_len = (2 + auth_domain.len) + (2 + host_path.len) +
+            (2 + rc.expected_authority.len) + (2 + rc.expected_subproto.len) +
+            (1 + 32 + 32 + 32 + 8 + 32);
+        try std.testing.expectEqual(expected_len, t.len);
+        try std.testing.expectEqual(@as(u16, auth_domain.len), std.mem.readInt(u16, t[0..2], .big));
+        try std.testing.expectEqualStrings(auth_domain, t[2 .. 2 + auth_domain.len]);
+
+        // Sign & verify 0x82 proof.
+        var proof = try signAuthProof(&dev_bundle, .{
+            .path = host_path,
+            .server_name = rc.server_name,
+            .port = rc.port,
+            .role = rc.role,
+            .target_host = host_id.peerId(),
+            .challenge = challenge,
+            .deadline_ms = deadline_ms,
+            .context = rc.context,
+        });
+        try std.testing.expectEqual(@as(usize, auth_proof_frame_bytes), proof.len);
+        try std.testing.expectEqual(frame_auth_proof, proof[0]);
+        try std.testing.expectEqual(@intFromEnum(rc.role), proof[1]);
+
+        const verified_peer = try verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            rc.role,
+            host_id.peerId(),
+            challenge,
+            deadline_ms,
+            rc.context,
+        );
+        try std.testing.expect(verified_peer.eql(dev_id.peerId()));
+
+        // Negative checks: cross-connection challenge, wrong authority, wrong target, wrong context, wrong role, tampered sig.
+        var wrong_challenge = challenge;
+        wrong_challenge[0] ^= 0xff;
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            rc.role,
+            host_id.peerId(),
+            wrong_challenge,
+            deadline_ms,
+            rc.context,
+        ));
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            "evil.example.com:443",
+            rc.role,
+            host_id.peerId(),
+            challenge,
+            deadline_ms,
+            rc.context,
+        ));
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            rc.role,
+            dev_id.peerId(),
+            challenge,
+            deadline_ms,
+            rc.context,
+        ));
+        var wrong_ctx = rc.context;
+        wrong_ctx[31] ^= 0x01;
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            rc.role,
+            host_id.peerId(),
+            challenge,
+            deadline_ms,
+            wrong_ctx,
+        ));
+        const other_role: Role = if (rc.role == .control) .scoped_dialer else .control;
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            other_role,
+            host_id.peerId(),
+            challenge,
+            deadline_ms,
+            rc.context,
+        ));
+        proof[105] ^= 0x01;
+        try std.testing.expectError(error.Unauthorized, verifyAuthProofForTest(
+            &proof,
+            host_path,
+            rc.expected_authority,
+            rc.role,
+            host_id.peerId(),
+            challenge,
+            deadline_ms,
+            rc.context,
+        ));
+    }
+}

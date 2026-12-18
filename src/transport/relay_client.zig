@@ -2920,3 +2920,896 @@ test "relay_client: mTLS open, send, partial poll preservation, ping/pong, unava
         try std.testing.expect(!cli.hasBufferedInput());
     }
 }
+
+const CfMockConn = struct {
+    stream: std.Io.net.Stream,
+    ssl: *c.SSL,
+    req_buf: [4096]u8 = undefined,
+    req_len: usize = 0,
+
+    fn reqSlice(self: *const CfMockConn) []const u8 {
+        return self.req_buf[0..self.req_len];
+    }
+
+    fn headerValue(self: *const CfMockConn, name: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, self.reqSlice(), "\r\n");
+        _ = lines.next();
+        while (lines.next()) |line| {
+            if (line.len == 0) break;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const k = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(k, name)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        return null;
+    }
+
+    fn requestPath(self: *const CfMockConn) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, self.reqSlice(), "\r\n");
+        const first = lines.next() orelse return null;
+        if (!std.mem.startsWith(u8, first, "GET ")) return null;
+        const rest = first["GET ".len..];
+        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        return rest[0..sp];
+    }
+
+    fn deinit(self: *CfMockConn, io: std.Io) void {
+        c.SSL_free(self.ssl);
+        self.stream.close(io);
+    }
+};
+
+fn acceptCfMockUpgrade(
+    tcp_srv: *std.Io.net.Server,
+    io: std.Io,
+    sctx: *c.SSL_CTX,
+    echo_subproto: []const u8,
+    echo_scope_hex: ?[]const u8,
+) !CfMockConn {
+    const conn = try tcp_srv.accept(io);
+    errdefer conn.close(io);
+
+    const ssl = c.SSL_new(sctx) orelse return error.OpenSslError;
+    errdefer c.SSL_free(ssl);
+    const sock_fd: c_int = if (builtin.os.tag == .windows)
+        @intCast(@intFromPtr(conn.socket.handle))
+    else
+        conn.socket.handle;
+    if (c.SSL_set_fd(ssl, sock_fd) != 1) return error.OpenSslError;
+    if (c.SSL_accept(ssl) != 1) return error.HandshakeFailed;
+
+    var out = CfMockConn{ .stream = conn, .ssl = ssl };
+    while (std.mem.indexOf(u8, out.req_buf[0..out.req_len], "\r\n\r\n") == null) {
+        var r: usize = 0;
+        if (c.SSL_read_ex(ssl, out.req_buf[out.req_len..].ptr, out.req_buf.len - out.req_len, &r) != 1 or r == 0) {
+            return error.Eof;
+        }
+        out.req_len += r;
+    }
+
+    const ws_key = out.headerValue("Sec-WebSocket-Key") orelse return error.MissingKey;
+    const accept = ws.computeAcceptKey(ws_key);
+    var resp_buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&resp_buf);
+    try w.print(
+        "HTTP/1.1 101 Switching Protocols\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Accept: {s}\r\n" ++
+            "Sec-WebSocket-Protocol: {s}\r\n",
+        .{ accept, echo_subproto },
+    );
+    if (echo_scope_hex) |scope_hex| {
+        try w.print("X-Octoii-Relay-Scope: {s}\r\n", .{scope_hex});
+    }
+    try w.writeAll("\r\n");
+    try mockTlsWrite(ssl, w.buffered());
+    return out;
+}
+
+fn sendCfChallenge(ssl: *c.SSL, challenge: [32]u8, deadline_ms: u64) !void {
+    var payload: [cloudflare_auth.auth_challenge_frame_bytes]u8 = undefined;
+    payload[0] = cloudflare_auth.frame_auth_challenge;
+    @memcpy(payload[1..33], &challenge);
+    std.mem.writeInt(u64, payload[33..41], deadline_ms, .big);
+    var fbuf: [128]u8 = undefined;
+    try mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &payload));
+}
+
+fn sendCfRegError(ssl: *c.SSL, http_code: u16) !void {
+    var payload: [3]u8 = .{ cloudflare_auth.frame_reg_error, 0, 0 };
+    std.mem.writeInt(u16, payload[1..3], http_code, .big);
+    var fbuf: [64]u8 = undefined;
+    try mockTlsWrite(ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &payload));
+}
+
+test "relay_client: cloudflare backend authenticated handshake for all 4 roles (control, managed_listener, scoped_dialer, invite_dialer)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var srv_cert = try MockServerCert.create("DNS:localhost,IP:127.0.0.1");
+    defer srv_cert.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ca_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const suffix = "/cf-auth-ca.pem";
+    const tmp_path_len = try tmp.dir.realPath(io, ca_path_buf[0 .. ca_path_buf.len - suffix.len - 1]);
+    @memcpy(ca_path_buf[tmp_path_len .. tmp_path_len + suffix.len], suffix);
+    ca_path_buf[tmp_path_len + suffix.len] = 0;
+    const ca_path_z: [:0]const u8 = ca_path_buf[0 .. tmp_path_len + suffix.len :0];
+    try srv_cert.writePemTo(ca_path_z);
+
+    // Cloudflare edge TLS 1.3 server: no mTLS client cert requested; identity proven via 0x81/0x82.
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    _ = c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION);
+    _ = c.SSL_CTX_use_certificate(sctx, srv_cert.cert);
+    _ = c.SSL_CTX_use_PrivateKey(sctx, srv_cert.pkey);
+    c.SSL_CTX_set_verify(sctx, c.SSL_VERIFY_NONE, null);
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+    const srv_port = srv_addr.getPort();
+
+    const host_id = try identity.Identity.fromSeed(@splat(0x41));
+    var host_bundle = try openssl.createSelfSignedCert(host_id, .{});
+    defer host_bundle.deinit();
+
+    const dialer_id = try identity.Identity.fromSeed(@splat(0x42));
+    var dialer_bundle = try openssl.createSelfSignedCert(dialer_id, .{});
+    defer dialer_bundle.deinit();
+
+    const host_peer = host_id.peerId();
+    const dialer_peer = dialer_id.peerId();
+    var expected_path_buf: [cloudflare_auth.host_path_bytes]u8 = undefined;
+    const expected_path = cloudflare_auth.formatHostPath(&expected_path_buf, host_peer);
+    var host_hex_buf: [64]u8 = undefined;
+    const host_hex = relay_control.formatHex32Lower(host_peer.bytes, &host_hex_buf);
+    var expected_auth_buf: [64]u8 = undefined;
+    const expected_authority = try cloudflare_auth.formatAuthority(&expected_auth_buf, "LocalHost", srv_port);
+
+    const bind_nonce: [32]u8 = @splat(0x6b);
+    const claim_secret: [32]u8 = @splat(0x8d);
+    const claim_hash = relay_control.hashInviteClaimSecret(claim_secret);
+    var claim_hex_buf: [64]u8 = undefined;
+    const claim_hex = relay_control.formatHex32Lower(claim_secret, &claim_hex_buf);
+    var nonce_hex_buf: [64]u8 = undefined;
+    const nonce_hex = relay_control.formatHex32Lower(bind_nonce, &nonce_hex_buf);
+
+    const now_unix_ms: u64 = @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+    const deadline_ms: u64 = now_unix_ms + 30_000;
+
+    // --- 1. Managed Host pair: control (role=2) + managed_listener (role=0) ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(
+                srv: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                exp_path: []const u8,
+                exp_authority: []const u8,
+                exp_host: PeerId,
+                exp_nonce: [32]u8,
+                exp_nonce_hex: []const u8,
+                dl_ms: u64,
+            ) void {
+                // Control socket
+                var ctrl = acceptCfMockUpgrade(srv, my_io, ctx, relay_control.control_subprotocol, null) catch unreachable;
+                defer ctrl.deinit(my_io);
+                std.debug.assert(std.mem.eql(u8, ctrl.requestPath().?, exp_path));
+                std.debug.assert(ctrl.headerValue(ws.role_header) == null);
+
+                const ch_ctrl: [32]u8 = @splat(0xA1);
+                sendCfChallenge(ctrl.ssl, ch_ctrl, dl_ms) catch unreachable;
+                var pbuf: [256]u8 = undefined;
+                const fr_ctrl = readMaskedClientWsFrame(ctrl.ssl, &pbuf) catch unreachable;
+                std.debug.assert(fr_ctrl.opcode == ws.opcode_binary);
+                const verified_ctrl = cloudflare_auth.verifyAuthProofForTest(
+                    pbuf[0..fr_ctrl.len],
+                    exp_path,
+                    exp_authority,
+                    .control,
+                    exp_host,
+                    ch_ctrl,
+                    dl_ms,
+                    @splat(0),
+                ) catch unreachable;
+                std.debug.assert(verified_ctrl.eql(exp_host));
+
+                var hello_buf: [relay_control.hello_frame_bytes]u8 = undefined;
+                const hello_msg = relay_control.encodeHello(&hello_buf, .{
+                    .flags = relay_control.cap_required_f2,
+                    .max_contacts = 64,
+                    .binding_nonce = exp_nonce,
+                }) catch unreachable;
+                var fbuf: [128]u8 = undefined;
+                mockTlsWrite(ctrl.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, hello_msg)) catch unreachable;
+
+                // Managed listener data socket
+                var data = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, null) catch unreachable;
+                defer data.deinit(my_io);
+                std.debug.assert(std.mem.eql(u8, data.requestPath().?, exp_path));
+                std.debug.assert(std.mem.eql(u8, data.headerValue(ws.role_header).?, "listener"));
+                std.debug.assert(std.mem.eql(u8, data.headerValue(relay_control.control_bind_header).?, exp_nonce_hex));
+
+                const ch_data: [32]u8 = @splat(0xA2);
+                sendCfChallenge(data.ssl, ch_data, dl_ms) catch unreachable;
+                const fr_data = readMaskedClientWsFrame(data.ssl, &pbuf) catch unreachable;
+                std.debug.assert(fr_data.opcode == ws.opcode_binary);
+                const verified_data = cloudflare_auth.verifyAuthProofForTest(
+                    pbuf[0..fr_data.len],
+                    exp_path,
+                    exp_authority,
+                    .managed_listener,
+                    exp_host,
+                    ch_data,
+                    dl_ms,
+                    exp_nonce,
+                ) catch unreachable;
+                std.debug.assert(verified_data.eql(exp_host));
+
+                var reg_msg: [9]u8 = @splat(0);
+                reg_msg[0] = ws.frame_registered;
+                mockTlsWrite(data.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg_msg)) catch unreachable;
+
+                var bound_buf: [relay_control.bound_frame_bytes]u8 = undefined;
+                const bound_msg = relay_control.encodeBound(&bound_buf, 777) catch unreachable;
+                mockTlsWrite(ctrl.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, bound_msg)) catch unreachable;
+            }
+        }.run, .{ &tcp_srv, io, sctx, expected_path, expected_authority, host_peer, bind_nonce, nonce_hex, deadline_ms });
+
+        const pair = try Client.openManagedHostPairCancelablePinned(
+            alloc,
+            io,
+            .{
+                .address = srv_addr,
+                .server_name = "LocalHost",
+                .ca_file = ca_path_z,
+                .backend = .cloudflare,
+                .timeout_ms = 3000,
+            },
+            &host_bundle,
+            null,
+            null,
+            null,
+        );
+        defer pair.control.close();
+        defer pair.data.close();
+
+        try std.testing.expectEqual(@as(u64, 777), pair.bound_lease_id);
+        try std.testing.expectEqual(@as(u32, 64), pair.max_contacts);
+        try std.testing.expect(pair.supports_invites);
+        try std.testing.expectEqual(@as(u64, 0), pair.data.routeId());
+        // Verify single-use binding nonce was wiped from control_hello after binding.
+        try std.testing.expect(relay_control.isAllZero32(pair.control.control_hello.?.binding_nonce));
+        try g.await(io);
+    }
+
+    // --- 2. Scoped dialer (role=1) & Invite dialer (role=3) ---
+    {
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(
+                srv: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                exp_path: []const u8,
+                exp_authority: []const u8,
+                exp_host: PeerId,
+                exp_host_hex: []const u8,
+                exp_dialer: PeerId,
+                exp_claim_hex: []const u8,
+                exp_claim_hash: [32]u8,
+                dl_ms: u64,
+            ) void {
+                // Scoped dialer
+                {
+                    var d = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, exp_host_hex) catch unreachable;
+                    defer d.deinit(my_io);
+                    std.debug.assert(std.mem.eql(u8, d.requestPath().?, exp_path));
+                    std.debug.assert(std.mem.eql(u8, d.headerValue(ws.role_header).?, "dialer"));
+                    std.debug.assert(std.mem.eql(u8, d.headerValue(relay_control.target_header).?, exp_host_hex));
+                    std.debug.assert(d.headerValue(relay_control.invite_claim_header) == null);
+
+                    const ch: [32]u8 = @splat(0xB1);
+                    sendCfChallenge(d.ssl, ch, dl_ms) catch unreachable;
+                    var pbuf: [256]u8 = undefined;
+                    const fr = readMaskedClientWsFrame(d.ssl, &pbuf) catch unreachable;
+                    const verified = cloudflare_auth.verifyAuthProofForTest(
+                        pbuf[0..fr.len],
+                        exp_path,
+                        exp_authority,
+                        .scoped_dialer,
+                        exp_host,
+                        ch,
+                        dl_ms,
+                        @splat(0),
+                    ) catch unreachable;
+                    std.debug.assert(verified.eql(exp_dialer));
+
+                    var reg_msg: [9]u8 = undefined;
+                    reg_msg[0] = ws.frame_registered;
+                    std.mem.writeInt(u64, reg_msg[1..9], 19, .big);
+                    var fbuf: [64]u8 = undefined;
+                    mockTlsWrite(d.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg_msg)) catch unreachable;
+                }
+                // Invite dialer
+                {
+                    var inv = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, exp_host_hex) catch unreachable;
+                    defer inv.deinit(my_io);
+                    std.debug.assert(std.mem.eql(u8, inv.requestPath().?, exp_path));
+                    std.debug.assert(std.mem.eql(u8, inv.headerValue(ws.role_header).?, "dialer"));
+                    std.debug.assert(std.mem.eql(u8, inv.headerValue(relay_control.target_header).?, exp_host_hex));
+                    std.debug.assert(std.mem.eql(u8, inv.headerValue(relay_control.invite_claim_header).?, exp_claim_hex));
+
+                    const ch: [32]u8 = @splat(0xB2);
+                    sendCfChallenge(inv.ssl, ch, dl_ms) catch unreachable;
+                    var pbuf: [256]u8 = undefined;
+                    const fr = readMaskedClientWsFrame(inv.ssl, &pbuf) catch unreachable;
+                    const verified = cloudflare_auth.verifyAuthProofForTest(
+                        pbuf[0..fr.len],
+                        exp_path,
+                        exp_authority,
+                        .invite_dialer,
+                        exp_host,
+                        ch,
+                        dl_ms,
+                        exp_claim_hash,
+                    ) catch unreachable;
+                    std.debug.assert(verified.eql(exp_dialer));
+
+                    var reg_msg: [9]u8 = undefined;
+                    reg_msg[0] = ws.frame_registered;
+                    std.mem.writeInt(u64, reg_msg[1..9], ws.route_id_invite_flag | 23, .big);
+                    var fbuf: [64]u8 = undefined;
+                    mockTlsWrite(inv.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg_msg)) catch unreachable;
+                }
+            }
+        }.run, .{ &tcp_srv, io, sctx, expected_path, expected_authority, host_peer, host_hex, dialer_peer, claim_hex, claim_hash, deadline_ms });
+
+        const scoped = try Client.openWithModeCancelablePinned(
+            alloc,
+            io,
+            .{
+                .address = srv_addr,
+                .server_name = "LocalHost",
+                .ca_file = ca_path_z,
+                .backend = .cloudflare,
+                .timeout_ms = 3000,
+            },
+            &dialer_bundle,
+            null,
+            null,
+            null,
+            .{ .scoped_dialer = host_peer },
+            null,
+        );
+        defer scoped.close();
+        try std.testing.expectEqual(@as(u64, 19), scoped.routeId());
+
+        const invite = try Client.openWithModeCancelablePinned(
+            alloc,
+            io,
+            .{
+                .address = srv_addr,
+                .server_name = "LocalHost",
+                .ca_file = ca_path_z,
+                .backend = .cloudflare,
+                .timeout_ms = 3000,
+            },
+            &dialer_bundle,
+            null,
+            null,
+            null,
+            .{ .invite_dialer = .{ .target = host_peer, .claim_secret = claim_secret } },
+            null,
+        );
+        defer invite.close();
+        try std.testing.expectEqual(ws.route_id_invite_flag | 23, invite.routeId());
+        try std.testing.expect(relay_control.isAllZero32(invite.mode.invite_dialer.claim_secret));
+        try g.await(io);
+    }
+}
+
+test "relay_client: cloudflare backend rejection paths (static, custom path, missing scope, expired 0x81, 0x84 codes)" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var srv_cert = try MockServerCert.create("DNS:localhost,IP:127.0.0.1");
+    defer srv_cert.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ca_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const suffix = "/cf-neg-ca.pem";
+    const tmp_path_len = try tmp.dir.realPath(io, ca_path_buf[0 .. ca_path_buf.len - suffix.len - 1]);
+    @memcpy(ca_path_buf[tmp_path_len .. tmp_path_len + suffix.len], suffix);
+    ca_path_buf[tmp_path_len + suffix.len] = 0;
+    const ca_path_z: [:0]const u8 = ca_path_buf[0 .. tmp_path_len + suffix.len :0];
+    try srv_cert.writePemTo(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    _ = c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION);
+    _ = c.SSL_CTX_use_certificate(sctx, srv_cert.cert);
+    _ = c.SSL_CTX_use_PrivateKey(sctx, srv_cert.pkey);
+    c.SSL_CTX_set_verify(sctx, c.SSL_VERIFY_NONE, null);
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+
+    const host_id = try identity.Identity.fromSeed(@splat(0x43));
+    const dev_id = try identity.Identity.fromSeed(@splat(0x44));
+    var dev_bundle = try openssl.createSelfSignedCert(dev_id, .{});
+    defer dev_bundle.deinit();
+    const host_peer = host_id.peerId();
+    var host_hex_buf: [64]u8 = undefined;
+    const host_hex = relay_control.formatHex32Lower(host_peer.bytes, &host_hex_buf);
+
+    // 1. Pre-connect config rejections (zero TCP connect!)
+    try std.testing.expectError(error.UnsupportedCapability, Client.open(alloc, io, .{
+        .address = srv_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .role = .listener,
+        .backend = .cloudflare,
+    }, &dev_bundle));
+    try std.testing.expectError(error.InvalidConfig, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        .{
+            .address = srv_addr,
+            .server_name = "localhost",
+            .ca_file = ca_path_z,
+            .path = "/custom-path",
+            .backend = .cloudflare,
+        },
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .scoped_dialer = host_peer },
+        null,
+    ));
+
+    const now_unix_ms: u64 = @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+    const future_dl_ms: u64 = now_unix_ms + 30_000;
+    const past_dl_ms: u64 = now_unix_ms - 5_000;
+
+    var client_sent_proof_on_expired = std.atomic.Value(bool).init(false);
+
+    var g: std.Io.Group = .init;
+    try g.concurrent(io, struct {
+        fn run(
+            srv: *std.Io.net.Server,
+            my_io: std.Io,
+            ctx: *c.SSL_CTX,
+            h_hex: []const u8,
+            fut_dl: u64,
+            exp_dl: u64,
+            saw_proof_expired: *std.atomic.Value(bool),
+        ) void {
+            // Case A: Missing X-Octoii-Relay-Scope on dialer 101 -> UnsupportedCapability
+            {
+                var c1 = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, null) catch unreachable;
+                c1.deinit(my_io);
+            }
+            // Case B: Expired 0x81 challenge -> client must reject without sending 0x82!
+            {
+                var c2 = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer c2.deinit(my_io);
+                sendCfChallenge(c2.ssl, @splat(0xC1), exp_dl) catch unreachable;
+                var tmp_buf: [64]u8 = undefined;
+                var r: usize = 0;
+                if (c.SSL_read_ex(c2.ssl, &tmp_buf, tmp_buf.len, &r) == 1 and r > 0) {
+                    saw_proof_expired.store(true, .release);
+                }
+            }
+            // Case C: Malformed 0x81 (all-zero challenge) -> ProtocolError
+            {
+                var c3 = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer c3.deinit(my_io);
+                sendCfChallenge(c3.ssl, @splat(0), fut_dl) catch unreachable;
+            }
+            // Cases D-G: Post-0x82 0x84 error codes (403, 409, 501, 503) on data registration
+            const codes = [_]u16{ 403, 409, 501, 503 };
+            for (codes) |code| {
+                var cx = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer cx.deinit(my_io);
+                sendCfChallenge(cx.ssl, @splat(0xC2), fut_dl) catch unreachable;
+                var pbuf: [256]u8 = undefined;
+                _ = readMaskedClientWsFrame(cx.ssl, &pbuf) catch unreachable;
+                sendCfRegError(cx.ssl, code) catch unreachable;
+            }
+            // Case H: Post-0x82 0x84 (409) on control channel before 0x10 CTRL_HELLO
+            {
+                var cc = acceptCfMockUpgrade(srv, my_io, ctx, relay_control.control_subprotocol, null) catch unreachable;
+                defer cc.deinit(my_io);
+                sendCfChallenge(cc.ssl, @splat(0xC3), fut_dl) catch unreachable;
+                var pbuf: [256]u8 = undefined;
+                _ = readMaskedClientWsFrame(cc.ssl, &pbuf) catch unreachable;
+                sendCfRegError(cc.ssl, 409) catch unreachable;
+            }
+            // Case I: Pre-0x81 0x84 (503) directly after 101
+            {
+                var ci = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer ci.deinit(my_io);
+                sendCfRegError(ci.ssl, 503) catch unreachable;
+            }
+        }
+    }.run, .{ &tcp_srv, io, sctx, host_hex, future_dl_ms, past_dl_ms, &client_sent_proof_on_expired });
+
+    const base_cfg = Config{
+        .address = srv_addr,
+        .server_name = "localhost",
+        .ca_file = ca_path_z,
+        .backend = .cloudflare,
+        .timeout_ms = 3000,
+    };
+
+    try std.testing.expectError(error.UnsupportedCapability, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        base_cfg,
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .scoped_dialer = host_peer },
+        null,
+    ));
+    try std.testing.expectError(error.DeadlineExceeded, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        base_cfg,
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .scoped_dialer = host_peer },
+        null,
+    ));
+    try std.testing.expectError(error.ProtocolError, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        base_cfg,
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .scoped_dialer = host_peer },
+        null,
+    ));
+
+    const expected_errs = [_]anyerror{
+        error.Unauthorized,
+        error.DuplicateRegistration,
+        error.UnsupportedCapability,
+        error.RelayUnavailable,
+    };
+    for (expected_errs) |exp_err| {
+        try std.testing.expectError(exp_err, Client.openWithModeCancelablePinned(
+            alloc,
+            io,
+            base_cfg,
+            &dev_bundle,
+            null,
+            null,
+            null,
+            .{ .scoped_dialer = host_peer },
+            null,
+        ));
+    }
+
+    try std.testing.expectError(error.DuplicateRegistration, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        base_cfg,
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .control = {} },
+        null,
+    ));
+    try std.testing.expectError(error.RelayUnavailable, Client.openWithModeCancelablePinned(
+        alloc,
+        io,
+        base_cfg,
+        &dev_bundle,
+        null,
+        null,
+        null,
+        .{ .scoped_dialer = host_peer },
+        null,
+    ));
+
+    try g.await(io);
+    try std.testing.expect(!client_sent_proof_on_expired.load(.acquire));
+}
+
+test "relay_client: cloudflare non-blocking 0x83 credit coalescing, probe flush offset protection, and standalone non-regression" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var srv_cert = try MockServerCert.create("DNS:localhost,IP:127.0.0.1");
+    defer srv_cert.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ca_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const suffix = "/cf-credit-ca.pem";
+    const tmp_path_len = try tmp.dir.realPath(io, ca_path_buf[0 .. ca_path_buf.len - suffix.len - 1]);
+    @memcpy(ca_path_buf[tmp_path_len .. tmp_path_len + suffix.len], suffix);
+    ca_path_buf[tmp_path_len + suffix.len] = 0;
+    const ca_path_z: [:0]const u8 = ca_path_buf[0 .. tmp_path_len + suffix.len :0];
+    try srv_cert.writePemTo(ca_path_z);
+
+    const sctx = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.OpenSslError;
+    defer c.SSL_CTX_free(sctx);
+    _ = c.SSL_CTX_set_min_proto_version(sctx, c.TLS1_3_VERSION);
+    _ = c.SSL_CTX_use_certificate(sctx, srv_cert.cert);
+    _ = c.SSL_CTX_use_PrivateKey(sctx, srv_cert.pkey);
+    c.SSL_CTX_set_verify(sctx, c.SSL_VERIFY_NONE, null);
+
+    var tcp_srv = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer tcp_srv.deinit(io);
+    const srv_addr = tcp_srv.socket.address;
+
+    const host_id = try identity.Identity.fromSeed(@splat(0x45));
+    const dev_id = try identity.Identity.fromSeed(@splat(0x46));
+    var dev_bundle = try openssl.createSelfSignedCert(dev_id, .{});
+    defer dev_bundle.deinit();
+    const host_peer = host_id.peerId();
+    var host_hex_buf: [64]u8 = undefined;
+    const host_hex = relay_control.formatHex32Lower(host_peer.bytes, &host_hex_buf);
+
+    const now_unix_ms: u64 = @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+    const future_dl_ms: u64 = now_unix_ms + 30_000;
+
+    // --- Part A: Cloudflare mode coalesced 0x83 + probe flush offset under backpressure ---
+    {
+        var send_batch2_ev: std.Io.Event = .unset;
+        var credit1 = std.atomic.Value(u64).init(0);
+        var credit2 = std.atomic.Value(u64).init(0);
+        var saw_probe_before_credit2 = std.atomic.Value(bool).init(false);
+
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(
+                srv: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                h_peer: PeerId,
+                h_hex: []const u8,
+                dl_ms: u64,
+                batch2_ev: *std.Io.Event,
+                c1_out: *std.atomic.Value(u64),
+                c2_out: *std.atomic.Value(u64),
+                probe_ok_out: *std.atomic.Value(bool),
+            ) void {
+                var conn = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer conn.deinit(my_io);
+                sendCfChallenge(conn.ssl, @splat(0xD1), dl_ms) catch unreachable;
+                var pbuf: [512]u8 = undefined;
+                _ = readMaskedClientWsFrame(conn.ssl, &pbuf) catch unreachable;
+
+                var reg_msg: [9]u8 = undefined;
+                reg_msg[0] = ws.frame_registered;
+                std.mem.writeInt(u64, reg_msg[1..9], 5, .big);
+                var fbuf: [512]u8 = undefined;
+                mockTlsWrite(conn.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg_msg)) catch unreachable;
+
+                // Batch 1: 3 DELIVER frames (payloads 17 + 29 + 54 = 100 bytes, excluding 41B headers!)
+                const batch1_lens = [_]usize{ 17, 29, 54 };
+                for (batch1_lens) |plen| {
+                    var del: [41 + 64]u8 = @splat(0x55);
+                    del[0] = ws.frame_deliver;
+                    @memcpy(del[1..33], &h_peer.bytes);
+                    std.mem.writeInt(u64, del[33..41], 0, .big);
+                    mockTlsWrite(conn.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, del[0 .. 41 + plen])) catch unreachable;
+                }
+
+                // Server must receive ONE coalesced 0x83 with cumulative payload = 100.
+                const fr1 = readMaskedClientWsFrame(conn.ssl, &pbuf) catch unreachable;
+                std.debug.assert(fr1.opcode == ws.opcode_binary);
+                const val1 = cloudflare_auth.decodeDeliverCredit(pbuf[0..fr1.len]) catch unreachable;
+                c1_out.store(val1, .release);
+
+                // Wait until client has queued a backpressured probe, then send Batch 2 (40 + 60 = 100B).
+                batch2_ev.waitUncancelable(my_io);
+                const batch2_lens = [_]usize{ 40, 60 };
+                for (batch2_lens) |plen| {
+                    var del: [41 + 64]u8 = @splat(0x66);
+                    del[0] = ws.frame_deliver;
+                    @memcpy(del[1..33], &h_peer.bytes);
+                    std.mem.writeInt(u64, del[33..41], 0, .big);
+                    mockTlsWrite(conn.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, del[0 .. 41 + plen])) catch unreachable;
+                }
+
+                // Server must receive the 0x02 probe frame FIRST, then ONE coalesced 0x83 with cumulative = 200!
+                const fr_probe = readMaskedClientWsFrame(conn.ssl, &pbuf) catch unreachable;
+                if (fr_probe.opcode == ws.opcode_binary and fr_probe.len > 41 and pbuf[0] == ws.frame_send) {
+                    probe_ok_out.store(std.mem.eql(u8, pbuf[41..fr_probe.len], "PROBE-PAYLOAD"), .release);
+                }
+                const fr2 = readMaskedClientWsFrame(conn.ssl, &pbuf) catch unreachable;
+                std.debug.assert(fr2.opcode == ws.opcode_binary);
+                const val2 = cloudflare_auth.decodeDeliverCredit(pbuf[0..fr2.len]) catch unreachable;
+                c2_out.store(val2, .release);
+            }
+        }.run, .{ &tcp_srv, io, sctx, host_peer, host_hex, future_dl_ms, &send_batch2_ev, &credit1, &credit2, &saw_probe_before_credit2 });
+
+        const cli = try Client.openWithModeCancelablePinned(
+            alloc,
+            io,
+            .{
+                .address = srv_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                .backend = .cloudflare,
+                .timeout_ms = 3000,
+            },
+            &dev_bundle,
+            null,
+            null,
+            null,
+            .{ .scoped_dialer = host_peer },
+            null,
+        );
+        defer cli.close();
+        cli.prepareNonBlockForReactor();
+
+        var wsig = try wake.WakeSignal.init();
+        defer wsig.deinit();
+
+        // Drain all 3 DELIVER frames of Batch 1 without calling flushTxNonBlock yet -> coalesced!
+        var got_batch1: usize = 0;
+        var sum_batch1: usize = 0;
+        const dl1 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (got_batch1 < 3) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
+            const wait_ms: ?u32 = if (cli.hasBufferedInput()) 0 else 50;
+            const out = wsig.waitSocket(io, cli.socketHandle(), true, false, wait_ms);
+            if (!out.socket_readable and !cli.hasBufferedInput()) continue;
+            switch (try cli.stepRecvNonBlock(out.socket_readable)) {
+                .event => |ev| {
+                    got_batch1 += 1;
+                    sum_batch1 += ev.packet.data.len;
+                },
+                .need_more => {},
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 100), sum_batch1);
+        try std.testing.expect(cli.cfNeedsCreditFlush());
+        try std.testing.expect(cli.wantsWrite());
+        // No 0x83 prematurely emitted mid-batch!
+        try std.testing.expectEqual(@as(u64, 0), cli.cf_acked_payload_bytes);
+
+        // Single flush emits ONE coalesced 0x83 with cumulative = 100.
+        while (cli.wantsWrite()) {
+            _ = try cli.flushTxNonBlock();
+        }
+        try std.testing.expect(!cli.cfNeedsCreditFlush());
+        try std.testing.expectEqual(@as(u64, 100), cli.cf_acked_payload_bytes);
+
+        // Now throttle TCP TX to 8 bytes and queue a probe frame -> exact probe_end_offset!
+        cli.test_tx_byte_budget.store(8, .release);
+        const probe_end_offset = try cli.queueSendToRouteNonBlock(host_peer, 0, "PROBE-PAYLOAD");
+        try std.testing.expect(cli.txTcpBytesSent() < probe_end_offset);
+        try std.testing.expect(cli.txPendingBytes() > 0);
+        const probe_remaining_bytes: usize = @intCast(probe_end_offset - cli.txTcpBytesSent());
+        try std.testing.expectEqual(probe_remaining_bytes, cli.txPendingBytes());
+
+        // Trigger Batch 2 (40 + 60 = 100B) while probe is stalled under TCP backpressure.
+        send_batch2_ev.set(io);
+        var got_batch2: usize = 0;
+        const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        while (got_batch2 < 2) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
+            const wait_ms: ?u32 = if (cli.hasBufferedInput()) 0 else 50;
+            const out = wsig.waitSocket(io, cli.socketHandle(), true, false, wait_ms);
+            if (!out.socket_readable and !cli.hasBufferedInput()) continue;
+            switch (try cli.stepRecvNonBlock(out.socket_readable)) {
+                .event => got_batch2 += 1,
+                .need_more => {},
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(u64, 200), cli.cf_consumed_payload_bytes);
+        // Flushing while budget=0 MUST NOT mutate wbio or touch probe_end_offset!
+        try std.testing.expect(!try cli.flushTxNonBlock());
+        try std.testing.expectEqual(@as(u64, 100), cli.cf_acked_payload_bytes);
+        try std.testing.expectEqual(probe_remaining_bytes, cli.txPendingBytes());
+
+        // Grant ONLY the exact remaining bytes for the probe: probe finishes at exact probe_end_offset,
+        // and coalesced 0x83 stages immediately after without shifting probe_end_offset!
+        cli.test_tx_byte_budget.store(@intCast(probe_remaining_bytes), .release);
+        try std.testing.expect(try cli.flushTxNonBlock());
+        try std.testing.expectEqual(probe_end_offset, cli.txTcpBytesSent());
+        // 0x83 was now staged cleanly (budget hit 0), ready to drain once writable!
+        try std.testing.expectEqual(@as(u64, 200), cli.cf_acked_payload_bytes);
+        try std.testing.expect(cli.wantsWrite());
+
+        // Uncap TCP TX and drain the coalesced 0x83.
+        cli.test_tx_byte_budget.store(-1, .release);
+        while (cli.wantsWrite()) {
+            _ = try cli.flushTxNonBlock();
+        }
+        try g.await(io);
+        try std.testing.expectEqual(@as(u64, 100), credit1.load(.acquire));
+        try std.testing.expect(saw_probe_before_credit2.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 200), credit2.load(.acquire));
+    }
+
+    // --- Part B: Default .standalone emits ZERO 0x83 frames (Go standalone non-regression) ---
+    {
+        var first_client_opcode = std.atomic.Value(u8).init(0);
+        var g: std.Io.Group = .init;
+        try g.concurrent(io, struct {
+            fn run(
+                srv: *std.Io.net.Server,
+                my_io: std.Io,
+                ctx: *c.SSL_CTX,
+                h_peer: PeerId,
+                h_hex: []const u8,
+                first_op_out: *std.atomic.Value(u8),
+            ) void {
+                var conn = acceptCfMockUpgrade(srv, my_io, ctx, ws.subprotocol, h_hex) catch unreachable;
+                defer conn.deinit(my_io);
+                // Standalone: immediate 0x01 REGISTERED without 0x81!
+                var reg_msg: [9]u8 = undefined;
+                reg_msg[0] = ws.frame_registered;
+                std.mem.writeInt(u64, reg_msg[1..9], 3, .big);
+                var fbuf: [256]u8 = undefined;
+                mockTlsWrite(conn.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &reg_msg)) catch unreachable;
+
+                // Send a 0x03 DELIVER frame.
+                var del: [41 + 12]u8 = @splat(0x77);
+                del[0] = ws.frame_deliver;
+                @memcpy(del[1..33], &h_peer.bytes);
+                std.mem.writeInt(u64, del[33..41], 0, .big);
+                mockTlsWrite(conn.ssl, buildMockServerWsFrame(&fbuf, true, ws.opcode_binary, &del)) catch unreachable;
+
+                // First frame received from standalone client MUST be 0x02 SEND, NEVER 0x83!
+                var pbuf: [256]u8 = undefined;
+                const fr = readMaskedClientWsFrame(conn.ssl, &pbuf) catch unreachable;
+                if (fr.len > 0) first_op_out.store(pbuf[0], .release);
+            }
+        }.run, .{ &tcp_srv, io, sctx, host_peer, host_hex, &first_client_opcode });
+
+        const cli = try Client.openWithModeCancelablePinned(
+            alloc,
+            io,
+            .{
+                .address = srv_addr,
+                .server_name = "localhost",
+                .ca_file = ca_path_z,
+                // default backend == .standalone
+                .timeout_ms = 3000,
+            },
+            &dev_bundle,
+            null,
+            null,
+            null,
+            .{ .scoped_dialer = host_peer },
+            null,
+        );
+        defer cli.close();
+        try std.testing.expectEqual(Backend.standalone, cli.backend);
+
+        const ev = (try cli.poll(2000)).?;
+        try std.testing.expectEqual(@as(usize, 12), ev.packet.data.len);
+        try std.testing.expect(!cli.cfNeedsCreditFlush());
+        try std.testing.expect(!cli.wantsWrite());
+        try cli.send(host_peer, "STANDALONE-OK");
+
+        try g.await(io);
+        try std.testing.expectEqual(@as(u8, ws.frame_send), first_client_opcode.load(.acquire));
+    }
+}
