@@ -256,6 +256,13 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
         var sc = try acc_fut.await(io);
         defer sc.close();
 
+        // The listener learns the remote tuple from the first authenticated request.
+        var server_events: [1]net.EndpointEvent = undefined;
+        const early = try srv_on.submitProbeConnection(&sc, .{});
+        _ = try drainUntilCount(io, &srv_on, &srv_on_wf, &server_events, 1, 3000);
+        const early_result = findOpResult(&server_events, early) orelse return error.UnexpectedOpId;
+        try std.testing.expect(early_result == .connection_probed and early_result.connection_probed.outcome == .local_send_failed);
+
         const op = try cli.submitProbeConnection(&cc, .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
         var evs: [4]net.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 1), try drainUntilCount(io, &cli, &wf, &evs, 1, 3000));
@@ -263,6 +270,11 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
         try std.testing.expect(res == .connection_probed and res.connection_probed.outcome == .reachable);
         try std.testing.expect(res.connection_probed.rtt_ns != null);
         try std.testing.expectEqual(@as(usize, 0), cli.budgetSnapshot().active_timers);
+
+        const reverse = try srv_on.submitProbeConnection(&sc, .{});
+        _ = try drainUntilCount(io, &srv_on, &srv_on_wf, &server_events, 1, 3000);
+        const reverse_result = findOpResult(&server_events, reverse) orelse return error.UnexpectedOpId;
+        try std.testing.expect(reverse_result == .connection_probed and reverse_result.connection_probed.outcome == .reachable);
 
         // Idle check: after probe completes, zero timers and zero added idle wakes.
         net.unstable_diagnostics.resetScheduleStats(&cli);
