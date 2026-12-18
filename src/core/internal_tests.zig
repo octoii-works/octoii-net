@@ -8562,20 +8562,27 @@ test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra w
         .identity = try Identity.fromSeed(@splat(0xE1)),
         .listen_address = .{ .ip4 = .loopback(0) },
     });
-    defer srv.deinit();
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
     try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
 
     var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0xE2)),
     });
-    defer cli.deinit();
-    try cli.setHostWaker(null);
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wc_cli = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wc_cli, .wake_fn = TestWakeGate.wake });
 
     const silent_sink = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer silent_sink.close(io);
 
     // 1. Async concurrent racing: Candidate 0 is a blackholed non-expiring sink (timeout=5000ms),
-    //    Candidate 1 is the live server -> wins in < 1000ms on the single Reactor with ZERO extra worker threads,
+    //    Candidate 1 is the live server -> wins in < 1500ms on the single Reactor with ZERO extra worker threads,
     //    cleans up loser handshake slot cleanly, and NEVER writes peer enrollment!
     var pa_race = PeerAddress.fromPeerId(srv.peerId());
     try pa_race.addDirect(silent_sink.address, null);
@@ -8583,24 +8590,12 @@ test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra w
 
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     const op_race = try cli.submitConnectAddress(pa_race, alpn, .{ .timeout_ms = 5000 });
-    var ev_buf: [8]endpoint.EndpointEvent = undefined;
     var won_conn: ?Connection = null;
     defer if (won_conn) |*c_h| c_h.close();
-    const wait_dl = t0 + 2 * std.time.ns_per_s;
-    while (won_conn == null) {
-        const dr = cli.drainEvents(&ev_buf);
-        for (ev_buf[0..dr.count]) |ev| {
-            if (ev.op_completed.op_id.eql(op_race)) {
-                switch (ev.op_completed.result) {
-                    .connected => |cn| won_conn = cn,
-                    else => return error.ExpectedConcurrentRaceWinner,
-                }
-            }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+    const race_res = try wc_cli.awaitOp(&cli, op_race, 2000);
+    switch (race_res) {
+        .connected => |cn| won_conn = cn,
+        else => return error.ExpectedConcurrentRaceWinner,
     }
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 1500);
@@ -8628,64 +8623,159 @@ test "E1: shared DialMachine sync/async parity (concurrent racing with 0 extra w
         .candidates = &hi_cands,
         .timeout_ms = 1000,
     });
-    var hi_err: ?anyerror = null;
-    const hi_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (hi_err == null) {
-        const dr = cli.drainEvents(&ev_buf);
-        for (ev_buf[0..dr.count]) |ev| {
-            if (ev.op_completed.op_id.eql(op_hi)) {
-                switch (ev.op_completed.result) {
-                    .err => |e| hi_err = e,
-                    .connected => |cn| {
-                        var cc = cn;
-                        cc.close();
-                        return error.UnexpectedConnected;
-                    },
-                    else => return error.UnexpectedEvent,
-                }
-            }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= hi_dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+    const hi_res = try wc_cli.awaitOp(&cli, op_hi, 2000);
+    switch (hi_res) {
+        .err => |e| try std.testing.expectEqual(@as(anyerror, error.IdentityMismatch), e),
+        .connected => |cn| {
+            var cc = cn;
+            cc.close();
+            return error.UnexpectedConnected;
+        },
+        else => return error.UnexpectedEvent,
     }
-    try std.testing.expectEqual(@as(?anyerror, error.IdentityMismatch), hi_err);
     // Explicit `opts.candidates` override MUST NOT enroll `wrong_peer`.
     try std.testing.expectError(error.NoRoute, cli.connectWithOptions(wrong_peer, alpn, .{ .timeout_ms = 300 }));
 
-    // 3. Revocation priority over deadline: dial to silent sink with short timeout while peer
-    //    is revoked before completion -> MUST return `PeerRevoked` (even if deadline elapses concurrently!).
-    const rev_peer = (try Identity.fromSeed(@splat(0xEA))).peerId();
-    var pa_rev = PeerAddress.fromPeerId(rev_peer);
-    try pa_rev.addDirect(silent_sink.address, null);
-    const op_rev = try cli.submitConnectAddress(pa_rev, alpn, .{ .timeout_ms = 80 });
-    try io.sleep(.fromMilliseconds(15), .awake);
-    try cli.revokePeer(rev_peer);
-    var rev_err: ?anyerror = null;
-    const rev_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (rev_err == null) {
-        const dr = cli.drainEvents(&ev_buf);
-        for (ev_buf[0..dr.count]) |ev| {
-            if (ev.op_completed.op_id.eql(op_rev)) {
-                switch (ev.op_completed.result) {
-                    .err => |e| rev_err = e,
-                    .connected => |cn| {
-                        var cc = cn;
-                        cc.close();
-                        return error.UnexpectedConnected;
-                    },
-                    else => return error.UnexpectedEvent,
-                }
-            }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= rev_dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+    const cli_st = cli.state.?;
+    const cli_as = cli_st.async_state_atomic.load(.acquire).?;
+    var stray_evs: [8]endpoint.EndpointEvent = undefined;
+
+    // 3A. In-flight revocation BEFORE deadline settles: wait causally via Reactor full-turn
+    //     barrier until the handshake is actively registered (`active_handshakes == 1`), then
+    //     revoke -> MUST settle exact-once `PeerRevoked` with 0 leaked handshakes!
+    {
+        const rev_peer_a = (try Identity.fromSeed(@splat(0xEA))).peerId();
+        var pa_rev_a = PeerAddress.fromPeerId(rev_peer_a);
+        try pa_rev_a.addDirect(silent_sink.address, null);
+        const op_rev_a = try cli.submitConnectAddress(pa_rev_a, alpn, .{ .timeout_ms = 3000 });
+        try testReactorFullTurnBarrier(cli_st);
+        try std.testing.expectEqual(@as(u32, 1), cli.budgetSnapshot().active_handshakes);
+
+        try cli.revokePeer(rev_peer_a);
+        const r_a = try wc_cli.awaitOp(&cli, op_rev_a, 2000);
+        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_a));
+        try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), r_a.err);
+        try testReactorFullTurnBarrier(cli_st);
+        try std.testing.expectEqual(@as(usize, 0), cli.drainEvents(&stray_evs).count);
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
     }
-    try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), rev_err);
-    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+
+    // 3B. Timeout ALREADY settled BEFORE late revocation: dial expires first with `DeadlineExceeded`,
+    //     then subsequent `revokePeer` MUST NOT emit any duplicate event or leak handshakes.
+    {
+        const rev_peer_b = (try Identity.fromSeed(@splat(0xEB))).peerId();
+        var pa_rev_b = PeerAddress.fromPeerId(rev_peer_b);
+        try pa_rev_b.addDirect(silent_sink.address, null);
+        const op_rev_b = try cli.submitConnectAddress(pa_rev_b, alpn, .{ .timeout_ms = 20 });
+        const r_b = try wc_cli.awaitOp(&cli, op_rev_b, 2000);
+        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_b));
+        try std.testing.expectEqual(@as(anyerror, error.DeadlineExceeded), r_b.err);
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+
+        try cli.revokePeer(rev_peer_b);
+        try testReactorFullTurnBarrier(cli_st);
+        try std.testing.expectEqual(@as(usize, 0), cli.drainEvents(&stray_evs).count);
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+    }
+
+    // 3C. Controlled same-decision-point interleaving (in-flight): pause async stepping while the
+    //     handshake is active (`active_handshakes == 1`), revoke the peer, and expire `deadline_ns`
+    //     on the single-writer Reactor so BOTH revocation AND `now_ns >= deadline_ns` are
+    //     simultaneously visible at the very same `stepOnReactor` decision point -> revocation MUST
+    //     win (`PeerRevoked`, NEVER `DeadlineExceeded`), with ZERO sleep and ZERO CI timing flakiness!
+    {
+        const rev_peer_c = (try Identity.fromSeed(@splat(0xEC))).peerId();
+        var pa_rev_c = PeerAddress.fromPeerId(rev_peer_c);
+        try pa_rev_c.addDirect(silent_sink.address, null);
+        const op_rev_c = try cli.submitConnectAddress(pa_rev_c, alpn, .{ .timeout_ms = 3000 });
+        try testReactorFullTurnBarrier(cli_st);
+        cli_as.test_pause_step.store(true, .release);
+        defer cli_as.test_pause_step.store(false, .release);
+        try testReactorFullTurnBarrier(cli_st);
+        // Causal check: handshake is still live & paused well before its 3s deadline.
+        try std.testing.expectEqual(@as(u32, 1), cli.budgetSnapshot().active_handshakes);
+
+        // Expire the op's deadline on the Reactor writer AND revoke the peer while stepping is paused.
+        const ExpireCmd = struct {
+            node: cmd.CmdNode,
+            as: *@TypeOf(cli_as.*),
+            op_idx: u16,
+            now_ns: i96,
+            fn exec(n: *cmd.CmdNode) void {
+                const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                const dm = self.as.ops[self.op_idx].dial_machine orelse return;
+                self.as.ops[self.op_idx].deadline_ns = self.now_ns;
+                dm.deadline_ns = self.now_ns;
+                dm.dm.deadline_ns = self.now_ns;
+            }
+        };
+        var exp_c = ExpireCmd{
+            .node = .{ .exec = ExpireCmd.exec },
+            .as = cli_as,
+            .op_idx = op_rev_c.index,
+            .now_ns = std.Io.Clock.awake.now(io).nanoseconds,
+        };
+        try std.testing.expect(cli_st.submitReactorCmd(&exp_c.node));
+        try cli.revokePeer(rev_peer_c);
+
+        // Release async stepping: BOTH revocation AND `now_ns >= deadline_ns` are visible simultaneously!
+        cli_as.test_pause_step.store(false, .release);
+        cli_st.reactor_wake.signal();
+
+        const r_c = try wc_cli.awaitOp(&cli, op_rev_c, 2000);
+        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_c));
+        try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), r_c.err);
+        try testReactorFullTurnBarrier(cli_st);
+        try std.testing.expectEqual(@as(usize, 0), cli.drainEvents(&stray_evs).count);
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+    }
+
+    // 3D. Controlled same-decision-point interleaving (pre-init): pause async stepping BEFORE submit,
+    //     submit, expire `deadline_ns` on Reactor writer, revoke peer, then release -> `initCandidates`
+    //     sees BOTH `isPeerOpRevokedLocked` AND `now_ns >= deadline_ns` -> MUST settle `PeerRevoked`!
+    {
+        const rev_peer_d = (try Identity.fromSeed(@splat(0xED))).peerId();
+        var pa_rev_d = PeerAddress.fromPeerId(rev_peer_d);
+        try pa_rev_d.addDirect(silent_sink.address, null);
+        cli_as.test_pause_step.store(true, .release);
+        defer cli_as.test_pause_step.store(false, .release);
+        try testReactorFullTurnBarrier(cli_st);
+
+        const op_rev_d = try cli.submitConnectAddress(pa_rev_d, alpn, .{ .timeout_ms = 3000 });
+        const ExpirePreCmd = struct {
+            node: cmd.CmdNode,
+            as: *@TypeOf(cli_as.*),
+            op_idx: u16,
+            now_ns: i96,
+            fn exec(n: *cmd.CmdNode) void {
+                const self: *@This() = @alignCast(@fieldParentPtr("node", n));
+                const dm = self.as.ops[self.op_idx].dial_machine orelse return;
+                self.as.ops[self.op_idx].deadline_ns = self.now_ns;
+                dm.deadline_ns = self.now_ns;
+            }
+        };
+        var exp_d = ExpirePreCmd{
+            .node = .{ .exec = ExpirePreCmd.exec },
+            .as = cli_as,
+            .op_idx = op_rev_d.index,
+            .now_ns = std.Io.Clock.awake.now(io).nanoseconds,
+        };
+        try std.testing.expect(cli_st.submitReactorCmd(&exp_d.node));
+        try cli.revokePeer(rev_peer_d);
+
+        cli_as.test_pause_step.store(false, .release);
+        cli_st.reactor_wake.signal();
+
+        const r_d = try wc_cli.awaitOp(&cli, op_rev_d, 2000);
+        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r_d));
+        try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), r_d.err);
+        try testReactorFullTurnBarrier(cli_st);
+        try std.testing.expectEqual(@as(usize, 0), cli.drainEvents(&stray_evs).count);
+        try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_handshakes);
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), cli.budgetSnapshot().active_workers);
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
 }
 
 test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial write stall, then half-timeout retries and reclaims dead peer" {

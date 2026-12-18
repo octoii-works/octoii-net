@@ -835,3 +835,108 @@ test "E1 DialMachine: resolveAddressPlan & checkRoutePolicy honor static Relay c
     out.clearRetainingCapacity();
     try std.testing.expectError(error.NoRoute, resolveAddressPlan(alloc, pa_ok, 1_700_000_060 * std.time.ns_per_s, 1000, relay_snap, &.{}, &out));
 }
+
+test "E1 DialMachine virtual clock: exact deadline (dl-1 vs dl) and same-instant dual orderings" {
+    const ns_ms = std.time.ns_per_ms;
+    const addr0 = std.Io.net.IpAddress{ .ip4 = .loopback(5001) };
+    const addr1 = std.Io.net.IpAddress{ .ip4 = .loopback(5002) };
+
+    // 1. Exact global deadline boundary: `dl - 1` keeps attempt live and permits winning;
+    //    exact `dl` rejects late success with `discard_late_success` + `DeadlineExceeded`.
+    {
+        const t0: i96 = 10_000 * ns_ms;
+        const dl: i96 = t0 + 80 * ns_ms;
+        const cands = [_]AddressCandidate{.{ .address = addr0, .expires_at_ns = null }};
+        var dm = DialMachine.init(cands.len, dl, 2, .any);
+        const s0 = dm.onStart(t0, &cands, .{});
+        const id0 = s0.actions()[0].start_attempt.attempt_id;
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(dl - 1, &cands, .{}).actions().len);
+        const win = dm.onAttemptSucceeded(id0, 0, dl - 1);
+        try std.testing.expectEqual(@as(usize, 1), win.actions().len);
+        try std.testing.expectEqual(id0, win.actions()[0].complete_winner.attempt_id);
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(dl, &cands, .{}).actions().len);
+    }
+    {
+        const t0: i96 = 10_000 * ns_ms;
+        const dl: i96 = t0 + 80 * ns_ms;
+        const cands = [_]AddressCandidate{.{ .address = addr0, .expires_at_ns = null }};
+        var dm = DialMachine.init(cands.len, dl, 2, .any);
+        const s0 = dm.onStart(t0, &cands, .{});
+        const id0 = s0.actions()[0].start_attempt.attempt_id;
+        const late = dm.onAttemptSucceeded(id0, 0, dl);
+        try std.testing.expectEqual(@as(usize, 2), late.actions().len);
+        try std.testing.expectEqual(id0, late.actions()[0].discard_late_success.attempt_id);
+        try std.testing.expectEqual(error.DeadlineExceeded, late.actions()[1].complete_failed.err);
+        try std.testing.expectEqual(@as(usize, 0), dm.onRevoke().actions().len);
+    }
+
+    // 2. Same-instant dual orderings at exact `now == dl`:
+    //    Order A: `onRevoke()` BEFORE `onTick(dl)` -> `PeerRevoked` exact-once, tick is no-op.
+    {
+        const t0: i96 = 20_000 * ns_ms;
+        const dl: i96 = t0 + 80 * ns_ms;
+        const cands = [_]AddressCandidate{.{ .address = addr0, .expires_at_ns = null }};
+        var dm = DialMachine.init(cands.len, dl, 2, .any);
+        const id0 = dm.onStart(t0, &cands, .{}).actions()[0].start_attempt.attempt_id;
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(dl - 1, &cands, .{}).actions().len);
+        const rv = dm.onRevoke();
+        try std.testing.expectEqual(@as(usize, 2), rv.actions().len);
+        try std.testing.expectEqual(id0, rv.actions()[0].abort_attempt.attempt_id);
+        try std.testing.expectEqual(error.PeerRevoked, rv.actions()[1].complete_failed.err);
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(dl, &cands, .{}).actions().len);
+        try std.testing.expectEqual(@as(usize, 0), dm.onCancel().actions().len);
+    }
+    //    Order B: `onTick(dl)` BEFORE `onRevoke()` -> `DeadlineExceeded` exact-once, late revoke is no-op.
+    {
+        const t0: i96 = 20_000 * ns_ms;
+        const dl: i96 = t0 + 80 * ns_ms;
+        const cands = [_]AddressCandidate{.{ .address = addr0, .expires_at_ns = null }};
+        var dm = DialMachine.init(cands.len, dl, 2, .any);
+        const id0 = dm.onStart(t0, &cands, .{}).actions()[0].start_attempt.attempt_id;
+        const tk = dm.onTick(dl, &cands, .{});
+        try std.testing.expectEqual(@as(usize, 2), tk.actions().len);
+        try std.testing.expectEqual(id0, tk.actions()[0].abort_attempt.attempt_id);
+        try std.testing.expectEqual(error.DeadlineExceeded, tk.actions()[1].complete_failed.err);
+        try std.testing.expectEqual(@as(usize, 0), dm.onRevoke().actions().len);
+        try std.testing.expectEqual(@as(usize, 0), dm.onCancel().actions().len);
+    }
+    //    Order C: `onCancel()` BEFORE `onTick(dl)` vs `onTick(dl)` BEFORE `onCancel()`.
+    {
+        const t0: i96 = 30_000 * ns_ms;
+        const dl: i96 = t0 + 80 * ns_ms;
+        const cands = [_]AddressCandidate{.{ .address = addr0, .expires_at_ns = null }};
+        var dm = DialMachine.init(cands.len, dl, 2, .any);
+        const id0 = dm.onStart(t0, &cands, .{}).actions()[0].start_attempt.attempt_id;
+        const can = dm.onCancel();
+        try std.testing.expectEqual(@as(usize, 2), can.actions().len);
+        try std.testing.expectEqual(id0, can.actions()[0].abort_attempt.attempt_id);
+        try std.testing.expectEqual(error.Canceled, can.actions()[1].complete_failed.err);
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(dl, &cands, .{}).actions().len);
+    }
+
+    // 3. Per-candidate expiry boundary (`cand_dl - 1` vs `cand_dl`) + backfill + high-signal preservation.
+    {
+        const t0: i96 = 40_000 * ns_ms;
+        const cand_dl: i96 = t0 + 40 * ns_ms;
+        const dl: i96 = t0 + 100 * ns_ms;
+        const cands = [_]AddressCandidate{
+            .{ .address = addr0, .expires_at_ns = cand_dl },
+            .{ .address = addr1, .expires_at_ns = null },
+        };
+        var dm = DialMachine.init(cands.len, dl, 1, .any);
+        const id0 = dm.onStart(t0, &cands, .{}).actions()[0].start_attempt.attempt_id;
+        try std.testing.expectEqual(@as(?i96, cand_dl), dm.nextDeadlineNs());
+        try std.testing.expectEqual(@as(usize, 0), dm.onTick(cand_dl - 1, &cands, .{}).actions().len);
+        // At exact `cand_dl`: aborts cand 0 and immediately backfills cand 1!
+        const s_exp = dm.onTick(cand_dl, &cands, .{});
+        try std.testing.expectEqual(@as(usize, 2), s_exp.actions().len);
+        try std.testing.expectEqual(id0, s_exp.actions()[0].abort_attempt.attempt_id);
+        const id1 = s_exp.actions()[1].start_attempt.attempt_id;
+        try std.testing.expectEqual(@as(usize, 1), s_exp.actions()[1].start_attempt.candidate_idx);
+        try std.testing.expectEqual(@as(?i96, dl), dm.nextDeadlineNs());
+        // High-signal failure on cand 1 beats prior cand 0 DeadlineExceeded!
+        const s_hi = dm.onAttemptFailed(id1, error.IdentityMismatch, cand_dl + 10 * ns_ms, &cands, .{});
+        try std.testing.expectEqual(@as(usize, 1), s_hi.actions().len);
+        try std.testing.expectEqual(error.IdentityMismatch, s_hi.actions()[0].complete_failed.err);
+    }
+}
