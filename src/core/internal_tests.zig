@@ -7574,18 +7574,22 @@ test "S2.1: Stream.setClass, Stream.class, and Connection.isClosed are lock-free
     try std.testing.expectEqual(@as(u16, 4096), s_st.state.?.initial_read_budget.load(.acquire));
     try std.testing.expectEqual(@as(u16, 0), c_st.state.?.initial_read_budget.load(.acquire));
 
-    var held = std.atomic.Value(bool).init(false);
+    var held_ev: std.Io.Event = .unset;
     var g: std.Io.Group = .init;
+    defer g.cancel(io);
     const owner_m = s_st.state.?.conn.owner.mutex();
     try g.concurrent(io, struct {
-        fn hold(my_io: std.Io, m: *std.Io.Mutex, rdy: *std.atomic.Value(bool)) void {
+        fn hold(my_io: std.Io, m: *std.Io.Mutex, ready: *std.Io.Event) void {
             m.lockUncancelable(my_io);
             defer m.unlock(my_io);
-            rdy.store(true, .release);
+            ready.set(my_io);
             my_io.sleep(.fromMilliseconds(80), .awake) catch {};
         }
-    }.hold, .{ io, owner_m, &held });
-    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }.hold, .{ io, owner_m, &held_ev });
+    held_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     try std.testing.expect(!s_conn.isClosed());
@@ -7613,13 +7617,6 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             return .admit;
         }
     };
-    const WakeCounter = struct {
-        fires: std.atomic.Value(u32) = .init(0),
-        fn wakeFn(raw: ?*anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.fires.fetchAdd(1, .acq_rel);
-        }
-    };
     const Helper = struct {
         fn waitOp(
             my_io: std.Io,
@@ -7630,20 +7627,22 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             var evs: [32]endpoint.EndpointEvent = undefined;
             const dl = std.Io.Clock.awake.now(my_io).nanoseconds + timeout_ms * std.time.ns_per_ms;
             while (true) {
-                const dr = ep.drainEvents(&evs);
+                const dr = try testDrainWait(ep, &evs, dl);
                 for (evs[0..dr.count]) |ev| {
                     if (ev.op_completed.op_id.eql(target)) return ev.op_completed.result;
                 }
-                if (dr.count == 0) {
-                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                    try my_io.sleep(.fromMilliseconds(2), .awake);
-                }
+                if (dr.has_more) continue;
             }
         }
-        fn retryBusyOp(my_io: std.Io, call_res: anytype) !?@typeInfo(@TypeOf(call_res)).error_union.payload {
+        fn retryBusyOp(
+            gate: *TestWakeGate,
+            ep: *Endpoint,
+            dl_ns: i96,
+            call_res: anytype,
+        ) !?@typeInfo(@TypeOf(call_res)).error_union.payload {
             if (call_res) |v| return v else |err| switch (err) {
                 error.Busy => {
-                    try my_io.sleep(.fromMilliseconds(1), .awake);
+                    try gate.waitUntil(ep, dl_ns);
                     return null;
                 },
                 else => return err,
@@ -7651,7 +7650,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         }
     };
 
-    var srv_waker = WakeCounter{};
+    var srv_gate = TestWakeGate{ .io = io };
     // Small deterministic limits: max_tracked_memory = 1 MiB -> pool_cap = 16 (ordinary = 12, protected = 4, per-owner = 2).
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0xE6)),
@@ -7669,8 +7668,9 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
     });
     defer srv.deinit();
     try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
-    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    try srv.setHostWaker(.{ .ctx = &srv_gate, .wake_fn = TestWakeGate.wake });
     defer srv.setHostWaker(null) catch {};
+    const retry_dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
 
     // Two separate client endpoints sharing the same server Endpoint (and testing same peer identity too).
     var cli_a = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -7727,7 +7727,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             n_open += 1;
 
             const rop = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitRead(&bulk_s[i], 64))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&bulk_s[i], 64))) |id| break id;
             };
             const res = try Helper.waitOp(io, &srv, rop, 2000);
             held_bufs[n_held] = res.stream_read.buf;
@@ -7738,7 +7738,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         // 1a. Verify pressure ACTUALLY occurred: Conn A bulk write gets `CapacityUnavailable` (NOT ResourceExhausted)!
         const sat_w_err = while (true) {
             if (srv.submitWrite(&bulk_s[0], "should-backpressure")) |_| unreachable else |e| switch (e) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.Busy => try srv_gate.waitUntil(&srv, retry_dl),
                 else => break e,
             }
         };
@@ -7763,7 +7763,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             hog_s[i] = try s_conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
             n_hog += 1;
             const hr = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitRead(&hog_s[i], 64))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&hog_s[i], 64))) |id| break id;
             };
             const hres = try Helper.waitOp(io, &srv, hr, 2000);
             hog_bufs[n_hog_bufs] = hres.stream_read.buf;
@@ -7780,7 +7780,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         try ctrl_c.writeAllWithOptions("A", .{ .timeout_ms = 2000 });
 
         const acc_b_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_b))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitAcceptStream(&s_conn_b))) |id| break id;
         };
         var ctrl_s = (try Helper.waitOp(io, &srv, acc_b_op, 2000)).stream_accepted;
         defer ctrl_s.close();
@@ -7788,7 +7788,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         // Empty read (max_bytes = 0) does NOT burn initial-read prefix!
         const empty_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 0))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&ctrl_s, 0))) |id| break id;
         };
         const empty_res = try Helper.waitOp(io, &srv, empty_op, 2000);
         try std.testing.expectEqual(@as(usize, 0), empty_res.stream_read.buf.len);
@@ -7796,7 +7796,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         // Fragment 1: 1 byte ("A") -> deducts EXACTLY 1 byte (4096 -> 4095)!
         const f1_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&ctrl_s, 64))) |id| break id;
         };
         const f1_res = (try Helper.waitOp(io, &srv, f1_op, 2000)).stream_read;
         try std.testing.expectEqualStrings("A", f1_res.buf.slice());
@@ -7806,7 +7806,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         // Fragment 2 ("BCD") + Fragment 3 ("EFGH-CTRL") -> cumulative deduction!
         try ctrl_c.writeAllWithOptions("BCD", .{ .timeout_ms = 2000 });
         const f2_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&ctrl_s, 64))) |id| break id;
         };
         const f2_res = (try Helper.waitOp(io, &srv, f2_op, 2000)).stream_read;
         try std.testing.expectEqualStrings("BCD", f2_res.buf.slice());
@@ -7815,7 +7815,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         try ctrl_c.writeAllWithOptions("EFGH-CTRL", .{ .timeout_ms = 2000 });
         const f3_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&ctrl_s, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&ctrl_s, 64))) |id| break id;
         };
         const f3_res = (try Helper.waitOp(io, &srv, f3_op, 2000)).stream_read;
         try std.testing.expectEqualStrings("EFGH-CTRL", f3_res.buf.slice());
@@ -7825,7 +7825,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         // Classify non-blockingly and send short control reply while Conn A STILL holds 12/12 ordinary + 2 hog buffers!
         ctrl_s.setClass(.control);
         const rep_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitWrite(&ctrl_s, "CTRL-OK"))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitWrite(&ctrl_s, "CTRL-OK"))) |id| break id;
         };
         const rep_n = (try Helper.waitOp(io, &srv, rep_op, 2000)).stream_written;
         try std.testing.expectEqual(@as(usize, 7), rep_n);
@@ -7835,12 +7835,12 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         // Server initiates a new `.interactive` stream on Conn B while ordinary pool is saturated!
         const open_int_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitOpenStream(&s_conn_b, .{ .class = .interactive }))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitOpenStream(&s_conn_b, .{ .class = .interactive }))) |id| break id;
         };
         var int_s = (try Helper.waitOp(io, &srv, open_int_op, 2000)).stream_opened;
         defer int_s.close();
         const int_w = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitWrite(&int_s, "INT-PUSH"))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitWrite(&int_s, "INT-PUSH"))) |id| break id;
         };
         try std.testing.expectEqual(@as(usize, 8), (try Helper.waitOp(io, &srv, int_w, 2000)).stream_written);
         var int_c = try c_conn_b.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
@@ -7852,33 +7852,32 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         //     AND register host write interest (`CapacityUnavailable`), then call `releaseEventBuffer`
         //     with ZERO unrelated traffic -> BOTH HostWaker AND parked Reactor read wake immediately!
         try bulk_c[0].writeAllWithOptions("WAKE-ME", .{ .timeout_ms = 2000 });
-        try io.sleep(.fromMilliseconds(20), .awake);
+        try testWaitStreamPending(srv_st, &bulk_s[0], "WAKE-ME".len, 2000);
         const parked_ord_read = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&bulk_s[0], 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&bulk_s[0], 64))) |id| break id;
         };
-        try io.sleep(.fromMilliseconds(30), .awake);
+        // Causal barrier: the parked read has been stepped by the Reactor while ordinary
+        // buffers remain saturated, so it can only complete after the capacity release below.
+        try testReactorFullTurnBarrier(srv_st);
         var tmp_evs: [8]endpoint.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 0), srv.drainEvents(&tmp_evs).count);
         // Re-arm host write interest + rearmHostWaker.
         try std.testing.expectError(error.CapacityUnavailable, srv.submitWrite(&bulk_s[0], "HOST-WAKE"));
         _ = srv.rearmHostWaker();
-        const wakes_before = srv_waker.fires.load(.acquire);
+        const wakes_before = srv_gate.count.load(.acquire);
 
         // Release ONE ordinary buffer with ZERO unrelated packets -> wakes BOTH HostWaker & parked read!
         n_held -= 1;
         srv.releaseEventBuffer(held_bufs[n_held]);
         const dl_wake = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-        while (srv_waker.fires.load(.acquire) == wakes_before) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_wake) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+        try srv_gate.waitCountAfter(wakes_before, dl_wake);
         const parked_res = (try Helper.waitOp(io, &srv, parked_ord_read, 2000)).stream_read;
         try std.testing.expectEqualStrings("WAKE-ME", parked_res.buf.slice());
         srv.releaseEventBuffer(parked_res.buf);
 
         // Retrying the previously rejected host write now succeeds immediately!
         const retry_w = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitWrite(&bulk_s[0], "HOST-WAKE"))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitWrite(&bulk_s[0], "HOST-WAKE"))) |id| break id;
         };
         try std.testing.expectEqual(@as(usize, 9), (try Helper.waitOp(io, &srv, retry_w, 2000)).stream_written);
     }
@@ -7900,13 +7899,13 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var sat_ops: [256]endpoint.OpId = undefined;
         for (0..srv_as.normal_cap) |i| {
             sat_ops[i] = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitRead(&idle_s, 64))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&idle_s, 64))) |id| break id;
             };
         }
         // Verify ordinary slot pressure returns `CapacityUnavailable` (NOT ResourceExhausted).
         const slot_err = while (true) {
             if (srv.submitRead(&idle_s, 64)) |_| unreachable else |e| switch (e) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.Busy => try srv_gate.waitUntil(&srv, retry_dl),
                 else => break e,
             }
         };
@@ -7918,7 +7917,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         // - submitOpenStream(.interactive) + short interactive write
         // - submitCloseStream + submitCloseConnection!
         const acc_c_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitAcceptConnection(alpn))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitAcceptConnection(alpn))) |id| break id;
         };
         var c_conn_c = try cli_b.connect(srv.peerId(), alpn);
         defer c_conn_c.close();
@@ -7929,11 +7928,11 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         try c_st_c.writeAllWithOptions("PING-UNDER-SLOT-SAT", .{ .timeout_ms = 2000 });
 
         const acc_st_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_c))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitAcceptStream(&s_conn_c))) |id| break id;
         };
         var s_st_c = (try Helper.waitOp(io, &srv, acc_st_op, 2000)).stream_accepted;
         const rd_c_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&s_st_c, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&s_st_c, 64))) |id| break id;
         };
         const rd_c = (try Helper.waitOp(io, &srv, rd_c_op, 2000)).stream_read;
         try std.testing.expectEqualStrings("PING-UNDER-SLOT-SAT", rd_c.buf.slice());
@@ -7941,7 +7940,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         s_st_c.setClass(.control);
         const wr_c_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitWrite(&s_st_c, "PONG-OK"))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitWrite(&s_st_c, "PONG-OK"))) |id| break id;
         };
         try std.testing.expectEqual(@as(usize, 7), (try Helper.waitOp(io, &srv, wr_c_op, 2000)).stream_written);
         var pbuf: [16]u8 = undefined;
@@ -7950,13 +7949,13 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
 
         // Close stream & connection via dedicated `close` lane while ALL 256 ordinary slots remain full!
         const cls_st_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitCloseStream(&s_st_c))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitCloseStream(&s_st_c))) |id| break id;
         };
         try std.testing.expect(s_st_c.state == null);
         _ = try Helper.waitOp(io, &srv, cls_st_op, 2000);
 
         const cls_cn_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitCloseConnection(&s_conn_c))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitCloseConnection(&s_conn_c))) |id| break id;
         };
         try std.testing.expect(s_conn_c.state == null);
         _ = try Helper.waitOp(io, &srv, cls_cn_op, 2000);
@@ -7969,7 +7968,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         // After draining sat_ops[0], `releaseSlotWithWake` freed slot 0 and armed retry wake!
         try std.testing.expect(!srv.rearmHostWaker());
         const freed_op = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&idle_s, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&idle_s, 64))) |id| break id;
         };
         sat_ops[0] = freed_op;
 
@@ -7979,12 +7978,8 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var evs: [32]endpoint.EndpointEvent = undefined;
         const dl_d = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
         while (drained < srv_as.normal_cap) {
-            const dr = srv.drainEvents(&evs);
+            const dr = try testDrainWait(&srv, &evs, dl_d);
             drained += dr.count;
-            if (dr.count == 0) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_d) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
-            }
         }
     }
 
@@ -8011,7 +8006,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             s_bulk[i].setClass(.bulk);
             n_cb += 1;
             const rop = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitRead(&s_bulk[i], 64))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&s_bulk[i], 64))) |id| break id;
             };
             c_held[n_ch] = (try Helper.waitOp(io, &srv, rop, 2000)).stream_read.buf;
             n_ch += 1;
@@ -8019,21 +8014,21 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var comb_slots: [256]endpoint.OpId = undefined;
         for (0..srv_as.normal_cap) |i| {
             comb_slots[i] = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitRead(&s_bulk[0], 64))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&s_bulk[0], 64))) |id| break id;
             };
         }
         try std.testing.expectEqual(ord_pool_cap, srv_as.pool.ordinary_live);
         // Additional ordinary write and read MUST fail with CapacityUnavailable (retrying transient lock Busy).
         while (true) {
             if (srv.submitWrite(&s_bulk[0], "blocked")) |_| return error.TestUnexpectedResult else |err| switch (err) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.Busy => try srv_gate.waitUntil(&srv, retry_dl),
                 error.CapacityUnavailable => break,
                 else => return err,
             }
         }
         while (true) {
             if (srv.submitRead(&s_bulk[0], 64)) |_| return error.TestUnexpectedResult else |err| switch (err) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.Busy => try srv_gate.waitUntil(&srv, retry_dl),
                 error.CapacityUnavailable => break,
                 else => return err,
             }
@@ -8045,12 +8040,12 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var acc_conn_fillers: [16]endpoint.OpId = undefined;
         for (0..srv_as.accept_conn_cap) |i| {
             acc_conn_fillers[i] = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitAcceptConnection(alpn))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitAcceptConnection(alpn))) |id| break id;
             };
         }
         while (true) {
             if (srv.submitAcceptConnection(alpn)) |_| return error.TestUnexpectedResult else |err| switch (err) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+                error.Busy => try srv_gate.waitUntil(&srv, retry_dl),
                 error.CapacityUnavailable => break,
                 else => return err,
             }
@@ -8060,25 +8055,25 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         defer mb_c.close();
         try mb_c.writeAllWithOptions("BOTH-SAT", .{ .timeout_ms = 2000 });
         const acc_m = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitAcceptStream(&s_conn_b))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitAcceptStream(&s_conn_b))) |id| break id;
         };
         var mb_s = (try Helper.waitOp(io, &srv, acc_m, 2000)).stream_accepted;
         const rd_m = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitRead(&mb_s, 64))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitRead(&mb_s, 64))) |id| break id;
         };
         const rd_m_res = (try Helper.waitOp(io, &srv, rd_m, 2000)).stream_read;
         try std.testing.expectEqualStrings("BOTH-SAT", rd_m_res.buf.slice());
         srv.releaseEventBuffer(rd_m_res.buf);
         mb_s.setClass(.control);
         const wr_m = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitWrite(&mb_s, "BOTH-OK"))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitWrite(&mb_s, "BOTH-OK"))) |id| break id;
         };
         try std.testing.expectEqual(@as(usize, 7), (try Helper.waitOp(io, &srv, wr_m, 2000)).stream_written);
         var mb_rx: [16]u8 = undefined;
         const mn = try mb_c.readWithOptions(mb_rx[0..7], .{ .timeout_ms = 2000 });
         try std.testing.expectEqualStrings("BOTH-OK", mb_rx[0..mn]);
         const cls_m = while (true) {
-            if (try Helper.retryBusyOp(io, srv.submitCloseStream(&mb_s))) |id| break id;
+            if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitCloseStream(&mb_s))) |id| break id;
         };
         _ = try Helper.waitOp(io, &srv, cls_m, 2000);
 
@@ -8089,12 +8084,8 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var evs_cm: [32]endpoint.EndpointEvent = undefined;
         const dl_cm = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
         while (drained_cm < srv_as.normal_cap + srv_as.accept_conn_cap) {
-            const dr = srv.drainEvents(&evs_cm);
+            const dr = try testDrainWait(&srv, &evs_cm, dl_cm);
             drained_cm += dr.count;
-            if (dr.count == 0) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_cm) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
-            }
         }
     }
 
@@ -8115,7 +8106,7 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var close_fillers: [32]endpoint.OpId = undefined;
         for (0..srv_as.close_cap) |i| {
             close_fillers[i] = while (true) {
-                if (try Helper.retryBusyOp(io, srv.submitStopRead(&st_keep_s, 0))) |id| break id;
+                if (try Helper.retryBusyOp(&srv_gate, &srv, retry_dl, srv.submitStopRead(&st_keep_s, 0))) |id| break id;
             };
         }
         try std.testing.expectError(error.CapacityUnavailable, srv.submitCloseStream(&st_keep_s));
@@ -8127,12 +8118,8 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
         var evs: [32]endpoint.EndpointEvent = undefined;
         const dl_c = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
         while (drained_c < srv_as.close_cap) {
-            const dr = srv.drainEvents(&evs);
+            const dr = try testDrainWait(&srv, &evs, dl_c);
             drained_c += dr.count;
-            if (dr.count == 0) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_c) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
-            }
         }
     }
 
@@ -8150,8 +8137,8 @@ test "S2.1: cross-connection progress under BufferPool, OpSlotTable, and combine
             },
         });
         defer tiny.deinit();
-        var tiny_waker = WakeCounter{};
-        try tiny.setHostWaker(.{ .ctx = &tiny_waker, .wake_fn = WakeCounter.wakeFn });
+        var tiny_gate = TestWakeGate{ .io = io };
+        try tiny.setHostWaker(.{ .ctx = &tiny_gate, .wake_fn = TestWakeGate.wake });
         defer tiny.setHostWaker(null) catch {};
         const tas = tiny.state.?.async_state_atomic.load(.acquire).?;
         try std.testing.expect(tas.normal_cap >= 16);
@@ -10240,6 +10227,20 @@ const TestWakeGate = struct {
         };
     }
 
+    fn waitCountAfter(self: *@This(), prev_count: u32, dl_ns: i96) !void {
+        while (self.count.load(.acquire) == prev_count) {
+            self.ev.reset();
+            if (self.count.load(.acquire) != prev_count) return;
+            const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (now >= dl_ns) return error.DeadlineExceeded;
+            const rem_ns: u64 = @intCast(dl_ns - now);
+            self.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return error.DeadlineExceeded,
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+
     fn awaitOp(self: *@This(), ep: *Endpoint, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
         const dl = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
         var evs: [16]endpoint.EndpointEvent = undefined;
@@ -10253,6 +10254,102 @@ const TestWakeGate = struct {
         }
     }
 };
+
+fn testRetryBusy(
+    gate: *TestWakeGate,
+    ep: *Endpoint,
+    dl_ns: i96,
+    call_res: anytype,
+) !?@typeInfo(@TypeOf(call_res)).error_union.payload {
+    if (call_res) |v| return v else |err| switch (err) {
+        error.Busy => {
+            try gate.waitUntil(ep, dl_ns);
+            return null;
+        },
+        else => return err,
+    }
+}
+
+fn testEventRingCount(ep: *EndpointState) usize {
+    const as = ep.async_state_atomic.load(.acquire) orelse return 0;
+    as.events.mu.lockUncancelable(ep.io);
+    defer as.events.mu.unlock(ep.io);
+    return as.events.count;
+}
+
+fn testWaitEventRingNonEmpty(ep: *EndpointState, dl_ns: i96) !void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return error.MissingAsyncState;
+    as.events.mu.lockUncancelable(ep.io);
+    defer as.events.mu.unlock(ep.io);
+    while (as.events.count == 0) {
+        const timed_out = try as.events.test_push_cond.waitCancelable(ep.io, &as.events.mu, dl_ns, null, null, null, null);
+        if (timed_out) return error.DeadlineExceeded;
+    }
+}
+
+fn testDrainWait(ep: *Endpoint, out: []endpoint.EndpointEvent, dl_ns: i96) !endpoint.DrainResult {
+    while (true) {
+        const dr = ep.drainEvents(out);
+        if (dr.count > 0 or dr.has_more) return dr;
+        try testWaitEventRingNonEmpty(ep.state.?, dl_ns);
+    }
+}
+
+fn testEventRingHasOpLocked(as: *@import("async_api.zig").AsyncState, op_id: endpoint.OpId) bool {
+    const cap = as.events.buf.len;
+    var i: usize = 0;
+    while (i < as.events.count) : (i += 1) {
+        const queued = as.events.buf[(as.events.head + i) % cap];
+        switch (queued.event) {
+            .op_completed => |done| if (done.op_id.eql(op_id)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn testWaitEventRingOp(ep: *EndpointState, op_id: endpoint.OpId, timeout_ms: u32) !void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return error.MissingAsyncState;
+    const dl = std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    as.events.mu.lockUncancelable(ep.io);
+    defer as.events.mu.unlock(ep.io);
+    while (!testEventRingHasOpLocked(as, op_id)) {
+        const timed_out = try as.events.test_push_cond.waitCancelable(ep.io, &as.events.mu, dl, null, null, null, null);
+        if (timed_out) return error.DeadlineExceeded;
+    }
+}
+
+fn testWaitStreamPending(ep: *EndpointState, stream: *endpoint.Stream, want_bytes: usize, timeout_ms: u32) !void {
+    const stream_mod = @import("stream.zig");
+    const st_stream = stream.state orelse return error.StreamClosed;
+    const owner = st_stream.conn.owner;
+    const mu = owner.mutex();
+    const dl = std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    const CheckPendingCmd = struct {
+        node: cmd.CmdNode = .{ .exec = exec },
+        st: *stream_mod.StreamState,
+        pending: c_int = -1,
+        fn exec(n: *cmd.CmdNode) void {
+            const self: *@This() = @fieldParentPtr("node", n);
+            self.pending = if (self.st.ssl) |ssl| c.SSL_pending(ssl) else -1;
+        }
+    };
+    const want: c_int = @intCast(want_bytes);
+    while (true) {
+        mu.lockUncancelable(ep.io);
+        const seq_before = owner.ioProgressSeqLocked();
+        mu.unlock(ep.io);
+        var chk = CheckPendingCmd{ .st = st_stream };
+        if (!ep.submitReactorCmd(&chk.node)) return error.ReactorStopped;
+        if (chk.pending >= want) return;
+        mu.lockUncancelable(ep.io);
+        defer mu.unlock(ep.io);
+        while (owner.ioProgressSeqLocked() == seq_before) {
+            const timed_out = try owner.cond().waitCancelable(ep.io, mu, dl, null, null, null, null);
+            if (timed_out) return error.DeadlineExceeded;
+        }
+    }
+}
 
 fn testReactorFullTurnBarrier(st: *EndpointState) !void {
     const Noop = struct {
