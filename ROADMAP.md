@@ -6,22 +6,22 @@ This roadmap sets priorities. The [README](README.md) describes the current inte
 
 ## 0.6.0 · Application integration and Relay deployment
 
-**In development.** The first two workstreams are application admission and a local Cloudflare feasibility experiment. Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) describes the deployment boundaries.
+**In development.** Prioritize application admission and self-hosting the standalone Go Relay on a Linux VPS. Keep real-network verification on the critical path. The [integration and deployment assessment](rfcs/0004-relay-and-path-selection.md#application-integration-and-relay-deployment) describes the deployment boundaries.
 
 | Priority | Target | Exit condition |
 | --- | --- | --- |
 | P0 | 0.6.0 admission and observation | Re-pair a revoked identity on the existing Direct port without restoring service access. Enforce the selected entry path before delivery. Observe connection origin, current path and current Relay synchronization from one nonblocking host loop. |
 | P0 | 0.6.0 standalone distribution | Publish verified Linux amd64 and arm64 Relay binaries with checksums. Leave deployment to the operator. |
-| P0 study | 0.6.0 Cloudflare feasibility | Assess service terms, authentication and slow readers first. Prove a complete Host-scoped relay locally using Workers and Durable Objects without an upstream Relay. An authorized remote trial depends on eligibility and a separate deployment decision. |
+| P0 | 0.6.0 VPS setup | Verify the release binary, configure TLS and authorize the Host once. Add and revoke devices through the application without editing the Relay configuration. Document startup, diagnosis, upgrades and rollback. |
 | P1 | 0.6.x operations | Reload certificate and Host policy safely. Validate key rotation, optional ACME and a domain-free trust path. |
-| Conditional | 0.6.x or later | Qualify the Workers backend and consider UDP Relay only after independent measurements. Neither should delay the application admission fixes. |
+| Conditional | 0.6.x or later | Evaluate UDP Relay after measuring WSS under impairment. The Cloudflare Workers and Durable Objects study is paused and does not gate a release. |
 
 ### First acceptance checkpoints
 
 1. **Admission origin (implemented and verified on loopback & ARM64 Linux VM).** On one endpoint, accept Direct, ordinary managed Relay and invitation connections. Verify that admission (`AdmissionInfo.origin`) and delivery (`Connection.origin()`) report the same immutable origin after a path change. Reject the wrong entry (`ProtocolConfig.allowed_origin`) before the application callback. Exercise window replacement while a callback is pending and while an event awaits collection.
 2. **Direct repair (implemented and verified on loopback & ARM64 Linux VM).** Keep the original UDP listener and a sibling terminal open. Admit only the target identity on the pairing protocol until the deadline via `openDirectPairingWindow` / `submitOpenDirectPairingWindow` without early enrollment. Repeat after restoring application revocations on restart. Require a new service connection after durable approval. Confirm that a second revocation immediately invalidates the window and that Relay-only mode preserves zero UDP sockets.
 3. **Host loop (implemented and verified on loopback & ARM64 Linux VM).** Under lock contention, observe path changes (`Connection.tryPathStatus`), Relay generation and contact synchronization (`Endpoint.tryRelayStatus`, `Endpoint.statusVersion`, `DrainResult.status_changed`) without blocking or polling, with coalesced `HostWaker` recheck. Separate a validated fallback on a live dual-path connection from a fresh authenticated dial after ordinary Direct loss. Never replay an application operation.
-4. **Local Worker experiment.** In an independent workspace, prove authenticated binary forwarding between two clients through a Host-scoped Durable Object with no upstream Relay. Reject an invalid proof and a wrong target. Measure queue bounds under a stalled reader. Report local emulation separately from any future authorized edge trial.
+4. **Linux VPS deployment.** Verify the matching amd64 and arm64 binaries and checksums. Start the Relay with TLS and a single managed Host. Synchronize an empty contact set, pair one device and verify a fresh service connection. Restart the Relay, reconcile contacts, revoke the device and verify denial. Distinguish local and VM rehearsals from a live VPS trial.
 
 ## 0.5.0 · Self-hosted Relay contacts and pairing
 
