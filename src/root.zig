@@ -105,6 +105,7 @@ test {
     _ = @import("routing/path_policy.zig");
     _ = @import("routing/path_decision.zig");
     _ = @import("routing/probe.zig");
+    _ = @import("routing/direct_probe.zig");
     _ = @import("routing/adaptive.zig");
     _ = @import("routing/liveness.zig");
     _ = @import("routing/recovery.zig");

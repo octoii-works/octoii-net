@@ -114,6 +114,36 @@ pub fn build(b: *std.Build) void {
     );
     exp_path_mig_step.dependOn(&run_path_mig.step);
 
+    const internal_probe_proto_mod = b.createModule(.{
+        .root_source_file = b.path("src/internal_probe_proto.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "c_openssl", .module = c_openssl_mod },
+        },
+    });
+    linkOpenSsl(b, internal_probe_proto_mod, resolved_target, is_native_target, static_openssl, openssl_prefix);
+
+    const direct_probe_proto_mod = b.createModule(.{
+        .root_source_file = b.path("experiments/direct_probe_proto.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "internal_probe_proto", .module = internal_probe_proto_mod },
+        },
+    });
+    const direct_probe_proto_exe = b.addExecutable(.{
+        .name = "exp-direct-probe-proto",
+        .root_module = direct_probe_proto_mod,
+    });
+    const run_direct_probe_proto = b.addRunArtifact(direct_probe_proto_exe);
+    b.step(
+        "exp-direct-probe-proto",
+        "Run 0.6.2 P0 ordinary Direct coalesced probe & capability/demux feasibility prototype",
+    ).dependOn(&run_direct_probe_proto.step);
+
     const topology_mod = b.createModule(.{
         .root_source_file = b.path("experiments/topology.zig"),
         .target = target,
