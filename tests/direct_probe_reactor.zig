@@ -103,6 +103,22 @@ fn echoRoundtrip(srv_conn: *net.Connection, cli_conn: *net.Connection, io: std.I
     try srv_fut.await(io);
 }
 
+// Reset before trying the lock. A Busy result arms an unlock wake even if
+// other completions are queued. Leave those completions for their owners.
+fn submitWhenReady(gate: *WakeFlag, comptime submit: anytype, args: std.meta.ArgsTuple(@TypeOf(submit))) !net.OpId {
+    const deadline = std.Io.Clock.awake.now(gate.io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        gate.ev.reset();
+        return @call(.auto, submit, args) catch |err| {
+            if (err != error.Busy) return err;
+            const remaining = deadline - std.Io.Clock.awake.now(gate.io).nanoseconds;
+            if (remaining <= 0) return error.DeadlineExceeded;
+            try gate.ev.waitTimeout(gate.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(remaining)), .clock = .awake } });
+            continue;
+        };
+    }
+}
+
 test "0.6.2 public API: same-version capability matrix (both off, client on/server off, client off/server on, both on) & idle zero wakes" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -196,7 +212,7 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
         try std.testing.expectError(error.InvalidOptions, cli.submitProbeConnection(&cc, .{ .local_wait_ms = 0, .response_budget_ms = 100 }));
         try std.testing.expectError(error.InvalidOptions, cli.submitProbeConnection(&cc, .{ .local_wait_ms = 100, .response_budget_ms = 0 }));
 
-        const op = try cli.submitProbeConnection(&cc, .{ .local_wait_ms = 100, .response_budget_ms = 200 });
+        const op = try submitWhenReady(&wf, net.Endpoint.submitProbeConnection, .{ &cli, &cc, .{ .local_wait_ms = 100, .response_budget_ms = 200 } });
         var evs: [4]net.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 1), try drainUntilCount(io, &cli, &wf, &evs, 1, 3000));
         const res = findOpResult(evs[0..1], op).?;
@@ -224,7 +240,7 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
         defer sc.close();
 
         try std.testing.expectError(error.UnsupportedCapability, cli.submitProbeConnection(&cc, .{}));
-        const srv_op = try srv_on.submitProbeConnection(&sc, .{ .local_wait_ms = 100, .response_budget_ms = 200 });
+        const srv_op = try submitWhenReady(&srv_on_wf, net.Endpoint.submitProbeConnection, .{ &srv_on, &sc, .{ .local_wait_ms = 100, .response_budget_ms = 200 } });
         var evs: [4]net.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 1), try drainUntilCount(io, &srv_on, &srv_on_wf, &evs, 1, 3000));
         const res = findOpResult(evs[0..1], srv_op).?;
@@ -258,12 +274,12 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
 
         // The listener learns the remote tuple from the first authenticated request.
         var server_events: [1]net.EndpointEvent = undefined;
-        const early = try srv_on.submitProbeConnection(&sc, .{});
+        const early = try submitWhenReady(&srv_on_wf, net.Endpoint.submitProbeConnection, .{ &srv_on, &sc, .{} });
         _ = try drainUntilCount(io, &srv_on, &srv_on_wf, &server_events, 1, 3000);
         const early_result = findOpResult(&server_events, early) orelse return error.UnexpectedOpId;
         try std.testing.expect(early_result == .connection_probed and early_result.connection_probed.outcome == .local_send_failed);
 
-        const op = try cli.submitProbeConnection(&cc, .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+        const op = try submitWhenReady(&wf, net.Endpoint.submitProbeConnection, .{ &cli, &cc, .{ .local_wait_ms = 200, .response_budget_ms = 1000 } });
         var evs: [4]net.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 1), try drainUntilCount(io, &cli, &wf, &evs, 1, 3000));
         const res = findOpResult(evs[0..1], op).?;
@@ -271,7 +287,7 @@ test "0.6.2 public API: same-version capability matrix (both off, client on/serv
         try std.testing.expect(res.connection_probed.rtt_ns != null);
         try std.testing.expectEqual(@as(usize, 0), cli.budgetSnapshot().active_timers);
 
-        const reverse = try srv_on.submitProbeConnection(&sc, .{});
+        const reverse = try submitWhenReady(&srv_on_wf, net.Endpoint.submitProbeConnection, .{ &srv_on, &sc, .{} });
         _ = try drainUntilCount(io, &srv_on, &srv_on_wf, &server_events, 1, 3000);
         const reverse_result = findOpResult(&server_events, reverse) orelse return error.UnexpectedOpId;
         try std.testing.expect(reverse_result == .connection_probed and reverse_result.connection_probed.outcome == .reachable);
@@ -356,7 +372,7 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
     for (0..2) |_| {
         var ops: [N]net.OpId = undefined;
         for (0..N) |i| {
-            ops[i] = try cli.submitProbeConnection(&cli_conns[i], .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+            ops[i] = try submitWhenReady(&wf, net.Endpoint.submitProbeConnection, .{ &cli, &cli_conns[i], .{ .local_wait_ms = 200, .response_budget_ms = 1000 } });
         }
         var evs: [N]net.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, N), try drainUntilCount(io, &cli, &wf, &evs, N, 4000));
@@ -384,10 +400,10 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
 
     var probe_ops: [16]net.OpId = undefined;
     for (0..16) |i| {
-        probe_ops[i] = try cli.submitProbeConnection(&cli_conns[0], .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+        probe_ops[i] = try submitWhenReady(&wf, net.Endpoint.submitProbeConnection, .{ &cli, &cli_conns[0], .{ .local_wait_ms = 200, .response_budget_ms = 1000 } });
     }
-    const open_op = try cli.submitOpenStream(&cli_conns[1], .{ .class = .interactive });
-    const close_op = try cli.submitCloseConnection(&cli_conns[5]);
+    const open_op = try submitWhenReady(&wf, net.Endpoint.submitOpenStream, .{ &cli, &cli_conns[1], .{ .class = .interactive } });
+    const close_op = try submitWhenReady(&wf, net.Endpoint.submitCloseConnection, .{ &cli, &cli_conns[5] });
 
     var evs: [32]net.EndpointEvent = undefined;
     var claimed = @as([16]bool, @splat(false));
@@ -422,13 +438,13 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
 
     // Complete interactive echo on the interleaved stream!
     var st = opened_stream.?;
-    const wr_op = try cli.submitWrite(&st, "interleaved-ok");
+    const wr_op = try submitWhenReady(&wf, net.Endpoint.submitWrite, .{ &cli, &st, "interleaved-ok" });
     var st_evs: [4]net.EndpointEvent = undefined;
     _ = try drainUntilCount(io, &cli, &wf, &st_evs, 1, 4000);
     const written = findOpResult(st_evs[0..1], wr_op) orelse return error.UnexpectedOpId;
     try std.testing.expect(written == .stream_written and written.stream_written == "interleaved-ok".len);
-    const fin_op = try cli.submitFinishWrite(&st);
-    const rd_op = try cli.submitRead(&st, 64);
+    const fin_op = try submitWhenReady(&wf, net.Endpoint.submitFinishWrite, .{ &cli, &st });
+    const rd_op = try submitWhenReady(&wf, net.Endpoint.submitRead, .{ &cli, &st, 64 });
     _ = try drainUntilCount(io, &cli, &wf, &st_evs, 2, 4000);
     try std.testing.expect(findOpResult(st_evs[0..2], fin_op).? == .stream_finished);
     const rd = findOpResult(st_evs[0..2], rd_op).?.stream_read;
@@ -439,7 +455,7 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
 
     // 3. `networkChanged` bumps path_gen on Direct-only endpoint; next probe reports `path_gen == 1`!
     cli.networkChanged();
-    const post_net_op = try cli.submitProbeConnection(&cli_conns[0], .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+    const post_net_op = try submitWhenReady(&wf, net.Endpoint.submitProbeConnection, .{ &cli, &cli_conns[0], .{ .local_wait_ms = 200, .response_budget_ms = 1000 } });
     var nevs: [2]net.EndpointEvent = undefined;
     try std.testing.expectEqual(@as(usize, 1), try drainUntilCount(io, &cli, &wf, &nevs, 1, 3000));
     const nres = findOpResult(nevs[0..1], post_net_op).?;

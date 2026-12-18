@@ -16646,6 +16646,22 @@ test "0.6.1 Cloudflare backend: static modes fail closed with UnsupportedCapabil
     try std.testing.expectError(error.InvalidConfig, ep.submitAttachRelayDialerInvite(zero_port_cfg, peer_id, secret));
 }
 
+// Reset before trying the lock. A Busy result arms an unlock wake even if
+// other completions are queued. Leave those completions for their owners.
+fn submitWhenReady(gate: *TestWakeGate, comptime submit: anytype, args: std.meta.ArgsTuple(@TypeOf(submit))) !endpoint.OpId {
+    const deadline = std.Io.Clock.awake.now(gate.io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        gate.ev.reset();
+        return @call(.auto, submit, args) catch |err| {
+            if (err != error.Busy) return err;
+            const remaining = deadline - std.Io.Clock.awake.now(gate.io).nanoseconds;
+            if (remaining <= 0) return error.DeadlineExceeded;
+            try gate.ev.waitTimeout(gate.io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(remaining)), .clock = .awake } });
+            continue;
+        };
+    }
+}
+
 test "0.6.2 white-box Direct probe: 32-view coalescing, conflicting budgets, independent cancel, and local send deferral/failure never mark suspect" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -16693,10 +16709,10 @@ test "0.6.2 white-box Direct probe: 32-view coalescing, conflicting budgets, ind
     const opts = endpoint.ConnectionProbeOptions{ .local_wait_ms = 500, .response_budget_ms = 800 };
     var ops: [32]endpoint.OpId = undefined;
     for (0..32) |i| {
-        ops[i] = try cli.submitProbeConnection(&c_cli, opts);
+        ops[i] = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, opts });
     }
-    const conf_resp = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 500, .response_budget_ms = 900 });
-    const conf_wait = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 250, .response_budget_ms = 800 });
+    const conf_resp = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 500, .response_budget_ms = 900 } });
+    const conf_wait = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 250, .response_budget_ms = 800 } });
 
     // Ensure all 32 waiters + 2 conflicting submissions have been admitted on the Reactor
     // before canceling 4 waiters in-flight!
@@ -16770,14 +16786,14 @@ test "0.6.2 white-box Direct probe: 32-view coalescing, conflicting budgets, ind
 
     // Sustained local EAGAIN -> `.local_deferred`, NEVER `.suspect`, connection remains open.
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
-    const def_op = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 40, .response_budget_ms = 300 });
+    const def_op = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 40, .response_budget_ms = 300 } });
     const def_res = try wg.awaitOp(&cli, def_op, 2000);
     try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_deferred, def_res.connection_probed.outcome);
     try std.testing.expect(!c_cli.isClosed());
 
     // Hard local UDP send error -> `.local_send_failed`, NEVER `.suspect`, connection remains open.
     cli.state.?.test_direct_probe_send_mode.store(2, .release);
-    const fail_op = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 300 });
+    const fail_op = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 300 } });
     const fail_res = try wg.awaitOp(&cli, fail_op, 2000);
     try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_send_failed, fail_res.connection_probed.outcome);
     try std.testing.expect(!c_cli.isClosed());
@@ -16836,13 +16852,13 @@ test "0.6.2 white-box Direct probe: expired round settles first before next budg
     // for round 1's real expiry to land in EventRing without draining, then enqueue round 2 with
     // a DIFFERENT budget and resume.
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
-    const op_r1 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 30, .response_budget_ms = 100 });
+    const op_r1 = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 30, .response_budget_ms = 100 } });
     try testReactorFullTurnBarrier(cli.state.?);
     as.test_pause_step.store(true, .release);
     defer as.test_pause_step.store(false, .release);
     try testWaitEventRingOp(cli.state.?, op_r1, 2000);
     cli.state.?.test_direct_probe_send_mode.store(0, .release);
-    const op_r2 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 200, .response_budget_ms = 500 });
+    const op_r2 = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 200, .response_budget_ms = 500 } });
     as.test_pause_step.store(false, .release);
     cli.state.?.reactor_wake.signal();
 
@@ -16870,7 +16886,7 @@ test "0.6.2 white-box Direct probe: expired round settles first before next budg
 
     // 2. Cancel racing live completion settles EXACTLY ONCE (either `.reachable` or `error.Canceled`), zero timer leaks.
     for (0..8) |_| {
-        const op_race = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 });
+        const op_race = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 } });
         cli.cancelOp(op_race);
         const res = try wg.awaitOp(&cli, op_race, 2000);
         switch (res) {
@@ -16885,7 +16901,7 @@ test "0.6.2 white-box Direct probe: expired round settles first before next budg
 
     // 3. Queued-but-undrained `.connection_probed(.reachable)` MUST be scrubbed to `error.PeerRevoked`
     //    when `revokePeer` fires before `drainEvents`!
-    const op_scrub = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 });
+    const op_scrub = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c_cli, .{ .local_wait_ms = 100, .response_budget_ms = 500 } });
     try testWaitEventRingCount(cli.state.?, 1, 3000);
     try cli.revokePeer(srv_id.peerId());
     const scrubbed = try wg.awaitOp(&cli, op_scrub, 2000);
@@ -16940,7 +16956,7 @@ test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConne
     probe_state.slots.mu.lockUncancelable(io);
     probe_state.slots.slots[0].next_gen = 1 << 32;
     probe_state.slots.mu.unlock(io);
-    const queued = try cli.submitProbeConnection(&c1, .{});
+    const queued = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{} });
     try std.testing.expectEqual(@as(u48, 1 << 32), queued.gen);
     try testWaitEventRingOp(cli.state.?, queued, 2000);
     cli.networkChanged();
@@ -16951,22 +16967,22 @@ test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConne
 
     // 1. networkChanged invalidates in-flight probe (`.invalidated`), then foreground recheck succeeds on bumped path_gen!
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
-    const op_net = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    const op_net = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 } });
     try testReactorFullTurnBarrier(cli.state.?);
     cli.networkChanged();
     const res_net = try wg.awaitOp(&cli, op_net, 2000);
     try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.invalidated, res_net.connection_probed.outcome);
 
     cli.state.?.test_direct_probe_send_mode.store(0, .release);
-    const op_recheck = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 200, .response_budget_ms = 500 });
+    const op_recheck = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 200, .response_budget_ms = 500 } });
     const res_recheck = try wg.awaitOp(&cli, op_recheck, 2000);
     try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, res_recheck.connection_probed.outcome);
 
     // 2. submitCloseConnection settles in-flight probe with `error.ConnectionClosed`!
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
-    const op_close_probe = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    const op_close_probe = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 } });
     try testReactorFullTurnBarrier(cli.state.?);
-    const op_close = try cli.submitCloseConnection(&c1);
+    const op_close = try submitWhenReady(&wg, Endpoint.submitCloseConnection, .{ &cli, &c1 });
     var got_cp = false;
     var got_cl = false;
     var evs: [16]endpoint.EndpointEvent = undefined;
@@ -16989,9 +17005,9 @@ test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConne
     }
 
     // 3. submitShutdown settles in-flight probe with `error.EndpointClosed`!
-    const op_sd_probe = try cli.submitProbeConnection(&c2, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
+    const op_sd_probe = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c2, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 } });
     try testReactorFullTurnBarrier(cli.state.?);
-    const op_sd = try cli.submitShutdown();
+    const op_sd = try submitWhenReady(&wg, Endpoint.submitShutdown, .{&cli});
     var got_sp = false;
     var got_sd = false;
     const dl_sd = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
@@ -17073,7 +17089,7 @@ test "0.6.2 regression: expired EAGAIN probe never transmits packet even with st
     //    and transmit ZERO packets to `canary_sock`!
     st.test_direct_probe_send_mode.store(1, .release);
     defer st.test_direct_probe_send_mode.store(0, .release);
-    const op_exp = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 });
+    const op_exp = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 } });
     try testReactorFullTurnBarrier(st);
 
     const ExpOp = struct {
@@ -17107,7 +17123,7 @@ test "0.6.2 regression: expired EAGAIN probe never transmits packet even with st
     //    packet IS sent, `sent_at_ns` is anchored at real send confirmation (`>= real_before`), NOT stale `now_ns`,
     //    and `response_deadline_ns == sent_at_ns + response_budget_ns`.
     st.test_direct_probe_send_mode.store(1, .release);
-    const op_ok = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 400 });
+    const op_ok = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 500, .response_budget_ms = 400 } });
     try testReactorFullTurnBarrier(st);
 
     const SendOp = struct {
@@ -17158,7 +17174,7 @@ test "0.6.2 regression: expired EAGAIN probe never transmits packet even with st
 
     // 3. Revoked connection in `.waiting_local_send` MUST settle `error.PeerRevoked` and emit ZERO packets!
     st.test_direct_probe_send_mode.store(1, .release);
-    const op_rev = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 });
+    const op_rev = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 } });
     try testReactorFullTurnBarrier(st);
 
     const RevTickOp = struct {
@@ -17228,7 +17244,7 @@ test "0.6.2 regression: unrelated unbound conn never blocks NAT rebind, spoof ac
     var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
     defer s2.close();
 
-    const op_init = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+    const op_init = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 200, .response_budget_ms = 1000 } });
     try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, (try wg.awaitOp(&cli, op_init, 3000)).connection_probed.outcome);
 
     const srv_st = srv.state.?;
@@ -17329,7 +17345,7 @@ test "0.6.2 regression: unrelated unbound conn never blocks NAT rebind, spoof ac
 
     // Hold c1 in-flight against canary_sock so real server doesn't reply before our deterministic injections.
     cli_st.test_direct_probe_send_mode.store(1, .release);
-    const op_r1 = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 300 });
+    const op_r1 = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 500, .response_budget_ms = 300 } });
     try testReactorFullTurnBarrier(cli_st);
 
     const SpoofReplyOp = struct {
@@ -17425,7 +17441,7 @@ test "0.6.2 regression: unrelated unbound conn never blocks NAT rebind, spoof ac
 
     // (d) Positive control: a FRESH valid `.success` reply from a new NAT port DOES update tuple & addr and settles `.reachable`!
     cli_st.test_direct_probe_send_mode.store(1, .release);
-    const op_r2 = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 500 });
+    const op_r2 = try submitWhenReady(&wg, Endpoint.submitProbeConnection, .{ &cli, &c1, .{ .local_wait_ms = 500, .response_budget_ms = 500 } });
     try testReactorFullTurnBarrier(cli_st);
 
     const FreshRebindReplyOp = struct {
