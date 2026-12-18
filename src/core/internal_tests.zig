@@ -2241,6 +2241,78 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     });
     defer cli_u_ep.deinit();
 
+    // Event-driven path-status waits via HostWaker (coalesced status wakeups);
+    // no fixed-interval polling for ICE promotion/fallback/negotiation.
+    var wake_gate = TestWakeGate{ .io = io };
+    try srv_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer srv_ep.setHostWaker(null) catch {};
+    try cli_a_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_a_ep.setHostWaker(null) catch {};
+    try cli_b_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_b_ep.setHostWaker(null) catch {};
+    try cli_u_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_u_ep.setHostWaker(null) catch {};
+
+    const StatusWaiter = struct {
+        io: std.Io,
+        gate: *TestWakeGate,
+        eps: []const *Endpoint,
+
+        fn wait(self: *@This(), pred: *const fn (*const anyopaque) bool, ctx: *const anyopaque, dl_ns: i96) !void {
+            var events: [32]endpoint.EndpointEvent = undefined;
+            while (!pred(ctx)) {
+                self.gate.ev.reset();
+                for (self.eps) |ep| _ = ep.drainEvents(&events);
+                var armed = true;
+                for (self.eps) |ep| {
+                    if (!ep.rearmHostWaker()) armed = false;
+                }
+                if (pred(ctx)) return;
+                const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+                if (now_ns >= dl_ns) return error.DeadlineExceeded;
+                if (!armed) continue;
+                const rem_ns: u64 = @intCast(dl_ns - now_ns);
+                self.gate.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => return error.DeadlineExceeded,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    };
+    const PathExpect = struct {
+        c: ?*const Connection = null,
+        s: ?*const Connection = null,
+        want_c: ?path.Kind = null,
+        want_s: ?path.Kind = null,
+        want_s_reason: ?adaptive.Reason = null,
+    };
+    const PathCheck = struct {
+        items: []const PathExpect,
+        fn ok(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            for (self.items) |item| {
+                if (item.c) |conn| {
+                    if (item.want_c) |want| {
+                        const st = conn.pathStatus() orelse return false;
+                        if (st.active != want) return false;
+                    }
+                }
+                if (item.s) |conn| {
+                    const st = conn.pathStatus() orelse return false;
+                    if (item.want_s) |want| {
+                        if (st.active != want) return false;
+                    }
+                    if (item.want_s_reason) |reason| {
+                        if (st.reason != reason) return false;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+    const waker_eps = [_]*Endpoint{ &srv_ep, &cli_a_ep, &cli_b_ep, &cli_u_ep };
+    var status_waiter = StatusWaiter{ .io = io, .gate = &wake_gate, .eps = &waker_eps };
+
     const srv_peer = srv_id.peerId();
     const dev_peer = dev_id.peerId();
     const u_peer = other_id.peerId();
@@ -2363,10 +2435,19 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     try cli_u_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
 
     // Background in-memory relay bridge forwarding packets between (cl_a <-> r_a), (cl_b <-> r_b), (cl_u <-> r_u).
+    // Wired to production relay wake hooks so idle forwarding blocks on a kernel wake descriptor
+    // (zero fixed-interval polling sleeps).
+    var bridge_wake = try wake.WakeSignal.init();
+    defer bridge_wake.deinit();
+    st_srv.relay_wake_sig.store(&bridge_wake, .release);
+    cl_a.port.relay_wake.store(&bridge_wake, .release);
+    cl_b.port.relay_wake.store(&bridge_wake, .release);
+    cl_u.port.relay_wake.store(&bridge_wake, .release);
     var stop_bridge = std.atomic.Value(bool).init(false);
     const Bridge = struct {
         io: std.Io,
         stop: *std.atomic.Value(bool),
+        wake_sig: *wake.WakeSignal,
         l: *ListenerEngine,
         links: [3]struct { cl: *ClientEngine, cr: *path.Route, r: *EphemeralRelayRoute },
 
@@ -2405,13 +2486,16 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
                         link.cl.mutex.unlock(self.io);
                     }
                 }
-                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+                if (!moved and !self.stop.load(.acquire)) {
+                    _ = self.wake_sig.waitControl(self.io, 4000);
+                }
             }
         }
     };
     var bridge = Bridge{
         .io = io,
         .stop = &stop_bridge,
+        .wake_sig = &bridge_wake,
         .l = l,
         .links = .{
             .{ .cl = cl_a, .cr = &route_a, .r = r_a },
@@ -2422,7 +2506,17 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     var bg_group: std.Io.Group = .init;
     try bg_group.concurrent(io, Bridge.run, .{&bridge});
     defer {
+        // Detach wake hooks and quiesce both Reactors before stopping/joining the bridge
+        // and closing `bridge_wake` (prevents post-deinit signals).
+        st_srv.relay_wake_sig.store(null, .release);
+        cl_a.port.relay_wake.store(null, .release);
+        cl_b.port.relay_wake.store(null, .release);
+        cl_u.port.relay_wake.store(null, .release);
+        testReactorFullTurnBarrier(cli_a_ep.state.?) catch {};
+        testReactorFullTurnBarrier(cli_b_ep.state.?) catch {};
+        testReactorFullTurnBarrier(cli_u_ep.state.?) catch {};
         stop_bridge.store(true, .release);
+        bridge_wake.signal();
         bg_group.await(io) catch {};
     }
 
@@ -2482,9 +2576,10 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
 
     // 1. Real libjuice ICE negotiation on A (both sides promote to `.direct`), while B stays `.relay`!
     try negPair(io, &c_a, &s_a);
-    for (0..150) |_| {
-        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]PathExpect{.{ .c = &c_a, .s = &s_a, .want_c = .direct, .want_s = .direct }};
+        var check = PathCheck{ .items = &expects };
+        try status_waiter.wait(PathCheck.ok, &check, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
     try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
@@ -2499,9 +2594,10 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     try std.testing.expect(!s_a_bulk.isClosed());
 
     // Wait for client A to also observe direct timeout fallback to `.relay`.
-    for (0..150) |_| {
-        if (c_a.pathStatus().?.active == .relay) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]PathExpect{.{ .c = &c_a, .want_c = .relay }};
+        var check = PathCheck{ .items = &expects };
+        try status_waiter.wait(PathCheck.ok, &check, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
 
@@ -2509,10 +2605,13 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     try srv_ep.registerProtocol(alpn_main, .{ .admission_fn = AdmitAll.admit, .allow_direct_ice = true });
     try negPair(io, &c_a, &s_a);
     try negPair(io, &c_b, &s_b);
-    for (0..150) |_| {
-        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct and
-            c_b.pathStatus().?.active == .direct and s_b.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]PathExpect{
+            .{ .c = &c_a, .s = &s_a, .want_c = .direct, .want_s = .direct },
+            .{ .c = &c_b, .s = &s_b, .want_c = .direct, .want_s = .direct },
+        };
+        var check = PathCheck{ .items = &expects };
+        try status_waiter.wait(PathCheck.ok, &check, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
     try std.testing.expectEqual(path.Kind.direct, s_b.pathStatus().?.active);
@@ -2522,9 +2621,10 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     //    - Fresh stream `negotiateIce` on A replaces timed-out agent on `r_a` and promotes back to `.direct`!
     cli_a_ep.networkChanged();
     try std.testing.expectEqual(path.Kind.relay, c_a.pathStatus().?.active);
-    for (0..150) |_| {
-        if (s_a.pathStatus().?.active == .relay) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]PathExpect{.{ .s = &s_a, .want_s = .relay, .want_s_reason = .direct_timeout }};
+        var check = PathCheck{ .items = &expects };
+        try status_waiter.wait(PathCheck.ok, &check, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.relay, s_a.pathStatus().?.active);
     try std.testing.expectEqual(adaptive.Reason.direct_timeout, s_a.pathStatus().?.reason);
@@ -2532,9 +2632,10 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
     try std.testing.expectEqual(path.Kind.direct, c_b.pathStatus().?.active);
 
     try negPair(io, &c_a, &s_a);
-    for (0..150) |_| {
-        if (c_a.pathStatus().?.active == .direct and s_a.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+    {
+        const expects = [_]PathExpect{.{ .c = &c_a, .s = &s_a, .want_c = .direct, .want_s = .direct }};
+        var check = PathCheck{ .items = &expects };
+        try status_waiter.wait(PathCheck.ok, &check, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.direct, c_a.pathStatus().?.active);
     try std.testing.expectEqual(path.Kind.direct, s_a.pathStatus().?.active);
@@ -2563,12 +2664,14 @@ test "ephemeral ICE real libjuice: Stage 4B multi-conn policy, dynamic registerP
         l.reactor_wake.signal();
         l.mutex.unlock(io);
     }
-    for (0..40) |_| {
+    const reap_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         const rem = l.ephemeral_routes.items.len;
         l.mutex.unlock(io);
         if (rem == 0) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, reap_dl);
     }
     try std.testing.expectEqual(@as(u32, 0), st_srv.tracker.snapshot().active_timers);
     try std.testing.expectEqual(@as(usize, 0), st_srv.tracker.snapshot().queued_bytes);
