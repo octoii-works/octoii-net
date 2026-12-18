@@ -1,6 +1,6 @@
 # Octoii Net roadmap
 
-**0.5.0** adds Host-managed contacts and single-use pairing on a self-hosted Relay. Controlled evidence covers deterministic replay, macOS loopback and an isolated ARM64 Linux VM. Physical LAN, VPN and public network trials remain open.
+**0.6.1** adds same-port Direct repair, origin-aware admission, standalone Linux Relay binaries and an optional Cloudflare backend. Controlled evidence covers deterministic replay, macOS loopback and an isolated ARM64 Linux VM. Physical LAN, VPN and public network trials remain open.
 
 This roadmap sets priorities. The [README](README.md) describes the current interfaces. The [verification RFC](rfcs/0005-verification-and-roadmap.md) defines how to evaluate changes. Version numbers below are planning targets, with no promised dates.
 
@@ -22,6 +22,7 @@ This roadmap sets priorities. The [README](README.md) describes the current inte
 2. **Direct repair (implemented and verified on loopback & ARM64 Linux VM).** Keep the original UDP listener and a sibling terminal open. Admit only the target identity on the pairing protocol until the deadline via `openDirectPairingWindow` / `submitOpenDirectPairingWindow` without early enrollment. Repeat after restoring application revocations on restart. Require a new service connection after durable approval. Confirm that a second revocation immediately invalidates the window and that Relay-only mode preserves zero UDP sockets.
 3. **Host loop (implemented and verified on loopback & ARM64 Linux VM).** Under lock contention, observe path changes (`Connection.tryPathStatus`), Relay generation and contact synchronization (`Endpoint.tryRelayStatus`, `Endpoint.statusVersion`, `DrainResult.status_changed`) without blocking or polling, with coalesced `HostWaker` recheck. Separate a validated fallback on a live dual-path connection from a fresh authenticated dial after ordinary Direct loss. Never replay an application operation.
 4. **Linux VPS deployment.** Verify the matching amd64 and arm64 binaries and checksums. Start the Relay with TLS and a single managed Host. Synchronize an empty contact set, pair one device and verify a fresh service connection. Restart the Relay, reconcile contacts, revoke the device and verify denial. Distinguish local and VM rehearsals from a live VPS trial.
+5. **Optional Worker deployment (verified locally).** Run the matching SDK against workerd and SQLite Durable Objects with no Go Relay. Verify single-use pairing, sibling continuity, revocation, targeted repair and three restarts. Measure hosted limits, billing, hibernation and recovery separately before recommending this backend for sustained traffic.
 
 ## 0.5.0 · Self-hosted Relay contacts and pairing
 
