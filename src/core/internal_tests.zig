@@ -10911,6 +10911,19 @@ const TestServerAbortCtl = struct {
     }
 };
 
+test "test server abort gate distinguishes success, abort, and bounded timeout" {
+    const io = std.testing.io;
+    var ctl: TestServerAbortCtl = .{ .io = io };
+    var gate_ev: std.Io.Event = .unset;
+    try std.testing.expectError(error.TestServerGateTimeout, ctl.waitGate(&gate_ev, 20 * std.time.ns_per_ms));
+    gate_ev.set(io);
+    try ctl.waitGate(&gate_ev, 100 * std.time.ns_per_ms);
+    var abort_ev: std.Io.Event = .unset;
+    ctl.abort.store(true, .release);
+    abort_ev.set(io);
+    try std.testing.expectError(error.TestServerAborted, ctl.waitGate(&abort_ev, 100 * std.time.ns_per_ms));
+}
+
 const TestPathExpect = struct {
     c: ?*const Connection = null,
     s: ?*const Connection = null,
