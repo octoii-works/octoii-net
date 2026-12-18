@@ -6,6 +6,7 @@ const peer_address = @import("../peer_address.zig");
 const budget = @import("../runtime/budget.zig");
 const wake = @import("../runtime/wake.zig");
 const cmd = @import("../runtime/cmd.zig");
+const sync = @import("../runtime/sync.zig");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
 const adaptive = @import("../routing/adaptive.zig");
@@ -12022,10 +12023,37 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         io: std.Io,
         ctx: *c.SSL_CTX,
         scope_hex: []const u8,
+        mu: std.Io.Mutex = .init,
+        cond: sync.NotifyCond = .{},
         stop: std.atomic.Value(bool) = .init(false),
-        hold_reg: std.atomic.Value(bool) = .init(false),
-        upgraded_count: std.atomic.Value(u32) = .init(0),
+        hold_reg: bool = false,
+        upgraded_count: u32 = 0,
         next_route_id: u64 = 7,
+
+        fn setHoldReg(self: *@This(), v: bool) void {
+            self.mu.lockUncancelable(self.io);
+            self.hold_reg = v;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+
+        fn requestStop(self: *@This()) void {
+            self.stop.store(true, .release);
+            self.mu.lockUncancelable(self.io);
+            self.hold_reg = false;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+
+        fn waitUpgraded(self: *@This(), target: u32, timeout_ms: u32) !void {
+            const dl = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            while (self.upgraded_count < target) {
+                const timed_out = try self.cond.waitCancelable(self.io, &self.mu, dl, null, null, null, null);
+                if (timed_out) return error.DeadlineExceeded;
+            }
+        }
 
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
@@ -12075,9 +12103,16 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             ) catch return;
             if (!tlsWriteAll(ssl, w.buffered())) return;
 
-            _ = self.upgraded_count.fetchAdd(1, .acq_rel);
-            while (self.hold_reg.load(.acquire) and !self.stop.load(.acquire)) {
-                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            {
+                const hold_dl = std.Io.Clock.awake.now(self.io).nanoseconds + 10 * std.time.ns_per_s;
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                self.upgraded_count += 1;
+                self.cond.broadcast(self.io);
+                while (self.hold_reg and !self.stop.load(.acquire)) {
+                    const timed_out = self.cond.waitCancelable(self.io, &self.mu, hold_dl, null, null, null, null) catch return;
+                    if (timed_out) return;
+                }
             }
             if (self.stop.load(.acquire)) return;
 
@@ -12116,25 +12151,9 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, ScopedDialerServer.run, .{&srv});
     defer {
-        srv.stop.store(true, .release);
-        srv.hold_reg.store(false, .release);
+        srv.requestStop();
         srv_grp.cancel(io);
     }
-
-    const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-            var evs: [16]endpoint.EndpointEvent = undefined;
-            while (true) {
-                const dr = ep.drainEvents(&evs);
-                for (evs[0..dr.count]) |ev| switch (ev) {
-                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
-                };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
-    }.f;
 
     const dial_cfg = @import("../transport/relay_client.zig").Config{
         .address = relay_addr,
@@ -12157,25 +12176,22 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             ep.shutdown();
             ep.deinit();
         }
+        var wc_2a = TestWakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc_2a, .wake_fn = TestWakeGate.wake });
         try ep.enrollPeer(target_peer, &.{});
         try ep.enrollPeer(other_peer, &.{});
 
-        srv.hold_reg.store(true, .release);
+        srv.setHoldReg(true);
+        defer srv.setHoldReg(false);
         const op1 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        {
-            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-            while (srv.upgraded_count.load(.acquire) < 1) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
+        try srv.waitUpgraded(1, 2000);
 
         // Revoke target AND immediately re-enroll target BEFORE 0x01 REGISTERED arrives!
         try ep.revokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
-        srv.hold_reg.store(false, .release);
+        srv.setHoldReg(false);
 
-        const r1 = try awaitOp(&ep, io, op1, 3000);
+        const r1 = try wc_2a.awaitOp(&ep, op1, 3000);
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r1));
         try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), r1.err);
         try std.testing.expect(ep.relayStatus() == null);
@@ -12184,7 +12200,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
 
         // Fresh retry on the EXACT SAME Endpoint (post-re-enroll generation) succeeds cleanly!
         const op2 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        const r2 = try awaitOp(&ep, io, op2, 3000);
+        const r2 = try wc_2a.awaitOp(&ep, op2, 3000);
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .relay_dialer_attached), std.meta.activeTag(r2));
         try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
 
@@ -12210,7 +12226,8 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         try ep.enrollPeer(target_peer, &.{});
         try ep.enrollPeer(other_peer, &.{});
 
-        srv.hold_reg.store(true, .release);
+        srv.setHoldReg(true);
+        defer srv.setHoldReg(false);
         var sync_err: ?anyerror = null;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
@@ -12222,18 +12239,17 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
                 }
             }
         }.run, .{ &ep, dial_cfg, target_peer, &sync_err });
-
-        {
-            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-            while (srv.upgraded_count.load(.acquire) < 3) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
+        defer {
+            srv.setHoldReg(false);
+            ep.shutdown();
+            g.await(io) catch {};
         }
+
+        try srv.waitUpgraded(3, 2000);
 
         try ep.revokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
-        srv.hold_reg.store(false, .release);
+        srv.setHoldReg(false);
 
         g.await(io) catch {};
         try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), sync_err);
@@ -12273,15 +12289,10 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         try ep.enrollPeer(target_peer, &.{});
         try ep.enrollPeer(other_peer, &.{});
 
-        srv.hold_reg.store(true, .release);
+        srv.setHoldReg(true);
+        defer srv.setHoldReg(false);
         const op1 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        {
-            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-            while (srv.upgraded_count.load(.acquire) < 5) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
+        try srv.waitUpgraded(5, 2000);
 
         // Pause Reactor right BEFORE `stepRelayRecoveryOnReactor`, then let 0x01 complete
         // so `relayConnectInitialWorker` publishes `relay_session_atomic` + `pending_result`!
@@ -12316,7 +12327,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         }
         try gate_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
-        srv.hold_reg.store(false, .release);
+        srv.setHoldReg(false);
         // Causal proof: worker finished 0x01, published `relay_session_atomic` + `.succeeded`, and exited!
         try worker_done_2c.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(ep.state.?.relay_session_atomic.load(.acquire) != null);
@@ -12437,11 +12448,45 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         io: std.Io,
         ctx: *c.SSL_CTX,
         scope_hex: []const u8,
+        mu: std.Io.Mutex = .init,
+        cond: sync.NotifyCond = .{},
         stop: std.atomic.Value(bool) = .init(false),
         drop_epoch: std.atomic.Value(u32) = .init(0),
-        hold_reg: std.atomic.Value(bool) = .init(false),
-        upgraded_count: std.atomic.Value(u32) = .init(0),
+        hold_reg: bool = false,
+        upgraded_count: u32 = 0,
         next_route_id: u64 = 10,
+
+        fn setHoldReg(self: *@This(), v: bool) void {
+            self.mu.lockUncancelable(self.io);
+            self.hold_reg = v;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+
+        fn upgradedCount(self: *@This()) u32 {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            return self.upgraded_count;
+        }
+
+        fn requestStop(self: *@This()) void {
+            self.stop.store(true, .release);
+            _ = self.drop_epoch.fetchAdd(1, .acq_rel);
+            self.mu.lockUncancelable(self.io);
+            self.hold_reg = false;
+            self.cond.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+
+        fn waitUpgraded(self: *@This(), target: u32, timeout_ms: u32) !void {
+            const dl = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            while (self.upgraded_count < target) {
+                const timed_out = try self.cond.waitCancelable(self.io, &self.mu, dl, null, null, null, null);
+                if (timed_out) return error.DeadlineExceeded;
+            }
+        }
 
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
@@ -12492,9 +12537,16 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
             if (!tlsWriteAll(ssl, w.buffered())) return;
 
             const my_drop = self.drop_epoch.load(.acquire);
-            _ = self.upgraded_count.fetchAdd(1, .acq_rel);
-            while (self.hold_reg.load(.acquire) and !self.stop.load(.acquire)) {
-                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            {
+                const hold_dl = std.Io.Clock.awake.now(self.io).nanoseconds + 10 * std.time.ns_per_s;
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                self.upgraded_count += 1;
+                self.cond.broadcast(self.io);
+                while (self.hold_reg and !self.stop.load(.acquire)) {
+                    const timed_out = self.cond.waitCancelable(self.io, &self.mu, hold_dl, null, null, null, null) catch return;
+                    if (timed_out) return;
+                }
             }
             if (self.stop.load(.acquire)) return;
 
@@ -12531,9 +12583,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, ReconnServer.run, .{&srv});
     defer {
-        srv.stop.store(true, .release);
-        srv.hold_reg.store(false, .release);
-        _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+        srv.requestStop();
         srv_grp.cancel(io);
     }
 
@@ -12558,7 +12608,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     };
     try ep.attachRelayDialer(dial_cfg, target_peer);
     try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
-    try std.testing.expectEqual(@as(u32, 1), srv.upgraded_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), srv.upgradedCount());
 
     // -----------------------------------------------------------------------
     // 3A. Local revokePeer(target) while online -> drop WSS link + networkChanged:
@@ -12583,7 +12633,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     ep.networkChanged();
     try testReactorFullTurnBarrier(ep.state.?);
     io.sleep(.fromMilliseconds(60), .awake) catch {};
-    try std.testing.expectEqual(@as(u32, 1), srv.upgraded_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), srv.upgradedCount());
     try std.testing.expectEqual(@as(usize, 0), ep.budgetSnapshot().active_timers);
     try std.testing.expectEqual(@as(?anyerror, error.PeerRevoked), ep.relayStatus().?.last_error);
 
@@ -12600,7 +12650,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
             try wc.waitUntil(&ep, dl);
         }
     }
-    try std.testing.expectEqual(@as(u32, 2), srv.upgraded_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), srv.upgradedCount());
 
     // -----------------------------------------------------------------------
     // 3B. Stale in-flight reconnect attempt during revokePeer + immediate enrollPeer:
@@ -12608,19 +12658,14 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     //     release attempt #3 -> attempt #3 MUST be discarded (NOT installed as gen 3!)
     //     and fresh post-re-enroll attempt #4 automatically installs gen 3!
     // -----------------------------------------------------------------------
-    srv.hold_reg.store(true, .release);
+    srv.setHoldReg(true);
+    defer srv.setHoldReg(false);
     _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-        while (srv.upgraded_count.load(.acquire) < 3) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-    }
+    try srv.waitUpgraded(3, 3000);
     // Attempt #3 was started BEFORE this revoke+re-enroll!
     try ep.revokePeer(target_peer);
     try ep.enrollPeer(target_peer, &.{});
-    srv.hold_reg.store(false, .release);
+    srv.setHoldReg(false);
 
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
@@ -12634,7 +12679,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         }
     }
     // Attempt #3 MUST have been discarded and Attempt #4 installed gen 3!
-    try std.testing.expectEqual(@as(u32, 4), srv.upgraded_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), srv.upgradedCount());
 
     ep.shutdown();
     const snap = ep.budgetSnapshot();
