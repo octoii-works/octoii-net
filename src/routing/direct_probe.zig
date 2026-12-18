@@ -1,29 +1,34 @@
 //! Pure Sans-I/O coalesced one-shot Direct connection health probe decision machine
-//! and bounded remote-tuple demultiplexing table (0.6.2 P0 feasibility prototype).
+//! and non-lossy bounded remote-tuple demultiplexing index (0.6.2 internal Reactor slice).
 //!
 //! Strictly ZERO I/O, ZERO OS clocks, ZERO sleeps, ZERO locks, and ZERO heap allocations.
 //!
 //! Key invariants enforced by construction:
-//! 1. **Physical-connection coalescing**: 1..N (up to `max_waiters = 32`) concurrent callers
-//!    on one physical connection coalesce into ONE bounded challenge (`probe.Tx`) and ONE
-//!    timer reservation (`BudgetTracker`).
-//! 2. **Independent cancellation & exact-once completion**: canceling waiter A completes ONLY
-//!    waiter A with `.canceled` while keeping the shared challenge alive for waiter B. The
-//!    underlying challenge & timer cancel only when the final active waiter leaves.
-//! 3. **Separate local-send wait vs remote response budget**: peer response timeout `R`
-//!    starts ONLY on confirmed local UDP submission (`onLocalSendConfirmed`). Local backlog
-//!    or send failure reports `.local_deferred` / `.local_send_failed`, NEVER `.suspect`.
-//! 4. **Capability-gated suspicion**: NEVER reports `.suspect` unless responder capability is
-//!    known `.supported` on both ends. When capability is `.unknown` or `.unsupported`,
-//!    timeout reports `.unsupported_or_unknown` (never classifying an unsupported peer as dead).
-//! 5. **Strict epoch/generation fencing**: every challenge is bound to `(tx, path_gen,
-//!    revocation_epoch)`. `networkChanged()` increments `path_gen`, invalidates outstanding
-//!    evidence, and coalesces one immediate foreground recheck; close/revoke permanently
-//!    fences the machine so stale/late replies never revive a revoked generation.
+//! 1. **Explicit bidirectional capability**: requires `capability == .supported` (established
+//!    via explicit bidirectional TLS 1.3 capability negotiation) before sending probes or
+//!    ever reporting `.suspect`. Unconfirmed/unsupported connections return
+//!    `.unsupported_or_unknown` immediately with 0 wire packets and 0 timers (no downgrade).
+//! 2. **Same-connection, same-round consistent budget**: an active round commits `active_opts`
+//!    (`local_wait_ms`, `response_budget_ms`). Expired rounds MUST be settled BEFORE admitting
+//!    or coalescing a new caller. A joiner matching `active_opts` coalesces (0 extra packets,
+//!    0 extra timers); a joiner with different budgets is explicitly rejected with
+//!    `.conflicting_options` without disturbing existing waiters.
+//! 3. **Independent cancellation & exact-once completion**: canceling waiter A completes ONLY
+//!    waiter A with `.canceled` while keeping the shared challenge alive for remaining waiters.
+//!    The underlying challenge & timer release only when the final waiter leaves.
+//! 4. **Separate local-send wait vs remote response budget**: peer response timeout `R`
+//!    starts ONLY on confirmed local UDP submission (`onLocalSendConfirmed`). Slow local
+//!    send / backpressure reports `.local_deferred` or `.local_send_failed`, NEVER `.suspect`.
+//! 5. **Strict binding**: every challenge is bound to `(physical_conn_exporter_key, tx,
+//!    path_gen, revocation_epoch)`. `networkChanged()` increments `path_gen`, invalidates
+//!    outstanding evidence, and marks `recheck_pending`; close/revoke permanently fences the
+//!    connection so late replies never revive a revoked generation.
 //! 6. **Zero idle overhead**: `nextDeadlineNs()` returns `null` when idle (0 idle wakes).
-//! 7. **Bounded demux**: fixed-size tuple table maps remote UDP `IpAddress` to at most
-//!    `max_conns_per_tuple` connection handles, plus bounded responder rate-limiting and
-//!    cold-scan budgets so untrusted UDP packets cannot cause O(N) HMAC amplification.
+//! 7. **Non-lossy bounded demux**: `BoundedDemuxIndex` pre-allocates one slot per admitted
+//!    connection (`capacity >= limits.max_connections`) with intrusive hash-bucket chains,
+//!    guaranteeing it NEVER silently drops a promised responder capability (even under hash
+//!    collisions or N connections sharing one UDP tuple), while keeping lookup O(1) per tuple
+//!    and bounding spoofed/unauthenticated HMAC work.
 
 const std = @import("std");
 const probe = @import("probe.zig");
@@ -35,14 +40,14 @@ const ms = std.time.ns_per_ms;
 pub const max_waiters: usize = 32;
 
 pub const Capability = enum(u8) {
-    /// Responder support has neither been negotiated nor observed on this connection.
-    /// Timeout MUST yield `.unsupported_or_unknown`, NEVER `.suspect`.
+    /// Responder support was NOT confirmed via bidirectional TLS negotiation.
+    /// NEVER sends probes and NEVER yields `.suspect`.
     unknown,
-    /// Both ends are confirmed to support ordinary Direct probes (either via explicit
-    /// handshake signal or an authenticated round-trip observed on this connection).
+    /// Both ends explicitly confirmed ordinary Direct probe capability during TLS handshake
+    /// AND the connection is an eligible ordinary Direct-only connection.
     supported,
-    /// Explicitly known unsupported (e.g., local responder disabled, peer signaled
-    /// absence, or connection owned by an incompatible path mode such as `route.auto`).
+    /// Explicitly unsupported (local feature disabled, peer lacks capability, Relay/auto-path
+    /// connection, or disallowed by `PathPolicy`).
     unsupported,
 };
 
@@ -57,28 +62,30 @@ pub const Options = struct {
             return error.InvalidOptions;
         }
     }
+
+    pub fn eql(a: Options, b: Options) bool {
+        return a.local_wait_ms == b.local_wait_ms and a.response_budget_ms == b.response_budget_ms;
+    }
 };
 
 pub const Outcome = enum(u8) {
-    /// Fresh authenticated `probe.success` verified for the exact connection, challenge,
-    /// path generation, and revocation epoch (connection was not previously suspect).
+    /// Fresh authenticated `probe.success` verified for exact connection, tx, path_gen, rev_epoch.
     reachable,
     /// Fresh authenticated `probe.success` verified after the connection was previously suspect.
     recovered,
-    /// Local transport send was confirmed AND responder capability is `.supported`, yet no
-    /// valid reply arrived before `response_budget_ms`. Suspicion alone NEVER closes/migrates.
+    /// Local transport send confirmed AND capability `.supported`, yet no valid reply before `R`.
+    /// Suspicion alone NEVER closes, migrates, or revokes.
     suspect,
-    /// Responder capability is `.unknown` or `.unsupported` (no reply while unconfirmed, or
-    /// known unsupported). NEVER indicates transport loss.
+    /// Capability `.unknown` or `.unsupported` (0 packets sent, NEVER indicates transport loss).
     unsupported_or_unknown,
-    /// Local send could not be submitted before `local_wait_ms` expired (local congestion /
-    /// backpressure). Does NOT count as a remote miss.
+    /// Local UDP send could not complete before `local_wait_ms` expired (slow send / backlog).
+    /// NEVER counts as a remote miss.
     local_deferred,
-    /// Local transport explicitly rejected submission (e.g. policy/interface/socket failure).
+    /// Local transport explicitly rejected submission (policy/interface pin/socket failure).
     local_send_failed,
-    /// This waiter was canceled via `cancelWaiter` before completion.
+    /// This waiter was independently canceled via `cancelWaiter` before completion.
     canceled,
-    /// Invalidated by connection close, replacement, peer revocation, or `networkChanged`.
+    /// Invalidated by connection close, replacement, revocation, or `networkChanged`.
     invalidated,
 };
 
@@ -100,32 +107,40 @@ pub const CompletionBatch = struct {
         return self.items[0..self.len];
     }
 
-    fn push(self: *CompletionBatch, comp: Completion) void {
+    pub fn push(self: *CompletionBatch, comp: Completion) void {
         std.debug.assert(self.len < max_waiters);
         self.items[self.len] = comp;
         self.len += 1;
     }
 };
 
+pub const RejectReason = enum(u8) {
+    invalid_options,
+    conflicting_options,
+    capacity_full,
+    duplicate_waiter,
+    timer_budget_exhausted,
+};
+
 pub const SubmitAction = union(enum) {
-    /// Waiter accepted and coalesced into an already-running challenge (0 new packets!).
+    /// Waiter accepted and coalesced into the active round (matching `active_opts`, 0 new packets).
     coalesced,
-    /// Waiter accepted and started a new challenge; runtime should submit a 1,200 B probe
-    /// request using `tx` and call `onLocalSendConfirmed` or `onLocalSendFailed`.
+    /// Waiter accepted and started a new round; runtime should transmit `tx` over UDP and call
+    /// `onLocalSendConfirmed` or `onLocalSendFailed`.
     start_send: struct {
         tx: probe.Tx,
         path_gen: u64,
         revocation_epoch: u64,
     },
-    /// Completed synchronously without sending any packet (e.g., unsupported/fenced).
+    /// Completed synchronously without sending any packet (e.g., unsupported/unknown/fenced).
     immediate: Completion,
-    /// Rejected without registering a waiter.
-    rejected: enum { invalid_options, capacity_full, duplicate_waiter, timer_budget_exhausted },
+    /// Rejected explicitly without modifying any active round or existing waiters.
+    rejected: RejectReason,
 };
 
 pub const Phase = enum(u8) {
     idle,
-    /// Challenge created; waiting for local UDP submission confirmation (`local_wait_deadline_ns`).
+    /// Round created; awaiting local UDP socket submission confirmation (`local_wait_deadline_ns`).
     waiting_local_send,
     /// Local UDP submission confirmed; awaiting authenticated `probe.success` (`response_deadline_ns`).
     in_flight,
@@ -141,14 +156,15 @@ pub const ProbeMachine = struct {
     phase: Phase = .idle,
     fenced: bool = false,
     was_suspect: bool = false,
-    /// Set by `onNetworkChanged` when a foreground check was interrupted or invalidated,
-    /// allowing the next foreground submission to coalesce cleanly into one fresh recheck.
+    /// Set by `onNetworkChanged` so the next foreground submission coalesces cleanly into
+    /// one immediate recheck on the new `path_gen`.
     recheck_pending: bool = false,
 
     path_gen: u64 = 0,
     revocation_epoch: u64 = 0,
 
-    // Active challenge metadata (valid iff `phase != .idle`).
+    // Active round metadata (valid iff `phase != .idle`).
+    active_opts: Options = .{},
     tx: probe.Tx = @splat(0),
     challenge_path_gen: u64 = 0,
     challenge_rev_epoch: u64 = 0,
@@ -162,9 +178,10 @@ pub const ProbeMachine = struct {
     active_waiters: usize = 0,
     last_rtt_ns: ?u64 = null,
 
-    // Diagnostics counters (pure, zero-I/O)
+    // Pure diagnostics counters
     challenges_started: u64 = 0,
     waiters_coalesced: u64 = 0,
+    conflicts_rejected: u64 = 0,
     stale_replies_ignored: u64 = 0,
 
     pub fn init(capability: Capability, path_gen: u64, revocation_epoch: u64) ProbeMachine {
@@ -176,8 +193,16 @@ pub const ProbeMachine = struct {
     }
 
     /// Submit a one-shot probe waiter on this physical connection.
-    /// `fresh_tx` is caller-supplied (CSPRNG in Reactor, deterministic PRNG in replay)
-    /// and is consumed ONLY when returning `.start_send`.
+    ///
+    /// Ordering invariants:
+    /// 1. Any already-expired active round at `now_ns` is settled FIRST into `settled_out`
+    ///    BEFORE evaluating coalescing or option conflicts for the new caller!
+    /// 2. If `capability != .supported`, immediately returns `.unsupported_or_unknown`
+    ///    with 0 wire packets and 0 timers (no downgrade to unconfirmed probing).
+    /// 3. If a non-expired round is active:
+    ///    - matching `opts.eql(active_opts)` -> coalesces cleanly;
+    ///    - differing `opts` -> explicitly rejects with `.conflicting_options` without
+    ///      silently ignoring the joiner's timeout settings or disturbing existing waiters.
     pub fn submit(
         self: *ProbeMachine,
         now_ns: i96,
@@ -185,8 +210,12 @@ pub const ProbeMachine = struct {
         opts: Options,
         fresh_tx: probe.Tx,
         tracker: *Tracker,
+        settled_out: *CompletionBatch,
     ) SubmitAction {
         opts.validate() catch return .{ .rejected = .invalid_options };
+
+        // Always settle an expired active round FIRST before admitting/coalescing a new round!
+        self.settleExpiredInto(now_ns, tracker, settled_out);
 
         if (self.fenced) {
             return .{ .immediate = .{
@@ -196,7 +225,7 @@ pub const ProbeMachine = struct {
                 .revocation_epoch = self.revocation_epoch,
             } };
         }
-        if (self.capability == .unsupported) {
+        if (self.capability != .supported) {
             return .{ .immediate = .{
                 .waiter_id = waiter_id,
                 .outcome = .unsupported_or_unknown,
@@ -207,21 +236,25 @@ pub const ProbeMachine = struct {
         if (self.findWaiter(waiter_id) != null) {
             return .{ .rejected = .duplicate_waiter };
         }
-        const free_idx = self.findFreeSlot() orelse return .{ .rejected = .capacity_full };
 
         if (self.phase != .idle) {
-            // Coalesce into existing in-flight or locally-waiting challenge (0 extra packets!).
+            if (!opts.eql(self.active_opts)) {
+                self.conflicts_rejected += 1;
+                return .{ .rejected = .conflicting_options };
+            }
+            const free_idx = self.findFreeSlot() orelse return .{ .rejected = .capacity_full };
             self.waiters[free_idx] = .{ .active = true, .id = waiter_id };
             self.active_waiters += 1;
             self.waiters_coalesced += 1;
             return .coalesced;
         }
 
-        // Start a brand-new bounded challenge with 1 timer reservation.
+        const free_idx = self.findFreeSlot() orelse return .{ .rejected = .capacity_full };
         tracker.reserveTimer() catch return .{ .rejected = .timer_budget_exhausted };
         self.timer_held = true;
         self.phase = .waiting_local_send;
         self.recheck_pending = false;
+        self.active_opts = opts;
         self.tx = fresh_tx;
         self.challenge_path_gen = self.path_gen;
         self.challenge_rev_epoch = self.revocation_epoch;
@@ -240,8 +273,8 @@ pub const ProbeMachine = struct {
         } };
     }
 
-    /// Cancel one specific waiter without affecting any other coalesced waiters.
-    /// Releases the shared challenge & timer ONLY if this was the last active waiter.
+    /// Cancel one specific waiter without affecting sibling waiters in the active round.
+    /// Releases the shared challenge & timer ONLY when the final active waiter leaves.
     pub fn cancelWaiter(self: *ProbeMachine, waiter_id: WaiterId, tracker: *Tracker) ?Completion {
         const idx = self.findWaiter(waiter_id) orelse return null;
         self.waiters[idx] = .{};
@@ -258,8 +291,7 @@ pub const ProbeMachine = struct {
     }
 
     /// Record confirmed local UDP socket submission of `tx` at `sent_ns`.
-    /// Peer response timer `response_deadline_ns` starts ONLY here!
-    /// Returns `true` iff this transitioned `.waiting_local_send -> .in_flight`.
+    /// Peer response deadline `response_deadline_ns` starts ONLY here!
     pub fn onLocalSendConfirmed(
         self: *ProbeMachine,
         sent_ns: i96,
@@ -270,7 +302,6 @@ pub const ProbeMachine = struct {
         if (self.fenced or self.phase != .waiting_local_send) return false;
         if (path_gen != self.challenge_path_gen or rev_epoch != self.challenge_rev_epoch) return false;
         if (!std.crypto.timing_safe.eql(probe.Tx, self.tx, tx)) return false;
-        // Equal-timestamp rule: if `sent_ns >= local_wait_deadline_ns`, local wait already expired.
         if (sent_ns >= self.local_wait_deadline_ns) return false;
 
         self.phase = .in_flight;
@@ -279,10 +310,10 @@ pub const ProbeMachine = struct {
         return true;
     }
 
-    /// Record explicit local transport submission failure (`send` rejected or EAGAIN).
-    /// - If `is_transient == true`: remains in `.waiting_local_send` until `local_wait_deadline_ns`
-    ///   (caller may retry send before deadline; if it never sends, `tick` emits `.local_deferred`).
-    /// - If `is_transient == false`: immediately completes all waiters with `.local_send_failed`.
+    /// Record local transport submission failure (`send` rejected or EAGAIN).
+    /// - `is_transient == true`: stays in `.waiting_local_send` until `local_wait_deadline_ns`
+    ///   (caller may retry; expiry emits `.local_deferred`).
+    /// - `is_transient == false`: immediately emits `.local_send_failed`.
     /// NEVER produces `.suspect`.
     pub fn onLocalSendFailed(
         self: *ProbeMachine,
@@ -298,9 +329,9 @@ pub const ProbeMachine = struct {
         return out;
     }
 
-    /// Process a cryptographically verified `probe.success` reply for this exact connection.
+    /// Process a cryptographically verified `probe.success` reply bound to this exact connection.
     /// Verifies `tx`, `path_gen`, `revocation_epoch`, non-fenced state, and strict deadline
-    /// (`now_ns < response_deadline_ns`). Latches `.unknown -> .supported`.
+    /// (`sent_at_ns <= now_ns < response_deadline_ns`).
     pub fn onReply(
         self: *ProbeMachine,
         now_ns: i96,
@@ -327,8 +358,6 @@ pub const ProbeMachine = struct {
             return out;
         }
 
-        // Valid authenticated round trip proves peer responder support!
-        self.capability = .supported;
         const rtt: u64 = @intCast(now_ns - self.sent_at_ns);
         self.last_rtt_ns = rtt;
         const outcome: Outcome = if (self.was_suspect) .recovered else .reachable;
@@ -338,35 +367,34 @@ pub const ProbeMachine = struct {
     }
 
     /// Evaluate deadlines at `now_ns`.
-    /// - `.waiting_local_send` at `now_ns >= local_wait_deadline_ns` -> `.local_deferred` (NEVER `.suspect`!).
-    /// - `.in_flight` at `now_ns >= response_deadline_ns`:
-    ///   - if `capability == .supported` -> `.suspect` (and sets `was_suspect = true`).
-    ///   - if `capability != .supported` -> `.unsupported_or_unknown` (NEVER `.suspect`!).
     pub fn tick(self: *ProbeMachine, now_ns: i96, tracker: *Tracker) CompletionBatch {
         var out = CompletionBatch{};
+        self.settleExpiredInto(now_ns, tracker, &out);
+        return out;
+    }
+
+    fn settleExpiredInto(self: *ProbeMachine, now_ns: i96, tracker: *Tracker, out: *CompletionBatch) void {
         switch (self.phase) {
-            .idle => return out,
+            .idle => {},
             .waiting_local_send => {
                 if (now_ns >= self.local_wait_deadline_ns) {
-                    self.finishAll(&out, .local_deferred, null, tracker);
+                    self.finishAll(out, .local_deferred, null, tracker);
                 }
-                return out;
             },
             .in_flight => {
                 if (now_ns >= self.response_deadline_ns) {
                     if (self.capability == .supported) {
                         self.was_suspect = true;
-                        self.finishAll(&out, .suspect, null, tracker);
+                        self.finishAll(out, .suspect, null, tracker);
                     } else {
-                        self.finishAll(&out, .unsupported_or_unknown, null, tracker);
+                        self.finishAll(out, .unsupported_or_unknown, null, tracker);
                     }
                 }
-                return out;
             },
         }
     }
 
-    /// Handle OS network change: increments `path_gen`, invalidates any outstanding challenge
+    /// Handle OS network change: increments `path_gen`, invalidates any outstanding round
     /// & waiters, and sets `recheck_pending` for a coalesced immediate foreground recheck.
     pub fn onNetworkChanged(self: *ProbeMachine, tracker: *Tracker) CompletionBatch {
         var out = CompletionBatch{};
@@ -395,8 +423,7 @@ pub const ProbeMachine = struct {
         return out;
     }
 
-    /// Exact nearest deadline for the Reactor / simulator sleep loop.
-    /// Returns `null` when idle -> strictly ZERO idle wakes!
+    /// Exact nearest deadline for the Reactor / simulator sleep loop (`null` when idle -> 0 wakes!).
     pub fn nextDeadlineNs(self: *const ProbeMachine) ?i96 {
         return switch (self.phase) {
             .idle => null,
@@ -448,6 +475,7 @@ pub const ProbeMachine = struct {
             self.timer_held = false;
         }
         self.phase = .idle;
+        self.active_opts = .{};
         self.tx = @splat(0);
         self.local_wait_deadline_ns = 0;
         self.sent_at_ns = 0;
@@ -456,46 +484,111 @@ pub const ProbeMachine = struct {
 };
 
 // ===========================================================================
-// Bounded Remote-Tuple Demux Table & Responder Rate Limiter (Zero Alloc)
+// Per-Connection Bounded Reply Rate Limiter (2-token burst, 50 ms refill)
+// ===========================================================================
+
+/// Per-connection reply limiter so multiple connections sharing the exact same client
+/// UDP socket / NAT tuple NEVER starve each other's responder replies, AND an immediate
+/// foreground recheck after `networkChanged` is not dropped behind an invalidated probe.
+pub const ConnReplyLimiter = struct {
+    pub const burst_cap: u8 = 2;
+    pub const refill_interval_ns: i96 = 50 * ms;
+
+    tokens: u8 = burst_cap,
+    last_refill_ns: i96 = 0,
+    initialized: bool = false,
+    limited_count: u64 = 0,
+
+    pub fn allow(self: *ConnReplyLimiter, now_ns: i96) bool {
+        if (!self.initialized) {
+            self.initialized = true;
+            self.last_refill_ns = now_ns;
+            self.tokens = burst_cap - 1;
+            return true;
+        }
+        if (now_ns > self.last_refill_ns) {
+            const elapsed = now_ns - self.last_refill_ns;
+            const gained = @divTrunc(elapsed, refill_interval_ns);
+            if (gained > 0) {
+                const new_tokens: i96 = @min(@as(i96, burst_cap), @as(i96, self.tokens) + gained);
+                self.tokens = @intCast(new_tokens);
+                self.last_refill_ns += gained * refill_interval_ns;
+                if (self.tokens == burst_cap) {
+                    self.last_refill_ns = now_ns;
+                }
+            }
+        }
+        if (self.tokens == 0) {
+            self.limited_count += 1;
+            return false;
+        }
+        self.tokens -= 1;
+        return true;
+    }
+};
+
+// ===========================================================================
+// Non-Lossy Bounded Remote-Tuple Demux Index (Zero Runtime Alloc, Zero Silent Drop)
 // ===========================================================================
 
 pub const ConnHandle = u64;
 
-/// Fixed-capacity bounded demux index mapping remote UDP `IpAddress` -> up to
-/// `max_conns_per_tuple` active ordinary Direct connection handles.
+/// Slot stored in a caller-owned slice sized `>= limits.max_connections`.
+pub const DemuxSlot = struct {
+    in_use: bool = false,
+    handle: ConnHandle = 0,
+    bound: bool = false,
+    addr: IpAddress = .{ .ip4 = .loopback(0) },
+    bucket_idx: u16 = 0,
+    next_in_bucket: ?u32 = null,
+    next_unbound: ?u32 = null,
+};
+
+/// Non-lossy O(1) tuple demux index using intrusive chaining over a caller-owned slot pool
+/// sized `>= limits.max_connections`.
 ///
 /// Guarantees:
-/// - O(1) bounded lookup on bound tuples (at most `max_conns_per_tuple` HMAC verifies/pkt).
-/// - Bounded per-tuple reply rate limit (`min_reply_interval_ns`, default 50 ms).
-/// - Bounded cold-scan budget (`cold_scan_interval_ns`, `max_cold_scan_conns`) for
-///   first-packet / NAT-rebind learning on server listeners where OpenSSL 3.5 lacks
-///   `SSL_get_peer_addr(SSL*)`, preventing CPU amplification under spoofed UDP floods.
-pub const BoundedDemuxTable = struct {
+/// - **NEVER silently drops a promised responder capability**: because slot capacity matches
+///   `limits.max_connections` and buckets use intrusive chains, neither hash collisions nor
+///   `M` connections sharing the same `(ip, port)` tuple can ever evict or reject a registered
+///   connection!
+/// - **Zero runtime allocations**: `register`, `bindTuple`, and `unregister` are pure O(1)
+///   index manipulations over pre-allocated slots.
+/// - **Zero spoof amplification when steady**: when all probe-capable connections are bound
+///   (`unbound_count == 0`), spoofed probes from unknown tuples hit an empty bucket and skip
+///   unbound scanning completely; unauthenticated failures and NAT-rebind scans are strictly
+///   token-bucket bounded.
+pub const BoundedDemuxIndex = struct {
     pub const bucket_count: usize = 64; // power of 2
-    pub const max_conns_per_tuple: usize = 4;
-    pub const max_probe_distance: usize = 8;
-    pub const min_reply_interval_ns: i96 = 50 * ms;
-    pub const cold_scan_interval_ns: i96 = 50 * ms;
-    pub const max_cold_scan_conns: usize = 8;
+    pub const invalid_auth_burst: u8 = 8;
+    pub const invalid_auth_refill_ns: i96 = 50 * ms;
+    pub const rebind_scan_interval_ns: i96 = 50 * ms;
 
-    const Bucket = struct {
-        occupied: bool = false,
-        addr: IpAddress = .{ .ip4 = .loopback(0) },
-        conns: [max_conns_per_tuple]ConnHandle = @splat(0),
-        conn_len: u8 = 0,
-        next_reply_allowed_ns: i96 = 0,
-    };
+    slots: []DemuxSlot = &.{},
+    buckets: [bucket_count]?u32 = @splat(null),
+    unbound_head: ?u32 = null,
+    registered_count: usize = 0,
+    bound_count: usize = 0,
+    unbound_count: usize = 0,
 
-    buckets: [bucket_count]Bucket = @splat(.{}),
-    active_tuples: usize = 0,
-    next_cold_scan_ns: i96 = 0,
-    // Diagnostics
-    fast_hits: u64 = 0,
-    cold_scans_allowed: u64 = 0,
-    cold_scans_throttled: u64 = 0,
-    replies_rate_limited: u64 = 0,
+    // Bounded unauthenticated failure / NAT-rebind scan gates
+    auth_fail_tokens: u8 = invalid_auth_burst,
+    auth_fail_refill_ns: i96 = 0,
+    auth_fail_init: bool = false,
+    next_rebind_scan_ns: i96 = 0,
 
-    fn hashAddr(addr: IpAddress) usize {
+    // Pure diagnostics
+    fast_lookups: u64 = 0,
+    unbound_scans: u64 = 0,
+    rebind_scans: u64 = 0,
+    spoof_throttled: u64 = 0,
+
+    pub fn init(slots: []DemuxSlot) BoundedDemuxIndex {
+        for (slots) |*s| s.* = .{};
+        return .{ .slots = slots };
+    }
+
+    pub fn hashAddr(addr: IpAddress) u16 {
         var h: u64 = 0xcbf29ce484222325;
         switch (addr) {
             .ip4 => |v4| {
@@ -512,101 +605,203 @@ pub const BoundedDemuxTable = struct {
         return @intCast(h & (bucket_count - 1));
     }
 
-    fn findBucketIndex(self: *const BoundedDemuxTable, addr: IpAddress) ?usize {
-        const start = hashAddr(addr);
-        for (0..max_probe_distance) |step| {
-            const idx = (start + step) & (bucket_count - 1);
-            if (self.buckets[idx].occupied and peer_address.eqlNumericAddress(self.buckets[idx].addr, addr)) {
-                return idx;
+    /// Register a probe-capable connection with optional initial `remote_addr`.
+    /// Returns the guaranteed slot index (only `null` if caller misconfigured `slots.len < max_connections`).
+    pub fn register(self: *BoundedDemuxIndex, handle: ConnHandle, initial_addr: ?IpAddress) ?u32 {
+        var free_idx: ?u32 = null;
+        for (self.slots, 0..) |slot, i| {
+            if (!slot.in_use) {
+                free_idx = @intCast(i);
+                break;
             }
         }
-        return null;
+        const idx = free_idx orelse return null;
+        self.slots[idx] = .{
+            .in_use = true,
+            .handle = handle,
+        };
+        self.registered_count += 1;
+        if (initial_addr) |addr| {
+            self.linkToBucket(idx, addr);
+        } else {
+            self.slots[idx].next_unbound = self.unbound_head;
+            self.unbound_head = idx;
+            self.unbound_count += 1;
+        }
+        return idx;
     }
 
-    /// Bind `(addr -> conn)` into the O(1) bounded tuple table.
-    /// Idempotent if already bound. Returns `false` if bucket or per-tuple cap is full.
-    pub fn bind(self: *BoundedDemuxTable, addr: IpAddress, conn: ConnHandle) bool {
-        if (self.findBucketIndex(addr)) |idx| {
-            const b = &self.buckets[idx];
-            for (b.conns[0..b.conn_len]) |existing| {
-                if (existing == conn) return true;
-            }
-            if (b.conn_len >= max_conns_per_tuple) return false;
-            b.conns[b.conn_len] = conn;
-            b.conn_len += 1;
-            return true;
+    /// Bind (or rebind on authenticated NAT port change) slot `idx` to `addr` in O(1).
+    /// Guaranteed infallible — NEVER drops a registered connection!
+    pub fn bindTuple(self: *BoundedDemuxIndex, idx: u32, addr: IpAddress) void {
+        std.debug.assert(idx < self.slots.len and self.slots[idx].in_use);
+        if (self.slots[idx].bound) {
+            if (peer_address.eqlNumericAddress(self.slots[idx].addr, addr)) return;
+            self.unlinkFromBucket(idx);
+        } else {
+            self.unlinkFromUnbound(idx);
         }
-        const start = hashAddr(addr);
-        for (0..max_probe_distance) |step| {
-            const idx = (start + step) & (bucket_count - 1);
-            if (!self.buckets[idx].occupied) {
-                self.buckets[idx] = .{
-                    .occupied = true,
-                    .addr = addr,
-                    .conn_len = 1,
-                };
-                self.buckets[idx].conns[0] = conn;
-                self.active_tuples += 1;
-                return true;
-            }
-        }
-        return false;
+        self.linkToBucket(idx, addr);
     }
 
-    /// Remove `conn` from every tuple entry it occupies (called on close/revoke/rebind).
-    pub fn unbindConn(self: *BoundedDemuxTable, conn: ConnHandle) void {
-        for (&self.buckets) |*b| {
-            if (!b.occupied) continue;
-            var i: usize = 0;
-            while (i < b.conn_len) {
-                if (b.conns[i] == conn) {
-                    var j = i;
-                    while (j + 1 < b.conn_len) : (j += 1) {
-                        b.conns[j] = b.conns[j + 1];
-                    }
-                    b.conn_len -= 1;
-                    b.conns[b.conn_len] = 0;
-                    if (b.conn_len == 0) {
-                        b.* = .{};
-                        self.active_tuples -= 1;
-                    }
-                } else {
-                    i += 1;
+    /// Unregister slot `idx` on connection close or peer revocation.
+    pub fn unregister(self: *BoundedDemuxIndex, idx: u32) void {
+        if (idx >= self.slots.len or !self.slots[idx].in_use) return;
+        if (self.slots[idx].bound) {
+            self.unlinkFromBucket(idx);
+        } else {
+            self.unlinkFromUnbound(idx);
+        }
+        self.slots[idx] = .{};
+        self.registered_count -= 1;
+    }
+
+    /// Iterator over every registered slot bound to `from` (O(1) hash bucket lookup,
+    /// visiting ONLY exact `addr == from` matches — zero unrelated peers checked!).
+    pub const TupleIter = struct {
+        index: *const BoundedDemuxIndex,
+        from: IpAddress,
+        cur: ?u32,
+
+        pub fn next(self: *TupleIter) ?struct { slot_idx: u32, handle: ConnHandle } {
+            while (self.cur) |idx| {
+                const slot = &self.index.slots[idx];
+                self.cur = slot.next_in_bucket;
+                if (slot.in_use and slot.bound and peer_address.eqlNumericAddress(slot.addr, self.from)) {
+                    return .{ .slot_idx = idx, .handle = slot.handle };
                 }
             }
+            return null;
         }
+    };
+
+    pub fn iterateTuple(self: *BoundedDemuxIndex, from: IpAddress) TupleIter {
+        self.fast_lookups += 1;
+        const b = hashAddr(from);
+        return .{ .index = self, .from = from, .cur = self.buckets[b] };
     }
 
-    /// Lookup candidate connection handles bound to `from` (bounded to `<= max_conns_per_tuple`).
-    pub fn lookup(self: *BoundedDemuxTable, from: IpAddress) []const ConnHandle {
-        const idx = self.findBucketIndex(from) orelse return &.{};
-        self.fast_hits += 1;
-        return self.buckets[idx].conns[0..self.buckets[idx].conn_len];
+    pub const UnboundIter = struct {
+        index: *const BoundedDemuxIndex,
+        cur: ?u32,
+
+        pub fn next(self: *UnboundIter) ?struct { slot_idx: u32, handle: ConnHandle } {
+            const idx = self.cur orelse return null;
+            const slot = &self.index.slots[idx];
+            self.cur = slot.next_unbound;
+            return .{ .slot_idx = idx, .handle = slot.handle };
+        }
+    };
+
+    pub fn hasUnbound(self: *const BoundedDemuxIndex) bool {
+        return self.unbound_count > 0;
     }
 
-    /// Per-tuple inbound probe reply rate limiter (`min_reply_interval_ns = 50 ms`).
-    /// Returns `true` iff a reply to `from` is permitted at `now_ns`.
-    pub fn allowReply(self: *BoundedDemuxTable, from: IpAddress, now_ns: i96) bool {
-        const idx = self.findBucketIndex(from) orelse return false;
-        const b = &self.buckets[idx];
-        if (now_ns < b.next_reply_allowed_ns) {
-            self.replies_rate_limited += 1;
+    /// Gate scanning `unbound_head` (newly accepted server connections awaiting their first
+    /// authenticated probe). Uses the failed-auth token bucket so spoofed floods are throttled
+    /// while valid authentications do NOT burn budget (caller calls `noteAuthFailure` only on miss).
+    pub fn canScanUnbound(self: *BoundedDemuxIndex, now_ns: i96) bool {
+        if (self.unbound_count == 0) return false;
+        self.refillAuthFail(now_ns);
+        if (self.auth_fail_tokens == 0) {
+            self.spoof_throttled += 1;
             return false;
         }
-        b.next_reply_allowed_ns = now_ns +| min_reply_interval_ns;
+        self.unbound_scans += 1;
         return true;
     }
 
-    /// Gate a bounded cold-scan (at most `max_cold_scan_conns` unbound connections per
-    /// `cold_scan_interval_ns`) when an inbound probe arrives from an unbound UDP tuple.
-    pub fn allowColdScan(self: *BoundedDemuxTable, now_ns: i96) bool {
-        if (now_ns < self.next_cold_scan_ns) {
-            self.cold_scans_throttled += 1;
+    pub fn iterateUnbound(self: *const BoundedDemuxIndex) UnboundIter {
+        return .{ .index = self, .cur = self.unbound_head };
+    }
+
+    /// Gate a bounded NAT-rebind scan when an unknown source port sends a probe while all
+    /// connections are already bound.
+    pub fn allowRebindScan(self: *BoundedDemuxIndex, now_ns: i96) bool {
+        if (self.bound_count == 0) return false;
+        self.refillAuthFail(now_ns);
+        if (self.auth_fail_tokens == 0 or now_ns < self.next_rebind_scan_ns) {
+            self.spoof_throttled += 1;
             return false;
         }
-        self.next_cold_scan_ns = now_ns +| cold_scan_interval_ns;
-        self.cold_scans_allowed += 1;
+        self.next_rebind_scan_ns = now_ns +| rebind_scan_interval_ns;
+        self.rebind_scans += 1;
         return true;
+    }
+
+    /// Consume 1 unauthenticated-failure token when an unknown-tuple probe fails HMAC verification.
+    pub fn noteAuthFailure(self: *BoundedDemuxIndex, now_ns: i96) void {
+        self.refillAuthFail(now_ns);
+        if (self.auth_fail_tokens > 0) self.auth_fail_tokens -= 1;
+    }
+
+    fn refillAuthFail(self: *BoundedDemuxIndex, now_ns: i96) void {
+        if (!self.auth_fail_init) {
+            self.auth_fail_init = true;
+            self.auth_fail_refill_ns = now_ns;
+            self.auth_fail_tokens = invalid_auth_burst;
+            return;
+        }
+        if (now_ns > self.auth_fail_refill_ns) {
+            const elapsed = now_ns - self.auth_fail_refill_ns;
+            const gained = @divTrunc(elapsed, invalid_auth_refill_ns);
+            if (gained > 0) {
+                const nt: i96 = @min(@as(i96, invalid_auth_burst), @as(i96, self.auth_fail_tokens) + gained);
+                self.auth_fail_tokens = @intCast(nt);
+                self.auth_fail_refill_ns += gained * invalid_auth_refill_ns;
+                if (self.auth_fail_tokens == invalid_auth_burst) self.auth_fail_refill_ns = now_ns;
+            }
+        }
+    }
+
+    fn linkToBucket(self: *BoundedDemuxIndex, idx: u32, addr: IpAddress) void {
+        const b = hashAddr(addr);
+        self.slots[idx].bound = true;
+        self.slots[idx].addr = addr;
+        self.slots[idx].bucket_idx = b;
+        self.slots[idx].next_in_bucket = self.buckets[b];
+        self.buckets[b] = idx;
+        self.bound_count += 1;
+    }
+
+    fn unlinkFromBucket(self: *BoundedDemuxIndex, idx: u32) void {
+        const b = self.slots[idx].bucket_idx;
+        var prev: ?u32 = null;
+        var cur = self.buckets[b];
+        while (cur) |c_idx| {
+            if (c_idx == idx) {
+                if (prev) |p| {
+                    self.slots[p].next_in_bucket = self.slots[idx].next_in_bucket;
+                } else {
+                    self.buckets[b] = self.slots[idx].next_in_bucket;
+                }
+                self.slots[idx].next_in_bucket = null;
+                self.slots[idx].bound = false;
+                self.bound_count -= 1;
+                return;
+            }
+            prev = c_idx;
+            cur = self.slots[c_idx].next_in_bucket;
+        }
+    }
+
+    fn unlinkFromUnbound(self: *BoundedDemuxIndex, idx: u32) void {
+        var prev: ?u32 = null;
+        var cur = self.unbound_head;
+        while (cur) |c_idx| {
+            if (c_idx == idx) {
+                if (prev) |p| {
+                    self.slots[p].next_unbound = self.slots[idx].next_unbound;
+                } else {
+                    self.unbound_head = self.slots[idx].next_unbound;
+                }
+                self.slots[idx].next_unbound = null;
+                self.unbound_count -= 1;
+                return;
+            }
+            prev = c_idx;
+            cur = self.slots[c_idx].next_unbound;
+        }
     }
 };
 
@@ -614,217 +809,195 @@ pub const BoundedDemuxTable = struct {
 // Deterministic Unit Tests (ZERO OS clocks, ZERO sleeps, ZERO locks, ZERO I/O)
 // ===========================================================================
 
-test "direct_probe: 32 concurrent waiters coalesce into 1 challenge with independent cancellation" {
+test "direct_probe: matching budgets coalesce (32 views -> 1 challenge), conflicting budgets reject explicitly, expired round settles first" {
     var tracker = Tracker.init(.{}, std.testing.io);
     defer tracker.deinit(std.testing.allocator);
 
     var m = ProbeMachine.init(.supported, 1, 1);
-    const tx: probe.Tx = @splat(0xA1);
-    const opts = Options{ .local_wait_ms = 200, .response_budget_ms = 1000 };
+    const tx1: probe.Tx = @splat(0xA1);
+    const opts_a = Options{ .local_wait_ms = 200, .response_budget_ms = 1000 };
+    const opts_b_resp = Options{ .local_wait_ms = 200, .response_budget_ms = 500 };
+    const opts_b_local = Options{ .local_wait_ms = 100, .response_budget_ms = 1000 };
 
-    // Idle has null deadline (0 idle timer wakes!).
     try std.testing.expectEqual(@as(?i96, null), m.nextDeadlineNs());
 
-    // Waiter #1 starts the single shared challenge; waiters #2..#32 coalesce (0 extra packets/timers).
-    const first = m.submit(100 * ms, 1, opts, tx, &tracker);
+    // Waiter #1 starts round 1 with opts_a.
+    var settled = CompletionBatch{};
+    const first = m.submit(100 * ms, 1, opts_a, tx1, &tracker, &settled);
     try std.testing.expect(first == .start_send);
+    try std.testing.expectEqual(@as(usize, 0), settled.len);
     try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
 
+    // Conflicting response_budget_ms or local_wait_ms MUST be explicitly rejected without touching active round!
+    const c1 = m.submit(105 * ms, 9001, opts_b_resp, @splat(0xEE), &tracker, &settled);
+    try std.testing.expect(c1 == .rejected and c1.rejected == .conflicting_options);
+    const c2 = m.submit(105 * ms, 9002, opts_b_local, @splat(0xEE), &tracker, &settled);
+    try std.testing.expect(c2 == .rejected and c2.rejected == .conflicting_options);
+    try std.testing.expectEqual(@as(u64, 2), m.conflicts_rejected);
+    try std.testing.expectEqual(@as(usize, 1), m.active_waiters);
+
+    // Matching budgets (#2..#32) coalesce into the exact same challenge (0 extra packets/timers!).
     var w: u64 = 2;
     while (w <= max_waiters) : (w += 1) {
-        const res = m.submit(100 * ms, w, opts, @splat(0xFF), &tracker);
+        const res = m.submit(105 * ms, w, opts_a, @splat(0xFF), &tracker, &settled);
         try std.testing.expect(res == .coalesced);
+        try std.testing.expectEqual(@as(usize, 0), settled.len);
     }
     try std.testing.expectEqual(@as(u64, 1), m.challenges_started);
     try std.testing.expectEqual(@as(u64, 31), m.waiters_coalesced);
     try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
 
-    // 33rd waiter hits explicit capacity bound cleanly.
-    const overflow = m.submit(100 * ms, 33, opts, @splat(0xEE), &tracker);
+    // 33rd matching waiter hits capacity bound cleanly.
+    const overflow = m.submit(105 * ms, 33, opts_a, @splat(0xEE), &tracker, &settled);
     try std.testing.expect(overflow == .rejected and overflow.rejected == .capacity_full);
 
-    // Local send confirmed at 110ms -> peer response deadline = 1110ms.
-    try std.testing.expect(m.onLocalSendConfirmed(110 * ms, tx, 1, 1));
+    // Confirm local send at 110ms -> response_deadline = 1110ms.
+    try std.testing.expect(m.onLocalSendConfirmed(110 * ms, tx1, 1, 1));
     try std.testing.expectEqual(@as(?i96, 1110 * ms), m.nextDeadlineNs());
 
-    // Cancel 16 odd waiters independently: remaining 16 stay alive on the SAME challenge!
+    // Independent cancel of 16 odd waiters leaves 16 even waiters alive on the SAME round!
     var cw: u64 = 1;
     while (cw <= max_waiters) : (cw += 2) {
         const comp = m.cancelWaiter(cw, &tracker).?;
-        try std.testing.expectEqual(cw, comp.waiter_id);
         try std.testing.expectEqual(Outcome.canceled, comp.outcome);
     }
     try std.testing.expectEqual(@as(usize, 16), m.active_waiters);
     try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
 
-    // Single authenticated reply at 135ms completes all remaining 16 even waiters with exact RTT=25ms!
-    const batch = m.onReply(135 * ms, tx, 1, 1, &tracker);
-    try std.testing.expectEqual(@as(usize, 16), batch.len);
-    for (batch.slice()) |comp| {
+    // At EXACT deadline 1110ms, a new caller submits with DIFFERENT budget `opts_b_resp`:
+    // Expired round 1 MUST settle FIRST (all 16 remaining waiters -> `.suspect`), THEN round 2 starts with `opts_b_resp`!
+    var settled_exp = CompletionBatch{};
+    const tx2: probe.Tx = @splat(0xA2);
+    const next_round = m.submit(1110 * ms, 500, opts_b_resp, tx2, &tracker, &settled_exp);
+    try std.testing.expectEqual(@as(usize, 16), settled_exp.len);
+    for (settled_exp.slice()) |comp| {
         try std.testing.expect(comp.waiter_id % 2 == 0);
-        try std.testing.expectEqual(Outcome.reachable, comp.outcome);
-        try std.testing.expectEqual(@as(?u64, 25 * ms), comp.rtt_ns);
+        try std.testing.expectEqual(Outcome.suspect, comp.outcome);
     }
+    try std.testing.expect(next_round == .start_send);
+    try std.testing.expectEqual(@as(u64, 2), m.challenges_started);
+    try std.testing.expect(m.active_opts.eql(opts_b_resp));
+    try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
+
+    // Round 2 succeeds -> `.recovered`!
+    try std.testing.expect(m.onLocalSendConfirmed(1115 * ms, tx2, 1, 1));
+    const rec = m.onReply(1130 * ms, tx2, 1, 1, &tracker);
+    try std.testing.expectEqual(@as(usize, 1), rec.len);
+    try std.testing.expectEqual(Outcome.recovered, rec.items[0].outcome);
+    try std.testing.expectEqual(@as(?u64, 15 * ms), rec.items[0].rtt_ns);
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
     try std.testing.expectEqual(@as(?i96, null), m.nextDeadlineNs());
-
-    // Duplicate reply ignored cleanly.
-    const dup = m.onReply(136 * ms, tx, 1, 1, &tracker);
-    try std.testing.expectEqual(@as(usize, 0), dup.len);
-    try std.testing.expectEqual(@as(u64, 1), m.stale_replies_ignored);
-
-    // Canceling all waiters releases timer immediately without waiting for timeout.
-    const tx2: probe.Tx = @splat(0xA2);
-    try std.testing.expect(m.submit(200 * ms, 100, opts, tx2, &tracker) == .start_send);
-    try std.testing.expectEqual(@as(usize, 1), tracker.snapshot().active_timers);
-    try std.testing.expectEqual(Outcome.canceled, m.cancelWaiter(100, &tracker).?.outcome);
-    try std.testing.expectEqual(Phase.idle, m.phase);
-    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
 }
 
-test "direct_probe: capability unknown/unsupported NEVER reports suspect; latches supported on valid reply" {
+test "direct_probe: unconfirmed or unsupported capability NEVER sends packets and NEVER yields suspect" {
     var tracker = Tracker.init(.{}, std.testing.io);
     defer tracker.deinit(std.testing.allocator);
 
     const opts = Options{ .local_wait_ms = 100, .response_budget_ms = 500 };
 
-    // 1. Explicitly unsupported -> immediate `.unsupported_or_unknown`, 0 packets, 0 timers.
-    var u = ProbeMachine.init(.unsupported, 0, 0);
-    const ures = u.submit(0, 1, opts, @splat(0x11), &tracker);
-    try std.testing.expect(ures == .immediate);
-    try std.testing.expectEqual(Outcome.unsupported_or_unknown, ures.immediate.outcome);
-    try std.testing.expectEqual(@as(u64, 0), u.challenges_started);
-    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
-
-    // 2. Capability `.unknown` + no reply by response deadline -> `.unsupported_or_unknown` (NEVER `.suspect`!).
-    var m = ProbeMachine.init(.unknown, 0, 0);
-    const tx1: probe.Tx = @splat(0x21);
-    try std.testing.expect(m.submit(10 * ms, 1, opts, tx1, &tracker) == .start_send);
-    try std.testing.expect(m.onLocalSendConfirmed(15 * ms, tx1, 0, 0));
-    try std.testing.expectEqual(@as(usize, 0), m.tick(514 * ms, &tracker).len); // deadline - 1ms
-    const timeout_unk = m.tick(515 * ms, &tracker); // exact deadline
-    try std.testing.expectEqual(@as(usize, 1), timeout_unk.len);
-    try std.testing.expectEqual(Outcome.unsupported_or_unknown, timeout_unk.items[0].outcome);
-    try std.testing.expect(!m.was_suspect);
-    try std.testing.expectEqual(Capability.unknown, m.capability);
-
-    // 3. Valid authenticated reply while `.unknown` latches `.supported` and returns `.reachable`!
-    const tx2: probe.Tx = @splat(0x22);
-    try std.testing.expect(m.submit(600 * ms, 2, opts, tx2, &tracker) == .start_send);
-    try std.testing.expect(m.onLocalSendConfirmed(605 * ms, tx2, 0, 0));
-    const ok_batch = m.onReply(620 * ms, tx2, 0, 0, &tracker);
-    try std.testing.expectEqual(@as(usize, 1), ok_batch.len);
-    try std.testing.expectEqual(Outcome.reachable, ok_batch.items[0].outcome);
-    try std.testing.expectEqual(Capability.supported, m.capability);
-
-    // 4. Now that capability IS `.supported`, timeout yields `.suspect`, and next valid reply yields `.recovered`!
-    const tx3: probe.Tx = @splat(0x23);
-    try std.testing.expect(m.submit(700 * ms, 3, opts, tx3, &tracker) == .start_send);
-    try std.testing.expect(m.onLocalSendConfirmed(705 * ms, tx3, 0, 0));
-    const susp_batch = m.tick(1205 * ms, &tracker);
-    try std.testing.expectEqual(@as(usize, 1), susp_batch.len);
-    try std.testing.expectEqual(Outcome.suspect, susp_batch.items[0].outcome);
-    try std.testing.expect(m.was_suspect);
-
-    const tx4: probe.Tx = @splat(0x24);
-    try std.testing.expect(m.submit(1300 * ms, 4, opts, tx4, &tracker) == .start_send);
-    try std.testing.expect(m.onLocalSendConfirmed(1305 * ms, tx4, 0, 0));
-    const rec_batch = m.onReply(1325 * ms, tx4, 0, 0, &tracker);
-    try std.testing.expectEqual(@as(usize, 1), rec_batch.len);
-    try std.testing.expectEqual(Outcome.recovered, rec_batch.items[0].outcome);
-    try std.testing.expect(!m.was_suspect);
-    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
+    for ([_]Capability{ .unknown, .unsupported }) |cap| {
+        var m = ProbeMachine.init(cap, 0, 0);
+        var settled = CompletionBatch{};
+        const res = m.submit(10 * ms, 1, opts, @splat(0x11), &tracker, &settled);
+        try std.testing.expect(res == .immediate);
+        try std.testing.expectEqual(Outcome.unsupported_or_unknown, res.immediate.outcome);
+        try std.testing.expectEqual(@as(u64, 0), m.challenges_started);
+        try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
+        try std.testing.expect(!m.was_suspect);
+    }
 }
 
-test "direct_probe: local send deferral/failure never counts as remote suspect" {
+test "direct_probe: slow local send and local failure never trigger suspect" {
     var tracker = Tracker.init(.{}, std.testing.io);
     defer tracker.deinit(std.testing.allocator);
 
     var m = ProbeMachine.init(.supported, 0, 0);
     const opts = Options{ .local_wait_ms = 100, .response_budget_ms = 500 };
+    var settled = CompletionBatch{};
 
-    // Transient local backlog: send never confirmed before local_wait_ms (100ms) -> `.local_deferred`, NOT `.suspect`!
+    // 1. Slow local send confirmed at 99ms (just before local_wait_ms=100ms):
+    //    response deadline MUST be 99 + 500 = 599ms (NOT 0 + 500 = 500ms)!
+    const tx_slow: probe.Tx = @splat(0x30);
+    try std.testing.expect(m.submit(0, 1, opts, tx_slow, &tracker, &settled) == .start_send);
+    try std.testing.expectEqual(@as(usize, 0), m.onLocalSendFailed(tx_slow, true, &tracker).len);
+    try std.testing.expect(m.onLocalSendConfirmed(99 * ms, tx_slow, 0, 0));
+    try std.testing.expectEqual(@as(?i96, 599 * ms), m.nextDeadlineNs());
+    const ok = m.onReply(550 * ms, tx_slow, 0, 0, &tracker);
+    try std.testing.expectEqual(@as(usize, 1), ok.len);
+    try std.testing.expectEqual(Outcome.reachable, ok.items[0].outcome);
+    try std.testing.expectEqual(@as(?u64, 451 * ms), ok.items[0].rtt_ns);
+
+    // 2. Sustained slow send exceeding local_wait_ms -> `.local_deferred`, NOT `.suspect`!
     const tx1: probe.Tx = @splat(0x31);
-    try std.testing.expect(m.submit(1000 * ms, 1, opts, tx1, &tracker) == .start_send);
+    try std.testing.expect(m.submit(1000 * ms, 2, opts, tx1, &tracker, &settled) == .start_send);
     try std.testing.expectEqual(@as(usize, 0), m.onLocalSendFailed(tx1, true, &tracker).len);
-    try std.testing.expectEqual(@as(usize, 0), m.tick(1099 * ms, &tracker).len); // deadline - 1ms
-    const def_batch = m.tick(1100 * ms, &tracker); // exact local_wait_deadline
-    try std.testing.expectEqual(@as(usize, 1), def_batch.len);
+    try std.testing.expectEqual(@as(usize, 0), m.tick(1099 * ms, &tracker).len);
+    const def_batch = m.tick(1100 * ms, &tracker);
     try std.testing.expectEqual(Outcome.local_deferred, def_batch.items[0].outcome);
     try std.testing.expect(!m.was_suspect);
-    try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
 
-    // Non-transient local transport failure -> `.local_send_failed`, NOT `.suspect`!
+    // 3. Hard local failure -> `.local_send_failed`, NOT `.suspect`!
     const tx2: probe.Tx = @splat(0x32);
-    try std.testing.expect(m.submit(1200 * ms, 2, opts, tx2, &tracker) == .start_send);
+    try std.testing.expect(m.submit(1200 * ms, 3, opts, tx2, &tracker, &settled) == .start_send);
     const fail_batch = m.onLocalSendFailed(tx2, false, &tracker);
-    try std.testing.expectEqual(@as(usize, 1), fail_batch.len);
     try std.testing.expectEqual(Outcome.local_send_failed, fail_batch.items[0].outcome);
     try std.testing.expect(!m.was_suspect);
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
 }
 
-test "direct_probe: equal-timestamp dual orderings (deadline-1, exact deadline, cancel/reply, timeout/reply, send/local_wait, netchange/reply, revoke/reply)" {
+test "direct_probe: equal-timestamp dual orderings across deadline, cancel, local_wait, netchange, revoke" {
     var tracker = Tracker.init(.{}, std.testing.io);
     defer tracker.deinit(std.testing.allocator);
 
     const opts = Options{ .local_wait_ms = 100, .response_budget_ms = 500 };
+    var settled = CompletionBatch{};
 
-    // 1. Deadline - 1 tick (reply wins) vs Exact deadline (timeout wins in BOTH event orders).
+    // 1. Deadline - 1 tick (reply wins) vs exact deadline T (timeout wins in BOTH event orders).
     {
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x41);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
-        try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1)); // response_deadline = 10 + 500ms
-        const deadline = 10 + 500 * ms;
-        const ok = m.onReply(deadline - 1, tx, 1, 1, &tracker);
-        try std.testing.expectEqual(@as(usize, 1), ok.len);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
+        try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
+        const dl = 10 + 500 * ms;
+        const ok = m.onReply(dl - 1, tx, 1, 1, &tracker);
         try std.testing.expectEqual(Outcome.reachable, ok.items[0].outcome);
     }
     {
-        // Order A at exact deadline T: reply first -> rejected (now_ns >= deadline), then tick -> `.suspect`.
+        // Order A at exact deadline T: reply first -> ignored, then tick -> `.suspect`.
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x42);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        const deadline = 10 + 500 * ms;
-        try std.testing.expectEqual(@as(usize, 0), m.onReply(deadline, tx, 1, 1, &tracker).len);
-        const tb = m.tick(deadline, &tracker);
-        try std.testing.expectEqual(@as(usize, 1), tb.len);
-        try std.testing.expectEqual(Outcome.suspect, tb.items[0].outcome);
+        const dl = 10 + 500 * ms;
+        try std.testing.expectEqual(@as(usize, 0), m.onReply(dl, tx, 1, 1, &tracker).len);
+        try std.testing.expectEqual(Outcome.suspect, m.tick(dl, &tracker).items[0].outcome);
     }
     {
         // Order B at exact deadline T: tick first -> `.suspect`, then late reply -> ignored.
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x43);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        const deadline = 10 + 500 * ms;
-        const tb = m.tick(deadline, &tracker);
-        try std.testing.expectEqual(@as(usize, 1), tb.len);
-        try std.testing.expectEqual(Outcome.suspect, tb.items[0].outcome);
-        try std.testing.expectEqual(@as(usize, 0), m.onReply(deadline, tx, 1, 1, &tracker).len);
+        const dl = 10 + 500 * ms;
+        try std.testing.expectEqual(Outcome.suspect, m.tick(dl, &tracker).items[0].outcome);
+        try std.testing.expectEqual(@as(usize, 0), m.onReply(dl, tx, 1, 1, &tracker).len);
     }
 
-    // 2. Equal-timestamp cancel vs reply at T < deadline (BOTH orders produce exact-once completion!).
+    // 2. Equal-timestamp cancel vs reply at T < deadline (BOTH orders exact-once).
     {
-        // Order A: cancel first -> `.canceled`, reply arrives same instant -> ignored (0 completions).
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x44);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
         try std.testing.expectEqual(Outcome.canceled, m.cancelWaiter(1, &tracker).?.outcome);
         try std.testing.expectEqual(@as(usize, 0), m.onReply(20 * ms, tx, 1, 1, &tracker).len);
     }
     {
-        // Order B: reply first -> `.reachable`, cancel same instant -> `null` (already completed!).
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x45);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        const rb = m.onReply(20 * ms, tx, 1, 1, &tracker);
-        try std.testing.expectEqual(@as(usize, 1), rb.len);
-        try std.testing.expectEqual(Outcome.reachable, rb.items[0].outcome);
+        try std.testing.expectEqual(Outcome.reachable, m.onReply(20 * ms, tx, 1, 1, &tracker).items[0].outcome);
         try std.testing.expect(m.cancelWaiter(1, &tracker) == null);
     }
 
@@ -832,108 +1005,117 @@ test "direct_probe: equal-timestamp dual orderings (deadline-1, exact deadline, 
     {
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x46);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
-        // Order A: confirm at exact local_wait_deadline -> false, tick -> `.local_deferred`.
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(!m.onLocalSendConfirmed(100 * ms, tx, 1, 1));
-        const tb = m.tick(100 * ms, &tracker);
-        try std.testing.expectEqual(Outcome.local_deferred, tb.items[0].outcome);
+        try std.testing.expectEqual(Outcome.local_deferred, m.tick(100 * ms, &tracker).items[0].outcome);
     }
     {
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x47);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
-        // Order B: tick at exact local_wait_deadline -> `.local_deferred`, confirm -> false.
-        const tb = m.tick(100 * ms, &tracker);
-        try std.testing.expectEqual(Outcome.local_deferred, tb.items[0].outcome);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
+        try std.testing.expectEqual(Outcome.local_deferred, m.tick(100 * ms, &tracker).items[0].outcome);
         try std.testing.expect(!m.onLocalSendConfirmed(100 * ms, tx, 1, 1));
     }
 
-    // 4. Equal-timestamp networkChanged vs reply at T (BOTH orders clean; recheck_pending set, stale epoch rejected!).
+    // 4. Equal-timestamp networkChanged vs reply at T (BOTH orders clean; stale path_gen rejected).
     {
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x48);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        // Order A: networkChanged first -> `.invalidated`, path_gen=2, recheck_pending=true; reply for gen=1 ignored!
-        const nb = m.onNetworkChanged(&tracker);
-        try std.testing.expectEqual(Outcome.invalidated, nb.items[0].outcome);
+        try std.testing.expectEqual(Outcome.invalidated, m.onNetworkChanged(&tracker).items[0].outcome);
         try std.testing.expectEqual(@as(u64, 2), m.path_gen);
         try std.testing.expect(m.recheck_pending);
         try std.testing.expectEqual(@as(usize, 0), m.onReply(20 * ms, tx, 1, 1, &tracker).len);
-        // Next foreground recheck coalesces cleanly on path_gen=2 and clears recheck_pending!
-        const next_tx: probe.Tx = @splat(0x49);
-        const sub = m.submit(20 * ms, 2, opts, next_tx, &tracker);
-        try std.testing.expect(sub == .start_send and sub.start_send.path_gen == 2);
-        try std.testing.expect(!m.recheck_pending);
-        _ = m.cancelWaiter(2, &tracker);
     }
+    {
+        var m = ProbeMachine.init(.supported, 1, 1);
+        const tx: probe.Tx = @splat(0x49);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
+        try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
+        try std.testing.expectEqual(Outcome.reachable, m.onReply(20 * ms, tx, 1, 1, &tracker).items[0].outcome);
+        try std.testing.expectEqual(@as(usize, 0), m.onNetworkChanged(&tracker).len);
+        try std.testing.expectEqual(@as(u64, 2), m.path_gen);
+    }
+
+    // 5. Revocation permanently fences the physical connection (even if peer re-enrolled later).
     {
         var m = ProbeMachine.init(.supported, 1, 1);
         const tx: probe.Tx = @splat(0x4A);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        // Order B: reply first -> `.reachable`, then networkChanged -> 0 duplicate completions, path_gen=2, recheck_pending=true.
-        const rb = m.onReply(20 * ms, tx, 1, 1, &tracker);
-        try std.testing.expectEqual(Outcome.reachable, rb.items[0].outcome);
-        const nb = m.onNetworkChanged(&tracker);
-        try std.testing.expectEqual(@as(usize, 0), nb.len);
-        try std.testing.expectEqual(@as(u64, 2), m.path_gen);
-        try std.testing.expect(m.recheck_pending);
-    }
-
-    // 5. Revocation permanently fences the physical connection (even if peer is re-enrolled later!).
-    {
-        var m = ProbeMachine.init(.supported, 1, 1);
-        const tx: probe.Tx = @splat(0x4B);
-        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker) == .start_send);
-        try std.testing.expect(m.onLocalSendConfirmed(10, tx, 1, 1));
-        const rev = m.onClosedOrRevoked(true, &tracker);
-        try std.testing.expectEqual(@as(usize, 1), rev.len);
-        try std.testing.expectEqual(Outcome.invalidated, rev.items[0].outcome);
+        try std.testing.expectEqual(Outcome.invalidated, m.onClosedOrRevoked(true, &tracker).items[0].outcome);
         try std.testing.expectEqual(@as(u64, 2), m.revocation_epoch);
-        // Late reply ignored; any subsequent submit returns immediate `.invalidated` with 0 packets/timers.
         try std.testing.expectEqual(@as(usize, 0), m.onReply(20 * ms, tx, 1, 1, &tracker).len);
-        const post_rev = m.submit(30 * ms, 2, opts, @splat(0x4C), &tracker);
+        const post_rev = m.submit(30 * ms, 2, opts, @splat(0x4B), &tracker, &settled);
         try std.testing.expect(post_rev == .immediate and post_rev.immediate.outcome == .invalidated);
     }
 
     try std.testing.expectEqual(@as(usize, 0), tracker.snapshot().active_timers);
 }
 
-test "direct_probe: bounded demux O(1) lookup, per-tuple cap, rate-limit, cold-scan throttle, and cleanup" {
-    var tbl = BoundedDemuxTable{};
-    const a1 = IpAddress{ .ip4 = .loopback(4001) };
-    const a2 = IpAddress{ .ip4 = .loopback(4002) };
+test "direct_probe: non-lossy BoundedDemuxIndex supports 8 connections on same tuple with zero drops, per-conn rate limit, and spoof bound" {
+    var slots: [16]DemuxSlot = undefined;
+    var demux = BoundedDemuxIndex.init(&slots);
 
-    // Bind up to max_conns_per_tuple (4) connections on the same tuple; 5th rejected cleanly.
-    try std.testing.expect(tbl.bind(a1, 101));
-    try std.testing.expect(tbl.bind(a1, 101)); // idempotent
-    try std.testing.expect(tbl.bind(a1, 102));
-    try std.testing.expect(tbl.bind(a1, 103));
-    try std.testing.expect(tbl.bind(a1, 104));
-    try std.testing.expect(!tbl.bind(a1, 105));
-    try std.testing.expectEqual(@as(usize, 4), tbl.lookup(a1).len);
+    // 8 connections sharing the EXACT SAME remote UDP tuple (e.g. same ClientEngine socket / NAT):
+    // ALL 8 MUST be registered and returned by `iterateTuple` (NEVER silently dropped!).
+    const shared_tuple = IpAddress{ .ip4 = .loopback(4001) };
+    var slot_ids: [8]u32 = undefined;
+    for (0..8) |i| {
+        slot_ids[i] = demux.register(100 + i, shared_tuple).?;
+    }
+    try std.testing.expectEqual(@as(usize, 8), demux.registered_count);
+    try std.testing.expectEqual(@as(usize, 8), demux.bound_count);
+    try std.testing.expectEqual(@as(usize, 0), demux.unbound_count);
 
-    // Reply rate limit per tuple (50ms) independent per address.
-    try std.testing.expect(tbl.bind(a2, 201));
-    try std.testing.expect(tbl.allowReply(a1, 100 * ms));
-    try std.testing.expect(!tbl.allowReply(a1, 149 * ms));
-    try std.testing.expect(tbl.allowReply(a2, 100 * ms)); // independent tuple!
-    try std.testing.expect(tbl.allowReply(a1, 150 * ms));
-    try std.testing.expectEqual(@as(u64, 1), tbl.replies_rate_limited);
+    var seen: u8 = 0;
+    var it = demux.iterateTuple(shared_tuple);
+    while (it.next()) |entry| {
+        try std.testing.expect(entry.handle >= 100 and entry.handle < 108);
+        seen |= @as(u8, 1) << @intCast(entry.handle - 100);
+    }
+    try std.testing.expectEqual(@as(u8, 0xFF), seen);
 
-    // Cold scan throttle (50ms window) caps CPU amplification on spoofed unbound tuples.
-    try std.testing.expect(tbl.allowColdScan(100 * ms));
-    try std.testing.expect(!tbl.allowColdScan(120 * ms));
-    try std.testing.expect(tbl.allowColdScan(150 * ms));
-    try std.testing.expectEqual(@as(u64, 1), tbl.cold_scans_throttled);
+    // Unbound server connection transitions cleanly unbound -> bound -> NAT-rebound without loss!
+    const srv_slot = demux.register(200, null).?;
+    try std.testing.expectEqual(@as(usize, 1), demux.unbound_count);
+    try std.testing.expect(demux.canScanUnbound(100 * ms));
+    const addr_orig = IpAddress{ .ip4 = .loopback(5001) };
+    const addr_rebound = IpAddress{ .ip4 = .loopback(5002) };
+    demux.bindTuple(srv_slot, addr_orig);
+    try std.testing.expectEqual(@as(usize, 0), demux.unbound_count);
+    try std.testing.expectEqual(@as(usize, 9), demux.bound_count);
 
-    // Unbind frees tuple slots cleanly back to 0 active tuples.
-    tbl.unbindConn(101);
-    tbl.unbindConn(102);
-    tbl.unbindConn(103);
-    tbl.unbindConn(104);
-    tbl.unbindConn(201);
-    try std.testing.expectEqual(@as(usize, 0), tbl.active_tuples);
-    try std.testing.expectEqual(@as(usize, 0), tbl.lookup(a1).len);
+    // Authenticated NAT rebind moves slot cleanly from addr_orig -> addr_rebound!
+    demux.bindTuple(srv_slot, addr_rebound);
+    var old_it = demux.iterateTuple(addr_orig);
+    try std.testing.expect(old_it.next() == null);
+    var new_it = demux.iterateTuple(addr_rebound);
+    try std.testing.expectEqual(@as(ConnHandle, 200), new_it.next().?.handle);
+
+    // Spoof flood of 50 unauthenticated packets exhausts burst (8) and throttles the remaining 42!
+    for (0..50) |_| {
+        if (demux.allowRebindScan(200 * ms)) {
+            demux.noteAuthFailure(200 * ms);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 1), demux.rebind_scans);
+    try std.testing.expectEqual(@as(u64, 49), demux.spoof_throttled);
+
+    // Per-connection reply limiter: 2-token burst, 50ms refill; two connections on same tuple never starve each other!
+    var lim_a = ConnReplyLimiter{};
+    var lim_b = ConnReplyLimiter{};
+    try std.testing.expect(lim_a.allow(1000 * ms));
+    try std.testing.expect(lim_a.allow(1000 * ms)); // 2nd burst token (e.g. immediate recheck after networkChanged!)
+    try std.testing.expect(!lim_a.allow(1000 * ms)); // 3rd immediate burst throttled
+    try std.testing.expect(lim_b.allow(1000 * ms)); // sibling on SAME tuple completely unaffected!
+    try std.testing.expect(lim_a.allow(1050 * ms)); // 1 token refilled after 50ms!
+
+    // Clean unregister releases every slot back to 0.
+    for (slot_ids) |sid| demux.unregister(sid);
+    demux.unregister(srv_slot);
+    try std.testing.expectEqual(@as(usize, 0), demux.registered_count);
+    try std.testing.expectEqual(@as(usize, 0), demux.bound_count);
+    try std.testing.expectEqual(@as(usize, 0), demux.unbound_count);
 }

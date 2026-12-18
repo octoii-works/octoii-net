@@ -802,6 +802,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
         .ephemeral_active_counted = (ephemeral_route != null),
         .origin = origin,
         .direct_window_expires_ns = direct_window_expires_ns,
+        .direct_probe_peer_supported = openssl.peerSupportsDirectProbe(ssl),
     };
     eph_held = false;
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
@@ -930,6 +931,7 @@ pub fn completeInboundAdmission(ep: *EndpointState, ssl: *c.SSL, peer_id: PeerId
 
     // Zero-fail atomic commit across `l.connections`, `ep.all_connections`, and delivery target.
     l.connections.appendAssumeCapacity(conn);
+    conn.initDirectProbeLocked();
     conn.publishPathStatusLocked();
     if (ephemeral_route) |r| r.ever_connected = true;
     ep.all_connections.appendAssumeCapacity(conn);

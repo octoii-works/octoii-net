@@ -515,6 +515,92 @@ pub const WakeSignal = struct {
     }
 };
 
+pub const UdpSendStatus = enum {
+    sent,
+    would_block,
+    failed,
+};
+
+/// Non-blocking single UDP datagram send (`MSG_DONTWAIT` on POSIX) distinguishing
+/// confirmed transmission, transient local send-buffer backpressure (`EAGAIN`/`EWOULDBLOCK`/
+/// `ENOBUFS`), and hard transport failure.
+pub fn trySendUdpNonBlock(sock_fd: std.Io.net.Socket.Handle, dest: std.Io.net.IpAddress, data: []const u8) UdpSendStatus {
+    if (is_posix) {
+        var storage: std.c.sockaddr.storage = std.mem.zeroes(std.c.sockaddr.storage);
+        var addr_len: std.c.socklen_t = 0;
+        switch (dest) {
+            .ip4 => |v4| {
+                const sin: *std.c.sockaddr.in = @ptrCast(@alignCast(&storage));
+                sin.family = std.c.AF.INET;
+                sin.port = std.mem.nativeToBig(u16, v4.port);
+                sin.addr = @bitCast(v4.bytes);
+                addr_len = @sizeOf(std.c.sockaddr.in);
+            },
+            .ip6 => |v6| {
+                const sin6: *std.c.sockaddr.in6 = @ptrCast(@alignCast(&storage));
+                sin6.family = std.c.AF.INET6;
+                sin6.port = std.mem.nativeToBig(u16, v6.port);
+                sin6.addr = v6.bytes;
+                sin6.scope_id = v6.interface.index;
+                addr_len = @sizeOf(std.c.sockaddr.in6);
+            },
+        }
+        while (true) {
+            const rc = std.c.sendto(
+                sock_fd,
+                data.ptr,
+                data.len,
+                std.c.MSG.DONTWAIT,
+                @ptrCast(&storage),
+                addr_len,
+            );
+            if (rc < 0) {
+                const e = std.posix.errno(rc);
+                if (e == .INTR) continue;
+                if (e == .AGAIN or e == .NOBUFS) return .would_block;
+                return .failed;
+            }
+            return if (@as(usize, @intCast(rc)) == data.len) .sent else .failed;
+        }
+    } else if (is_windows) {
+        var storage: win.ws2.sockaddr.storage = std.mem.zeroes(win.ws2.sockaddr.storage);
+        var addr_len: c_int = 0;
+        switch (dest) {
+            .ip4 => |v4| {
+                const sin: *win.ws2.sockaddr.in = @ptrCast(@alignCast(&storage));
+                sin.family = win.ws2.AF.INET;
+                sin.port = std.mem.nativeToBig(u16, v4.port);
+                sin.addr = @bitCast(v4.bytes);
+                addr_len = @sizeOf(win.ws2.sockaddr.in);
+            },
+            .ip6 => |v6| {
+                const sin6: *win.ws2.sockaddr.in6 = @ptrCast(@alignCast(&storage));
+                sin6.family = win.ws2.AF.INET6;
+                sin6.port = std.mem.nativeToBig(u16, v6.port);
+                sin6.addr = v6.bytes;
+                sin6.scope_id = v6.interface.index;
+                addr_len = @sizeOf(win.ws2.sockaddr.in6);
+            },
+        }
+        const rc = win.sendto(
+            sock_fd,
+            data.ptr,
+            @intCast(@min(data.len, std.math.maxInt(c_int))),
+            0,
+            @ptrCast(&storage),
+            addr_len,
+        );
+        if (rc < 0) {
+            const werr = win.ws2.WSAGetLastError();
+            if (werr == .WSAEWOULDBLOCK or werr == .WSAENOBUFS) return .would_block;
+            return .failed;
+        }
+        return if (@as(usize, @intCast(rc)) == data.len) .sent else .failed;
+    } else {
+        return .failed;
+    }
+}
+
 /// Non-blocking single UDP datagram read (zero timeout stall).
 /// Returns `null` when no datagram is queued.
 pub fn tryRecvUdpNonBlock(sock_fd: std.Io.net.Socket.Handle, rx_buf: []u8) ?std.Io.net.IncomingMessage {

@@ -2,6 +2,7 @@
 const std = @import("std");
 const reactor = @import("../runtime/reactor.zig");
 const path = @import("../routing/path.zig");
+const direct_probe = @import("../routing/direct_probe.zig");
 const invite_window = @import("../routing/invite_window.zig");
 const openssl = @import("../transport/openssl.zig");
 const net_if = @import("../transport/net_if.zig");
@@ -88,6 +89,12 @@ fn startListenerInternal(
     } else null;
     errdefer if (maybe_sock) |s| s.close(state.io);
 
+    const direct_probe_slots: []direct_probe.DemuxSlot = if (state.enable_direct_probe_experimental)
+        try alloc.alloc(direct_probe.DemuxSlot, state.limits.max_connections)
+    else
+        &.{};
+    errdefer if (direct_probe_slots.len > 0) alloc.free(direct_probe_slots);
+
     eng.* = .{
         .port = .{
             .socket = maybe_sock,
@@ -106,12 +113,17 @@ fn startListenerInternal(
         .dgram_pair = undefined,
         .admission_slots = admission_slots,
         .reactor_wake = &state.reactor_wake,
+        .direct_probe_demux_slots = direct_probe_slots,
+        .direct_probe_demux = direct_probe.BoundedDemuxIndex.init(direct_probe_slots),
     };
 
     eng.server_ctx = try openssl.createServerCtx(
         &state.cert_bundle,
         &eng.alpn_policy,
-        .{ .require_hybrid_kex = state.require_hybrid_kex },
+        .{
+            .require_hybrid_kex = state.require_hybrid_kex,
+            .enable_direct_probe_experimental = state.enable_direct_probe_experimental,
+        },
     );
     errdefer c.SSL_CTX_free(eng.server_ctx);
 
@@ -135,6 +147,7 @@ fn startListenerInternal(
         eng.dgram_pair.deinit();
         c.SSL_CTX_free(eng.server_ctx);
         if (maybe_sock) |s| s.close(state.io);
+        if (direct_probe_slots.len > 0) alloc.free(direct_probe_slots);
         alloc.free(admission_slots);
         alloc.destroy(eng);
         return existing;
@@ -516,6 +529,7 @@ pub fn destroy(self: *EndpointState) void {
         l.pending.deinit(alloc);
         l.connections.deinit(alloc);
         if (l.admission_slots.len > 0) alloc.free(l.admission_slots);
+        if (l.direct_probe_demux_slots.len > 0) alloc.free(l.direct_probe_demux_slots);
         if (l.listener_ssl) |lssl| c.SSL_free(lssl);
         l.port.close(self.io);
         l.dgram_pair.deinit();
@@ -530,6 +544,7 @@ pub fn destroy(self: *EndpointState) void {
         if (slot.*) |cl| {
             cl.pending_dials.deinit(alloc);
             cl.connections.deinit(alloc);
+            if (cl.direct_probe_demux_slots.len > 0) alloc.free(cl.direct_probe_demux_slots);
             if (cl.domain_ssl) |dssl| c.SSL_free(dssl);
             cl.port.close(self.io);
             cl.dgram_pair.deinit();

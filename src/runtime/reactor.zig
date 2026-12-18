@@ -223,8 +223,10 @@ pub fn stepClientLocked(
     // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
     // so incoming UDP, Relay, and ICE datagrams all advance QUIC streams and ACKs on the same turn.
     const path_tick = tickPaths(ep, eng);
-    if (path_tick.did_work) res.did_work = true;
+    const dp_tick = datapath.tickDirectProbesLocked(ep, eng, now_ns);
+    if (path_tick.did_work or dp_tick.did_work) res.did_work = true;
     if (path_tick.hit_burst_cap) res.next_deadline_ns = now_ns;
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, dp_tick.next_deadline_ns);
 
     if (eng.dgram_pair.consumePendingRx(domain_ssl) or eng.dgram_pair.hasPendingTx()) res.did_work = true;
     _ = c.SSL_handle_events(domain_ssl);
@@ -346,9 +348,11 @@ pub fn stepListenerLocked(
     // Drain direct ICE/carrier packets and process path probes BEFORE `SSL_handle_events`
     // so incoming UDP, Relay, and ICE datagrams all advance QUIC streams and ACKs on the same turn.
     const path_tick = tickPaths(ep, l);
+    const dp_tick = datapath.tickDirectProbesLocked(ep, l, now_ns);
     const eph_ice_tick = tickEphemeralIceLocked(ep, l, now_ns);
-    if (path_tick.did_work or eph_ice_tick.did_work) res.did_work = true;
+    if (path_tick.did_work or dp_tick.did_work or eph_ice_tick.did_work) res.did_work = true;
     if (path_tick.hit_burst_cap or eph_ice_tick.hit_burst_cap) res.next_deadline_ns = now_ns;
+    res.next_deadline_ns = mergeDeadline(res.next_deadline_ns, dp_tick.next_deadline_ns);
 
     if (l.dgram_pair.consumePendingRx(lssl) or l.dgram_pair.hasPendingTx()) res.did_work = true;
     _ = c.SSL_handle_events(lssl);

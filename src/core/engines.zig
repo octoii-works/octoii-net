@@ -2,6 +2,7 @@
 const std = @import("std");
 const path = @import("../routing/path.zig");
 const probe = @import("../routing/probe.zig");
+const direct_probe = @import("../routing/direct_probe.zig");
 const wake = @import("../runtime/wake.zig");
 const sync = @import("../runtime/sync.zig");
 const openssl = @import("../transport/openssl.zig");
@@ -68,6 +69,10 @@ pub const ListenerEngine = struct {
     io_progress_seq: u64 = 0,
     /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
     class_upgrade_wake: std.atomic.Value(bool) = .init(false),
+    /// Pre-allocated non-lossy bounded demux slots (sized `limits.max_connections` ONLY when
+    /// `enable_direct_probe_experimental == true`; empty slice when disabled).
+    direct_probe_demux_slots: []direct_probe.DemuxSlot = &.{},
+    direct_probe_demux: direct_probe.BoundedDemuxIndex = .{},
 };
 
 pub const PendingDial = struct {
@@ -102,6 +107,10 @@ pub const ClientEngine = struct {
     io_progress_seq: u64 = 0,
     /// Set lock-free by `Stream.setClass` so the Reactor wakes any sync writer waiting on `cond`.
     class_upgrade_wake: std.atomic.Value(bool) = .init(false),
+    /// Pre-allocated non-lossy bounded demux slots (sized `limits.max_connections` ONLY when
+    /// `enable_direct_probe_experimental == true`; empty slice when disabled).
+    direct_probe_demux_slots: []direct_probe.DemuxSlot = &.{},
+    direct_probe_demux: direct_probe.BoundedDemuxIndex = .{},
 };
 
 pub const TransportOwner = union(enum) {

@@ -80,6 +80,15 @@ pub const EndpointState = struct {
     id: Identity,
     cert_bundle: openssl.CertBundle,
     require_hybrid_kex: bool,
+    /// Experimental 0.6.2 opt-in flag for ordinary Direct coalesced probing & TLS capability
+    /// negotiation. Defaults to `false` (production default behavior unchanged, 0 extra wakes).
+    enable_direct_probe_experimental: bool = false,
+    /// Monotonic network-change generation bumped on every `Endpoint.networkChanged()` call
+    /// (including Direct-only endpoints without an attached Relay session).
+    direct_network_epoch: std.atomic.Value(u64) = .init(0),
+    /// Internal test/validation fault-injection mode for Direct probe UDP sends:
+    /// 0 = normal, 1 = transient slow send / EAGAIN, 2 = hard local send failure.
+    test_direct_probe_send_mode: std.atomic.Value(u8) = .init(0),
     limits: Limits,
     path_policy: path_policy_mod.OwnedPathPolicy = .{},
 

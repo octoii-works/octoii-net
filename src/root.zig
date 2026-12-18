@@ -83,8 +83,9 @@ pub const AutoPathConfig = @import("routing/adaptive.zig").Config;
 pub const PathStatus = @import("routing/path.zig").Status;
 pub const PathKind = @import("routing/path.zig").Kind;
 
-// --- Explicitly unstable Reactor diagnostics namespace ---
+// --- Explicitly unstable Reactor diagnostics & experimental 0.6.2 probe namespaces ---
 pub const unstable_diagnostics = endpoint.unstable_diagnostics;
+pub const experimental_direct_probe = endpoint.experimental_direct_probe;
 
 test {
     _ = @import("identity.zig");

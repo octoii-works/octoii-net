@@ -69,6 +69,76 @@ pub const AlpnPolicy = struct {
 };
 
 var ssl_ex_verify_idx: std.atomic.Value(c_int) = .init(-1);
+var ssl_ex_direct_probe_cap_idx: std.atomic.Value(c_int) = .init(-1);
+
+/// Experimental private-use TLS 1.3 extension ID (IANA Private Use 0xFF00..0xFFFF,
+/// non-GREASE, outside 0xFF01 renegotiation_info and 0xFFA5 legacy QUIC draft TP).
+/// Registered ONLY on opt-in experimental endpoints (`CtxOptions.enable_direct_probe_experimental`).
+pub const direct_probe_cap_ext_type: c_uint = 0xFF62;
+const direct_probe_cap_payload = [4]u8{ 'O', 'P', 0x01, 0x01 };
+
+fn getDirectProbeCapExIdx() error{OpenSslError}!c_int {
+    const existing = ssl_ex_direct_probe_cap_idx.load(.acquire);
+    if (existing >= 0) return existing;
+    const idx = c.SSL_get_ex_new_index(0, null, null, null, null);
+    if (idx < 0) return error.OpenSslError;
+    if (ssl_ex_direct_probe_cap_idx.cmpxchgStrong(-1, idx, .acq_rel, .acquire)) |actual| {
+        return actual;
+    }
+    return idx;
+}
+
+fn directProbeCapAddCb(
+    ssl: ?*c.SSL,
+    _: c_uint,
+    context: c_uint,
+    out: [*c][*c]const u8,
+    outlen: [*c]usize,
+    _: ?*c.X509,
+    _: usize,
+    _: [*c]c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    // RFC 8446 §4.2: server echoes EncryptedExtensions ONLY if client offered the extension.
+    if ((context & c.SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS) != 0) {
+        const s = ssl orelse return 0;
+        if (!peerSupportsDirectProbe(s)) return 0;
+    }
+    out.* = &direct_probe_cap_payload;
+    outlen.* = direct_probe_cap_payload.len;
+    return 1;
+}
+
+fn directProbeCapParseCb(
+    ssl: ?*c.SSL,
+    _: c_uint,
+    _: c_uint,
+    in: [*c]const u8,
+    inlen: usize,
+    _: ?*c.X509,
+    _: usize,
+    _: [*c]c_int,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    // Soft-ignore unknown payloads on private-use extension ID rather than aborting TLS handshake.
+    if (ssl == null or in == null or inlen != direct_probe_cap_payload.len) return 1;
+    const wire = in[0..inlen];
+    if (wire[0] == 'O' and wire[1] == 'P' and wire[2] == 0x01 and (wire[3] & 0x01) != 0) {
+        const idx = ssl_ex_direct_probe_cap_idx.load(.acquire);
+        if (idx >= 0) {
+            _ = c.SSL_set_ex_data(ssl.?, idx, @ptrFromInt(1));
+        }
+    }
+    return 1;
+}
+
+/// Returns `true` iff this QUIC connection explicitly negotiated ordinary Direct probe
+/// responder capability with the remote peer during the TLS 1.3 handshake.
+pub fn peerSupportsDirectProbe(ssl: *const c.SSL) bool {
+    const idx = ssl_ex_direct_probe_cap_idx.load(.acquire);
+    if (idx < 0) return false;
+    return c.SSL_get_ex_data(@constCast(ssl), idx) != null;
+}
 
 pub fn getVerifyExDataIndex() error{OpenSslError}!c_int {
     const existing = ssl_ex_verify_idx.load(.acquire);
@@ -310,6 +380,8 @@ fn alpnSelectCallback(
 
 pub const CtxOptions = struct {
     require_hybrid_kex: bool = false,
+    /// Experimental 0.6.2 opt-in only. Defaults to `false` (zero TLS extension changes).
+    enable_direct_probe_experimental: bool = false,
 };
 
 fn parsePeerIdHex(ptr: [*c]const u8) ?PeerId {
@@ -425,6 +497,20 @@ fn configureCommonCtx(ctx: *c.SSL_CTX, bundle: *const CertBundle, opts: CtxOptio
 
     if (opts.require_hybrid_kex) {
         if (c.SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") != 1) return error.OpenSslError;
+    }
+
+    if (opts.enable_direct_probe_experimental) {
+        _ = try getDirectProbeCapExIdx();
+        if (c.SSL_CTX_add_custom_ext(
+            ctx,
+            direct_probe_cap_ext_type,
+            c.SSL_EXT_CLIENT_HELLO | c.SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
+            directProbeCapAddCb,
+            null,
+            null,
+            directProbeCapParseCb,
+            null,
+        ) != 1) return error.OpenSslError;
     }
 }
 

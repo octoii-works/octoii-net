@@ -4,6 +4,7 @@ const identity = @import("../identity.zig");
 const path = @import("../routing/path.zig");
 const path_policy = @import("../routing/path_policy.zig");
 const adaptive = @import("../routing/adaptive.zig");
+const direct_probe = @import("../routing/direct_probe.zig");
 const budget = @import("../runtime/budget.zig");
 const sync = @import("../runtime/sync.zig");
 const cmd = @import("../runtime/cmd.zig");
@@ -15,6 +16,7 @@ const engines = @import("engines.zig");
 const ephemeral = @import("ephemeral.zig");
 const endpoint_state = @import("endpoint_state.zig");
 const stream_mod = @import("stream.zig");
+const async_api = @import("async_api.zig");
 const c = openssl.c;
 const PeerId = identity.PeerId;
 const StreamClass = budget.StreamClass;
@@ -71,6 +73,18 @@ pub const ConnectionState = struct {
     // The accept queue and the packet pump use different locks.
     lost: std.atomic.Value(bool) = .init(false),
     probe_keys: ?ProbeKeys = null,
+    /// Domain-separated TLS exporter keys (`EXPORTER-octoii-net-conn-probe-v1`) strictly
+    /// for ordinary Direct connection health probes (never shared with `route.auto`).
+    conn_probe_keys: ?ProbeKeys = null,
+    /// Remote UDP tuple known at client dial time or cryptographically bound on server ingress.
+    direct_remote_addr: ?std.Io.net.IpAddress = null,
+    /// Captured once from TLS 1.3 handshake (`openssl.peerSupportsDirectProbe`) before publication.
+    direct_probe_peer_supported: bool = false,
+    /// Pure Sans-I/O coalesced Direct probe state machine (active only on experimental Direct-only).
+    direct_probe_machine: direct_probe.ProbeMachine = .{},
+    direct_probe_reply_limiter: direct_probe.ConnReplyLimiter = .{},
+    direct_probe_demux_slot: ?u32 = null,
+    direct_probe_synced_net_epoch: u64 = 0,
     ice_busy: std.atomic.Value(bool) = .init(false),
     /// Intrusive lock-free Treiber stack links for deferred host-side `drainEvents` handoff.
     deferred_close_next: ?*ConnectionState = null,
@@ -145,6 +159,63 @@ pub const ConnectionState = struct {
         return &self.probe_keys.?;
     }
 
+    /// Domain-separated TLS exporter keys strictly for ordinary Direct connection health probes
+    /// (`EXPORTER-octoii-net-conn-probe-v1`). Never shares key material with `route.auto`
+    /// (`EXPORTER-octoii-net-direct-check-v1`) or ephemeral Relay liveness.
+    pub fn connProbeKeys(self: *ConnectionState) ?*const ProbeKeys {
+        self.endpoint.assertReactorWriter();
+        if (self.closed) return null;
+        if (self.conn_probe_keys == null) {
+            const ssl = self.ssl orelse return null;
+            const label = "EXPORTER-octoii-net-conn-probe-v1";
+            var material: [64]u8 = undefined;
+            defer std.crypto.secureZero(u8, &material);
+            if (c.SSL_export_keying_material(ssl, &material, material.len, label, label.len, null, 0, 1) != 1) {
+                openssl.drainOpenSslErrors();
+                return null;
+            }
+            const client = self.owner == .client;
+            self.conn_probe_keys = .{
+                .send = if (client) material[0..32].* else material[32..64].*,
+                .receive = if (client) material[32..64].* else material[0..32].*,
+            };
+        }
+        return &self.conn_probe_keys.?;
+    }
+
+    pub fn isOrdinaryDirectOnlyLocked(self: *const ConnectionState) bool {
+        if (self.ephemeral_route != null) return false;
+        if (self.origin != .direct and self.origin != .direct_window) return false;
+        if (self.owner.port().findRouteByPeer(self.peer_id) != null) return false;
+        if (!self.endpoint.path_policy.allow_direct) return false;
+        return true;
+    }
+
+    /// Initialize ordinary Direct probe capability & non-lossy demux registration under `owner.mutex()`.
+    pub fn initDirectProbeLocked(self: *ConnectionState) void {
+        const net_epoch = self.endpoint.direct_network_epoch.load(.acquire);
+        self.direct_probe_synced_net_epoch = net_epoch;
+        const eligible = self.endpoint.enable_direct_probe_experimental and
+            self.direct_probe_peer_supported and
+            self.isOrdinaryDirectOnlyLocked();
+        if (eligible) {
+            const demux = switch (self.owner) {
+                .listener => |l| &l.direct_probe_demux,
+                .client => |cl| &cl.direct_probe_demux,
+            };
+            const handle: direct_probe.ConnHandle = @intFromPtr(self);
+            if (demux.register(handle, self.direct_remote_addr)) |slot_idx| {
+                self.direct_probe_demux_slot = slot_idx;
+                self.direct_probe_machine = direct_probe.ProbeMachine.init(.supported, net_epoch, self.started_rev_seq);
+            } else {
+                // Fail-closed: never report `.supported` if demux slot is unavailable.
+                self.direct_probe_machine = direct_probe.ProbeMachine.init(.unsupported, net_epoch, self.started_rev_seq);
+            }
+        } else {
+            self.direct_probe_machine = direct_probe.ProbeMachine.init(.unsupported, net_epoch, self.started_rev_seq);
+        }
+    }
+
     pub fn computePathStatusLocked(self: *const ConnectionState) ?path.Status {
         if (self.closed) return null;
         if (self.ephemeral_route) |r| {
@@ -181,6 +252,25 @@ pub const ConnectionState = struct {
         if (self.probe_keys) |*keys| {
             std.crypto.secureZero(u8, std.mem.asBytes(keys));
             self.probe_keys = null;
+        }
+        if (self.conn_probe_keys) |*keys| {
+            std.crypto.secureZero(u8, std.mem.asBytes(keys));
+            self.conn_probe_keys = null;
+        }
+        if (self.direct_probe_demux_slot) |slot_idx| {
+            const demux = switch (self.owner) {
+                .listener => |l| &l.direct_probe_demux,
+                .client => |cl| &cl.direct_probe_demux,
+            };
+            demux.unregister(slot_idx);
+            self.direct_probe_demux_slot = null;
+        }
+        {
+            const is_rev = (terminal_err != null and terminal_err.? == error.PeerRevoked) or self.revoked_atomic.load(.acquire);
+            const inv = self.direct_probe_machine.onClosedOrRevoked(is_rev, &self.endpoint.tracker);
+            if (inv.len > 0) {
+                async_api.publishDirectProbeBatchOnReactor(self.endpoint, &inv);
+            }
         }
         if (terminal_err) |e| self.terminal_err = e;
 

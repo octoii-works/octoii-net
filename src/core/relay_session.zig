@@ -508,6 +508,12 @@ pub fn networkChanged(st: *EndpointState) void {
         }
         st.reactor_wake.signal();
     }
+    // Bump monotonic Direct network-change generation even on Direct-only endpoints with no
+    // attached Relay session so active ordinary Direct probes invalidate & fence stale replies!
+    _ = st.direct_network_epoch.fetchAdd(1, .acq_rel);
+    if (st.enable_direct_probe_experimental) {
+        st.reactor_wake.signal();
+    }
     const session = st.relay_session orelse return;
     _ = session.network_epoch.fetchAdd(1, .release);
     st.reactor_wake.signal();

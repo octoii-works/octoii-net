@@ -3,6 +3,7 @@ const std = @import("std");
 const identity = @import("../identity.zig");
 const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
+const direct_probe = @import("../routing/direct_probe.zig");
 const dial_machine = @import("../routing/dial_machine.zig");
 const sync = @import("../runtime/sync.zig");
 const cmd = @import("../runtime/cmd.zig");
@@ -657,9 +658,18 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
 
     const client_ctx = openssl.createSharedClientCtx(
         &st.cert_bundle,
-        .{ .require_hybrid_kex = st.require_hybrid_kex },
+        .{
+            .require_hybrid_kex = st.require_hybrid_kex,
+            .enable_direct_probe_experimental = st.enable_direct_probe_experimental,
+        },
     ) catch return error.OpenSslError;
     errdefer c.SSL_CTX_free(client_ctx);
+
+    const direct_probe_slots: []direct_probe.DemuxSlot = if (st.enable_direct_probe_experimental)
+        alloc.alloc(direct_probe.DemuxSlot, st.limits.max_connections) catch return error.OutOfMemory
+    else
+        &.{};
+    errdefer if (direct_probe_slots.len > 0) alloc.free(direct_probe_slots);
 
     var dgram_pair = openssl.DgramPair.init(256 * 1024) catch return error.OpenSslError;
     errdefer dgram_pair.deinit();
@@ -684,6 +694,8 @@ pub fn ensureClientEngine(st: *EndpointState, family: std.Io.net.IpAddress.Famil
         .domain_ssl = domain_ssl,
         .dgram_pair = dgram_pair,
         .reactor_wake = &st.reactor_wake,
+        .direct_probe_demux_slots = direct_probe_slots,
+        .direct_probe_demux = direct_probe.BoundedDemuxIndex.init(direct_probe_slots),
     };
 
     const atomic_slot = switch (family) {
@@ -1148,6 +1160,8 @@ pub fn dialSingleCandidateDualCancel(
         .started_rev_seq = start_rev_seq,
         .local_cid = dial.local_cid,
         .origin = dial_origin,
+        .direct_remote_addr = if (dial_origin == .direct) remote_addr else null,
+        .direct_probe_peer_supported = openssl.peerSupportsDirectProbe(ssl),
     };
     @memcpy(conn.alpn_buf[0..alpn.len], alpn);
 
@@ -1181,6 +1195,7 @@ pub fn dialSingleCandidateDualCancel(
         if (std.Io.Clock.awake.now(st.io).nanoseconds >= deadline_ns) return error.DeadlineExceeded;
         try st.all_connections.append(alloc, conn);
         eng.connections.appendAssumeCapacity(conn);
+        conn.initDirectProbeLocked();
         conn.publishPathStatusLocked();
         removePendingDialLocked(eng, &dial);
         dial_registered = false;
@@ -1595,6 +1610,10 @@ pub const AsyncDialMachine = struct {
 
         const conn = alloc.create(ConnectionState) catch return error.OutOfMemory;
         errdefer alloc.destroy(conn);
+        const async_remote_addr: ?std.Io.net.IpAddress = if (async_dial_origin == .direct and slot.candidate_idx < self.cands.items.len)
+            self.cands.items[slot.candidate_idx].address
+        else
+            null;
         conn.* = .{
             .refs = .init(2),
             .endpoint = ep,
@@ -1606,6 +1625,8 @@ pub const AsyncDialMachine = struct {
             .started_rev_seq = self.start_rev_seq,
             .local_cid = local_cid,
             .origin = async_dial_origin,
+            .direct_remote_addr = async_remote_addr,
+            .direct_probe_peer_supported = openssl.peerSupportsDirectProbe(ready_ssl),
         };
         @memcpy(conn.alpn_buf[0..self.alpn_len], self.alpnSlice());
 
@@ -1636,6 +1657,7 @@ pub const AsyncDialMachine = struct {
             if (now_ns >= self.deadline_ns) return error.DeadlineExceeded;
             try ep.all_connections.append(alloc, conn);
             eng.connections.appendAssumeCapacity(conn);
+            conn.initDirectProbeLocked();
             conn.publishPathStatusLocked();
             if (slot.dial_registered) {
                 removePendingDialLocked(eng, &slot.dial);
