@@ -3039,6 +3039,13 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     });
     defer cli_ep.deinit();
 
+    var wake_gate = TestWakeGate{ .io = io };
+    try srv_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer srv_ep.setHostWaker(null) catch {};
+    try cli_ep.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_ep.setHostWaker(null) catch {};
+    const waker_eps = [_]*Endpoint{ &srv_ep, &cli_ep };
+
     const srv_peer = srv_id.peerId();
     const cli_peer = cli_id.peerId();
     const logical = std.Io.net.IpAddress{ .ip4 = .loopback(47444) };
@@ -3144,10 +3151,15 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
 
     try cli_ep.enrollPeer(srv_peer, &.{.{ .address = logical }});
 
+    var bridge_wake = try wake.WakeSignal.init();
+    defer bridge_wake.deinit();
+    st_srv.relay_wake_sig.store(&bridge_wake, .release);
+    cl.port.relay_wake.store(&bridge_wake, .release);
     var stop_bridge = std.atomic.Value(bool).init(false);
     const Bridge = struct {
         io: std.Io,
         stop: *std.atomic.Value(bool),
+        wake_sig: *wake.WakeSignal,
         cl: *ClientEngine,
         cr: *path.Route,
         l: *ListenerEngine,
@@ -3183,15 +3195,22 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
                     }
                     self.cl.mutex.unlock(self.io);
                 }
-                if (!moved) self.io.sleep(.fromMilliseconds(2), .awake) catch break;
+                if (!moved and !self.stop.load(.acquire)) {
+                    _ = self.wake_sig.waitControl(self.io, 4000);
+                }
             }
         }
     };
-    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .cl = cl, .cr = &cr, .l = l, .r = r };
+    var bridge = Bridge{ .io = io, .stop = &stop_bridge, .wake_sig = &bridge_wake, .cl = cl, .cr = &cr, .l = l, .r = r };
     var bg: std.Io.Group = .init;
     try bg.concurrent(io, Bridge.run, .{&bridge});
     defer {
+        st_srv.relay_wake_sig.store(null, .release);
+        cl.port.relay_wake.store(null, .release);
+        testReactorFullTurnBarrier(cli_ep.state.?) catch {};
+        testReactorFullTurnBarrier(srv_ep.state.?) catch {};
         stop_bridge.store(true, .release);
+        bridge_wake.signal();
         bg.await(io) catch {};
     }
 
@@ -3213,21 +3232,38 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     l.reactor_wake.signal();
     l.mutex.unlock(io);
 
-    for (0..150) |_| {
-        if (c1.pathStatus().?.active == .direct and s1.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+    {
+        const expects = [_]TestPathExpect{.{ .c = &c1, .s = &s1, .want_c = .direct, .want_s = .direct }};
+        try testWaitPathStatus(io, &wake_gate, &waker_eps, &expects, std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s);
     }
     try std.testing.expectEqual(path.Kind.direct, s1.pathStatus().?.active);
 
     // 2. Connection 2 completes admission and sits UNACCEPTED (`published == false`) in `accept_queue`.
     var c2 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
     defer c2.close();
-    for (0..100) |_| {
-        st_srv.mutex.lockUncancelable(io);
-        const qlen = st_srv.protocols.get(alpn).?.accept_queue.items.len;
-        st_srv.mutex.unlock(io);
-        if (qlen == 1) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+    {
+        const queue_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+        var events: [16]endpoint.EndpointEvent = undefined;
+        while (true) {
+            st_srv.mutex.lockUncancelable(io);
+            const qlen = st_srv.protocols.get(alpn).?.accept_queue.items.len;
+            st_srv.mutex.unlock(io);
+            if (qlen >= 1) break;
+            wake_gate.ev.reset();
+            _ = srv_ep.drainEvents(&events);
+            if (!srv_ep.rearmHostWaker()) continue;
+            st_srv.mutex.lockUncancelable(io);
+            const qlen2 = st_srv.protocols.get(alpn).?.accept_queue.items.len;
+            st_srv.mutex.unlock(io);
+            if (qlen2 >= 1) break;
+            const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            if (now_ns >= queue_dl) return error.DeadlineExceeded;
+            const rem_ns: u64 = @intCast(queue_dl - now_ns);
+            wake_gate.ev.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return error.DeadlineExceeded,
+                error.Canceled => return error.Canceled,
+            };
+        }
     }
     {
         st_srv.mutex.lockUncancelable(io);
@@ -3236,6 +3272,9 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     }
 
     // 3. Connection 3 enters `admission_fn` and blocks on `gate` (delayed in-flight admission!).
+    var delayed_worker_done: std.Io.Event = .unset;
+    st_srv.test_admission_worker_done_ev = &delayed_worker_done;
+    defer st_srv.test_admission_worker_done_ev = null;
     var c3 = try cli_ep.connectWithOptions(srv_peer, alpn, .{ .timeout_ms = 4000 });
     defer c3.close();
     gate.entered_delayed.waitUncancelable(io);
@@ -3248,9 +3287,13 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     l.active_relay_gen = 2;
     l.mutex.unlock(io);
 
-    // Release delayed admission for Connection 3 AFTER gen 1 died and gen 2 started!
+    // Release delayed admission for Connection 3 AFTER gen 1 died and gen 2 started,
+    // then causally wait for its admission worker to finish (zero fixed settle delay).
     gate.release_delayed.set(io);
-    try io.sleep(.fromMilliseconds(40), .awake);
+    delayed_worker_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     // NEITHER unaccepted queued `c2` NOR delayed-admission `c3` may be published on gen 2!
     try std.testing.expectError(error.DeadlineExceeded, srv_ep.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 120 }));
@@ -3273,12 +3316,14 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
     c2.close();
     c3.close();
     s1.close();
-    for (0..60) |_| {
+    const reap_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         const rem = l.ephemeral_routes.items.len;
         l.mutex.unlock(io);
         if (rem == 0) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, reap_dl);
     }
     const snap = st_srv.tracker.snapshot();
     try std.testing.expectEqual(@as(u32, 0), snap.active_connections);
