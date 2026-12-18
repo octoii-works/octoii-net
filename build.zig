@@ -234,6 +234,13 @@ pub fn build(b: *std.Build) void {
         "Verify F2 single-use Relay invitations and targeted revocation repair end-to-end against standalone octoii-relay",
     ).dependOn(&invite_pairing_run.step);
 
+    const worker_probe = b.addSystemCommand(&.{ "node", "experiments/cloudflare/test/sdk.mjs" });
+    worker_probe.addArtifactArg(invite_pairing_exe);
+    b.step(
+        "exp-cloudflare-relay",
+        "Run the public Zig pairing probe against a local Worker and SQLite Durable Objects",
+    ).dependOn(&worker_probe.step);
+
     const origin_repair_mod = b.createModule(.{
         .root_source_file = b.path("experiments/relay/origin_direct_repair.zig"),
         .target = target,

@@ -615,6 +615,10 @@ pub fn main(init: std.process.Init) !void {
     const managed_addr_str = args_it.next() orelse return error.MissingArgs;
     const ca_path_raw = args_it.next() orelse return error.MissingArgs;
     const store_path = args_it.next() orelse return error.MissingArgs;
+    const worker = if (args_it.next()) |arg| blk: {
+        if (!std.mem.eql(u8, arg, "--cloudflare")) return error.InvalidArgument;
+        break :blk true;
+    } else false;
     const ca_path = try alloc.dupeSentinel(u8, ca_path_raw, 0);
     defer alloc.free(ca_path);
 
@@ -633,12 +637,14 @@ pub fn main(init: std.process.Init) !void {
 
     const relay_cfg_managed = net.RelayConfig{
         .address = managed_addr,
+        .backend = if (worker) .cloudflare else .standalone,
         .server_name = "localhost",
         .ca_file = ca_path,
         .timeout_ms = 5000,
     };
     const relay_cfg_host_reconn = net.RelayConfig{
         .address = managed_addr,
+        .backend = if (worker) .cloudflare else .standalone,
         .server_name = "localhost",
         .ca_file = ca_path,
         .timeout_ms = 5000,
@@ -661,19 +667,24 @@ pub fn main(init: std.process.Init) !void {
         const dummy_secret: [32]u8 = @splat(0x7a);
         const op = try cli_static.submitAttachRelayDialerInvite(.{
             .address = static_addr,
-            .server_name = "localhost",
+            .backend = if (worker) .cloudflare else .standalone,
+            .server_name = if (worker) "wrong-name.invalid" else "localhost",
             .ca_file = ca_path,
             .timeout_ms = 3000,
         }, host1_peer, dummy_secret);
         const err = awaitAttach(&cli_static, &wp, io, op, 4000);
-        if (err != error.UnsupportedCapability) {
-            std.debug.print("expected UnsupportedCapability on static-only relay, got {any}\n", .{err});
+        const expected: anyerror = if (worker) error.TlsHandshakeFailed else error.UnsupportedCapability;
+        if (err != expected) {
+            std.debug.print("expected {s}, got {any}\n", .{ @errorName(expected), err });
             return error.TestUnexpectedResult;
         }
         cli_static.shutdown();
         try checkZeroLeaks(&cli_static, "cli_static");
     }
-    try printLine(io, "PASS 1/10 static-only relay rejects invite dialer (UnsupportedCapability 501)", .{});
+    if (worker)
+        try printLine(io, "PASS 1/10 Worker dialer rejects a mismatched TLS server name", .{})
+    else
+        try printLine(io, "PASS 1/10 static-only relay rejects invite dialer (UnsupportedCapability 501)", .{});
 
     // -----------------------------------------------------------------------
     // Initialize isolated disk-backed approval fixture with sibling S persisted on disk,
