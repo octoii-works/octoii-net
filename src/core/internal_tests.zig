@@ -12258,6 +12258,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
     //     leave `relayStatus() == null`, and allow fresh retry on same Endpoint!
     // -----------------------------------------------------------------------
     {
+        var worker_done_2c: std.Io.Event = .unset;
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = dialer_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -12266,6 +12267,9 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             ep.shutdown();
             ep.deinit();
         }
+        var wc_2c = TestWakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc_2c, .wake_fn = TestWakeGate.wake });
+        ep.state.?.test_relay_init_worker_done_ev = &worker_done_2c;
         try ep.enrollPeer(target_peer, &.{});
         try ep.enrollPeer(other_peer, &.{});
 
@@ -12291,7 +12295,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             fn exec(n: *cmd.CmdNode) void {
                 const self: *@This() = @fieldParentPtr("node", n);
                 self.entered.set(self.my_io);
-                self.release.waitUncancelable(self.my_io);
+                _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
             }
         };
         var pause_grp: std.Io.Group = .init;
@@ -12306,16 +12310,17 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
                 _ = st.submitReactorCmd(&pc.node);
             }
         }.run, .{ ep.state.?, io, &gate_entered, &gate_release });
-        gate_entered.waitUncancelable(io);
+        defer {
+            gate_release.set(io);
+            pause_grp.await(io) catch {};
+        }
+        try gate_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
         srv.hold_reg.store(false, .release);
-        {
-            const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-            while (ep.state.?.relay_session_atomic.load(.acquire) == null) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                io.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
-        }
+        // Causal proof: worker finished 0x01, published `relay_session_atomic` + `.succeeded`, and exited!
+        try worker_done_2c.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        try std.testing.expect(ep.state.?.relay_session_atomic.load(.acquire) != null);
+        ep.state.?.test_relay_init_worker_done_ev = null;
 
         // Now worker has ALREADY handed `.succeeded` to Reactor! Revoke + immediately re-enroll
         // target BEFORE releasing `stepRelayRecoveryOnReactor`!
@@ -12340,13 +12345,15 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
                     }
                 },
             };
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (got_op1 != null and got_rev) break;
+            if (dr.has_more) continue;
+            try wc_2c.waitUntil(&ep, dl);
         }
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(got_op1.?));
         try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), got_op1.?.err);
         try std.testing.expect(ep.relayStatus() == null);
         try std.testing.expect(!ep.state.?.isPeerRevoked(other_peer));
+        try testReactorFullTurnBarrier(ep.state.?);
         {
             var extra: [8]endpoint.EndpointEvent = undefined;
             try std.testing.expectEqual(@as(usize, 0), ep.drainEvents(&extra).count);
@@ -12354,7 +12361,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
 
         // Fresh retry on the EXACT SAME Endpoint succeeds cleanly!
         const op2 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        const r2 = try awaitOp(&ep, io, op2, 3000);
+        const r2 = try wc_2c.awaitOp(&ep, op2, 3000);
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .relay_dialer_attached), std.meta.activeTag(r2));
         try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
 
@@ -12538,6 +12545,8 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         ep.shutdown();
         ep.deinit();
     }
+    var wc = TestWakeGate{ .io = io };
+    try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
     try ep.enrollPeer(target_peer, &.{});
 
     const dial_cfg = @import("../transport/relay_client.zig").Config{
@@ -12560,16 +12569,19 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (ep.relayStatus().?.phase != .backoff) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            _ = ep.drainEvents(&evs);
+            try wc.waitUntil(&ep, dl);
         }
     }
-    // Fire networkChanged repeatedly and wait > 120ms (>4x initial_ms=25ms):
-    // ZERO new WSS upgrades may hit the Relay while target is revoked!
+    // Fire networkChanged repeatedly, synchronize Reactor turns, and hold across > 120ms (>4x initial_ms=25ms):
+    // genuine backoff-suppression timing window verifying ZERO new WSS upgrades hit Relay while revoked!
     ep.networkChanged();
+    try testReactorFullTurnBarrier(ep.state.?);
     io.sleep(.fromMilliseconds(60), .awake) catch {};
     ep.networkChanged();
+    try testReactorFullTurnBarrier(ep.state.?);
     io.sleep(.fromMilliseconds(60), .awake) catch {};
     try std.testing.expectEqual(@as(u32, 1), srv.upgraded_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), ep.budgetSnapshot().active_timers);
@@ -12579,12 +12591,13 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     try ep.enrollPeer(target_peer, &.{});
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (true) {
             const st = ep.relayStatus().?;
             if (st.phase == .online and st.generation == 2) break;
             try std.testing.expect(st.phase != .offline);
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            _ = ep.drainEvents(&evs);
+            try wc.waitUntil(&ep, dl);
         }
     }
     try std.testing.expectEqual(@as(u32, 2), srv.upgraded_count.load(.acquire));
@@ -12611,12 +12624,13 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
 
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (true) {
             const st = ep.relayStatus().?;
             if (st.phase == .online and st.generation == 3) break;
             try std.testing.expect(st.phase != .offline);
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            _ = ep.drainEvents(&evs);
+            try wc.waitUntil(&ep, dl);
         }
     }
     // Attempt #3 MUST have been discarded and Attempt #4 installed gen 3!
@@ -12799,24 +12813,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             if (self.fired.swap(true, .acq_rel)) return;
             self.saw_initial = is_initial;
             self.entered.set(self.my_io);
-            self.release.waitUncancelable(self.my_io);
+            _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
         }
     };
-
-    const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-            var evs: [16]endpoint.EndpointEvent = undefined;
-            while (true) {
-                const dr = ep.drainEvents(&evs);
-                for (evs[0..dr.count]) |ev| switch (ev) {
-                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
-                };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
-    }.f;
 
     const dial_cfg = @import("../transport/relay_client.zig").Config{
         .address = relay_addr,
@@ -12832,6 +12831,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
     // -> initial attach MUST fail `PeerRevoked` and NEVER mount!
     // -----------------------------------------------------------------------
     {
+        var gate = HookGate{ .my_io = io };
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = dialer_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -12840,13 +12840,15 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             ep.shutdown();
             ep.deinit();
         }
+        defer gate.release.set(io);
+        var wc = TestWakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
         try ep.enrollPeer(target_peer, &.{});
-        var gate = HookGate{ .my_io = io };
         ep.state.?.test_before_relay_adopt_ctx = &gate;
         ep.state.?.test_before_relay_adopt_fn = HookGate.onHook;
 
         const op1 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        gate.entered.waitUncancelable(io);
+        try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(gate.saw_initial);
 
         // Concurrent host thread linearizes revoke + immediate re-enroll BEFORE `ep.mutex`!
@@ -12866,8 +12868,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
                     if (done.op_id.eql(op1)) got_op1 = done.result else if (done.op_id.eql(rev_op)) got_rev = true;
                 },
             };
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (got_op1 != null and got_rev) break;
+            if (dr.has_more) continue;
+            try wc.waitUntil(&ep, dl);
         }
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(got_op1.?));
         try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), got_op1.?.err);
@@ -12881,6 +12884,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
     // Then Order 2A & 2B prove BOTH orders at RECONNECT adoption on the SAME Endpoint!
     // -----------------------------------------------------------------------
     {
+        var after_init_gate = HookGate{ .my_io = io };
+        var before_reconn_gate = HookGate{ .my_io = io };
+        var after_reconn_gate = HookGate{ .my_io = io };
         var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
             .identity = dialer_id,
             .path_policy = .{ .allow_direct = false, .allow_relay = true },
@@ -12889,13 +12895,19 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             ep.shutdown();
             ep.deinit();
         }
+        defer {
+            after_init_gate.release.set(io);
+            before_reconn_gate.release.set(io);
+            after_reconn_gate.release.set(io);
+        }
+        var wc = TestWakeGate{ .io = io };
+        try ep.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
         try ep.enrollPeer(target_peer, &.{});
-        var after_init_gate = HookGate{ .my_io = io };
         ep.state.?.test_after_relay_adopt_ctx = &after_init_gate;
         ep.state.?.test_after_relay_adopt_fn = HookGate.onHook;
 
         const op1 = try ep.submitAttachRelayDialer(dial_cfg, target_peer);
-        after_init_gate.entered.waitUncancelable(io);
+        try after_init_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(after_init_gate.saw_initial);
 
         // Concurrent host thread calls `submitRevokePeer` right AFTER atomic adoption!
@@ -12914,8 +12926,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
                     if (done.op_id.eql(op1)) got_op1 = done.result else if (done.op_id.eql(rev1)) got_rev1 = true;
                 },
             };
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (got_op1 != null and got_rev1) break;
+            if (dr.has_more) continue;
+            try wc.waitUntil(&ep, dl1);
         }
         try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .relay_dialer_attached), std.meta.activeTag(got_op1.?));
         try std.testing.expectEqual(@as(u64, 1), ep.relayStatus().?.generation);
@@ -12928,27 +12941,26 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
 
         // Order 2A (Reconnect adoption): `submitRevokePeer` + `enrollPeer` BEFORE atomic gate
         // -> stale reconnect discarded (NOT installed!), fresh authorized attempt installs gen 2!
-        var before_reconn_gate = HookGate{ .my_io = io };
         ep.state.?.test_before_relay_adopt_ctx = &before_reconn_gate;
         ep.state.?.test_before_relay_adopt_fn = HookGate.onHook;
         _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
 
-        before_reconn_gate.entered.waitUncancelable(io);
+        try before_reconn_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(!before_reconn_gate.saw_initial);
         const rev2 = try ep.submitRevokePeer(target_peer);
         try ep.enrollPeer(target_peer, &.{});
         ep.state.?.test_before_relay_adopt_fn = null;
         before_reconn_gate.release.set(io);
 
-        _ = try awaitOp(&ep, io, rev2, 3000);
+        _ = try wc.awaitOp(&ep, rev2, 3000);
         {
             const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
             while (true) {
                 const st = ep.relayStatus().?;
                 if (st.phase == .online and st.generation == 2) break;
                 try std.testing.expect(st.phase != .offline);
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-                io.sleep(.fromMilliseconds(2), .awake) catch {};
+                _ = ep.drainEvents(&evs);
+                try wc.waitUntil(&ep, dl);
             }
         }
         // Stale attempt was discarded and a second fresh attempt installed gen 2 (+2 upgrades)!
@@ -12956,18 +12968,17 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
 
         // Order 2B (Reconnect adoption): adoption commits gen 3 atomically BEFORE `submitRevokePeer`
         // -> gen 3 becomes online AND subsequent `submitRevokePeer` deterministically revokes gen 3!
-        var after_reconn_gate = HookGate{ .my_io = io };
         ep.state.?.test_after_relay_adopt_ctx = &after_reconn_gate;
         ep.state.?.test_after_relay_adopt_fn = HookGate.onHook;
         _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
 
-        after_reconn_gate.entered.waitUncancelable(io);
+        try after_reconn_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(!after_reconn_gate.saw_initial);
         const rev3 = try ep.submitRevokePeer(target_peer);
         ep.state.?.test_after_relay_adopt_fn = null;
         after_reconn_gate.release.set(io);
 
-        _ = try awaitOp(&ep, io, rev3, 3000);
+        _ = try wc.awaitOp(&ep, rev3, 3000);
         try std.testing.expectEqual(@as(u64, 3), ep.relayStatus().?.generation);
         try std.testing.expectError(error.PeerRevoked, ep.connectWithOptions(target_peer, "test/1", .{ .timeout_ms = 200 }));
 
@@ -14781,27 +14792,27 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
     //    complete immediately in microseconds with ZERO blocking!
     const st = srv.state.?;
     const l = st.listener_atomic.load(.acquire).?;
-    var locks_held = std.atomic.Value(bool).init(false);
-    var release_locks = std.atomic.Value(bool).init(false);
+    var locks_held_ev: std.Io.Event = .unset;
+    var release_locks_ev: std.Io.Event = .unset;
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, struct {
-        fn hold(my_io: std.Io, ep_s: *EndpointState, l_s: *@TypeOf(l.*), held: *std.atomic.Value(bool), rel: *std.atomic.Value(bool)) void {
+        fn hold(my_io: std.Io, ep_s: *EndpointState, l_s: *@TypeOf(l.*), held: *std.Io.Event, rel: *std.Io.Event) void {
             ep_s.client_init_mutex.lockUncancelable(my_io);
             defer ep_s.client_init_mutex.unlock(my_io);
             l_s.mutex.lockUncancelable(my_io);
             defer l_s.mutex.unlock(my_io);
             ep_s.mutex.lockUncancelable(my_io);
             defer ep_s.mutex.unlock(my_io);
-            held.store(true, .release);
-            while (!rel.load(.acquire)) {
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
+            held.set(my_io);
+            _ = rel.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
         }
-    }.hold, .{ io, st, l, &locks_held, &release_locks });
-
-    while (!locks_held.load(.acquire)) {
-        io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }.hold, .{ io, st, l, &locks_held_ev, &release_locks_ev });
+    defer {
+        release_locks_ev.set(io);
+        grp.await(io) catch {};
     }
+
+    try locks_held_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     const r_st = try srv.tryRelayStatus();
@@ -14814,7 +14825,7 @@ test "0.6.0 non-blocking tryRelayStatus, tryPathStatus, origin, and statusVersio
     const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
     try std.testing.expect(elapsed_ms < 50);
 
-    release_locks.store(true, .release);
+    release_locks_ev.set(io);
     grp.await(io) catch {};
 
     // 2. Coalesced HostWaker wake + reliable `rearmHostWaker() == false` on pending status change.
