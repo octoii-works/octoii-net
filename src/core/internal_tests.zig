@@ -1371,13 +1371,15 @@ test "ephemeral liveness reclaims silently vanished established client without F
 
     // Phase B (Queued-in-memory expiry BEFORE WSS write):
     // Wait until a control probe is queued, force it expired before draining to WSS, and verify
-    // it cleanly returns to `.idle` without closing `conn_idle`.
+    // the next probe replaces it without starting a remote timeout or closing `conn_idle`.
+    var expired_tx: probe.Tx = undefined;
     var saw_queued = false;
     const phase_b_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_queued) {
         l.mutex.lockUncancelable(io);
         const seq_before = l.io_progress_seq;
         if (r_idle.liveness.phase == .queued and r_idle.liveness_pending_pkt != null) {
+            expired_tx = r_idle.liveness.tx;
             r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
             l.reactor_wake.signal();
             saw_queued = true;
@@ -1388,14 +1390,26 @@ test "ephemeral liveness reclaims silently vanished established client without F
         try testWaitListenerProgress(io, l, seq_before, phase_b_dl);
     }
     try std.testing.expect(saw_queued);
-    // Wait (bounded, event-driven) until listenerLoop expires the unsent control packet.
+    // The Reactor can immediately requeue after expiry, so .idle is not a stable
+    // observation. Wait for a distinct authenticated request and try a late
+    // send confirmation for the expired one before allowing the client to pump.
     const expire_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
         l.mutex.lockUncancelable(io);
         const seq_before = l.io_progress_seq;
-        const cleared = (r_idle.liveness_pending_pkt == null and r_idle.liveness.phase != .queued);
+        if (r_idle.liveness_pending_pkt) |pkt| {
+            if (!std.mem.eql(u8, &expired_tx, &r_idle.liveness.tx)) {
+                defer l.mutex.unlock(io);
+                const replacement = probe.verify(pkt.bytes[0..pkt.len], cli_idle.recv_key.?) orelse return error.InvalidProbe;
+                try std.testing.expect(replacement.kind == .request);
+                try std.testing.expectEqual(r_idle.liveness.tx, replacement.tx);
+                r_idle.confirmLivenessSentLocked(expired_tx, std.Io.Clock.awake.now(io).nanoseconds, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
+                try std.testing.expectEqual(.queued, r_idle.liveness.phase);
+                try std.testing.expectEqual(@as(i96, 0), r_idle.liveness.deadline_ns);
+                break;
+            }
+        }
         l.mutex.unlock(io);
-        if (cleared) break;
         try testWaitListenerProgress(io, l, seq_before, expire_dl);
     }
     try std.testing.expect(!conn_idle.isClosed());
