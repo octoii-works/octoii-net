@@ -24,7 +24,7 @@ const ns_per_us = std.time.ns_per_us;
 // Part 1: Empirical OpenSSL 3.5 QUIC TLS 1.3 custom extension feasibility
 // ===========================================================================
 
-const proto_cap_ext_type: c_uint = 0xFE62; // private-use TLS extension ID (prototype only)
+const proto_cap_ext_type: c_uint = 0xFF62; // experimental private-use TLS extension ID (IANA Private Use)
 const cap_bit_direct_probe_v1: u8 = 0x01;
 
 const CapExtState = struct {
@@ -301,7 +301,7 @@ const ProbeKeys = struct {
 };
 
 fn exportDirectProbeKeys(ssl: *c.SSL, is_client: bool) !ProbeKeys {
-    const label = "EXPORTER-octoii-net-direct-check-v1";
+    const label = "EXPORTER-octoii-net-conn-probe-v1";
     var material: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &material);
     if (c.SSL_export_keying_material(ssl, &material, material.len, label, label.len, null, 0, 1) != 1) {
@@ -354,8 +354,11 @@ const LoopbackHarness = struct {
     responder_enabled: bool = false,
     reply_delay_ms: u32 = 0,
 
-    // Server-side bounded demux table & state
-    srv_demux: dp.BoundedDemuxTable = .{},
+    // Server-side non-lossy bounded demux index & per-connection reply limiter
+    srv_demux_slots: [16]dp.DemuxSlot = undefined,
+    srv_demux: dp.BoundedDemuxIndex = .{},
+    srv_reply_limiter: dp.ConnReplyLimiter = .{},
+    srv_slot_idx: u32 = 0,
     srv_conn_bound: bool = false,
     srv_hmac_checks: u64 = 0,
     srv_probes_replied: u64 = 0,
@@ -428,6 +431,8 @@ const LoopbackHarness = struct {
         self.srv_ssl = try self.handshakeOverRealUdp();
         self.cli_keys = try exportDirectProbeKeys(self.cli_ssl, true);
         self.srv_keys = try exportDirectProbeKeys(self.srv_ssl, false);
+        self.srv_demux = dp.BoundedDemuxIndex.init(&self.srv_demux_slots);
+        self.srv_slot_idx = self.srv_demux.register(1, null).?;
         return self;
     }
 
@@ -543,34 +548,38 @@ const LoopbackHarness = struct {
             }
             if (!self.responder_enabled) continue; // Simulates unmodified 0.6.1 peer!
 
-            // Bounded demux: O(1) lookup on bound tuple; gated cold-scan only if unbound.
-            const candidates = self.srv_demux.lookup(msg.from);
+            // Non-lossy bounded demux: O(1) tuple iterator; gated unbound scan on first packet.
             var matched = false;
             var req_tx: probe.Tx = undefined;
-            if (candidates.len > 0) {
-                for (candidates) |_| {
+            var it = self.srv_demux.iterateTuple(msg.from);
+            while (it.next()) |_| {
+                self.srv_hmac_checks += 1;
+                if (probe.verify(msg.data, self.srv_keys.receive)) |m| {
+                    if (m.kind == .request) {
+                        matched = true;
+                        req_tx = m.tx;
+                        break;
+                    }
+                }
+            }
+            if (!matched and self.srv_demux.canScanUnbound(now_ns)) {
+                var uit = self.srv_demux.iterateUnbound();
+                while (uit.next()) |entry| {
                     self.srv_hmac_checks += 1;
                     if (probe.verify(msg.data, self.srv_keys.receive)) |m| {
                         if (m.kind == .request) {
+                            self.srv_demux.bindTuple(entry.slot_idx, msg.from);
+                            self.srv_conn_bound = true;
                             matched = true;
                             req_tx = m.tx;
                             break;
                         }
                     }
                 }
-            } else if (!self.srv_conn_bound and self.srv_demux.allowColdScan(now_ns)) {
-                self.srv_hmac_checks += 1;
-                if (probe.verify(msg.data, self.srv_keys.receive)) |m| {
-                    if (m.kind == .request) {
-                        _ = self.srv_demux.bind(msg.from, 1);
-                        self.srv_conn_bound = true;
-                        matched = true;
-                        req_tx = m.tx;
-                    }
-                }
+                if (!matched) self.srv_demux.noteAuthFailure(now_ns);
             }
             if (!matched) continue;
-            if (!self.srv_demux.allowReply(msg.from, now_ns)) continue;
+            if (!self.srv_reply_limiter.allow(now_ns)) continue;
 
             var reply_pkt: [probe.size]u8 = undefined;
             probe.success(&reply_pkt, req_tx, self.srv_keys.send, msg.from);
@@ -788,32 +797,26 @@ pub fn main(init: std.process.Init) !void {
     // Idle check: zero deadline, zero packets!
     if (machine.nextDeadlineNs() != null or h.cli_probes_sent != 0) return error.NonZeroIdleOverhead;
 
-    // 2A. Unsupported 0.6.1 peer (responder disabled, capability == .unknown):
-    //     MUST report `.unsupported_or_unknown`, NEVER `.suspect`, while QUIC stays healthy!
+    // 2A. Unconfirmed/unsupported 0.6.1 peer (capability == .unknown):
+    //     MUST immediately report `.unsupported_or_unknown` with 0 packets sent (no downgrade, NEVER `.suspect`)!
     {
         h.responder_enabled = false;
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        const sub = machine.submit(now, 1, .{ .local_wait_ms = 50, .response_budget_ms = 80 }, tx, &tracker);
-        if (sub != .start_send) return error.ExpectedStartSend;
-        if (!h.sendClientProbe(tx)) return error.SendFailed;
-        if (!machine.onLocalSendConfirmed(std.Io.Clock.awake.now(io).nanoseconds, tx, 1, 1)) return error.ConfirmFailed;
-        var wakes: u64 = 0;
-        const batch = try h.driveUntilBatch(&machine, &tracker, 1, 2000, &wakes);
-        if (batch.len != 1 or batch.items[0].outcome != .unsupported_or_unknown or machine.capability != .unknown) {
+        const sub = machine.submit(now, 1, .{ .local_wait_ms = 50, .response_budget_ms = 80 }, tx, &tracker, &settled);
+        if (sub != .immediate or sub.immediate.outcome != .unsupported_or_unknown or h.cli_probes_sent != 0) {
             return error.UnsupportedMarkedAsSuspect;
         }
         try h.quicStreamEcho("post-unsupported-quic-ok");
-        std.debug.print("UNSUPPORTED_PEER_OK outcome={s} cap={s} wakes={d} quic_ok=1\n", .{
-            @tagName(batch.items[0].outcome), @tagName(machine.capability), wakes,
+        std.debug.print("UNSUPPORTED_PEER_OK outcome={s} cap={s} pkts=0 quic_ok=1\n", .{
+            @tagName(sub.immediate.outcome), @tagName(machine.capability),
         });
     }
 
-    // 2B. Enable responder -> compare 1 view vs 32 concurrent views (15 rounds each)!
-    //     Note: server enforces 50ms per-tuple reply rate limit; test respects realistic cadence
-    //     by spacing rounds cleanly (or resetting `next_reply_allowed_ns` between benchmark rounds
-    //     to avoid sleep while measuring real loopback RTT!).
+    // 2B. Negotiated bidirectional capability (`.supported`) -> compare 1 view vs 32 concurrent views (15 rounds each)!
+    machine.capability = .supported;
     h.responder_enabled = true;
     var rtts_1: [15]u64 = undefined;
     var rtts_32: [15]u64 = undefined;
@@ -823,13 +826,12 @@ pub fn main(init: std.process.Init) !void {
     const hmac_before_1 = h.srv_hmac_checks;
     var wakes_1: u64 = 0;
     for (0..rtts_1.len) |round| {
-        // Clear rate-limit timestamp strictly between synthetic back-to-back benchmark rounds so
-        // we measure true loopback UDP RTT without injecting artificial `sleep(50ms)` calls!
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        const sub = machine.submit(now, 100 + round, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker);
+        const sub = machine.submit(now, 100 + round, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker, &settled);
         if (sub != .start_send) return error.ExpectedStartSend;
         if (!h.sendClientProbe(tx)) return error.SendFailed;
         if (!machine.onLocalSendConfirmed(std.Io.Clock.awake.now(io).nanoseconds, tx, machine.path_gen, machine.revocation_epoch)) return error.ConfirmFailed;
@@ -840,23 +842,24 @@ pub fn main(init: std.process.Init) !void {
     const pkts_1 = h.cli_probes_sent - sent_before_1;
     const reps_1 = h.srv_probes_replied - replies_before_1;
     const hmac_1 = h.srv_hmac_checks - hmac_before_1;
-    if (machine.capability != .supported or !h.srv_conn_bound) return error.CapabilityNotLatched;
+    if (!h.srv_conn_bound) return error.CapabilityNotLatched;
 
     const sent_before_32 = h.cli_probes_sent;
     const replies_before_32 = h.srv_probes_replied;
     const hmac_before_32 = h.srv_hmac_checks;
     var wakes_32: u64 = 0;
     for (0..rtts_32.len) |round| {
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
         const base_id: u64 = 1000 + round * 64;
-        const first = machine.submit(now, base_id, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker);
+        const first = machine.submit(now, base_id, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker, &settled);
         if (first != .start_send) return error.ExpectedStartSend32;
         var w: usize = 1;
         while (w < 32) : (w += 1) {
-            const coal = machine.submit(now, base_id + w, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, @splat(0xEE), &tracker);
+            const coal = machine.submit(now, base_id + w, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, @splat(0xEE), &tracker, &settled);
             if (coal != .coalesced) return error.ExpectedCoalesced32;
         }
         if (tracker.snapshot().active_timers != 1) return error.ExpectedSingleTimer32;
@@ -891,20 +894,21 @@ pub fn main(init: std.process.Init) !void {
 
     // 2C. Independent cancellation mid-flight (32 views -> cancel 16, remaining 16 succeed on 1 probe!)
     {
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         h.reply_delay_ms = 25;
         defer h.reply_delay_ms = 0;
 
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
         const sent0 = h.cli_probes_sent;
-        if (machine.submit(now, 5000, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker) != .start_send) {
+        if (machine.submit(now, 5000, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, tx, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendCancel;
         }
         var w: usize = 1;
         while (w < 32) : (w += 1) {
-            if (machine.submit(now, 5000 + w, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, @splat(0), &tracker) != .coalesced) {
+            if (machine.submit(now, 5000 + w, .{ .local_wait_ms = 100, .response_budget_ms = 500 }, @splat(0), &tracker, &settled) != .coalesced) {
                 return error.ExpectedCoalescedCancel;
             }
         }
@@ -938,8 +942,9 @@ pub fn main(init: std.process.Init) !void {
         const sent0 = h.cli_probes_sent;
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        if (machine.submit(now, 6000, .{ .local_wait_ms = 40, .response_budget_ms = 200 }, tx, &tracker) != .start_send) {
+        if (machine.submit(now, 6000, .{ .local_wait_ms = 40, .response_budget_ms = 200 }, tx, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendLocalSat;
         }
         if (h.sendClientProbe(tx)) return error.ExpectedLocalSendBlocked;
@@ -955,17 +960,18 @@ pub fn main(init: std.process.Init) !void {
     // 2E. Bidirectional UDP blackhole (sockets left OPEN!) -> 32 views detect `.suspect` near R=120ms ->
     //     lift blackhole -> `.recovered` + QUIC stream healthy!
     {
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         h.blackhole = true;
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
-        if (machine.submit(t0, 7000, .{ .local_wait_ms = 50, .response_budget_ms = 120 }, tx, &tracker) != .start_send) {
+        var settled = dp.CompletionBatch{};
+        if (machine.submit(t0, 7000, .{ .local_wait_ms = 50, .response_budget_ms = 120 }, tx, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendBh;
         }
         var w: usize = 1;
         while (w < 32) : (w += 1) {
-            if (machine.submit(t0, 7000 + w, .{ .local_wait_ms = 50, .response_budget_ms = 120 }, @splat(0), &tracker) != .coalesced) {
+            if (machine.submit(t0, 7000 + w, .{ .local_wait_ms = 50, .response_budget_ms = 120 }, @splat(0), &tracker, &settled) != .coalesced) {
                 return error.ExpectedCoalescedBh;
             }
         }
@@ -984,7 +990,7 @@ pub fn main(init: std.process.Init) !void {
         var tx2: probe.Tx = undefined;
         rng.bytes(&tx2);
         const tr0 = std.Io.Clock.awake.now(io).nanoseconds;
-        if (machine.submit(tr0, 7100, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx2, &tracker) != .start_send) {
+        if (machine.submit(tr0, 7100, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx2, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendRec;
         }
         if (!h.sendClientProbe(tx2)) return error.SendFailed;
@@ -1001,29 +1007,27 @@ pub fn main(init: std.process.Init) !void {
     // 2F. `networkChanged` invalidates in-flight check + coalesces immediate foreground recheck,
     //     and revocation permanently fences connection against late replies!
     {
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         h.reply_delay_ms = 20;
         defer h.reply_delay_ms = 0;
 
         var tx: probe.Tx = undefined;
         rng.bytes(&tx);
+        var settled = dp.CompletionBatch{};
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        if (machine.submit(now, 8000, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx, &tracker) != .start_send) {
+        if (machine.submit(now, 8000, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendNet;
         }
         if (!h.sendClientProbe(tx)) return error.SendFailed;
         if (!machine.onLocalSendConfirmed(std.Io.Clock.awake.now(io).nanoseconds, tx, machine.path_gen, machine.revocation_epoch)) return error.ConfirmFailed;
-        // Wait causally until server actually receives `tx` and queues its delayed reply!
         while (!h.delayed_reply_active) {
             h.pollFds(5);
             h.pumpServerUdp(std.Io.Clock.awake.now(io).nanoseconds);
         }
 
-        // Network changed while probe is in flight!
         const inv = machine.onNetworkChanged(&tracker);
         if (inv.len != 1 or inv.items[0].outcome != .invalidated or !machine.recheck_pending) return error.NetChangeInvalidateFailed;
 
-        // Wait for the stale delayed reply from `path_gen=1` to be emitted and verify client ignores it!
         while (h.delayed_reply_active) {
             h.pollFds(5);
             h.pumpServerUdp(std.Io.Clock.awake.now(io).nanoseconds);
@@ -1037,13 +1041,12 @@ pub fn main(init: std.process.Init) !void {
         }
         if (stale_batch.len != 0 or machine.stale_replies_ignored <= stale_before) return error.StaleReplyNotObserved;
 
-        // Immediate foreground recheck on new `path_gen=2` succeeds!
         h.reply_delay_ms = 0;
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         var tx_re: probe.Tx = undefined;
         rng.bytes(&tx_re);
         const t_re = std.Io.Clock.awake.now(io).nanoseconds;
-        const sub_re = machine.submit(t_re, 8001, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx_re, &tracker);
+        const sub_re = machine.submit(t_re, 8001, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx_re, &tracker, &settled);
         if (sub_re != .start_send or sub_re.start_send.path_gen != 2 or machine.recheck_pending) return error.RecheckFailed;
         if (!h.sendClientProbe(tx_re)) return error.SendFailed;
         if (!machine.onLocalSendConfirmed(std.Io.Clock.awake.now(io).nanoseconds, tx_re, 2, 1)) return error.ConfirmFailed;
@@ -1051,48 +1054,55 @@ pub fn main(init: std.process.Init) !void {
         const rb = try h.driveUntilBatch(&machine, &tracker, 1, 2000, &wakes);
         if (rb.len != 1 or rb.items[0].outcome != .reachable) return error.RecheckNotReachable;
 
-        // Concurrent revocation permanently fences connection!
         h.reply_delay_ms = 20;
-        for (&h.srv_demux.buckets) |*b| b.next_reply_allowed_ns = 0;
+        h.srv_reply_limiter = .{};
         var tx_rev: probe.Tx = undefined;
         rng.bytes(&tx_rev);
-        if (machine.submit(std.Io.Clock.awake.now(io).nanoseconds, 8002, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx_rev, &tracker) != .start_send) {
+        if (machine.submit(std.Io.Clock.awake.now(io).nanoseconds, 8002, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, tx_rev, &tracker, &settled) != .start_send) {
             return error.ExpectedStartSendRev;
         }
         if (!h.sendClientProbe(tx_rev)) return error.SendFailed;
         if (!machine.onLocalSendConfirmed(std.Io.Clock.awake.now(io).nanoseconds, tx_rev, 2, 1)) return error.ConfirmFailed;
         const rev_inv = machine.onClosedOrRevoked(true, &tracker);
         if (rev_inv.len != 1 or rev_inv.items[0].outcome != .invalidated) return error.RevokeInvalidateFailed;
-        const post_rev = machine.submit(std.Io.Clock.awake.now(io).nanoseconds, 8003, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, @splat(0), &tracker);
+        const post_rev = machine.submit(std.Io.Clock.awake.now(io).nanoseconds, 8003, .{ .local_wait_ms = 50, .response_budget_ms = 500 }, @splat(0), &tracker, &settled);
         if (post_rev != .immediate or post_rev.immediate.outcome != .invalidated) return error.RevokeFenceBroken;
         std.debug.print("NETCHANGE_REVOKE_OK path_gen={d} rev_epoch={d} stale_ignored={d}\n", .{
             machine.path_gen, machine.revocation_epoch, machine.stale_replies_ignored,
         });
     }
 
-    // 2G. Bounded Demux Stress: 16 bound connections + 100 spoofed unbound 1,200 B packets in one burst
+    // 2G. Non-lossy Bounded Demux Stress: 16 bound connections (incl. 6 on same tuple) + 100 spoofed unbound packets
     {
-        var demux = dp.BoundedDemuxTable{};
-        var i: u16 = 0;
+        var slots: [16]dp.DemuxSlot = undefined;
+        var demux = dp.BoundedDemuxIndex.init(&slots);
+        const shared = IpAddress{ .ip4 = .loopback(50000) };
+        for (0..6) |k| {
+            if (demux.register(k + 1, shared) == null) return error.DemuxBindFailed;
+        }
+        var i: u16 = 6;
         while (i < 16) : (i += 1) {
             const addr = IpAddress{ .ip4 = .loopback(50000 + i) };
-            if (!demux.bind(addr, i + 1)) return error.DemuxBindFailed;
+            if (demux.register(i + 1, addr) == null) return error.DemuxBindFailed;
         }
-        // Single bound tuple lookup returns exact 1 handle (O(1)).
-        const hit = demux.lookup(.{ .ip4 = .loopback(50005) });
-        if (hit.len != 1 or hit[0] != 6) return error.DemuxLookupMismatch;
+        var shared_cnt: usize = 0;
+        var sit = demux.iterateTuple(shared);
+        while (sit.next()) |_| shared_cnt += 1;
+        if (shared_cnt != 6) return error.DemuxLookupMismatch;
 
-        // 100 spoofed unbound packets arriving within 1ms -> at most 1 cold scan allowed, 99 throttled!
         var s: u16 = 0;
         while (s < 100) : (s += 1) {
             const spoof = IpAddress{ .ip4 = .loopback(60000 + s) };
-            if (demux.lookup(spoof).len == 0) {
-                _ = demux.allowColdScan(1_000 * ns_per_ms + @as(i96, s) * 10 * ns_per_us);
+            var it = demux.iterateTuple(spoof);
+            if (it.next() == null) {
+                if (demux.allowRebindScan(1_000 * ns_per_ms + @as(i96, s) * 10 * ns_per_us)) {
+                    demux.noteAuthFailure(1_000 * ns_per_ms + @as(i96, s) * 10 * ns_per_us);
+                }
             }
         }
-        if (demux.cold_scans_allowed != 1 or demux.cold_scans_throttled != 99) return error.DemuxThrottleFailed;
-        std.debug.print("BOUNDED_DEMUX_STRESS_OK bound_tuples={d} spoof_burst=100 cold_scans={d} throttled={d}\n", .{
-            demux.active_tuples, demux.cold_scans_allowed, demux.cold_scans_throttled,
+        if (demux.rebind_scans != 1 or demux.spoof_throttled != 99) return error.DemuxThrottleFailed;
+        std.debug.print("BOUNDED_DEMUX_STRESS_OK bound_conns={d} same_tuple=6 spoof_burst=100 rebind_scans={d} throttled={d}\n", .{
+            demux.bound_count, demux.rebind_scans, demux.spoof_throttled,
         });
     }
 

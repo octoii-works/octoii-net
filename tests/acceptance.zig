@@ -1,3 +1,7 @@
+test {
+    _ = @import("direct_probe_reactor.zig");
+}
+
 const std = @import("std");
 const net = @import("octoii_net");
 

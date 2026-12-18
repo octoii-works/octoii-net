@@ -30,6 +30,7 @@ type udpBlackholeProxy struct {
 	back       *net.UDPConn
 	hostAddr   *net.UDPAddr
 	blackhole  atomic.Bool
+	s2cDelayMs atomic.Int64
 	c2sFwd     atomic.Uint64
 	s2cFwd     atomic.Uint64
 	c2sDropped atomic.Uint64
@@ -96,6 +97,20 @@ func startUDPBlackholeProxy(t *testing.T, hostPort int) *udpBlackholeProxy {
 			if cli == nil {
 				continue
 			}
+			if dms := p.s2cDelayMs.Load(); dms > 0 {
+				pktCopy := append([]byte(nil), buf[:n]...)
+				target := cli
+				time.AfterFunc(time.Duration(dms)*time.Millisecond, func() {
+					if p.blackhole.Load() {
+						p.s2cDropped.Add(1)
+						return
+					}
+					if _, err := p.front.WriteToUDP(pktCopy, target); err == nil {
+						p.s2cFwd.Add(1)
+					}
+				})
+				continue
+			}
 			if _, err := p.front.WriteToUDP(buf[:n], cli); err == nil {
 				p.s2cFwd.Add(1)
 			}
@@ -115,6 +130,10 @@ func (p *udpBlackholeProxy) addr() string {
 
 func (p *udpBlackholeProxy) setBlackhole(on bool) {
 	p.blackhole.Store(on)
+}
+
+func (p *udpBlackholeProxy) setS2CDelayMs(ms int64) {
+	p.s2cDelayMs.Store(ms)
 }
 
 func TestEarlyHandoverTwoProcessStandalone(t *testing.T) {
@@ -339,4 +358,112 @@ func TestEarlyHandoverTwoProcessStandalone(t *testing.T) {
 	hostProc.send(t, "QUIT")
 	hostProc.expectExact(t, "HOST_CLEAN_EXIT", 10*time.Second)
 	hostProc.waitExit(t, 5*time.Second)
+
+	// Subtest 2: Experimental 0.6.2 Direct-only coalesced probe driving two-process early handover
+	// (reusing the exact standalone Go Relay + two-process fixture!).
+	t.Run("DirectProbeTriggered_UpgradedPair", func(t *testing.T) {
+		hp := startPeerProc(t, ctx, "host-exp", *earlyHandoverBin, "host", relayAddr, crtPath, "--exp-direct-probe")
+		rdy := hp.expectLine(t, 10*time.Second)
+		t.Logf("[host-exp] %s", rdy)
+		hPort := int(parseKVUint64(t, rdy, "direct_port"))
+		hReal := fmt.Sprintf("127.0.0.1:%d", hPort)
+		px := startUDPBlackholeProxy(t, hPort)
+
+		cp := startPeerProc(t, ctx, "client-exp", *earlyHandoverBin, "client", px.addr(), hReal, relayAddr, crtPath, "--exp-direct-probe")
+		cp.expectExact(t, "CLIENT_READY", 10*time.Second)
+
+		cp.send(t, "CONNECT_INITIAL")
+		t.Logf("[client-exp] %s", cp.expectLine(t, 10*time.Second))
+
+		// Warm up Relay standby lease.
+		cp.send(t, "COLD_CANDIDATE")
+		t.Logf("[client-exp] %s", cp.expectLine(t, 10*time.Second))
+
+		// 32 concurrent views on healthy Direct + conflicting budget rejection!
+		cp.send(t, "PROBE_DIRECT_32_HEALTHY")
+		p32 := cp.expectLine(t, 10*time.Second)
+		t.Logf("[client-exp] %s", p32)
+		if p32 != "PROBE_32_OK challenges=1 coalesced=31 conflicts=1 peer_supported=1" {
+			t.Fatalf("unexpected PROBE_32_OK: %q", p32)
+		}
+
+		cp.send(t, "PRE_BLACKHOLE_MUTATE")
+		cp.expectExact(t, "PRE_BH_OK last_mut_seq=1", 10*time.Second)
+
+		// Engage bidirectional UDP blackhole (sockets left open) -> 32 views detect `.suspect` early ->
+		// trigger warm Relay handover while original Direct stays open!
+		px.setBlackhole(true)
+		hp.send(t, "PUSH_S2C")
+		hp.expectExact(t, "PUSH_S2C_SENT ok=1", 5*time.Second)
+
+		cp.send(t, "PROBE_DIRECT_BLACKHOLE_32")
+		bhSus := cp.expectLine(t, 10*time.Second)
+		t.Logf("[client-exp] %s", bhSus)
+		if !strings.HasPrefix(bhSus, "PROBE_BH_SUSPECT_OK views=32 ") {
+			t.Fatalf("unexpected PROBE_BH_SUSPECT_OK: %q", bhSus)
+		}
+
+		cp.send(t, "BLACKHOLE_HANDOVER")
+		ho := cp.expectLine(t, 10*time.Second)
+		t.Logf("[client-exp] %s", ho)
+		if !strings.HasPrefix(ho, "HANDOVER_OK ") || parseKVUint64(t, ho, "replayed_bytes") != 0 {
+			t.Fatalf("unexpected HANDOVER_OK: %q", ho)
+		}
+
+		// Relay-only connection MUST explicitly report `.unsupported_or_unknown` (0 Direct UDP probes!).
+		cp.send(t, "PROBE_RELAY_UNSUPPORTED")
+		cp.expectExact(t, "PROBE_RELAY_UNSUPPORTED_OK outcome=unsupported_or_unknown", 5*time.Second)
+
+		// Lift blackhole, add 140ms s2c delay to exercise late probe reply rejection (`stale_ignored >= 1`)
+		// followed by `.recovered`!
+		px.setBlackhole(false)
+		px.setS2CDelayMs(140)
+		cp.send(t, "PROBE_LATE_REPLY_AND_RECOVER")
+		lateRec := cp.expectLine(t, 10*time.Second)
+		t.Logf("[client-exp] %s", lateRec)
+		if !strings.HasPrefix(lateRec, "PROBE_LATE_RECOVER_OK ") || parseKVUint64(t, lateRec, "stale_ignored") < 1 {
+			t.Fatalf("unexpected PROBE_LATE_RECOVER_OK: %q", lateRec)
+		}
+		px.setS2CDelayMs(0)
+
+		cp.send(t, "VERIFY_LATE_ORIGINAL")
+		t.Logf("[client-exp] %s", cp.expectLine(t, 12*time.Second))
+
+		cp.send(t, "QUIT")
+		t.Logf("[client-exp] %s", cp.expectLine(t, 10*time.Second))
+		cp.waitExit(t, 5*time.Second)
+		hp.send(t, "QUIT")
+		hp.expectExact(t, "HOST_CLEAN_EXIT", 10*time.Second)
+		hp.waitExit(t, 5*time.Second)
+	})
+
+	// Subtest 3: Upgraded 0.6.2 Client vs Unmodified Default 0.6.1 Host (no `--exp-direct-probe` on Host).
+	// Verifies explicit TLS negotiation prevents unconfirmed probing: `.unsupported_or_unknown`, 0 probes, NEVER `.suspect`!
+	t.Run("DirectProbe_UpgradedClient_Vs_Default061Host", func(t *testing.T) {
+		hp := startPeerProc(t, ctx, "host-061", *earlyHandoverBin, "host", relayAddr, crtPath)
+		rdy := hp.expectLine(t, 10*time.Second)
+		hPort := int(parseKVUint64(t, rdy, "direct_port"))
+		hReal := fmt.Sprintf("127.0.0.1:%d", hPort)
+		px := startUDPBlackholeProxy(t, hPort)
+
+		cp := startPeerProc(t, ctx, "client-exp2", *earlyHandoverBin, "client", px.addr(), hReal, relayAddr, crtPath, "--exp-direct-probe")
+		cp.expectExact(t, "CLIENT_READY", 10*time.Second)
+
+		cp.send(t, "CONNECT_INITIAL")
+		t.Logf("[client-exp2] %s", cp.expectLine(t, 10*time.Second))
+
+		cp.send(t, "PROBE_DIRECT_UNSUPPORTED")
+		uLine := cp.expectLine(t, 10*time.Second)
+		t.Logf("[client-exp2] %s", uLine)
+		if uLine != "PROBE_UNSUPPORTED_OK outcome=unsupported_or_unknown challenges=0 peer_supported=0" {
+			t.Fatalf("unexpected PROBE_UNSUPPORTED_OK: %q", uLine)
+		}
+
+		cp.send(t, "QUIT")
+		t.Logf("[client-exp2] %s", cp.expectLine(t, 10*time.Second))
+		cp.waitExit(t, 5*time.Second)
+		hp.send(t, "QUIT")
+		hp.expectExact(t, "HOST_CLEAN_EXIT", 10*time.Second)
+		hp.waitExit(t, 5*time.Second)
+	})
 }
