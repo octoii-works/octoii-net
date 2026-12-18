@@ -16832,14 +16832,15 @@ test "0.6.2 white-box Direct probe: expired round settles first before next budg
     const as = try async_api_mod.ensureAsyncState(cli.state.?);
 
     // 1. Expired round MUST settle FIRST before admitting a new round with a different budget!
-    // Hold round 1 in local-wait (30ms), let Reactor admit it, then pause Reactor async-step
-    // until round 1's deadline has elapsed, enqueue round 2 with DIFFERENT budget, and resume.
+    // Hold round 1 in local-wait (30ms), let Reactor admit it, pause async-step, wait causally
+    // for round 1's real expiry to land in EventRing without draining, then enqueue round 2 with
+    // a DIFFERENT budget and resume.
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
     const op_r1 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 30, .response_budget_ms = 100 });
     try testReactorFullTurnBarrier(cli.state.?);
     as.test_pause_step.store(true, .release);
     defer as.test_pause_step.store(false, .release);
-    _ = io.sleep(.fromMilliseconds(45), .awake) catch {};
+    try testWaitEventRingOp(cli.state.?, op_r1, 2000);
     cli.state.?.test_direct_probe_send_mode.store(0, .release);
     const op_r2 = try cli.submitProbeConnection(&c_cli, .{ .local_wait_ms = 200, .response_budget_ms = 500 });
     as.test_pause_step.store(false, .release);
@@ -17010,5 +17011,468 @@ test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConne
         if (dr.has_more) continue;
         try wg.waitUntil(&cli, dl_sd);
     }
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
+}
+
+test "0.6.2 regression: expired EAGAIN probe never transmits packet even with stale tick timestamp, revoked conn never transmits, and confirmed send starts timing at real confirmation" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xD5));
+    const cli_id = try Identity.fromSeed(@splat(0xD6));
+    const alpn = "octoii.062.reg-send-tick/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = true,
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .enable_direct_probe = true,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wg = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wg, .wake_fn = TestWakeGate.wake });
+
+    // Non-blocking loopback UDP canary socket that captures any packet emitted by trySendDirectProbeLocked.
+    const canary_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer canary_sock.close(io);
+    const nonblock_bit: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    const fl = std.c.fcntl(canary_sock.handle, std.c.F.GETFL, @as(c_int, 0));
+    try std.testing.expect(fl >= 0 and std.c.fcntl(canary_sock.handle, std.c.F.SETFL, fl | nonblock_bit) >= 0);
+
+    var c1 = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c1.close();
+    var s1 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s1.close();
+
+    const st = cli.state.?;
+    const eng = c1.state.?.owner.client;
+    const cs1 = c1.state.?;
+
+    // 1. EAGAIN recovers AFTER local_wait_deadline_ns, while tickDirectProbesLocked receives a STALE
+    //    scheduling timestamp (`stale_ns < local_wait_deadline_ns`). MUST settle `.local_deferred` FIRST
+    //    and transmit ZERO packets to `canary_sock`!
+    st.test_direct_probe_send_mode.store(1, .release);
+    defer st.test_direct_probe_send_mode.store(0, .release);
+    const op_exp = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 });
+    try testReactorFullTurnBarrier(st);
+
+    const ExpOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        eng: *ClientEngine,
+        cs: *ConnectionState,
+        canary_addr: std.Io.net.IpAddress,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.eng.mutex.lockUncancelable(self.ep.io);
+            defer self.eng.mutex.unlock(self.ep.io);
+            self.cs.direct_remote_addr = self.canary_addr;
+            const real_now = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            // Mark deadline already expired in real monotonic time, clear EAGAIN, and pass a STALE now_ns!
+            self.cs.direct_probe_machine.local_wait_deadline_ns = real_now - 1;
+            self.ep.test_direct_probe_send_mode.store(0, .release);
+            const stale_now = real_now - 50 * std.time.ns_per_ms;
+            _ = datapath.tickDirectProbesLocked(self.ep, self.eng, stale_now);
+        }
+    };
+    var exp_op = ExpOp{ .node = .{ .exec = ExpOp.exec }, .ep = st, .eng = eng, .cs = cs1, .canary_addr = canary_sock.address };
+    try std.testing.expect(st.submitReactorCmd(&exp_op.node));
+
+    const res_exp = try wg.awaitOp(&cli, op_exp, 2000);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.local_deferred, res_exp.connection_probed.outcome);
+    var rx_buf: [2048]u8 = undefined;
+    try std.testing.expect(wake.tryRecvUdpNonBlock(canary_sock.handle, &rx_buf) == null);
+
+    // 2. Real send admitted before deadline with a STALE `now_ns` passed into trySendDirectProbeLocked:
+    //    packet IS sent, `sent_at_ns` is anchored at real send confirmation (`>= real_before`), NOT stale `now_ns`,
+    //    and `response_deadline_ns == sent_at_ns + response_budget_ns`.
+    st.test_direct_probe_send_mode.store(1, .release);
+    const op_ok = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 400 });
+    try testReactorFullTurnBarrier(st);
+
+    const SendOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        eng: *ClientEngine,
+        cs: *ConnectionState,
+        canary_addr: std.Io.net.IpAddress,
+        real_before: i96 = 0,
+        sent_at: i96 = 0,
+        resp_dl: i96 = 0,
+        phase_after: @TypeOf(cs1.direct_probe_machine.phase) = .idle,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.eng.mutex.lockUncancelable(self.ep.io);
+            defer self.eng.mutex.unlock(self.ep.io);
+            self.cs.direct_remote_addr = self.canary_addr;
+            self.ep.test_direct_probe_send_mode.store(0, .release);
+            self.real_before = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            const stale_now = self.real_before - 25 * std.time.ns_per_ms;
+            _ = datapath.trySendDirectProbeLocked(self.ep, self.cs, stale_now);
+            self.sent_at = self.cs.direct_probe_machine.sent_at_ns;
+            self.resp_dl = self.cs.direct_probe_machine.response_deadline_ns;
+            self.phase_after = self.cs.direct_probe_machine.phase;
+        }
+    };
+    var send_op = SendOp{ .node = .{ .exec = SendOp.exec }, .ep = st, .eng = eng, .cs = cs1, .canary_addr = canary_sock.address };
+    try std.testing.expect(st.submitReactorCmd(&send_op.node));
+    try std.testing.expectEqual(@as(@TypeOf(send_op.phase_after), .in_flight), send_op.phase_after);
+    try std.testing.expect(send_op.sent_at >= send_op.real_before);
+    try std.testing.expectEqual(send_op.sent_at + 400 * std.time.ns_per_ms, send_op.resp_dl);
+    // Confirm the exact 1,200-byte probe packet actually arrived on the canary UDP socket.
+    var got_pkt = false;
+    const pkt_dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
+    while (!got_pkt and std.Io.Clock.awake.now(io).nanoseconds < pkt_dl) {
+        if (wake.tryRecvUdpNonBlock(canary_sock.handle, &rx_buf)) |m| {
+            try std.testing.expectEqual(probe.size, m.data.len);
+            try std.testing.expect(probe.isProbe(m.data));
+            got_pkt = true;
+            break;
+        }
+        var pfd = [_]std.posix.pollfd{.{ .fd = canary_sock.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.c.poll(&pfd, 1, 5);
+    }
+    try std.testing.expect(got_pkt);
+    cli.cancelOp(op_ok);
+    try std.testing.expectEqual(@as(anyerror, error.Canceled), (try wg.awaitOp(&cli, op_ok, 2000)).err);
+
+    // 3. Revoked connection in `.waiting_local_send` MUST settle `error.PeerRevoked` and emit ZERO packets!
+    st.test_direct_probe_send_mode.store(1, .release);
+    const op_rev = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 1000 });
+    try testReactorFullTurnBarrier(st);
+
+    const RevTickOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        eng: *ClientEngine,
+        cs: *ConnectionState,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.eng.mutex.lockUncancelable(self.ep.io);
+            defer self.eng.mutex.unlock(self.ep.io);
+            self.cs.revoked_atomic.store(true, .release);
+            self.ep.test_direct_probe_send_mode.store(0, .release);
+            const now = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            _ = datapath.tickDirectProbesLocked(self.ep, self.eng, now);
+        }
+    };
+    var rev_tick_op = RevTickOp{ .node = .{ .exec = RevTickOp.exec }, .ep = st, .eng = eng, .cs = cs1 };
+    try std.testing.expect(st.submitReactorCmd(&rev_tick_op.node));
+    try std.testing.expectEqual(@as(anyerror, error.PeerRevoked), (try wg.awaitOp(&cli, op_rev, 2000)).err);
+    try std.testing.expect(wake.tryRecvUdpNonBlock(canary_sock.handle, &rx_buf) == null);
+    try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
+}
+
+test "0.6.2 regression: unrelated unbound conn never blocks NAT rebind, spoof accounting charges once, and expired/wrong-tx/old-epoch reply never overwrites tuple or remote_addr" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const srv_id = try Identity.fromSeed(@splat(0xD7));
+    const cli_id = try Identity.fromSeed(@splat(0xD8));
+    const alpn = "octoii.062.reg-demux-rebind/1";
+
+    var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = srv_id,
+        .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
+        .enable_direct_probe = true,
+    });
+    defer {
+        srv.shutdown();
+        srv.deinit();
+    }
+    const admitAll = struct {
+        fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            return .admit;
+        }
+    }.f;
+    try srv.registerProtocol(alpn, .{ .admission_fn = admitAll, .allowed_origin = .direct_only });
+    const srv_addr = try srv.address();
+
+    var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
+        .identity = cli_id,
+        .enable_direct_probe = true,
+    });
+    defer {
+        cli.shutdown();
+        cli.deinit();
+    }
+    var wg = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &wg, .wake_fn = TestWakeGate.wake });
+
+    // Open TWO connections: probe c1 once so s1 is BOUND on server while s2 remains UNBOUND.
+    var c1 = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c1.close();
+    var s1 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s1.close();
+    var c2 = try cli.connectAddressWithOptions(srv_addr, alpn, .{ .timeout_ms = 3000 });
+    defer c2.close();
+    var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
+    defer s2.close();
+
+    const op_init = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 200, .response_budget_ms = 1000 });
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, (try wg.awaitOp(&cli, op_init, 3000)).connection_probed.outcome);
+
+    const srv_st = srv.state.?;
+    const srv_l = srv_st.listener.?;
+    const ss1 = s1.state.?;
+    const cli_st = cli.state.?;
+    const cli_eng = c1.state.?.owner.client;
+    const cs1 = c1.state.?;
+
+    // 1. On server (s1 BOUND, s2 UNBOUND):
+    //    (a) Spoofed packet from unknown port scans unbound + bound once and charges EXACTLY 1 auth_fail_token!
+    //    (b) Valid NAT-rebind request for s1 from new port succeeds EVEN while s2 is unbound AND on the last token!
+    const ServerDemuxOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        l: *ListenerEngine,
+        s1: *ConnectionState,
+        s1_send_key: probe.Key = @splat(0),
+        spoof_tokens_delta: i32 = 0,
+        unbound_scans_delta: u64 = 0,
+        rebind_scans_delta: u64 = 0,
+        rebind_ok: bool = false,
+        rebind_tokens_preserved: bool = false,
+        s2_still_unbound: bool = false,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.l.mutex.lockUncancelable(self.ep.io);
+            defer self.l.mutex.unlock(self.ep.io);
+            const demux = &self.l.direct_probe_demux;
+            const t0: i96 = 10_000 * std.time.ns_per_ms;
+            const s1_keys = self.s1.connProbeKeys().?;
+            const c1_send_key = s1_keys.receive;
+            self.s1_send_key = s1_keys.send;
+
+            // (a) Spoofed packet with both s2 (unbound) and s1 (bound) present.
+            demux.auth_fail_init = true;
+            demux.auth_fail_refill_ns = t0;
+            demux.auth_fail_tokens = 8;
+            demux.next_rebind_scan_ns = 0;
+            const u_before = demux.unbound_scans;
+            const r_before = demux.rebind_scans;
+            var spoof_pkt: [probe.size]u8 = undefined;
+            probe.request(&spoof_pkt, @splat(0x77), @splat(0x99));
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.l, .{
+                .from = .{ .ip4 = .loopback(49999) },
+                .data = &spoof_pkt,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, t0);
+            self.unbound_scans_delta = demux.unbound_scans - u_before;
+            self.rebind_scans_delta = demux.rebind_scans - r_before;
+            self.spoof_tokens_delta = @as(i32, 8) - @as(i32, demux.auth_fail_tokens);
+
+            // (b) Legitimate NAT-rebind request for bound s1 from new port while s2 is STILL unbound,
+            //     even with only 1 auth_fail_token remaining!
+            const t1 = t0 + 100 * std.time.ns_per_ms;
+            demux.auth_fail_refill_ns = t1;
+            demux.auth_fail_tokens = 1;
+            const new_port = std.Io.net.IpAddress{ .ip4 = .loopback(49888) };
+            var rebind_req: [probe.size]u8 = undefined;
+            probe.request(&rebind_req, @splat(0x55), c1_send_key);
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.l, .{
+                .from = new_port,
+                .data = &rebind_req,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, t1);
+            var it = demux.iterateTuple(new_port);
+            const bound_hit = if (it.next()) |e| e.handle == @intFromPtr(self.s1) else false;
+            const addr_ok = if (self.s1.direct_remote_addr) |a| peer_address.eqlNumericAddress(a, new_port) else false;
+            self.rebind_ok = bound_hit and addr_ok;
+            self.rebind_tokens_preserved = (demux.auth_fail_tokens == 1);
+            self.s2_still_unbound = (demux.unbound_count == 1);
+        }
+    };
+    var srv_demux_op = ServerDemuxOp{
+        .node = .{ .exec = ServerDemuxOp.exec },
+        .ep = srv_st,
+        .l = srv_l,
+        .s1 = ss1,
+    };
+    try std.testing.expect(srv_st.submitReactorCmd(&srv_demux_op.node));
+    const s1_send_key = srv_demux_op.s1_send_key;
+    try std.testing.expectEqual(@as(u64, 1), srv_demux_op.unbound_scans_delta);
+    try std.testing.expectEqual(@as(u64, 1), srv_demux_op.rebind_scans_delta);
+    try std.testing.expectEqual(@as(i32, 1), srv_demux_op.spoof_tokens_delta);
+    try std.testing.expect(srv_demux_op.rebind_ok);
+    try std.testing.expect(srv_demux_op.rebind_tokens_preserved);
+    try std.testing.expect(srv_demux_op.s2_still_unbound);
+
+    // 2. On client: expired, wrong-tx, and old-epoch `.success` replies arriving from another port
+    //    MUST NOT overwrite `c1.direct_remote_addr` or the demux tuple; only a fresh accepted reply may!
+    const canary_sock = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).bind(io, .{
+        .mode = .dgram,
+        .protocol = .udp,
+    });
+    defer canary_sock.close(io);
+
+    // Hold c1 in-flight against canary_sock so real server doesn't reply before our deterministic injections.
+    cli_st.test_direct_probe_send_mode.store(1, .release);
+    const op_r1 = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 300 });
+    try testReactorFullTurnBarrier(cli_st);
+
+    const SpoofReplyOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        eng: *ClientEngine,
+        c1: *ConnectionState,
+        s1_send_key: probe.Key,
+        canary_addr: std.Io.net.IpAddress,
+        wrong_tx_safe: bool = false,
+        expired_safe: bool = false,
+        old_epoch_safe: bool = false,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.eng.mutex.lockUncancelable(self.ep.io);
+            defer self.eng.mutex.unlock(self.ep.io);
+            const demux = &self.eng.direct_probe_demux;
+            const spoof_port = std.Io.net.IpAddress{ .ip4 = .loopback(49777) };
+
+            // Redirect c1 to canary_addr and transition to .in_flight by sending into canary_sock.
+            self.c1.direct_remote_addr = self.canary_addr;
+            if (self.c1.direct_probe_demux_slot) |slot_idx| {
+                demux.bindTuple(slot_idx, self.canary_addr);
+            }
+            self.ep.test_direct_probe_send_mode.store(0, .release);
+            const now = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            _ = datapath.trySendDirectProbeLocked(self.ep, self.c1, now);
+
+            const live_tx = self.c1.direct_probe_machine.tx;
+            const sent_at = self.c1.direct_probe_machine.sent_at_ns;
+            const resp_dl = self.c1.direct_probe_machine.response_deadline_ns;
+
+            // (a) Wrong-tx authenticated `.success` from spoof_port -> MUST NOT overwrite addr or tuple!
+            var bad_tx = live_tx;
+            bad_tx[0] ^= 0xFF;
+            var pkt_wrong: [probe.size]u8 = undefined;
+            probe.success(&pkt_wrong, bad_tx, self.s1_send_key, spoof_port);
+            demux.next_rebind_scan_ns = 0;
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.eng, .{
+                .from = spoof_port,
+                .data = &pkt_wrong,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, sent_at + 10 * std.time.ns_per_ms);
+            const addr_a = peer_address.eqlNumericAddress(self.c1.direct_remote_addr.?, self.canary_addr);
+            var it_a = demux.iterateTuple(spoof_port);
+            const tuple_a = (it_a.next() == null);
+            self.wrong_tx_safe = addr_a and tuple_a and (self.c1.direct_probe_machine.phase == .in_flight);
+
+            // (b) Expired authenticated `.success` (exact live_tx, at exact `resp_dl`) from spoof_port -> MUST NOT overwrite!
+            var pkt_exp: [probe.size]u8 = undefined;
+            probe.success(&pkt_exp, live_tx, self.s1_send_key, spoof_port);
+            demux.next_rebind_scan_ns = 0;
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.eng, .{
+                .from = spoof_port,
+                .data = &pkt_exp,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, resp_dl);
+            const addr_b = peer_address.eqlNumericAddress(self.c1.direct_remote_addr.?, self.canary_addr);
+            var it_b = demux.iterateTuple(spoof_port);
+            const tuple_b = (it_b.next() == null);
+            self.expired_safe = addr_b and tuple_b;
+
+            // (c) Old-epoch authenticated `.success` after `direct_network_epoch` bumps -> MUST NOT overwrite!
+            _ = self.ep.direct_network_epoch.fetchAdd(1, .acq_rel);
+            demux.next_rebind_scan_ns = 0;
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.eng, .{
+                .from = spoof_port,
+                .data = &pkt_exp,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, sent_at + 20 * std.time.ns_per_ms);
+            const addr_c = peer_address.eqlNumericAddress(self.c1.direct_remote_addr.?, self.canary_addr);
+            var it_c = demux.iterateTuple(spoof_port);
+            const tuple_c = (it_c.next() == null);
+            self.old_epoch_safe = addr_c and tuple_c and (self.c1.direct_probe_machine.phase == .idle);
+        }
+    };
+    var spoof_reply_op = SpoofReplyOp{
+        .node = .{ .exec = SpoofReplyOp.exec },
+        .ep = cli_st,
+        .eng = cli_eng,
+        .c1 = cs1,
+        .s1_send_key = s1_send_key,
+        .canary_addr = canary_sock.address,
+    };
+    try std.testing.expect(cli_st.submitReactorCmd(&spoof_reply_op.node));
+    try std.testing.expect(spoof_reply_op.wrong_tx_safe);
+    try std.testing.expect(spoof_reply_op.expired_safe);
+    try std.testing.expect(spoof_reply_op.old_epoch_safe);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.invalidated, (try wg.awaitOp(&cli, op_r1, 2000)).connection_probed.outcome);
+
+    // (d) Positive control: a FRESH valid `.success` reply from a new NAT port DOES update tuple & addr and settles `.reachable`!
+    cli_st.test_direct_probe_send_mode.store(1, .release);
+    const op_r2 = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 500, .response_budget_ms = 500 });
+    try testReactorFullTurnBarrier(cli_st);
+
+    const FreshRebindReplyOp = struct {
+        node: cmd.CmdNode,
+        ep: *EndpointState,
+        eng: *ClientEngine,
+        c1: *ConnectionState,
+        s1_send_key: probe.Key,
+        updated_ok: bool = false,
+        fn exec(node: *cmd.CmdNode) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("node", node));
+            self.eng.mutex.lockUncancelable(self.ep.io);
+            defer self.eng.mutex.unlock(self.ep.io);
+            const demux = &self.eng.direct_probe_demux;
+            const new_nat_port = std.Io.net.IpAddress{ .ip4 = .loopback(49666) };
+
+            self.ep.test_direct_probe_send_mode.store(0, .release);
+            const now = std.Io.Clock.awake.now(self.ep.io).nanoseconds;
+            _ = datapath.trySendDirectProbeLocked(self.ep, self.c1, now);
+            const fresh_tx = self.c1.direct_probe_machine.tx;
+            const sent_at = self.c1.direct_probe_machine.sent_at_ns;
+
+            var pkt_ok: [probe.size]u8 = undefined;
+            probe.success(&pkt_ok, fresh_tx, self.s1_send_key, new_nat_port);
+            demux.next_rebind_scan_ns = 0;
+            datapath.receiveOrdinaryDirectProbeAtLocked(self.ep, self.eng, .{
+                .from = new_nat_port,
+                .data = &pkt_ok,
+                .control = &.{},
+                .flags = std.mem.zeroes(std.Io.net.IncomingMessage.Flags),
+            }, sent_at + 5 * std.time.ns_per_ms);
+
+            const addr_ok = peer_address.eqlNumericAddress(self.c1.direct_remote_addr.?, new_nat_port);
+            var it = demux.iterateTuple(new_nat_port);
+            const tuple_ok = if (it.next()) |e| e.handle == @intFromPtr(self.c1) else false;
+            self.updated_ok = addr_ok and tuple_ok;
+        }
+    };
+    var fresh_reply_op = FreshRebindReplyOp{
+        .node = .{ .exec = FreshRebindReplyOp.exec },
+        .ep = cli_st,
+        .eng = cli_eng,
+        .c1 = cs1,
+        .s1_send_key = s1_send_key,
+    };
+    try std.testing.expect(cli_st.submitReactorCmd(&fresh_reply_op.node));
+    try std.testing.expect(fresh_reply_op.updated_ok);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.reachable, (try wg.awaitOp(&cli, op_r2, 2000)).connection_probed.outcome);
     try std.testing.expectEqual(@as(u32, 0), cli.budgetSnapshot().active_timers);
 }

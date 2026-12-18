@@ -1,5 +1,6 @@
 // UDP/direct datagram dispatch and adaptive path ticks.
 const std = @import("std");
+const peer_address = @import("../peer_address.zig");
 const path = @import("../routing/path.zig");
 const path_decision = @import("../routing/path_decision.zig");
 const probe = @import("../routing/probe.zig");
@@ -210,6 +211,11 @@ fn portAllowsDirectProbeTo(port: *const path.Port, dest: std.Io.net.IpAddress) b
     return true;
 }
 
+/// Process an authenticated Direct probe message on `conn`.
+/// Returns `true` iff the message was accepted as fresh/valid for `conn` and may
+/// bind/rebind `conn.direct_remote_addr` and the demux tuple to `from`.
+/// Expired, wrong-tx, or stale-epoch `.success` replies return `false` so they
+/// NEVER overwrite `direct_remote_addr` or the demux tuple.
 fn handleAuthenticatedDirectProbeLocked(
     ep: *EndpointState,
     engine: anytype,
@@ -218,15 +224,16 @@ fn handleAuthenticatedDirectProbeLocked(
     message: probe.Message,
     from: std.Io.net.IpAddress,
     now_ns: i96,
-) void {
+) bool {
     switch (message.kind) {
         .request => {
-            if (!portAllowsDirectProbeTo(&engine.port, from)) return;
-            if (!conn.direct_probe_reply_limiter.allow(now_ns)) return;
-            const sock = engine.port.socket orelse return;
+            if (!portAllowsDirectProbeTo(&engine.port, from)) return false;
+            if (!conn.direct_probe_reply_limiter.allow(now_ns)) return false;
+            const sock = engine.port.socket orelse return false;
             var reply_buf: [probe.size]u8 = undefined;
             probe.success(&reply_buf, message.tx, keys.send, from);
             _ = wake.trySendUdpNonBlock(sock.handle, from, &reply_buf);
+            return true;
         },
         .success => {
             _ = syncDirectProbeNetworkEpochLocked(ep, conn);
@@ -239,18 +246,29 @@ fn handleAuthenticatedDirectProbeLocked(
             );
             if (batch.len > 0) {
                 async_api.queueDirectProbeCompletionBatchOnReactor(ep, &batch);
+                return true;
             }
+            return false;
         },
     }
 }
 
 fn receiveOrdinaryDirectProbeLocked(ep: *EndpointState, engine: anytype, msg: std.Io.net.IncomingMessage) void {
+    const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
+    receiveOrdinaryDirectProbeAtLocked(ep, engine, msg, now_ns);
+}
+
+pub fn receiveOrdinaryDirectProbeAtLocked(
+    ep: *EndpointState,
+    engine: anytype,
+    msg: std.Io.net.IncomingMessage,
+    now_ns: i96,
+) void {
     ep.assertReactorWriter();
     const port = &engine.port;
     if (!portAllowsDirectProbeTo(port, msg.from)) return;
     const demux = &engine.direct_probe_demux;
     if (demux.registered_count == 0) return;
-    const now_ns = std.Io.Clock.awake.now(ep.io).nanoseconds;
 
     // 1. O(1) bounded tuple lookup (checks ONLY connections bound to `msg.from`).
     var it = demux.iterateTuple(msg.from);
@@ -260,13 +278,19 @@ fn receiveOrdinaryDirectProbeLocked(ep: *EndpointState, engine: anytype, msg: st
         if (conn.direct_probe_machine.capability != .supported) continue;
         const keys = conn.connProbeKeys() orelse continue;
         const message = probe.verify(msg.data, keys.receive) orelse continue;
-        handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns);
+        _ = handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns);
         return;
     }
 
+    var did_fallback_scan = false;
+
     // 2. Bounded unbound-connection lookup (newly accepted server connections awaiting
     //    their first cryptographically authenticated Direct probe to bind `msg.from`).
-    if (demux.canScanUnbound(now_ns)) {
+    //    A miss here falls through to step 3 so an unrelated unbound connection NEVER
+    //    blocks NAT rebind for already-bound connections; failure accounting happens once.
+    if (demux.hasUnbound()) {
+        if (!demux.canScanUnbound(now_ns)) return;
+        did_fallback_scan = true;
         var uit = demux.iterateUnbound();
         while (uit.next()) |entry| {
             const conn: *ConnectionState = @ptrFromInt(entry.handle);
@@ -274,29 +298,40 @@ fn receiveOrdinaryDirectProbeLocked(ep: *EndpointState, engine: anytype, msg: st
             if (conn.direct_probe_machine.capability != .supported) continue;
             const keys = conn.connProbeKeys() orelse continue;
             const message = probe.verify(msg.data, keys.receive) orelse continue;
-            demux.bindTuple(entry.slot_idx, msg.from);
-            conn.direct_remote_addr = msg.from;
-            handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns);
+            if (handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns)) {
+                demux.bindTuple(entry.slot_idx, msg.from);
+                conn.direct_remote_addr = msg.from;
+            } else {
+                demux.noteAuthFailure(now_ns);
+            }
             return;
         }
-        demux.noteAuthFailure(now_ns);
-        return;
     }
 
     // 3. Gated bounded NAT-rebind scan when an already-bound connection changes UDP port.
+    //    Slots already bound to `msg.from` were checked in step 1 and are skipped here, so
+    //    every slot is inspected at most once across steps 1..3.
     if (demux.allowRebindScan(now_ns)) {
+        did_fallback_scan = true;
         for (demux.slots, 0..) |slot, sidx| {
             if (!slot.in_use or !slot.bound) continue;
+            if (peer_address.eqlNumericAddress(slot.addr, msg.from)) continue;
             const conn: *ConnectionState = @ptrFromInt(slot.handle);
             if (conn.closed or conn.revoked_atomic.load(.acquire)) continue;
             if (conn.direct_probe_machine.capability != .supported) continue;
             const keys = conn.connProbeKeys() orelse continue;
             const message = probe.verify(msg.data, keys.receive) orelse continue;
-            demux.bindTuple(@intCast(sidx), msg.from);
-            conn.direct_remote_addr = msg.from;
-            handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns);
+            if (handleAuthenticatedDirectProbeLocked(ep, engine, conn, keys, message, msg.from, now_ns)) {
+                demux.bindTuple(@intCast(sidx), msg.from);
+                conn.direct_remote_addr = msg.from;
+            } else {
+                demux.noteAuthFailure(now_ns);
+            }
             return;
         }
+    }
+
+    if (did_fallback_scan) {
         demux.noteAuthFailure(now_ns);
     }
 }
@@ -314,10 +349,35 @@ pub fn syncDirectProbeNetworkEpochLocked(ep: *EndpointState, conn: *ConnectionSt
 }
 
 /// Attempt non-blocking UDP transmission for a connection in `.waiting_local_send`.
-/// Returns `true` if the machine made state progress (sent or hard-failed).
+/// Always re-checks closed/revoked/network-epoch and real monotonic expiry BEFORE touching
+/// the UDP socket so an already-expired EAGAIN round NEVER emits a packet on the wire.
+/// Once the OS accepts a packet, peer timing starts at real send confirmation (`confirmed_ns`)
+/// and NEVER misreports an already-sent packet as `.local_deferred`.
 pub fn trySendDirectProbeLocked(ep: *EndpointState, conn: *ConnectionState, now_ns: i96) bool {
     ep.assertReactorWriter();
+    if (conn.closed) return false;
+    if (conn.revoked_atomic.load(.acquire)) {
+        if (conn.direct_probe_machine.phase != .idle) {
+            const b = conn.direct_probe_machine.onClosedOrRevoked(true, &ep.tracker);
+            if (b.len > 0) {
+                async_api.queueDirectProbeErrorBatchOnReactor(ep, &b, error.PeerRevoked);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (conn.direct_probe_machine.fenced) return false;
+    if (syncDirectProbeNetworkEpochLocked(ep, conn)) return true;
     if (conn.direct_probe_machine.phase != .waiting_local_send) return false;
+
+    const pre_send_ns = @max(now_ns, std.Io.Clock.awake.now(ep.io).nanoseconds);
+    const exp_batch = conn.direct_probe_machine.tick(pre_send_ns, &ep.tracker);
+    if (exp_batch.len > 0) {
+        async_api.queueDirectProbeCompletionBatchOnReactor(ep, &exp_batch);
+        return true;
+    }
+    if (conn.direct_probe_machine.phase != .waiting_local_send) return false;
+
     const port = conn.owner.port();
     const tx = conn.direct_probe_machine.tx;
     const dest = conn.direct_remote_addr orelse {
@@ -353,19 +413,23 @@ pub fn trySendDirectProbeLocked(ep: *EndpointState, conn: *ConnectionState, now_
     };
     switch (send_status) {
         .sent => {
-            if (conn.direct_probe_machine.onLocalSendConfirmed(
-                now_ns,
+            const confirmed_ns = @max(pre_send_ns, std.Io.Clock.awake.now(ep.io).nanoseconds);
+            _ = conn.direct_probe_machine.onLocalSendDispatched(
+                confirmed_ns,
                 tx,
                 conn.direct_probe_machine.challenge_path_gen,
                 conn.direct_probe_machine.challenge_rev_epoch,
-            )) {
-                return true;
-            }
-            // Equal-timestamp expiry at `local_wait_deadline_ns`: let `tick` settle `.local_deferred`.
-            return false;
+            );
+            return true;
         },
         .would_block => {
             _ = conn.direct_probe_machine.onLocalSendFailed(tx, true, &ep.tracker);
+            const post_ns = @max(pre_send_ns, std.Io.Clock.awake.now(ep.io).nanoseconds);
+            const post_exp = conn.direct_probe_machine.tick(post_ns, &ep.tracker);
+            if (post_exp.len > 0) {
+                async_api.queueDirectProbeCompletionBatchOnReactor(ep, &post_exp);
+                return true;
+            }
             return false;
         },
         .failed => {
@@ -386,22 +450,36 @@ pub fn tickDirectProbesLocked(ep: *EndpointState, engine: anytype, now_ns: i96) 
     if (!ep.enable_direct_probe) return out;
     for (engine.connections.items) |conn| {
         if (conn.closed) continue;
-        if (syncDirectProbeNetworkEpochLocked(ep, conn)) out.did_work = true;
-        if (conn.direct_probe_machine.phase == .waiting_local_send) {
-            if (trySendDirectProbeLocked(ep, conn, now_ns)) out.did_work = true;
-        }
-        if (conn.direct_probe_machine.phase != .idle) {
-            const batch = conn.direct_probe_machine.tick(now_ns, &ep.tracker);
-            if (batch.len > 0) {
-                async_api.queueDirectProbeCompletionBatchOnReactor(ep, &batch);
-                out.did_work = true;
+        if (conn.revoked_atomic.load(.acquire)) {
+            if (conn.direct_probe_machine.phase != .idle) {
+                const b = conn.direct_probe_machine.onClosedOrRevoked(true, &ep.tracker);
+                if (b.len > 0) {
+                    async_api.queueDirectProbeErrorBatchOnReactor(ep, &b, error.PeerRevoked);
+                    out.did_work = true;
+                }
             }
+            continue;
+        }
+        if (syncDirectProbeNetworkEpochLocked(ep, conn)) out.did_work = true;
+        if (conn.direct_probe_machine.phase == .idle) continue;
+
+        // Always settle expired deadlines against fresh monotonic time BEFORE attempting
+        // a retry send so an expired EAGAIN round NEVER emits a packet on the wire.
+        const step_ns = @max(now_ns, std.Io.Clock.awake.now(ep.io).nanoseconds);
+        const batch = conn.direct_probe_machine.tick(step_ns, &ep.tracker);
+        if (batch.len > 0) {
+            async_api.queueDirectProbeCompletionBatchOnReactor(ep, &batch);
+            out.did_work = true;
+        }
+        if (conn.direct_probe_machine.phase == .waiting_local_send) {
+            if (trySendDirectProbeLocked(ep, conn, step_ns)) out.did_work = true;
         }
         if (conn.direct_probe_machine.nextDeadlineNs()) |dl| {
             // While transiently blocked on local EAGAIN (`waiting_local_send`), schedule a
             // bounded 5 ms retry wake (clamped to `dl`) so slow sends recover promptly without spinning.
+            const sched_ns = @max(step_ns, std.Io.Clock.awake.now(ep.io).nanoseconds);
             const eff_dl = if (conn.direct_probe_machine.phase == .waiting_local_send)
-                @min(dl, now_ns +| 5 * std.time.ns_per_ms)
+                @min(dl, sched_ns +| 5 * std.time.ns_per_ms)
             else
                 dl;
             out.next_deadline_ns = if (out.next_deadline_ns) |cur| @min(cur, eff_dl) else eff_dl;

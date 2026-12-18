@@ -305,6 +305,28 @@ pub const ProbeMachine = struct {
         return true;
     }
 
+    /// Record a real non-blocking UDP transmission that was admitted strictly before
+    /// `local_wait_deadline_ns` and confirmed dispatched by the OS at `confirmed_ns`.
+    /// Peer response timing (`sent_at_ns`, `response_deadline_ns`) starts at `confirmed_ns`,
+    /// and an already-transmitted datagram is NEVER misreported as `.local_deferred` even if
+    /// syscall latency caused `confirmed_ns` to cross `local_wait_deadline_ns`.
+    pub fn onLocalSendDispatched(
+        self: *ProbeMachine,
+        confirmed_ns: i96,
+        tx: probe.Tx,
+        path_gen: u64,
+        rev_epoch: u64,
+    ) bool {
+        if (self.fenced or self.phase != .waiting_local_send) return false;
+        if (path_gen != self.challenge_path_gen or rev_epoch != self.challenge_rev_epoch) return false;
+        if (!std.crypto.timing_safe.eql(probe.Tx, self.tx, tx)) return false;
+
+        self.phase = .in_flight;
+        self.sent_at_ns = confirmed_ns;
+        self.response_deadline_ns = confirmed_ns +| self.response_budget_ns;
+        return true;
+    }
+
     /// Record local transport submission failure (`send` rejected or EAGAIN).
     /// - `is_transient == true`: stays in `.waiting_local_send` until `local_wait_deadline_ns`
     ///   (caller may retry; expiry emits `.local_deferred`).
@@ -1009,6 +1031,26 @@ test "direct_probe: equal-timestamp dual orderings across deadline, cancel, loca
         try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
         try std.testing.expectEqual(Outcome.local_deferred, m.tick(100 * ms, &tracker).items[0].outcome);
         try std.testing.expect(!m.onLocalSendConfirmed(100 * ms, tx, 1, 1));
+    }
+
+    // 3b. Real send admitted strictly before local_wait_deadline_ns whose OS send confirmation
+    //     timestamp lands at/past local_wait_deadline_ns MUST transition to `.in_flight` starting
+    //     from `confirmed_ns` and NEVER misreport an already-sent packet as `.local_deferred`!
+    {
+        var m = ProbeMachine.init(.supported, 1, 1);
+        const tx: probe.Tx = @splat(0x4C);
+        try std.testing.expect(m.submit(0, 1, opts, tx, &tracker, &settled) == .start_send);
+        try std.testing.expectEqual(@as(usize, 0), m.tick(100 * ms - 1, &tracker).len);
+        const confirmed_ns: i96 = 100 * ms + 2 * ms;
+        try std.testing.expect(m.onLocalSendDispatched(confirmed_ns, tx, 1, 1));
+        try std.testing.expectEqual(Phase.in_flight, m.phase);
+        try std.testing.expectEqual(confirmed_ns, m.sent_at_ns);
+        try std.testing.expectEqual(@as(?i96, confirmed_ns + 500 * ms), m.nextDeadlineNs());
+        try std.testing.expectEqual(@as(usize, 0), m.tick(confirmed_ns, &tracker).len);
+        const ok = m.onReply(confirmed_ns + 15 * ms, tx, 1, 1, &tracker);
+        try std.testing.expectEqual(@as(usize, 1), ok.len);
+        try std.testing.expectEqual(Outcome.reachable, ok.items[0].outcome);
+        try std.testing.expectEqual(@as(?u64, 15 * ms), ok.items[0].rtt_ns);
     }
 
     // 4. Equal-timestamp networkChanged vs reply at T (BOTH orders clean; stale path_gen rejected).
