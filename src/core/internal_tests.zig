@@ -1275,6 +1275,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
             c2: ?*LiveClientSim,
         ) !void {
             const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+            if (now_ns >= overall_dl) return error.DeadlineExceeded;
             var wake_dl = overall_dl;
             if (c1) |cl| {
                 if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
@@ -1284,6 +1285,7 @@ test "ephemeral liveness reclaims silently vanished established client without F
             }
             const timed_out = try testWaitListenerProgressUntil(my_io, my_l, seq_before, wake_dl);
             if (timed_out and std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
+            if (std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
         }
     }.call;
 
@@ -1996,6 +1998,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
             c2: ?*SimCli,
         ) !void {
             const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+            if (now_ns >= overall_dl) return error.DeadlineExceeded;
             var wake_dl = overall_dl;
             if (c1) |cl| {
                 if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
@@ -2005,6 +2008,7 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
             }
             const timed_out = try testWaitListenerProgressUntil(my_io, my_l, seq_before, wake_dl);
             if (timed_out and std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
+            if (std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
         }
     }.call;
 
@@ -3262,13 +3266,14 @@ test "delayed inbound admission and unaccepted queued connection from lost WSS g
             if (qlen >= 1) break;
             wake_gate.ev.reset();
             _ = srv_ep.drainEvents(&events);
-            if (!srv_ep.rearmHostWaker()) continue;
+            const armed = srv_ep.rearmHostWaker();
             st_srv.mutex.lockUncancelable(io);
             const qlen2 = st_srv.protocols.get(alpn).?.accept_queue.items.len;
             st_srv.mutex.unlock(io);
             if (qlen2 >= 1) break;
             const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
             if (now_ns >= queue_dl) return error.DeadlineExceeded;
+            if (!armed) continue;
             const rem_ns: u64 = @intCast(queue_dl - now_ns);
             wake_gate.ev.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => return error.DeadlineExceeded,
@@ -4669,6 +4674,7 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
         target_op: ?endpoint.OpId = null,
         paused_ev: std.Io.Event = .unset,
         release_ev: std.Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
         fn beforePublish(raw: ?*anyopaque, op_id: endpoint.OpId) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.mu.lockUncancelable(self.io);
@@ -4677,7 +4683,9 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
             const t = target orelse return;
             if (!op_id.eql(t)) return;
             self.paused_ev.set(self.io);
-            self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| {
+                if (err == error.Timeout) self.timed_out.store(true, .release);
+            };
         }
     };
     try srv.setHostWaker(null);
@@ -4768,6 +4776,7 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
                 }
             }
         }
+        try std.testing.expect(!gate.timed_out.load(.acquire));
     }
 }
 
@@ -10974,6 +10983,8 @@ const TestWakeGate = struct {
     }
 
     fn waitUntil(self: *@This(), ep: *Endpoint, dl_ns: i96) !void {
+        const before_now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (before_now >= dl_ns) return error.DeadlineExceeded;
         self.ev.reset();
         if (!ep.rearmHostWaker()) return;
         const now = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -11003,6 +11014,7 @@ const TestWakeGate = struct {
         const dl = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
         var evs: [16]endpoint.EndpointEvent = undefined;
         while (true) {
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= dl) return error.DeadlineExceeded;
             const dr = ep.drainEvents(&evs);
             for (evs[0..dr.count]) |ev| switch (ev) {
                 .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
@@ -11047,6 +11059,7 @@ fn testWaitEventRingNonEmpty(ep: *EndpointState, dl_ns: i96) !void {
 
 fn testDrainWait(ep: *Endpoint, out: []endpoint.EndpointEvent, dl_ns: i96) !endpoint.DrainResult {
     while (true) {
+        if (std.Io.Clock.awake.now(ep.state.?.io).nanoseconds >= dl_ns) return error.DeadlineExceeded;
         const dr = ep.drainEvents(out);
         if (dr.count > 0 or dr.has_more) return dr;
         try testWaitEventRingNonEmpty(ep.state.?, dl_ns);
@@ -11085,6 +11098,7 @@ fn testWaitListenerProgressUntil(io: std.Io, l: *ListenerEngine, seq_before: u64
 }
 
 fn testWaitListenerProgress(io: std.Io, l: *ListenerEngine, seq_before: u64, dl_ns: i96) !void {
+    if (std.Io.Clock.awake.now(io).nanoseconds >= dl_ns) return error.DeadlineExceeded;
     if (try testWaitListenerProgressUntil(io, l, seq_before, dl_ns)) return error.DeadlineExceeded;
 }
 
@@ -11122,6 +11136,7 @@ fn testWaitStreamPending(ep: *EndpointState, stream: *endpoint.Stream, want_byte
     };
     const want: c_int = @intCast(want_bytes);
     while (true) {
+        if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) return error.DeadlineExceeded;
         mu.lockUncancelable(ep.io);
         const seq_before = owner.ioProgressSeqLocked();
         mu.unlock(ep.io);
