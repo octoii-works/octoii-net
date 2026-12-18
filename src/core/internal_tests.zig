@@ -6233,8 +6233,10 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     var phase1_go = std.Io.Event.unset;
     var phase1_sent_tail = std.Io.Event.unset;
     var phase2_burst_go = std.Io.Event.unset;
+    var phase2_written = std.Io.Event.unset;
     var server_resume_read = std.Io.Event.unset;
     var server_can_close = std.Io.Event.unset;
+    var all_pongs_seen = std.Io.Event.unset;
     var server_pongs_seen = std.atomic.Value(usize).init(0);
 
     const buildWsFrame = struct {
@@ -6279,8 +6281,10 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             p1_go: *std.Io.Event,
             p1_tail: *std.Io.Event,
             p2_go: *std.Io.Event,
+            p2_written: *std.Io.Event,
             resume_ev: *std.Io.Event,
             close_ev: *std.Io.Event,
+            pongs_seen_ev: *std.Io.Event,
             pongs_seen: *std.atomic.Value(usize),
         ) void {
             const conn = ts.accept(my_io) catch return;
@@ -6347,8 +6351,9 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             // + 40 unmatched Pongs while STILL pausing server reads!
             p2_go.waitUncancelable(my_io);
             const ping_payload: [125]u8 = @splat('Q');
-            for (0..1024) |_| {
+            for (0..1024) |i| {
                 buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_ping, &ping_payload)) catch return;
+                if (i == 0) p2_written.set(my_io);
             }
             for (0..40) |_| {
                 buildWsFrame.tlsWrite(ssl, buildWsFrame.build(&fbuf, relay_ws.opcode_pong, "noise")) catch return;
@@ -6377,17 +6382,22 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
                 }
                 if (left > 0) break;
                 if (op == relay_ws.opcode_pong) {
-                    if (pongs_seen.fetchAdd(1, .release) + 1 >= 1024) break;
+                    if (pongs_seen.fetchAdd(1, .release) + 1 >= 1024) {
+                        pongs_seen_ev.set(my_io);
+                        break;
+                    }
                 }
             }
             close_ev.waitUncancelable(my_io);
         }
-    }.run, .{ &tcp_srv, io, sctx, id_relay_peer.peerId(), &phase1_go, &phase1_sent_tail, &phase2_burst_go, &server_resume_read, &server_can_close, &server_pongs_seen });
+    }.run, .{ &tcp_srv, io, sctx, id_relay_peer.peerId(), &phase1_go, &phase1_sent_tail, &phase2_burst_go, &phase2_written, &server_resume_read, &server_can_close, &all_pongs_seen, &server_pongs_seen });
     defer {
         phase1_go.set(io);
         phase2_burst_go.set(io);
+        phase2_written.set(io);
         server_resume_read.set(io);
         server_can_close.set(io);
+        all_pongs_seen.set(io);
         srv_group.cancel(io);
     }
 
@@ -6422,9 +6432,14 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
     phase1_sent_tail.waitUncancelable(io);
     // Give Reactor up to 300ms to deliver the completed tail frame.
     const p1_dl = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
-    while (endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).relay_link.udp_rx_wakes <= r1_before.udp_rx_wakes) {
+    const l_a = ep_a.state.?.listener.?;
+    while (true) {
+        if (endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).relay_link.udp_rx_wakes > r1_before.udp_rx_wakes) break;
         if (std.Io.Clock.awake.now(io).nanoseconds >= p1_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(2), .awake);
+        l_a.mutex.lockUncancelable(io);
+        const seq_before = l_a.io_progress_seq;
+        l_a.mutex.unlock(io);
+        try testWaitListenerProgress(io, l_a, seq_before, p1_dl);
     }
     const d1_after = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
     try std.testing.expectEqual(@as(u64, 0), d1_after.empty_turns - d1_before.empty_turns);
@@ -6525,25 +6540,26 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
             for (0..24) |_| cr_a.enqueue(io, &payload_fill);
             cl_a.mutex.unlock(io);
             st_a.reactor_wake.signal();
-            try io.sleep(.fromMilliseconds(1), .awake);
         } else {
             steady_stalls += 1;
-            try io.sleep(.fromMilliseconds(10), .awake);
         }
+        try testReactorFullTurnBarrier(st_a);
     }
     try std.testing.expect(inspectRelayClient(st_a, false).tx_pending <= relay_client.Client.max_tx_pending_bytes);
 
-    // Trigger the 480-Ping + 40-Pong flood from the slow-reading Relay server!
+    // Trigger the 1024-Ping + 40-Pong flood from the slow-reading Relay server and wait until
+    // at least one frame is actually on the wire before fencing Reactor turns.
     phase2_burst_go.set(io);
+    phase2_written.waitUncancelable(io);
 
-    // Wait briefly until `rx_blocked == .want_write` (`!wantsRead()`) engages on the Reactor!
+    // Wait until `rx_blocked == .want_write` (`!wantsRead()`) engages on the Reactor.
     const stall_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
         const snap = inspectRelayClient(st_a, false);
         try std.testing.expect(snap.tx_pending <= relay_client.Client.max_tx_pending_bytes);
         if (!snap.wants_read) break;
         if (std.Io.Clock.awake.now(io).nanoseconds >= stall_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(2), .awake);
+        try testReactorFullTurnBarrier(st_a);
     }
     const paused_snap = inspectRelayClient(st_a, false);
     try std.testing.expect(!paused_snap.wants_read);
@@ -6598,11 +6614,10 @@ test "Phase C Reactor WSS split-header non-spin and control-flood + slow-reader 
 
     // Resume the slow-reading Relay server -> all 1024 Pongs flush cleanly & Relay stays online!
     server_resume_read.set(io);
-    const drain_dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
-    while (server_pongs_seen.load(.acquire) < 1024) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= drain_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    }
+    all_pongs_seen.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
     try std.testing.expectEqual(@as(usize, 1024), server_pongs_seen.load(.acquire));
     const final_st = ep_a.relayStatus().?;
     try std.testing.expectEqual(@TypeOf(final_st.phase).online, final_st.phase);
