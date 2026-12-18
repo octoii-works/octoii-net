@@ -8894,6 +8894,8 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
         srv_ssl: ?*c.SSL = null,
         cli_ssl: ?*c.SSL = null,
         both_ready: std.Io.Event = .unset,
+        probe_reply_acked: std.atomic.Value(bool) = .init(false),
+        probe_reply_acked_ev: std.Io.Event = .unset,
 
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
@@ -8905,10 +8907,10 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
             return true;
         }
 
-        fn sendServerWsBinary(ssl: *c.SSL, mu: *std.Io.Mutex, my_io: std.Io, payload: []const u8) bool {
+        fn sendServerWsFrame(ssl: *c.SSL, mu: *std.Io.Mutex, my_io: std.Io, opcode: u4, payload: []const u8) bool {
             var hdr: [4]u8 = undefined;
             var hlen: usize = 2;
-            hdr[0] = 0x80 | @as(u8, relay_ws.opcode_binary);
+            hdr[0] = 0x80 | @as(u8, opcode);
             if (payload.len < 126) {
                 hdr[1] = @intCast(payload.len);
             } else {
@@ -8919,6 +8921,10 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
             mu.lockUncancelable(my_io);
             defer mu.unlock(my_io);
             return tlsWriteAll(ssl, hdr[0..hlen]) and tlsWriteAll(ssl, payload);
+        }
+
+        fn sendServerWsBinary(ssl: *c.SSL, mu: *std.Io.Mutex, my_io: std.Io, payload: []const u8) bool {
+            return sendServerWsFrame(ssl, mu, my_io, relay_ws.opcode_binary, payload);
         }
 
         fn tlsReadExact(ssl: *c.SSL, out: []u8) bool {
@@ -9017,6 +9023,11 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
                     for (payload_buf[0..plen], 0..) |*b, idx| b.* ^= mask[idx & 3];
                 }
                 if (opcode == relay_ws.opcode_close) return;
+                if (from_srv and opcode == relay_ws.opcode_pong and plen == 4 and std.mem.eql(u8, payload_buf[0..4], "rply")) {
+                    self.probe_reply_acked.store(true, .release);
+                    self.probe_reply_acked_ev.set(self.io);
+                    continue;
+                }
                 if (opcode != relay_ws.opcode_binary or plen < 41 or payload_buf[0] != relay_ws.frame_send) continue;
 
                 const data = payload_buf[41..plen];
@@ -9049,13 +9060,20 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
                     }
                 } else {
                     if (self.srv_ssl) |dst| {
-                        _ = sendServerWsBinary(dst, &self.srv_write_mu, self.io, deliver_buf[0 .. 41 + data.len]);
+                        const ok = sendServerWsBinary(dst, &self.srv_write_mu, self.io, deliver_buf[0 .. 41 + data.len]);
+                        // Follow forwarded probe reply #2+ with a FIFO WebSocket PING fence on the
+                        // same WSS stream: `ep_srv` MUST process the probe reply (`phase = .idle`)
+                        // before replying `PONG("rply")`, giving an exact causal completion barrier.
+                        if (ok and probe.isProbe(data) and self.srv_probes_seen.load(.acquire) >= 2 and !self.probe_reply_acked.load(.acquire)) {
+                            _ = sendServerWsFrame(dst, &self.srv_write_mu, self.io, relay_ws.opcode_ping, "rply");
+                        }
                     }
                 }
             }
         }
 
         fn run(self: *@This()) void {
+            defer self.probe_reply_acked_ev.set(self.io);
             const s1 = self.acceptAndUpgrade(0) orelse return;
             defer {
                 _ = c.SSL_shutdown(s1.ssl);
@@ -9203,14 +9221,27 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
 
     const wait_part_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+
         var q = ProbeControl{ .session = session, .action = .inspect };
         try std.testing.expect(st_srv.submitReactorCmd(&q.node));
         if (q.stalled) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_part_dl) return error.ProbeDidNotStall;
-        try io.sleep(.fromMilliseconds(5), .awake);
+
+        // Event-driven wait on `l.cond` until `stepListenerLocked` ticks `quiet_ms = 60`
+        // and queues the liveness probe (same Reactor turn pops & stalls it in `stepRelaySession`).
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        while (l.io_progress_seq == seq_before) {
+            const timed_out = try l.cond.waitCancelable(io, &l.mutex, wait_part_dl, null, null, null, null);
+            if (timed_out) return error.ProbeDidNotStall;
+        }
     }
 
-    // Hold the partial frame beyond the 200 ms reply timeout but below the WSS timeout.
+    // Genuine real-clock fault-injection hold: intentionally keep the partially written TCP
+    // frame stalled for 320 ms (> 200 ms liveness reply timeout, < WSS tx_stall timeout) to
+    // prove the live Reactor does NOT start the reply clock before the tail byte flushes.
     try io.sleep(.fromMilliseconds(320), .awake);
     {
         var q = ProbeControl{ .session = session, .action = .inspect };
@@ -9232,17 +9263,20 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     try std.testing.expect(st_srv.submitReactorCmd(&unblock.node));
     st_srv.signalRelayWake();
 
-    const recover_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (true) {
-        const seen = mock.srv_probes_seen.load(.acquire);
+    // Event-driven causal wait: MockRelay follows the forwarded retry reply with a FIFO WS PING
+    // fence (`"rply"`), so `PONG("rply")` proves `ep_srv` has processed probe #2's reply.
+    mock.probe_reply_acked_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        else => return err,
+    };
+    try std.testing.expect(mock.probe_reply_acked.load(.acquire));
+    try std.testing.expect(mock.srv_probes_seen.load(.acquire) >= 2);
+    {
         l.mutex.lockUncancelable(io);
-        const back_idle = (l.ephemeral_routes.items.len == 1 and
-            l.ephemeral_routes.items[0].liveness.phase == .idle and
-            !l.ephemeral_routes.items[0].failed);
-        l.mutex.unlock(io);
-        if (seen >= 2 and back_idle) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= recover_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        defer l.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), l.ephemeral_routes.items.len);
+        try std.testing.expectEqual(ephemeral.LivenessState.idle, l.ephemeral_routes.items[0].liveness.phase);
+        try std.testing.expect(!l.ephemeral_routes.items[0].failed);
     }
 
     // Verify existing QUIC stream stayed completely intact across partial-write stall + retry recovery!
@@ -9254,13 +9288,13 @@ test "E1 ephemeral liveness waits for local TCP tail-byte flush across partial w
     //    route MUST be reclaimed within bounded timeout (`~quiet 60ms + timeout 200ms`).
     mock.drop_next_probes.store(99, .release);
     const dead_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (true) {
+    {
         l.mutex.lockUncancelable(io);
-        const reclaimed = (l.ephemeral_routes.items.len == 0);
-        l.mutex.unlock(io);
-        if (reclaimed) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dead_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(10), .awake);
+        defer l.mutex.unlock(io);
+        while (l.ephemeral_routes.items.len != 0) {
+            const timed_out = try l.cond.waitCancelable(io, &l.mutex, dead_dl, null, null, null, null);
+            if (timed_out) return error.DeadlineExceeded;
+        }
     }
     try std.testing.expect(srv_conn.isClosed());
     try std.testing.expectEqual(@as(usize, 0), ep_srv.budgetSnapshot().queued_bytes);
