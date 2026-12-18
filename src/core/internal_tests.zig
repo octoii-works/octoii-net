@@ -12233,6 +12233,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         scope_hex: []const u8,
         mu: std.Io.Mutex = .init,
         cond: sync.NotifyCond = .{},
+        ctrl_wake: wake.WakeSignal,
         stop: std.atomic.Value(bool) = .init(false),
         hold_reg: bool = false,
         upgraded_count: u32 = 0,
@@ -12251,6 +12252,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             self.hold_reg = false;
             self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
+            self.ctrl_wake.signal();
         }
 
         fn waitUpgraded(self: *@This(), target: u32, timeout_ms: u32) !void {
@@ -12330,12 +12332,13 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             self.next_route_id += 1;
             if (!sendWsBinary(ssl, &reg_buf)) return;
 
-            // Keep socket open briefly until client closes or stop signaled.
+            // Event-driven wait on client socket readiness or server stop (bounded 10s, zero 10ms poll).
             var drain: [64]u8 = undefined;
+            const idle_dl = std.Io.Clock.awake.now(self.io).nanoseconds + 10 * std.time.ns_per_s;
             while (!self.stop.load(.acquire)) {
-                var pfd = [1]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-                const prc = std.posix.poll(&pfd, 10) catch 0;
-                if (prc > 0) {
+                const wout = self.ctrl_wake.waitMulti(self.io, &.{.{ .fd = conn.socket.handle, .want_read = true }}, idle_dl);
+                if (wout.timed_out or self.stop.load(.acquire)) return;
+                if (wout.isReadable(0) or wout.hasError(0)) {
                     var nr: usize = 0;
                     if (c.SSL_read_ex(ssl, &drain, drain.len, &nr) != 1 or nr == 0) return;
                 }
@@ -12355,7 +12358,9 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         .io = io,
         .ctx = sctx,
         .scope_hex = target_hex,
+        .ctrl_wake = try wake.WakeSignal.init(),
     };
+    defer srv.ctrl_wake.deinit();
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, ScopedDialerServer.run, .{&srv});
     defer {
@@ -12658,11 +12663,17 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         scope_hex: []const u8,
         mu: std.Io.Mutex = .init,
         cond: sync.NotifyCond = .{},
+        ctrl_wake: wake.WakeSignal,
         stop: std.atomic.Value(bool) = .init(false),
         drop_epoch: std.atomic.Value(u32) = .init(0),
         hold_reg: bool = false,
         upgraded_count: u32 = 0,
         next_route_id: u64 = 10,
+
+        fn dropCurrent(self: *@This()) void {
+            _ = self.drop_epoch.fetchAdd(1, .acq_rel);
+            self.ctrl_wake.signal();
+        }
 
         fn setHoldReg(self: *@This(), v: bool) void {
             self.mu.lockUncancelable(self.io);
@@ -12684,6 +12695,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
             self.hold_reg = false;
             self.cond.broadcast(self.io);
             self.mu.unlock(self.io);
+            self.ctrl_wake.signal();
         }
 
         fn waitUpgraded(self: *@This(), target: u32, timeout_ms: u32) !void {
@@ -12764,11 +12776,13 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
             self.next_route_id += 1;
             if (!sendWsBinary(ssl, &reg_buf)) return;
 
+            // Event-driven wait on client socket readiness, dropCurrent(), or stop (bounded 10s, zero 5ms poll).
             var drain: [64]u8 = undefined;
+            const idle_dl = std.Io.Clock.awake.now(self.io).nanoseconds + 10 * std.time.ns_per_s;
             while (!self.stop.load(.acquire) and self.drop_epoch.load(.acquire) == my_drop) {
-                var pfd = [1]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-                const prc = std.posix.poll(&pfd, 5) catch 0;
-                if (prc > 0) {
+                const wout = self.ctrl_wake.waitMulti(self.io, &.{.{ .fd = conn.socket.handle, .want_read = true }}, idle_dl);
+                if (wout.timed_out or self.stop.load(.acquire) or self.drop_epoch.load(.acquire) != my_drop) return;
+                if (wout.isReadable(0) or wout.hasError(0)) {
                     var nr: usize = 0;
                     if (c.SSL_read_ex(ssl, &drain, drain.len, &nr) != 1 or nr == 0) return;
                 }
@@ -12787,7 +12801,9 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         .io = io,
         .ctx = sctx,
         .scope_hex = target_hex,
+        .ctrl_wake = try wake.WakeSignal.init(),
     };
+    defer srv.ctrl_wake.deinit();
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, ReconnServer.run, .{&srv});
     defer {
@@ -12824,7 +12840,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     //     revoked! Explicit enrollPeer(target) resumes reconnect -> gen 2 online!
     // -----------------------------------------------------------------------
     try ep.revokePeer(target_peer);
-    _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+    srv.dropCurrent();
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
         var evs: [8]endpoint.EndpointEvent = undefined;
@@ -12868,7 +12884,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     // -----------------------------------------------------------------------
     srv.setHoldReg(true);
     defer srv.setHoldReg(false);
-    _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+    srv.dropCurrent();
     try srv.waitUpgraded(3, 3000);
     // Attempt #3 was started BEFORE this revoke+re-enroll!
     try ep.revokePeer(target_peer);
@@ -12960,10 +12976,22 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         io: std.Io,
         ctx: *c.SSL_CTX,
         scope_hex: []const u8,
+        ctrl_wake: wake.WakeSignal,
         stop: std.atomic.Value(bool) = .init(false),
         drop_epoch: std.atomic.Value(u32) = .init(0),
         upgraded_count: std.atomic.Value(u32) = .init(0),
         next_route_id: u64 = 20,
+
+        fn dropCurrent(self: *@This()) void {
+            _ = self.drop_epoch.fetchAdd(1, .acq_rel);
+            self.ctrl_wake.signal();
+        }
+
+        fn requestStop(self: *@This()) void {
+            self.stop.store(true, .release);
+            _ = self.drop_epoch.fetchAdd(1, .acq_rel);
+            self.ctrl_wake.signal();
+        }
 
         fn tlsWriteAll(ssl: *c.SSL, data: []const u8) bool {
             var off: usize = 0;
@@ -13022,11 +13050,13 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             self.next_route_id += 1;
             if (!sendWsBinary(ssl, &reg_buf)) return;
 
+            // Event-driven wait on client socket readiness, dropCurrent(), or stop (bounded 10s, zero 5ms poll).
             var drain: [64]u8 = undefined;
+            const idle_dl = std.Io.Clock.awake.now(self.io).nanoseconds + 10 * std.time.ns_per_s;
             while (!self.stop.load(.acquire) and self.drop_epoch.load(.acquire) == my_drop) {
-                var pfd = [1]std.posix.pollfd{.{ .fd = conn.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-                const prc = std.posix.poll(&pfd, 5) catch 0;
-                if (prc > 0) {
+                const wout = self.ctrl_wake.waitMulti(self.io, &.{.{ .fd = conn.socket.handle, .want_read = true }}, idle_dl);
+                if (wout.timed_out or self.stop.load(.acquire) or self.drop_epoch.load(.acquire) != my_drop) return;
+                if (wout.isReadable(0) or wout.hasError(0)) {
                     var nr: usize = 0;
                     if (c.SSL_read_ex(ssl, &drain, drain.len, &nr) != 1 or nr == 0) return;
                 }
@@ -13045,12 +13075,13 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         .io = io,
         .ctx = sctx,
         .scope_hex = target_hex,
+        .ctrl_wake = try wake.WakeSignal.init(),
     };
+    defer srv.ctrl_wake.deinit();
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, LinServer.run, .{&srv});
     defer {
-        srv.stop.store(true, .release);
-        _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+        srv.requestStop();
         srv_grp.cancel(io);
     }
 
@@ -13196,7 +13227,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         // -> stale reconnect discarded (NOT installed!), fresh authorized attempt installs gen 2!
         ep.state.?.test_before_relay_adopt_ctx = &before_reconn_gate;
         ep.state.?.test_before_relay_adopt_fn = HookGate.onHook;
-        _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+        srv.dropCurrent();
 
         try before_reconn_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(!before_reconn_gate.saw_initial);
@@ -13223,7 +13254,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         // -> gen 3 becomes online AND subsequent `submitRevokePeer` deterministically revokes gen 3!
         ep.state.?.test_after_relay_adopt_ctx = &after_reconn_gate;
         ep.state.?.test_after_relay_adopt_fn = HookGate.onHook;
-        _ = srv.drop_epoch.fetchAdd(1, .acq_rel);
+        srv.dropCurrent();
 
         try after_reconn_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
         try std.testing.expect(!after_reconn_gate.saw_initial);
