@@ -11210,6 +11210,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                 .op_completed => |done| {
                     if (done.op_id.eql(op_a)) {
                         op_a_count += 1;
+                        try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(done.result));
                         op_a_err = done.result.err;
                     } else if (done.op_id.eql(sd_op)) {
                         sd_count += 1;

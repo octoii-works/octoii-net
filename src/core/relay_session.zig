@@ -1182,7 +1182,7 @@ pub fn handleClientRelayProbeLocked(cl: *ClientEngine, cr: *path.Route, peer: Pe
 /// - reclaims idle routes (`active_refs == 0`) after `ephemeral_idle_ttl_ms`,
 /// - reclaims routes that never established a connection after `Limits.dial_timeout_ms`,
 /// - probes quiet established routes (`active_refs > 0`) using `ephemeral_liveness_quiet_ms`
-pub const RelayAttachDoneFn = *const fn (*EndpointState, async_ops.OpId, ?anyerror) void;
+pub const RelayAttachDoneFn = *const fn (*EndpointState, async_ops.OpId, anyerror) void;
 pub const RelayAttachIsCanceledFn = *const fn (*EndpointState, async_ops.OpId) bool;
 pub const RelayAttachSettleOnReactorFn = *const fn (*EndpointState, async_ops.OpId, ?anyerror) void;
 

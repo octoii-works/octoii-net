@@ -217,9 +217,10 @@ const AsyncOpRecord = struct {
     invite_repair_rev_seq: ?u64 = null,
 };
 
+// Workers can only report failure. Success requires reactor-side adoption.
 const AttachDoneEntry = struct {
     op_id: OpId,
-    err: ?anyerror,
+    err: anyerror,
 };
 
 const LaneInbox = struct {
@@ -650,7 +651,7 @@ pub const AsyncState = struct {
         return idx;
     }
 
-    pub fn pushAttachDone(self: *AsyncState, io: std.Io, op_id: OpId, err: ?anyerror) void {
+    pub fn pushAttachDone(self: *AsyncState, io: std.Io, op_id: OpId, err: anyerror) void {
         self.attach_done_mu.lockUncancelable(io);
         if (self.attach_done_count < self.attach_done.len) {
             const tail = (self.attach_done_head + self.attach_done_count) % self.attach_done.len;
@@ -1968,12 +1969,7 @@ pub fn stepOnReactor(ep: *EndpointState, max_batch: usize) AsyncStepResult {
                     op.attach_reg = null;
                     relay_session.releaseAsyncRegistrationOnReactor(ep, reg);
                 }
-                const outcome: OpResult = if (item.err) |e|
-                    .{ .err = e }
-                else if (op.kind == .relay_host_attach)
-                    .relay_host_attached
-                else
-                    .relay_dialer_attached;
+                const outcome: OpResult = .{ .err = if (ep.isClosing()) error.EndpointClosed else item.err };
                 finishOpOnReactor(ep, as, op, outcome);
             }
         }
@@ -3290,7 +3286,7 @@ pub fn deinit(ep: *EndpointState) void {
 // RFC-0004 F1 Non-Blocking Host-Loop Managed Relay Operations
 // ===========================================================================
 
-fn completeAttachRelayAsync(ep: *EndpointState, op_id: OpId, err: ?anyerror) void {
+fn completeAttachRelayAsync(ep: *EndpointState, op_id: OpId, err: anyerror) void {
     const as = ep.async_state_atomic.load(.acquire) orelse return;
     as.pushAttachDone(ep.io, op_id, err);
     ep.reactor_wake.signal();
