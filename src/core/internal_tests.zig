@@ -2004,11 +2004,11 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
                 self.l.active_relay_gen,
             });
             if (self.r_a) |r| std.debug.print("TEST5_DIAG route_a active={s} reason={s} failed={} relay_failed={} wss={d} count={d} live={s} pending_ctrl={} carrier={} auto={}\n", .{
-                @tagName(r.active), @tagName(r.reason), r.failed, r.relay_failed, r.wss_gen, r.count,
+                @tagName(r.active),         @tagName(r.reason),             r.failed,          r.relay_failed, r.wss_gen, r.count,
                 @tagName(r.liveness.phase), r.liveness_pending_pkt != null, r.carrier != null, r.auto != null,
             });
             if (self.r_b) |r| std.debug.print("TEST5_DIAG route_b active={s} reason={s} failed={} relay_failed={} wss={d} count={d} live={s} pending_ctrl={} carrier={} auto={}\n", .{
-                @tagName(r.active), @tagName(r.reason), r.failed, r.relay_failed, r.wss_gen, r.count,
+                @tagName(r.active),         @tagName(r.reason),             r.failed,          r.relay_failed, r.wss_gen, r.count,
                 @tagName(r.liveness.phase), r.liveness_pending_pkt != null, r.carrier != null, r.auto != null,
             });
             self.l.mutex.unlock(self.io);
@@ -8065,7 +8065,7 @@ test "S1+S2: production Reactor Relay total timer exhaustion fails closed to ter
         const init_res = ep_init.attachRelayPeers(.{
             .address = dead_addr,
             .server_name = "localhost",
-                .role = .listener,
+            .role = .listener,
             .timeout_ms = 1000,
             .reconnect = .{ .initial_ms = 20, .max_ms = 100, .max_attempts = 4 },
         }, &peers_init);
@@ -11037,7 +11037,18 @@ fn testWakeBlockedAccept(address: std.Io.net.IpAddress) void {
         .addr = @bitCast(ip4.bytes),
     };
     if (@hasField(std.c.sockaddr.in, "len")) sa.len = @sizeOf(std.c.sockaddr.in);
-    _ = std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.c.sockaddr.in));
+    // A full accept queue must not block cleanup before its watchdog starts.
+    const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return;
+    if (std.c.connect(fd, @ptrCast(&sa), @sizeOf(std.c.sockaddr.in)) == 0) return;
+    switch (std.posix.errno(-1)) {
+        .INPROGRESS, .INTR => {
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 250) catch return;
+        },
+        else => return,
+    }
 }
 
 const TestServerAbortCtl = struct {
@@ -11316,16 +11327,19 @@ test "TestServerAbortCtl bounded cleanup handles early exit, stuck accept/TLS I/
                             try write_loop_ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
                         }
                     }
+                    // Keep the peer open until the server has actually stopped. Closing it
+                    // first could unblock SSL I/O even if abortIo were broken.
+                    if (mode != .early_exit) try std.testing.expect(!ctl.worker_done.isSet());
+                    try testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{});
+                    cleaned = true;
+                    try std.testing.expect(ctl.worker_done.isSet());
+                    try std.testing.expect(ctl.streams[0] == null);
                     if (mode == .early_exit) {
-                        try testAbortServerAndJoin(my_io, &ctl, &grp, &listener, &.{});
-                        cleaned = true;
-                        try std.testing.expect(ctl.worker_done.isSet());
-                        try std.testing.expect(ctl.streams[0] == null);
                         var buf: [1]u8 = undefined;
                         var bufs = [_][]u8{buf[0..]};
                         try std.testing.expectEqual(@as(usize, 0), try client.read(my_io, &bufs));
-                        return;
                     }
+                    return;
                 },
             }
             if (mode == .ignore_abort) {
