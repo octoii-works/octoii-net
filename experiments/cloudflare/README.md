@@ -1,6 +1,6 @@
 # Octoii Net Relay for Cloudflare
 
-Optional, experimental backend for the matching **0.6.1** Zig SDK. The standalone Go Relay on a Linux VPS remains the default. This option uses a Worker and one SQLite Durable Object per provisioned Host. Connections terminate at Cloudflare and the object forwards opaque application datagrams. No VPS or Go service participates.
+Optional, experimental backend for the matching **0.6.2** Zig SDK. The standalone Go Relay on a Linux VPS remains the default. This option uses a Worker and one SQLite Durable Object per provisioned Host. Connections terminate at Cloudflare and the object forwards opaque application datagrams. No VPS or Go service participates.
 
 ## Before you deploy
 
