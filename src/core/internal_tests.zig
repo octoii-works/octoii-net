@@ -13154,8 +13154,11 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         io: std.Io,
         ctx: *c.SSL_CTX,
         stop: std.atomic.Value(bool) = .init(false),
+        last_ping_tag: std.atomic.Value(u64) = .init(0),
+        ping_ev: std.Io.Event = .unset,
         rx_open_count: std.atomic.Value(u32) = .init(0),
         rx_close_count: std.atomic.Value(u32) = .init(0),
+        rx_close_ev: std.Io.Event = .unset,
         last_closed_invite: std.atomic.Value(u64) = .init(0),
 
         fn acceptTls(self: *@This()) ?struct { stream: std.Io.net.Stream, ssl: *c.SSL } {
@@ -13287,6 +13290,10 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
                 }
                 if (opcode == ws.opcode_close) return;
                 if (opcode == ws.opcode_ping) {
+                    if (plen >= 8) {
+                        self.last_ping_tag.store(std.mem.readInt(u64, payload_buf[0..8], .big), .release);
+                        self.ping_ev.set(self.io);
+                    }
                     var pbuf: [140]u8 = undefined;
                     pbuf[0] = 0x8A;
                     pbuf[1] = @intCast(plen);
@@ -13313,6 +13320,7 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
                         const ci = relay_control.decodeCloseInvite(payload) catch return;
                         _ = self.rx_close_count.fetchAdd(1, .acq_rel);
                         self.last_closed_invite.store(ci.invite_id, .release);
+                        self.rx_close_ev.set(self.io);
                         var cbuf: [64]u8 = undefined;
                         const closed = relay_control.encodeInviteClosed(&cbuf, .{
                             .request_id = ci.request_id,
@@ -13347,6 +13355,8 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         h1.shutdown();
         h1.deinit();
     }
+    var wc = TestWakeGate{ .io = io };
+    try h1.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
     try h1.registerProtocol("octoii.pair/1", .{
         .admission_fn = struct {
             fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
@@ -13362,21 +13372,6 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         .timeout_ms = 2000,
     });
 
-    const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-            var evs: [16]endpoint.EndpointEvent = undefined;
-            while (true) {
-                const dr = ep.drainEvents(&evs);
-                for (evs[0..dr.count]) |ev| switch (ev) {
-                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
-                };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
-    }.f;
-
     // 1. Revoke peer_r and open a targeted repair invite via M2 async API.
     try h1.enrollPeer(peer_r, &.{});
     try h1.revokePeer(peer_r);
@@ -13386,7 +13381,7 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         .target_peer = peer_r,
         .timeout_ms = 2000,
     });
-    const open_res = try awaitOp(&h1, io, open_op, 2500);
+    const open_res = try wc.awaitOp(&h1, open_op, 2500);
     const inv1 = open_res.relay_invite_opened;
     try std.testing.expectEqual(@as(u64, 42), inv1.bound_lease_id);
     try std.testing.expect(!relay_control.isAllZero32(inv1.claim_secret));
@@ -13435,31 +13430,22 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         .ttl_ms = 10_000,
         .timeout_ms = 2000,
     });
-    // Wait until staged into pending_ctrl_tx.
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        while (!(try runCtrl(ep_st, rs, .has_pending))) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
-        }
-    }
+    // Causal barrier: guarantees Reactor drained inbox and staged 0x20 into pending_ctrl_tx.
+    try testReactorFullTurnBarrier(ep_st);
+    try std.testing.expect(try runCtrl(ep_st, rs, .has_pending));
     h1.cancelOp(canceled_op);
     try std.testing.expect(try runCtrl(ep_st, rs, .unfreeze));
-    const canceled_res = try awaitOp(&h1, io, canceled_op, 2500);
+    const canceled_res = try wc.awaitOp(&h1, canceled_op, 2500);
     try std.testing.expectEqual(@as(anyerror, error.Canceled), canceled_res.err);
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    // Causal TCP FIFO sentinel-ping fence: proves server read past sentinel and saw ZERO canceled 0x20!
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     // Server MUST still have rx_open_count == 1 (unsent canceled 0x20 NEVER transmitted!).
     try std.testing.expectEqual(@as(u32, 1), srv.rx_open_count.load(.acquire));
 
     // 3. Second revokePeer(peer_r) invalidates the open targeted repair invite and transmits 0x22!
     try h1.revokePeer(peer_r);
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-        while (srv.rx_close_count.load(.acquire) == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-    }
+    try srv.rx_close_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    try std.testing.expectEqual(@as(u32, 1), srv.rx_close_count.load(.acquire));
     try std.testing.expectEqual(inv1.invite_id, srv.last_closed_invite.load(.acquire));
 
     h1.shutdown();
@@ -13684,6 +13670,22 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     const host_id = Identity.generate(io);
     const cli_id = Identity.generate(io);
 
+    const Gate = struct {
+        pause_enabled: std.atomic.Value(bool) = .init(false),
+        entered_ev: std.Io.Event = .unset,
+        release_ev: std.Io.Event = .unset,
+        io: std.Io,
+
+        fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.pause_enabled.load(.acquire)) {
+                self.entered_ev.set(self.io);
+                _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            }
+            return .admit;
+        }
+    };
+    var gate = Gate{ .io = io };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = host_id,
         .listen_address = .{ .ip4 = .loopback(0) },
@@ -13692,6 +13694,10 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
         srv.shutdown();
         srv.deinit();
     }
+    // LIFO defer: unblocks slow AdmissionFn BEFORE `srv.shutdown()` joins admission workers.
+    defer gate.release_ev.set(io);
+    var wc_srv = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &wc_srv, .wake_fn = TestWakeGate.wake });
 
     var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = cli_id,
@@ -13701,24 +13707,6 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
         cli.deinit();
     }
 
-    const Gate = struct {
-        pause_enabled: std.atomic.Value(bool) = .init(false),
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
-        io: std.Io,
-
-        fn admit(ctx: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.pause_enabled.load(.acquire)) {
-                self.entered.store(true, .release);
-                while (!self.release.load(.acquire)) {
-                    self.io.sleep(.fromMilliseconds(1), .awake) catch {};
-                }
-            }
-            return .admit;
-        }
-    };
-    var gate = Gate{ .io = io };
     try srv.registerProtocol("octoii.pair/1", .{
         .admission_ctx = &gate,
         .admission_fn = Gate.admit,
@@ -13906,34 +13894,20 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     try std.testing.expectEqual(@as(usize, 0), srv.budgetSnapshot().active_connections);
     try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions("octoii.pair/1", .{ .timeout_ms = 30 }));
     const async_acc_a = try srv.submitAcceptConnection("octoii.pair/1");
-    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    // Causal barrier: guarantees Reactor drained `accept_conn_inbox`, inspected empty `accept_queue`,
+    // and completed a full turn before cancelOp.
+    try testReactorFullTurnBarrier(st_srv);
     srv.cancelOp(async_acc_a);
-    var async_err_a: ?anyerror = null;
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        var evs: [8]endpoint.EndpointEvent = undefined;
-        while (async_err_a == null) {
-            const drained = srv.drainEvents(&evs);
-            for (evs[0..drained.count]) |ev| {
-                const oc = ev.op_completed;
-                if (oc.op_id == async_acc_a) {
-                    switch (oc.result) {
-                        .err => |e| async_err_a = e,
-                        .connection_accepted => |ca| {
-                            var c_drop = ca;
-                            c_drop.close();
-                            return error.UnexpectedDeliveryAfterInviteClose;
-                        },
-                        else => return error.UnexpectedEvent,
-                    }
-                }
-            }
-            if (async_err_a != null) break;
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
+    const async_res_a = try wc_srv.awaitOp(&srv, async_acc_a, 1000);
+    switch (async_res_a) {
+        .err => |e| try std.testing.expectEqual(@as(anyerror, error.Canceled), e),
+        .connection_accepted => |ca| {
+            var c_drop = ca;
+            c_drop.close();
+            return error.UnexpectedDeliveryAfterInviteClose;
+        },
+        else => return error.UnexpectedEvent,
     }
-    try std.testing.expectEqual(@as(?anyerror, error.Canceled), async_err_a);
 
     // --- Part B: Slow `AdmissionFn` paused while invite closes MUST reject late `.admit` ---
     gate.pause_enabled.store(true, .release);
@@ -13945,21 +13919,15 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     var conn_b = try cli.connect(host_peer, "octoii.pair/1");
     defer conn_b.close();
 
-    // Wait until slow AdmissionFn has been entered.
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-        while (!gate.entered.load(.acquire)) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-    }
+    // Wait (bounded Event) until slow AdmissionFn has been entered.
+    try gate.entered_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
     // Close the invite while `AdmissionFn` is still blocked!
     stop_b.store(true, .release);
     bridge_b.join();
     teardownInvite(st_srv, l_srv, 102);
     // Now release the slow AdmissionFn so it returns `.admit` late.
-    gate.release.store(true, .release);
+    gate.release_ev.set(io);
 
     // Wait for admission worker to finish rejecting and draining.
     {
@@ -13969,6 +13937,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
             io.sleep(.fromMilliseconds(2), .awake) catch {};
         }
     }
+    try testReactorFullTurnBarrier(st_srv);
     st_srv.mutex.lockUncancelable(io);
     const qlen_b = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
     st_srv.mutex.unlock(io);
