@@ -11034,13 +11034,17 @@ const TestServerAbortCtl = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.abort.load(.acquire)) return false;
+        if (self.streams[slot] != null) return false;
         self.streams[slot] = stream;
         return true;
     }
     fn unregisterAndClose(self: *@This(), slot: usize, stream: *const std.Io.net.Stream) void {
         self.mu.lockUncancelable(self.io);
-        self.streams[slot] = null;
-        stream.close(self.io);
+        if (self.streams[slot]) |registered| {
+            std.debug.assert(registered.socket.handle == stream.socket.handle);
+            self.streams[slot] = null;
+            stream.close(self.io);
+        }
         self.mu.unlock(self.io);
     }
     fn abortIo(self: *@This(), listener: *std.Io.net.Server) void {
@@ -11055,6 +11059,13 @@ const TestServerAbortCtl = struct {
             }
         }
         self.mu.unlock(self.io);
+        // macOS rejects `shutdown` on a listening socket and blocking `accept` does
+        // not observe cancelation; a loopback wake connection unblocks accept so the
+        // worker observes `abort` in `register` and closes the wake stream exactly once.
+        if (listener.socket.address.connect(self.io, .{ .mode = .stream })) |wake_conn| {
+            var stream = wake_conn;
+            stream.close(self.io);
+        } else |_| {}
     }
     fn waitGate(self: *@This(), ev: *std.Io.Event, timeout_ns: i96) error{ TestServerAborted, TestServerGateTimeout }!void {
         if (self.abort.load(.acquire)) return error.TestServerAborted;
@@ -11079,6 +11090,27 @@ test "test server abort gate distinguishes success, abort, and bounded timeout" 
     ctl.abort.store(true, .release);
     abort_ev.set(io);
     try std.testing.expectError(error.TestServerAborted, ctl.waitGate(&abort_ev, 100 * std.time.ns_per_ms));
+}
+
+fn testAbortServerAndJoin(
+    io: std.Io,
+    ctl: *TestServerAbortCtl,
+    group: *std.Io.Group,
+    listener: *std.Io.net.Server,
+    releases: []const *TestBoundedRelease,
+) !void {
+    ctl.abortIo(listener);
+    for (releases) |r| r.release();
+    if (!ctl.worker_done.isSet()) {
+        ctl.worker_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| {
+            group.cancel(io);
+            return switch (err) {
+                error.Timeout => error.TestServerCleanupTimeout,
+                error.Canceled => error.Canceled,
+            };
+        };
+    }
+    group.cancel(io);
 }
 
 const TestPathExpect = struct {
@@ -11566,9 +11598,10 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         stop: std.atomic.Value(bool) = .init(false),
         hold_ack: std.atomic.Value(bool) = .init(false),
-        release_ack_ev: std.Io.Event = .unset,
+        release_ack: TestBoundedRelease,
         rx_rev3_ev: std.Io.Event = .unset,
         last_ping_tag: std.atomic.Value(u64) = .init(0),
         ping_ev: std.Io.Event = .unset,
@@ -11610,27 +11643,24 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
             return true;
         }
 
-        fn acceptWs(self: *@This(), expected_proto: []const u8) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+        fn acceptWs(self: *@This(), expected_proto: []const u8, slot: usize) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
             const conn = self.ts.accept(self.io) catch return null;
-            const ssl = c.SSL_new(self.ctx) orelse {
-                conn.close(self.io);
-                return null;
-            };
-            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
-            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
-                c.SSL_free(ssl);
+            if (!self.ctl.register(slot, conn)) {
                 conn.close(self.io);
                 return null;
             }
+            var keep_stream = false;
+            defer if (!keep_stream) self.ctl.unregisterAndClose(slot, &conn);
+            const ssl = c.SSL_new(self.ctx) orelse return null;
+            var keep_ssl = false;
+            defer if (!keep_ssl) c.SSL_free(ssl);
+            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) return null;
             var req: [4096]u8 = undefined;
             var req_len: usize = 0;
             while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
                 var r: usize = 0;
-                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
-                    c.SSL_free(ssl);
-                    conn.close(self.io);
-                    return null;
-                }
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return null;
                 req_len += r;
             }
             var ws_key: []const u8 = "";
@@ -11647,25 +11677,19 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
             w.print(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
                 .{ accept_key, expected_proto },
-            ) catch {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            };
-            if (!tlsWriteAll(ssl, w.buffered())) {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            }
+            ) catch return null;
+            if (!tlsWriteAll(ssl, w.buffered())) return null;
+            keep_ssl = true;
+            keep_stream = true;
             return .{ .conn = conn, .ssl = ssl };
         }
 
-        fn serveOneGeneration(self: *@This(), lease_id: u64) void {
-            const ctrl = self.acceptWs(relay_control.control_subprotocol) orelse return;
+        fn serveOneGeneration(self: *@This(), lease_id: u64, ctrl_slot: usize, data_slot: usize) void {
+            const ctrl = self.acceptWs(relay_control.control_subprotocol, ctrl_slot) orelse return;
             defer {
                 _ = c.SSL_shutdown(ctrl.ssl);
                 c.SSL_free(ctrl.ssl);
-                ctrl.conn.close(self.io);
+                self.ctl.unregisterAndClose(ctrl_slot, &ctrl.conn);
             }
             var hello_buf: [relay_control.hello_frame_bytes]u8 = undefined;
             const hello = relay_control.encodeHello(&hello_buf, .{
@@ -11675,11 +11699,11 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
             }) catch return;
             if (!sendWsBinary(ctrl.ssl, hello)) return;
 
-            const data = self.acceptWs(relay_ws.subprotocol) orelse return;
+            const data = self.acceptWs(relay_ws.subprotocol, data_slot) orelse return;
             defer {
                 _ = c.SSL_shutdown(data.ssl);
                 c.SSL_free(data.ssl);
-                data.conn.close(self.io);
+                self.ctl.unregisterAndClose(data_slot, &data.conn);
             }
             var reg_buf: [9]u8 = undefined;
             reg_buf[0] = relay_ws.frame_registered;
@@ -11733,7 +11757,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
                 if (sc.revision >= 3) self.rx_rev3_ev.set(self.io);
 
                 if (self.hold_ack.load(.acquire) and !self.stop.load(.acquire)) {
-                    _ = self.release_ack_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return;
+                    if (!self.release_ack.waitRelease(10)) return;
                 }
                 if (self.stop.load(.acquire)) return;
 
@@ -11749,21 +11773,29 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
         }
 
         fn run(self: *@This()) void {
-            self.serveOneGeneration(10);
+            defer self.ctl.worker_done.set(self.io);
+            self.serveOneGeneration(10, 0, 1);
             if (!self.stop.load(.acquire)) {
-                self.serveOneGeneration(10); // Reuse same lease_id=10 on gen 2!
+                self.serveOneGeneration(10, 2, 3); // Reuse same lease_id=10 on gen 2!
             }
         }
     };
 
-    var srv = MiniManagedServer{ .ts = &tcp_srv, .io = io, .ctx = sctx };
+    var srv = MiniManagedServer{
+        .ts = &tcp_srv,
+        .io = io,
+        .ctx = sctx,
+        .ctl = .{ .io = io },
+        .release_ack = .{ .io = io },
+    };
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, MiniManagedServer.run, .{&srv});
     defer {
         srv.stop.store(true, .release);
         srv.hold_ack.store(false, .release);
-        srv.release_ack_ev.set(io);
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{&srv.release_ack}) catch |e| {
+            std.debug.print("F1 control MiniManagedServer cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     const host_id = try Identity.fromSeed(@splat(0xd1));
@@ -11886,7 +11918,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
 
     // Release late ACK -> Reactor receives `.applied_canceled`, prunes peer_a, keeps peer_b, zero double-settle!
     srv.hold_ack.store(false, .release);
-    srv.release_ack_ev.set(io);
+    srv.release_ack.release();
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
         var evs: [8]endpoint.EndpointEvent = undefined;
@@ -11938,6 +11970,10 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
     try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
     try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
+    srv.stop.store(true, .release);
+    srv.hold_ack.store(false, .release);
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{&srv.release_ack});
+    try srv.release_ack.check();
 }
 
 test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-handshake retry, adoption race, and shutdown exact-once" {
@@ -12069,27 +12105,31 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             }
             return tlsWriteAll(ssl, hdr[0..hlen]) and tlsWriteAll(ssl, payload);
         }
-        fn acceptWs(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, proto: []const u8) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+        fn acceptWs(
+            ts: *std.Io.net.Server,
+            my_io: std.Io,
+            ctx: *c.SSL_CTX,
+            proto: []const u8,
+            ctl: *TestServerAbortCtl,
+            slot: usize,
+        ) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
             const conn = ts.accept(my_io) catch return null;
-            const ssl = c.SSL_new(ctx) orelse {
-                conn.close(my_io);
-                return null;
-            };
-            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
-            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
-                c.SSL_free(ssl);
+            if (!ctl.register(slot, conn)) {
                 conn.close(my_io);
                 return null;
             }
+            var keep_stream = false;
+            defer if (!keep_stream) ctl.unregisterAndClose(slot, &conn);
+            const ssl = c.SSL_new(ctx) orelse return null;
+            var keep_ssl = false;
+            defer if (!keep_ssl) c.SSL_free(ssl);
+            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) return null;
             var req: [4096]u8 = undefined;
             var req_len: usize = 0;
             while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
                 var r: usize = 0;
-                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
-                    c.SSL_free(ssl);
-                    conn.close(my_io);
-                    return null;
-                }
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return null;
                 req_len += r;
             }
             var ws_key: []const u8 = "";
@@ -12106,16 +12146,10 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             w.print(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
                 .{ accept_key, proto },
-            ) catch {
-                c.SSL_free(ssl);
-                conn.close(my_io);
-                return null;
-            };
-            if (!tlsWriteAll(ssl, w.buffered())) {
-                c.SSL_free(ssl);
-                conn.close(my_io);
-                return null;
-            }
+            ) catch return null;
+            if (!tlsWriteAll(ssl, w.buffered())) return null;
+            keep_ssl = true;
+            keep_stream = true;
             return .{ .conn = conn, .ssl = ssl };
         }
     };
@@ -12306,18 +12340,25 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     const slow_addr = slow_srv.socket.address;
     var slow_accepted: std.Io.Event = .unset;
     var slow_release = TestBoundedRelease{ .io = io };
+    var slow_ctl: TestServerAbortCtl = .{ .io = io };
     var slow_grp: std.Io.Group = .init;
     try slow_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, acc: *std.Io.Event, rel: *TestBoundedRelease) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctl: *TestServerAbortCtl, acc: *std.Io.Event, rel: *TestBoundedRelease) void {
+            defer ctl.worker_done.set(my_io);
             const conn = ts.accept(my_io) catch return;
-            defer conn.close(my_io);
+            if (!ctl.register(0, conn)) {
+                conn.close(my_io);
+                return;
+            }
+            defer ctl.unregisterAndClose(0, &conn);
             acc.set(my_io);
             _ = rel.waitRelease(10);
         }
-    }.run, .{ &slow_srv, io, &slow_accepted, &slow_release });
+    }.run, .{ &slow_srv, io, &slow_ctl, &slow_accepted, &slow_release });
     defer {
-        slow_release.release();
-        slow_grp.cancel(io);
+        testAbortServerAndJoin(io, &slow_ctl, &slow_grp, &slow_srv, &[_]*TestBoundedRelease{&slow_release}) catch |e| {
+            std.debug.print("F1 slow_srv cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     // Good local managed TLS/WS server for immediate same-Endpoint retry.
@@ -12325,14 +12366,16 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     defer good_srv.deinit(io);
     const good_addr = good_srv.socket.address;
     var good_stop = TestBoundedRelease{ .io = io };
+    var good_ctl: TestServerAbortCtl = .{ .io = io };
     var good_grp: std.Io.Group = .init;
     try good_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *TestBoundedRelease) void {
-            const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ctl: *TestServerAbortCtl, stop_ev: *TestBoundedRelease) void {
+            defer ctl.worker_done.set(my_io);
+            const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol, ctl, 0) orelse return;
             defer {
                 _ = c.SSL_shutdown(ctrl.ssl);
                 c.SSL_free(ctrl.ssl);
-                ctrl.conn.close(my_io);
+                ctl.unregisterAndClose(0, &ctrl.conn);
             }
             var hbuf: [relay_control.hello_frame_bytes]u8 = undefined;
             const hello = relay_control.encodeHello(&hbuf, .{
@@ -12342,11 +12385,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             }) catch return;
             if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
 
-            const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+            const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol, ctl, 1) orelse return;
             defer {
                 _ = c.SSL_shutdown(data.ssl);
                 c.SSL_free(data.ssl);
-                data.conn.close(my_io);
+                ctl.unregisterAndClose(1, &data.conn);
             }
             var rbuf: [9]u8 = undefined;
             rbuf[0] = relay_ws.frame_registered;
@@ -12359,10 +12402,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
 
             _ = stop_ev.waitRelease(10);
         }
-    }.run, .{ &good_srv, io, sctx, &good_stop });
+    }.run, .{ &good_srv, io, sctx, &good_ctl, &good_stop });
     defer {
-        good_stop.release();
-        good_grp.cancel(io);
+        testAbortServerAndJoin(io, &good_ctl, &good_grp, &good_srv, &[_]*TestBoundedRelease{&good_stop}) catch |e| {
+            std.debug.print("F1 good_srv cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     {
@@ -12399,7 +12443,6 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         // (budget released + session freed), then step a full Reactor turn to prove ZERO late mount!
         slow_release.release();
         try worker_done_2a.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
-        try slow_release.check();
         try reactorFullTurnBarrier(st);
         var evs_2a: [8]endpoint.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 0), ep.drainEvents(&evs_2a).count);
@@ -12442,23 +12485,26 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             var bound_sent: std.Io.Event = .unset;
             var race_stop_ev = TestBoundedRelease{ .io = io };
             var race_stop = std.atomic.Value(bool).init(false);
+            var race_ctl: TestServerAbortCtl = .{ .io = io };
             var race_grp: std.Io.Group = .init;
             try race_grp.concurrent(io, struct {
                 fn run(
                     ts: *std.Io.net.Server,
                     my_io: std.Io,
                     ctx: *c.SSL_CTX,
+                    ctl: *TestServerAbortCtl,
                     ready_ev: *std.Io.Event,
                     release_ev: *TestBoundedRelease,
                     sent_ev: *std.Io.Event,
                     stop_ev: *TestBoundedRelease,
                     stop: *std.atomic.Value(bool),
                 ) void {
-                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+                    defer ctl.worker_done.set(my_io);
+                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol, ctl, 0) orelse return;
                     defer {
                         _ = c.SSL_shutdown(ctrl.ssl);
                         c.SSL_free(ctrl.ssl);
-                        ctrl.conn.close(my_io);
+                        ctl.unregisterAndClose(0, &ctrl.conn);
                     }
                     var hbuf: [relay_control.hello_frame_bytes]u8 = undefined;
                     const hello = relay_control.encodeHello(&hbuf, .{
@@ -12468,11 +12514,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     }) catch return;
                     if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
 
-                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol, ctl, 1) orelse return;
                     defer {
                         _ = c.SSL_shutdown(data.ssl);
                         c.SSL_free(data.ssl);
-                        data.conn.close(my_io);
+                        ctl.unregisterAndClose(1, &data.conn);
                     }
                     var rbuf: [9]u8 = undefined;
                     rbuf[0] = relay_ws.frame_registered;
@@ -12492,12 +12538,12 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
 
                     _ = stop_ev.waitRelease(10);
                 }
-            }.run, .{ &race_srv, io, sctx, &ready_to_bind, &release_bound, &bound_sent, &race_stop_ev, &race_stop });
+            }.run, .{ &race_srv, io, sctx, &race_ctl, &ready_to_bind, &release_bound, &bound_sent, &race_stop_ev, &race_stop });
             defer {
                 race_stop.store(true, .release);
-                release_bound.release();
-                race_stop_ev.release();
-                race_grp.cancel(io);
+                testAbortServerAndJoin(io, &race_ctl, &race_grp, &race_srv, &[_]*TestBoundedRelease{ &release_bound, &race_stop_ev }) catch |e| {
+                    std.debug.print("F1 race_srv cleanup failed: {s}\n", .{@errorName(e)});
+                };
             }
 
             var worker_done_a: std.Io.Event = .unset;
@@ -12547,9 +12593,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_workers);
             try std.testing.expectEqual(@as(usize, 0), snap_r.active_timers);
             race_stop.store(true, .release);
-            release_bound.release();
-            race_stop_ev.release();
-            race_grp.cancel(io);
+            try testAbortServerAndJoin(io, &race_ctl, &race_grp, &race_srv, &[_]*TestBoundedRelease{ &release_bound, &race_stop_ev });
             try release_bound.check();
             try race_stop_ev.check();
         }
@@ -12564,14 +12608,16 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             defer race_b_srv.deinit(io);
             const race_b_addr = race_b_srv.socket.address;
             var race_b_stop = TestBoundedRelease{ .io = io };
+            var race_b_ctl: TestServerAbortCtl = .{ .io = io };
             var race_b_grp: std.Io.Group = .init;
             try race_b_grp.concurrent(io, struct {
-                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, stop_ev: *TestBoundedRelease) void {
-                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol) orelse return;
+                fn run(ts: *std.Io.net.Server, my_io: std.Io, ctx: *c.SSL_CTX, ctl: *TestServerAbortCtl, stop_ev: *TestBoundedRelease) void {
+                    defer ctl.worker_done.set(my_io);
+                    const ctrl = MockWs.acceptWs(ts, my_io, ctx, relay_control.control_subprotocol, ctl, 0) orelse return;
                     defer {
                         _ = c.SSL_shutdown(ctrl.ssl);
                         c.SSL_free(ctrl.ssl);
-                        ctrl.conn.close(my_io);
+                        ctl.unregisterAndClose(0, &ctrl.conn);
                     }
                     var hbuf: [relay_control.hello_frame_bytes]u8 = undefined;
                     const hello = relay_control.encodeHello(&hbuf, .{
@@ -12581,11 +12627,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
                     }) catch return;
                     if (!MockWs.sendWsBinary(ctrl.ssl, hello)) return;
 
-                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol) orelse return;
+                    const data = MockWs.acceptWs(ts, my_io, ctx, relay_ws.subprotocol, ctl, 1) orelse return;
                     defer {
                         _ = c.SSL_shutdown(data.ssl);
                         c.SSL_free(data.ssl);
-                        data.conn.close(my_io);
+                        ctl.unregisterAndClose(1, &data.conn);
                     }
                     var rbuf: [9]u8 = undefined;
                     rbuf[0] = relay_ws.frame_registered;
@@ -12598,10 +12644,11 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
 
                     _ = stop_ev.waitRelease(10);
                 }
-            }.run, .{ &race_b_srv, io, sctx, &race_b_stop });
+            }.run, .{ &race_b_srv, io, sctx, &race_b_ctl, &race_b_stop });
             defer {
-                race_b_stop.release();
-                race_b_grp.cancel(io);
+                testAbortServerAndJoin(io, &race_b_ctl, &race_b_grp, &race_b_srv, &[_]*TestBoundedRelease{&race_b_stop}) catch |e| {
+                    std.debug.print("F1 race_b_srv cleanup failed: {s}\n", .{@errorName(e)});
+                };
             }
 
             const BeforeAdoptGate = struct {
@@ -12663,8 +12710,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
             const snap_rb = ep_race_b.budgetSnapshot();
             try std.testing.expectEqual(@as(usize, 0), snap_rb.active_workers);
             try std.testing.expectEqual(@as(usize, 0), snap_rb.active_timers);
-            race_b_stop.release();
-            race_b_grp.cancel(io);
+            try testAbortServerAndJoin(io, &race_b_ctl, &race_b_grp, &race_b_srv, &[_]*TestBoundedRelease{&race_b_stop});
             try race_b_stop.check();
         }
 
@@ -12680,11 +12726,9 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.queued_bytes);
     }
-    good_stop.release();
-    good_grp.cancel(io);
+    try testAbortServerAndJoin(io, &good_ctl, &good_grp, &good_srv, &[_]*TestBoundedRelease{&good_stop});
     try good_stop.check();
-    slow_release.release();
-    slow_grp.cancel(io);
+    try testAbortServerAndJoin(io, &slow_ctl, &slow_grp, &slow_srv, &[_]*TestBoundedRelease{&slow_release});
     try slow_release.check();
 
     // -----------------------------------------------------------------------
@@ -12697,24 +12741,35 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
     var stall2_acc1: std.Io.Event = .unset;
     var stall2_acc2: std.Io.Event = .unset;
     var stall2_rel = TestBoundedRelease{ .io = io };
+    var stall2_ctl: TestServerAbortCtl = .{ .io = io };
     var stall2_grp: std.Io.Group = .init;
     try stall2_grp.concurrent(io, struct {
-        fn run(ts: *std.Io.net.Server, my_io: std.Io, a1: *std.Io.Event, a2: *std.Io.Event, rel: *TestBoundedRelease) void {
+        fn run(ts: *std.Io.net.Server, my_io: std.Io, ctl: *TestServerAbortCtl, a1: *std.Io.Event, a2: *std.Io.Event, rel: *TestBoundedRelease) void {
+            defer ctl.worker_done.set(my_io);
             const c1 = ts.accept(my_io) catch return;
-            defer c1.close(my_io);
+            if (!ctl.register(0, c1)) {
+                c1.close(my_io);
+                return;
+            }
+            defer ctl.unregisterAndClose(0, &c1);
             a1.set(my_io);
             const c2 = ts.accept(my_io) catch {
                 _ = rel.waitRelease(10);
                 return;
             };
-            defer c2.close(my_io);
+            if (!ctl.register(1, c2)) {
+                c2.close(my_io);
+                return;
+            }
+            defer ctl.unregisterAndClose(1, &c2);
             a2.set(my_io);
             _ = rel.waitRelease(10);
         }
-    }.run, .{ &stall2, io, &stall2_acc1, &stall2_acc2, &stall2_rel });
+    }.run, .{ &stall2, io, &stall2_ctl, &stall2_acc1, &stall2_acc2, &stall2_rel });
     defer {
-        stall2_rel.release();
-        stall2_grp.cancel(io);
+        testAbortServerAndJoin(io, &stall2_ctl, &stall2_grp, &stall2, &[_]*TestBoundedRelease{&stall2_rel}) catch |e| {
+            std.debug.print("F1 stall2 cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     // 3a. Sync `attachRelayHost` interrupted by concurrent `shutdown()`.
@@ -12814,8 +12869,7 @@ test "F1 async submitAttachRelayHost/Dialer M2 non-blocking, cancel-vs-slow-hand
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     }
-    stall2_rel.release();
-    stall2_grp.cancel(io);
+    try testAbortServerAndJoin(io, &stall2_ctl, &stall2_grp, &stall2, &[_]*TestBoundedRelease{&stall2_rel});
     try stall2_rel.check();
 }
 
@@ -12878,6 +12932,7 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         stop: std.atomic.Value(bool) = .init(false),
         last_ping_tag: std.atomic.Value(u64) = .init(0),
         ping_ev: std.Io.Event = .unset,
@@ -12915,27 +12970,24 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }
             return true;
         }
-        fn acceptWs(self: *@This(), expected_proto: []const u8) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
+        fn acceptWs(self: *@This(), expected_proto: []const u8, slot: usize) ?struct { conn: std.Io.net.Stream, ssl: *c.SSL } {
             const conn = self.ts.accept(self.io) catch return null;
-            const ssl = c.SSL_new(self.ctx) orelse {
-                conn.close(self.io);
-                return null;
-            };
-            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
-            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) {
-                c.SSL_free(ssl);
+            if (!self.ctl.register(slot, conn)) {
                 conn.close(self.io);
                 return null;
             }
+            var keep_stream = false;
+            defer if (!keep_stream) self.ctl.unregisterAndClose(slot, &conn);
+            const ssl = c.SSL_new(self.ctx) orelse return null;
+            var keep_ssl = false;
+            defer if (!keep_ssl) c.SSL_free(ssl);
+            const fd: c_int = if (@import("builtin").os.tag == .windows) @intCast(@intFromPtr(conn.socket.handle)) else conn.socket.handle;
+            if (c.SSL_set_fd(ssl, fd) != 1 or c.SSL_accept(ssl) != 1) return null;
             var req: [4096]u8 = undefined;
             var req_len: usize = 0;
             while (std.mem.indexOf(u8, req[0..req_len], "\r\n\r\n") == null) {
                 var r: usize = 0;
-                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) {
-                    c.SSL_free(ssl);
-                    conn.close(self.io);
-                    return null;
-                }
+                if (c.SSL_read_ex(ssl, req[req_len..].ptr, req.len - req_len, &r) != 1 or r == 0) return null;
                 req_len += r;
             }
             var ws_key: []const u8 = "";
@@ -12952,24 +13004,19 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             w.print(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
                 .{ accept_key, expected_proto },
-            ) catch {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            };
-            if (!tlsWriteAll(ssl, w.buffered())) {
-                c.SSL_free(ssl);
-                conn.close(self.io);
-                return null;
-            }
+            ) catch return null;
+            if (!tlsWriteAll(ssl, w.buffered())) return null;
+            keep_ssl = true;
+            keep_stream = true;
             return .{ .conn = conn, .ssl = ssl };
         }
         fn run(self: *@This()) void {
-            const ctrl = self.acceptWs(relay_control.control_subprotocol) orelse return;
+            defer self.ctl.worker_done.set(self.io);
+            const ctrl = self.acceptWs(relay_control.control_subprotocol, 0) orelse return;
             defer {
                 _ = c.SSL_shutdown(ctrl.ssl);
                 c.SSL_free(ctrl.ssl);
-                ctrl.conn.close(self.io);
+                self.ctl.unregisterAndClose(0, &ctrl.conn);
             }
             var hello_buf: [relay_control.hello_frame_bytes]u8 = undefined;
             const hello = relay_control.encodeHello(&hello_buf, .{
@@ -12979,11 +13026,11 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }) catch return;
             if (!sendWsBinary(ctrl.ssl, hello)) return;
 
-            const data = self.acceptWs(relay_ws.subprotocol) orelse return;
+            const data = self.acceptWs(relay_ws.subprotocol, 1) orelse return;
             defer {
                 _ = c.SSL_shutdown(data.ssl);
                 c.SSL_free(data.ssl);
-                data.conn.close(self.io);
+                self.ctl.unregisterAndClose(1, &data.conn);
             }
             var reg_buf: [9]u8 = undefined;
             reg_buf[0] = relay_ws.frame_registered;
@@ -13045,12 +13092,14 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         }
     };
 
-    var srv = RaceCtrlServer{ .ts = &tcp_srv, .io = io, .ctx = sctx };
+    var srv = RaceCtrlServer{ .ts = &tcp_srv, .io = io, .ctx = sctx, .ctl = .{ .io = io } };
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, RaceCtrlServer.run, .{&srv});
     defer {
         srv.stop.store(true, .release);
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{}) catch |e| {
+            std.debug.print("F1 race1 server cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     const host_id = try Identity.fromSeed(@splat(0xd4));
@@ -13322,6 +13371,8 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     try std.testing.expectEqual(@as(u64, 3), r3_ok.applied_revision);
     try std.testing.expectEqual(@as(u32, 3), srv.rx_sync_count.load(.acquire));
     try std.testing.expect(h1.relayStatus().?.managed_contacts.?.isSynchronized());
+    srv.stop.store(true, .release);
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{});
 }
 
 test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow handshake fences stale attach (async + sync)" {
@@ -13389,6 +13440,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         scope_hex: []const u8,
         mu: std.Io.Mutex = .init,
         cond: sync.NotifyCond = .{},
@@ -13439,7 +13491,11 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         }
         fn serveOne(self: *@This()) void {
             const conn = self.ts.accept(self.io) catch return;
-            defer conn.close(self.io);
+            if (!self.ctl.register(0, conn)) {
+                conn.close(self.io);
+                return;
+            }
+            defer self.ctl.unregisterAndClose(0, &conn);
             const ssl = c.SSL_new(self.ctx) orelse return;
             defer {
                 _ = c.SSL_shutdown(ssl);
@@ -13504,6 +13560,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
             }
         }
         fn run(self: *@This()) void {
+            defer self.ctl.worker_done.set(self.io);
             // Serve 6 sequential connections: 2A stale/retry, 2B stale/retry, 2C stale/retry.
             for (0..6) |_| {
                 if (self.stop.load(.acquire)) return;
@@ -13516,6 +13573,7 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         .ts = &tcp_srv,
         .io = io,
         .ctx = sctx,
+        .ctl = .{ .io = io },
         .scope_hex = target_hex,
         .ctrl_wake = try wake.WakeSignal.init(),
     };
@@ -13524,7 +13582,9 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
     try srv_grp.concurrent(io, ScopedDialerServer.run, .{&srv});
     defer {
         srv.requestStop();
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{}) catch |e| {
+            std.debug.print("F1 scoped mock server cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     const dial_cfg = @import("../transport/relay_client.zig").Config{
@@ -13754,6 +13814,8 @@ test "F1 race 2: scoped dialer target revoke + immediate re-enroll during slow h
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     }
+    srv.requestStop();
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{});
 }
 
 test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fences stale in-flight attempt, and resumes cleanly after re-enroll" {
@@ -13820,6 +13882,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         scope_hex: []const u8,
         mu: std.Io.Mutex = .init,
         cond: sync.NotifyCond = .{},
@@ -13883,7 +13946,11 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         }
         fn serveOne(self: *@This()) void {
             const conn = self.ts.accept(self.io) catch return;
-            defer conn.close(self.io);
+            if (!self.ctl.register(0, conn)) {
+                conn.close(self.io);
+                return;
+            }
+            defer self.ctl.unregisterAndClose(0, &conn);
             const ssl = c.SSL_new(self.ctx) orelse return;
             defer {
                 _ = c.SSL_shutdown(ssl);
@@ -13949,6 +14016,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
             }
         }
         fn run(self: *@This()) void {
+            defer self.ctl.worker_done.set(self.io);
             for (0..8) |_| {
                 if (self.stop.load(.acquire)) return;
                 self.serveOne();
@@ -13960,6 +14028,7 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
         .ts = &tcp_srv,
         .io = io,
         .ctx = sctx,
+        .ctl = .{ .io = io },
         .scope_hex = target_hex,
         .ctrl_wake = try wake.WakeSignal.init(),
     };
@@ -13968,7 +14037,9 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     try srv_grp.concurrent(io, ReconnServer.run, .{&srv});
     defer {
         srv.requestStop();
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{}) catch |e| {
+            std.debug.print("F1 scoped mock server cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     var ep = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -14069,6 +14140,8 @@ test "F1 race 3: post-mount scoped dialer revocation suppresses reconnects, fenc
     const snap = ep.budgetSnapshot();
     try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
     try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
+    srv.requestStop();
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{});
 }
 
 test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization point at initial attach and reconnect adoption" {
@@ -14135,6 +14208,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         scope_hex: []const u8,
         ctrl_wake: wake.WakeSignal,
         stop: std.atomic.Value(bool) = .init(false),
@@ -14168,7 +14242,11 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         }
         fn serveOne(self: *@This()) void {
             const conn = self.ts.accept(self.io) catch return;
-            defer conn.close(self.io);
+            if (!self.ctl.register(0, conn)) {
+                conn.close(self.io);
+                return;
+            }
+            defer self.ctl.unregisterAndClose(0, &conn);
             const ssl = c.SSL_new(self.ctx) orelse return;
             defer {
                 _ = c.SSL_shutdown(ssl);
@@ -14223,6 +14301,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
             }
         }
         fn run(self: *@This()) void {
+            defer self.ctl.worker_done.set(self.io);
             for (0..8) |_| {
                 if (self.stop.load(.acquire)) return;
                 self.serveOne();
@@ -14234,6 +14313,7 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         .ts = &tcp_srv,
         .io = io,
         .ctx = sctx,
+        .ctl = .{ .io = io },
         .scope_hex = target_hex,
         .ctrl_wake = try wake.WakeSignal.init(),
     };
@@ -14242,7 +14322,9 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
     try srv_grp.concurrent(io, LinServer.run, .{&srv});
     defer {
         srv.requestStop();
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{}) catch |e| {
+            std.debug.print("F1 scoped mock server cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     const HookGate = struct {
@@ -14435,6 +14517,8 @@ test "F1 race 4: atomic client_init_mutex->cl.mutex->ep.mutex linearization poin
         try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
         try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
     }
+    srv.requestStop();
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{});
 }
 
 test "F2 invite API validation, non-blocking submit, and targeted repair revocation gate" {
@@ -14612,6 +14696,7 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         ts: *std.Io.net.Server,
         io: std.Io,
         ctx: *c.SSL_CTX,
+        ctl: TestServerAbortCtl,
         stop: std.atomic.Value(bool) = .init(false),
         last_ping_tag: std.atomic.Value(u64) = .init(0),
         ping_ev: std.Io.Event = .unset,
@@ -14620,18 +14705,21 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         rx_close_ev: std.Io.Event = .unset,
         last_closed_invite: std.atomic.Value(u64) = .init(0),
 
-        fn acceptTls(self: *@This()) ?struct { stream: std.Io.net.Stream, ssl: *c.SSL } {
+        fn acceptTls(self: *@This(), slot: usize) ?struct { stream: std.Io.net.Stream, ssl: *c.SSL } {
             const stream = self.ts.accept(self.io) catch return null;
-            const ssl = c.SSL_new(self.ctx) orelse {
-                stream.close(self.io);
-                return null;
-            };
-            _ = c.SSL_set_fd(ssl, stream.socket.handle);
-            if (c.SSL_accept(ssl) != 1) {
-                c.SSL_free(ssl);
+            if (!self.ctl.register(slot, stream)) {
                 stream.close(self.io);
                 return null;
             }
+            var keep_stream = false;
+            defer if (!keep_stream) self.ctl.unregisterAndClose(slot, &stream);
+            const ssl = c.SSL_new(self.ctx) orelse return null;
+            var keep_ssl = false;
+            defer if (!keep_ssl) c.SSL_free(ssl);
+            _ = c.SSL_set_fd(ssl, stream.socket.handle);
+            if (c.SSL_accept(ssl) != 1) return null;
+            keep_ssl = true;
+            keep_stream = true;
             return .{ .stream = stream, .ssl = ssl };
         }
 
@@ -14662,10 +14750,11 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         }
 
         fn run(self: *@This()) void {
-            const ctrl = self.acceptTls() orelse return;
+            defer self.ctl.worker_done.set(self.io);
+            const ctrl = self.acceptTls(0) orelse return;
             defer {
                 c.SSL_free(ctrl.ssl);
-                ctrl.stream.close(self.io);
+                self.ctl.unregisterAndClose(0, &ctrl.stream);
             }
             var req: [4096]u8 = undefined;
             var rlen: usize = 0;
@@ -14695,10 +14784,10 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
             }) catch return;
             if (!sendWsBinary(ctrl.ssl, hwire)) return;
 
-            const data = self.acceptTls() orelse return;
+            const data = self.acceptTls(1) orelse return;
             defer {
                 c.SSL_free(data.ssl);
-                data.stream.close(self.io);
+                self.ctl.unregisterAndClose(1, &data.stream);
             }
             var dreq: [4096]u8 = undefined;
             var drlen: usize = 0;
@@ -14795,12 +14884,14 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
         }
     };
 
-    var srv = MiniF2Server{ .ts = &tcp_srv, .io = io, .ctx = sctx };
+    var srv = MiniF2Server{ .ts = &tcp_srv, .io = io, .ctx = sctx, .ctl = .{ .io = io } };
     var srv_grp: std.Io.Group = .init;
     try srv_grp.concurrent(io, MiniF2Server.run, .{&srv});
     defer {
         srv.stop.store(true, .release);
-        srv_grp.cancel(io);
+        testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{}) catch |e| {
+            std.debug.print("F2 MiniF2Server cleanup failed: {s}\n", .{@errorName(e)});
+        };
     }
 
     const host_id = try Identity.fromSeed(@splat(0xe5));
@@ -14911,6 +15002,8 @@ test "F2 production adapter: unsent staged invite cancel never transmits and sec
     const snap = h1.budgetSnapshot();
     try std.testing.expectEqual(@as(usize, 0), snap.active_workers);
     try std.testing.expectEqual(@as(usize, 0), snap.active_timers);
+    srv.stop.store(true, .release);
+    try testAbortServerAndJoin(io, &srv.ctl, &srv_grp, &tcp_srv, &[_]*TestBoundedRelease{});
 }
 
 test "F2 invite route lifecycle: immune to ordinary eviction, idle TTL, and contact-route promotion" {
