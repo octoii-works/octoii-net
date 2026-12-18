@@ -23,11 +23,11 @@ See the [roadmap](ROADMAP.md) for the release criteria and longer-term prioritie
 
 | Surface | Status | Scope & Boundaries |
 | --- | --- | --- |
-| **Core Zig SDK** (`Endpoint` / `Connection` / `Stream`) | **Available on main** | Ed25519 `PeerId`, TLS 1.3 leaf pinning, optional hybrid PQ KEX (`X25519MLKEM768`), `PeerAddress` (`octoii1_`), protocol ALPN admission & generation fencing, directional stream close/reset, `StreamClass` local queue ceilings, finite `Limits`, `revokePeer`. |
+| **Core Zig SDK** (`Endpoint` / `Connection` / `Stream`) | **Available on main** | Ed25519 `PeerId`, TLS 1.3 leaf pinning, optional hybrid PQ KEX (`X25519MLKEM768`), `PeerAddress` (`octoii1_`), protocol ALPN admission (`AdmissionInfo`, immutable `ConnectionOrigin`, `AllowedOrigin` pre-callback entry enforcement) & generation fencing, same-port local Direct pairing & targeted revocation repair windows (`openDirectPairingWindow` / `closeDirectPairingWindow` + `submit*`), directional stream close/reset, `StreamClass` local queue ceilings, finite `Limits`, `revokePeer`. |
 | **Standalone Go Relay** (`octoii-relay`) | **Available (`octoii-relay.v1` + `octoii-relay-control.v1`)** | Zero-CGO TLS 1.3 WSS blind datagram forwarder with client Ed25519 leaf allowlisting (`-allow` / `-allow-file`) and Host-managed contact control plus single-use invitations (`-managed-host` / `-managed-host-file`, `-max-managed-contacts-per-host`, `-max-open-invites-per-host`); sole `octoii-relay.v1` wire protocol supporting one stable listener (`route_id = 0`) plus multiple ephemeral dialers (`route_id >= 1`) with contact-authorized return routes and strict fail-closed negotiation (no draft fallback). |
 | **SDK Relay Attachment, Managed Contacts & Invites** | **Experimental** | `attachRelay`, `attachRelayPeers`, `attachRelayHost`, `syncRelayContacts`, `attachRelayDialer`, `openRelayInvite`, `closeRelayInvite`, `attachRelayDialerInvite` (plus non-blocking `submit*` M2 counterparts), `ReconnectPolicy`, 1,200 B authenticated direct probes (`AutoPathConfig`), manual/automatic Direct/Relay switching. Verified across deterministic replay, macOS loopback, and an isolated ARM64 Linux VM; physical LAN/WAN and Ark application trials remain open. API and wire profiles may evolve. |
 | **Optional `libjuice` ICE** | **Experimental (Opt-in)** | Disabled by default (zero `libjuice` code or symbols in default builds). Enabled via `-Dlibjuice-prefix=<prefix>`. Defaults to IPv4 loopback `typ host` only; non-loopback and STUN `srflx` require explicit `IceConfig` opt-in. |
-| **Single-Reactor Event Loop** | **Available (0.3.0)** | Per-Endpoint single-writer Reactor unifying Direct UDP (IPv4/IPv6), steady-state `octoii-relay` WSS, and opt-in `libjuice` ICE wakeups on one executor (`active_workers == 1` steady state), with non-blocking `HostWaker`, budgeted `drainEvents`, O(1) lock-free `cancelOp`, partitioned ordinary/protected/accept/close capacity with `CapacityUnavailable` capacity-return wakes, cumulative 4 KiB initial-read allowance, lock-free `Stream.setClass`/`Connection.isClosed`, and one-shot non-consuming `submitWatchConnection`/`submitWatchStream`. See [RFC-0003](rfcs/0003-zig-sdk-contract.md), [RFC-0006](rfcs/0006-endpoint-reactor.md), and [RFC-0009](rfcs/0009-deterministic-protocol-core.md). |
+| **Single-Reactor Event Loop** | **Available (0.3.0+)** | Per-Endpoint single-writer Reactor unifying Direct UDP (IPv4/IPv6), steady-state `octoii-relay` WSS, and opt-in `libjuice` ICE wakeups on one executor (`active_workers == 1` steady state), with non-blocking `HostWaker`, budgeted `drainEvents` (including `status_changed`), lock-free bounded status observation (`tryRelayStatus`, `tryPathStatus`, `statusVersion`, `Connection.origin`), O(1) lock-free `cancelOp`, partitioned ordinary/protected/accept/close capacity with `CapacityUnavailable` capacity-return wakes, cumulative 4 KiB initial-read allowance, lock-free `Stream.setClass`/`Connection.isClosed`, and one-shot non-consuming `submitWatchConnection`/`submitWatchStream`. See [RFC-0003](rfcs/0003-zig-sdk-contract.md), [RFC-0006](rfcs/0006-endpoint-reactor.md), and [RFC-0009](rfcs/0009-deterministic-protocol-core.md). |
 | **Local Path Policy (`PathPolicy`)** | **Experimental (Darwin / Linux)** | Composable `allow_direct`, `allow_relay`, and OS-level `required_interface` binding (`IP_BOUND_IF`/`IPV6_BOUND_IF` on Darwin, `SO_BINDTODEVICE` on Linux), Relay-only zero-UDP mode, and standalone public-API cross-device acceptance CLI (`exp-e4-accept`). Verified on Darwin loopback and an isolated multi-interface ARM64 Linux VM; physical LAN/VPN two-device trials remain pending. See [RFC-0003](rfcs/0003-zig-sdk-contract.md), [RFC-0004](rfcs/0004-relay-and-path-selection.md), and [RFC-0005](rfcs/0005-verification-and-roadmap.md). |
 | **Octoii Net Daemon and Control Plane** | **Planned** | The optional daemon would run networking in a separate local process. A separate Control Plane could supply service names and contact hints. |
 
@@ -67,9 +67,9 @@ const octoii = @import("octoii_net");
 
 const app_alpn = "example/echo/1";
 
-fn admitExpectedPeer(ctx: ?*anyopaque, peer_id: octoii.PeerId, alpn: []const u8) octoii.AdmissionDecision {
+fn admitExpectedPeer(ctx: ?*anyopaque, info: octoii.AdmissionInfo) octoii.AdmissionDecision {
     const expected: *const octoii.PeerId = @ptrCast(@alignCast(ctx.?));
-    if (peer_id.eql(expected.*) and std.mem.eql(u8, alpn, app_alpn)) return .admit;
+    if (info.peer_id.eql(expected.*) and std.mem.eql(u8, info.alpn, app_alpn)) return .admit;
     return .deny;
 }
 
@@ -151,9 +151,10 @@ zig build exp-pairing-isolation
 # Six-scenario deterministic virtual-clock simulation and SHA-256 replay (zero sockets/sleeps)
 zig build exp-sim -Doptimize=ReleaseSafe
 
-# F1 Host-managed contacts and F2 single-use invitation/repair suites against standalone octoii-relay
+# F1 Host-managed contacts, F2 single-use Relay invite, and 0.6.0 origin/Direct repair/status suites
 zig build exp-relay-managed -Doptimize=ReleaseSafe
 zig build exp-relay-invite -Doptimize=ReleaseSafe
+zig build exp-origin-repair -Doptimize=ReleaseSafe
 
 # Standalone public-API cross-device Host/Client acceptance binary
 zig build exp-e4-accept -Doptimize=ReleaseSafe

@@ -83,4 +83,4 @@ Neither experiment blocks 0.3.0. OpenSSL and libjuice may still own internal tim
 
 ## Release criteria
 
-Require replayable transition tests and the same production decisions on macOS and Linux. Compare steady idle wakeups, stalled bulk traffic, cancellation, service responsiveness, Relay recovery and shutdown against 0.2.0. Re-run packaged consumers and the independent Ark integration. Document remaining adapter limitations before proceeding to strict network policy.
+Require replayable transition tests and the same production decisions on macOS and Linux, including local Direct pairing and targeted revocation-repair window state transitions (`DirectWindowMachine`) alongside Relay contact synchronization and single-use invitations. Compare steady idle wakeups, stalled bulk traffic, cancellation, service responsiveness, Relay recovery and shutdown against 0.2.0. Re-run packaged consumers and the independent Ark integration. Document remaining adapter limitations before proceeding to strict network policy.

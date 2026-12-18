@@ -143,14 +143,23 @@ No second authorized physical host or live VPN tunnel was provisioned in this wo
   3. **Isolated Virtual Machine (Airgapped ARM64 Ubuntu 24.04 / Linux 6.8, Pure Committed Snapshot, Zero Overlay, 4 vCPUs, Loopback Only)**: Standalone Go `octoii-relay` `go vet` + `go test -race`, `exp-relay-managed` (11/11), `exp-relay-invite` (10/10), `exp-sim` (all 6 scenarios bit-identical to macOS), `exp-host-loop` (`epoll`), native Linux ReleaseSafe unit/acceptance suite (`235/239`, 4 ICE tests skipped in default zero-ICE build), and out-of-tree consumers (`minimal`, `contract` F1/F2, `host-loop` `epoll`) with zero residual processes and zero kernel fault or OOM signatures.
   4. **Explicitly Unverified Boundaries**: Physical two-device LAN, home broadband, cellular, CGNAT, and real VPN deployments; native bare-metal Linux x86_64 execution; Windows runtime execution; iOS/Android power and network transitions; one-hour endurance soak runs; and real Ark application integration (only the isolated temporary approval fixture and public-API harnesses were exercised here).
 
-### 4.4 Octoii Net Daemon (**Planned**)
+### 4.4 Admission Origin, Same-Port Direct Repair, and Non-Blocking Observation (**0.6.0 Batch 1 Evidence**)
+
+- **Scope**: Validates immutable `ConnectionOrigin` across `AdmissionInfo` and `Connection.origin()`, pre-callback `AllowedOrigin` enforcement in mixed Direct + managed Relay + F2 invite mode on one Endpoint, same-port local Direct pairing and targeted revocation-repair windows without early enrollment, and bounded lock-free status observation (`tryRelayStatus`, `tryPathStatus`, `statusVersion`, `DrainResult.status_changed`) with coalesced `HostWaker` recheck.
+- **Evidence by Environment Boundary**:
+  1. **Deterministic Simulation & Local Fixtures (Zero Sockets)**: Six-scenario `exp-sim` virtual-clock replay (extended to exercise the production Direct window state machine alongside `invite_window.Machine`, exact expiry boundaries, second revocation, protocol-generation replacement, and conflict/quota limits) passes with zero invariant violations and bit-identical SHA-256 digests across macOS arm64 and the isolated ARM64 Linux VM. E2E targeted Direct repair uses a temporary disk-backed application state fixture across full Host restarts on the same fixed UDP port, verifying that durable storage and approval remain strictly outside the SDK.
+  2. **Controlled Loopback (macOS Darwin arm64, OpenSSL 3.6.3, Zig 0.17.1)**: Standalone Go `octoii-relay` `go vet` + `go test -race`, default Debug (`242/246`, 4 ICE skipped) and `ReleaseSafe` + pinned `libjuice 1.7.6` (`246/246`), `exp-origin-repair` (7/7 covering mixed Direct+Relay+invite, live path switch origin immutability, same-port Direct targeted repair + sibling continuity + restart non-revival, second revocation + Reactor expiry + protocol replacement, Relay-only zero-UDP denial, single-loop `HostWaker` Relay & dual-path observation across Relay restart gen 1->2, and ordinary Direct disconnect with zero automatic replay + fresh re-dial), `exp-relay-managed` (11/11), `exp-relay-invite` (10/10), `exp-relay-policy`, `exp-relay-recovery`, and out-of-tree consumers (`minimal`, `contract` zero-ICE negative and +ICE positive controls, `host-loop` `kqueue`) with zero leaks.
+  3. **Isolated Virtual Machine (Airgapped ARM64 Ubuntu 24.04 / Linux 6.8, Pure Committed Snapshot, Zero Overlay, 4 vCPUs, Loopback Only)**: Standalone Go `octoii-relay` `go vet` + `go test -race`, `exp-relay-managed` (11/11), `exp-relay-invite` (10/10), `exp-origin-repair` (7/7), `exp-sim` (all 6 scenarios bit-identical to macOS), `exp-host-loop` (`epoll`), native Linux `ReleaseSafe` unit/acceptance suite (`242/246`, 4 ICE tests skipped in default zero-ICE build), and out-of-tree consumers (`minimal`, `contract`, `host-loop` `epoll`) with zero residual processes, zero kernel fault/OOM signatures, and clean exit (`OCTOII_VM_EXIT_CODE=0`).
+  4. **Explicitly Unverified Boundaries**: Physical two-device LAN, home broadband, cellular, CGNAT, and real VPN deployments; native bare-metal Linux x86_64 execution; Windows runtime execution; iOS/Android power and network transitions; one-hour endurance soak runs; real Ark application integration; and Checkpoint 4 (Cloudflare Workers / Durable Objects, tracked independently).
+
+### 4.5 Octoii Net Daemon (**Planned**)
 
 - **Goal**: Let applications use authenticated connections and Relay transport through a separate local process. Keep direct library integration available without the daemon.
 - **Acceptance Gates**:
   - Strict local IPC authentication and per-client resource isolation.
   - Full preservation of `PeerId` identity visibility, honest failure reporting, and revocation enforcement across the process boundary.
 
-### 4.5 Optional Self-Hosted Control Plane (**Planned**)
+### 4.6 Optional Self-Hosted Control Plane (**Planned**)
 
 - **Goal**: Provide an optional, self-hosted coordination service for device directory metadata, signed `PeerAddress` distribution, Relay assignment, and revocation fan-out.
 - **Acceptance Gates**:
