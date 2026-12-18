@@ -1,6 +1,6 @@
 {
-  "name": "octoii-cloudflare-feasibility",
-  "version": "0.0.0",
+  "name": "octoii-relay-cloudflare",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,5 +10,10 @@
     "miniflare": "5.20261216.0",
     "wrangler": "4.176.0",
     "ws": "8.23.1"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "check": "wrangler deploy --dry-run",
+    "deploy": "wrangler deploy"
   }
 }

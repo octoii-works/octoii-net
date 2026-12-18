@@ -37,6 +37,7 @@ KEEP_OUT="false"
 OPENSSL_PREFIX=""
 STATIC_OPENSSL="false"
 LIBJUICE_PREFIX=""
+WITH_CLOUDFLARE="false"
 SKIP_RELAY="false"
 SKIP_NEGATIVES="false"
 VERIFY_BUNDLE=""
@@ -50,6 +51,7 @@ while [[ $# -gt 0 ]]; do
         --openssl-prefix) OPENSSL_PREFIX="$2"; shift 2 ;;
         --static-openssl) STATIC_OPENSSL="true"; shift ;;
         --libjuice-prefix) LIBJUICE_PREFIX="$2"; shift 2 ;;
+        --with-cloudflare) WITH_CLOUDFLARE="true"; shift ;;
         --skip-relay) SKIP_RELAY="true"; shift ;;
         --skip-negatives) SKIP_NEGATIVES="true"; shift ;;
         --verify-bundle) VERIFY_BUNDLE="$2"; shift 2 ;;
@@ -64,6 +66,7 @@ Usage: rehearsal.sh [options]
   --openssl-prefix PATH    Explicit OpenSSL prefix for outside-repo consumer checks
   --static-openssl         Link outside-repo consumer checks statically against OpenSSL (.a archives)
   --libjuice-prefix PATH   Optional prebuilt libjuice prefix (adds ICE contract check on packaged SDK)
+  --with-cloudflare        Include or require the optional Cloudflare Worker source archive
   --skip-relay             Skip standalone Go Relay build/test/reproducibility check
   --skip-negatives         Skip negative verification tests
   --verify-bundle DIR      Strictly verify an existing release bundle directory (SHA256SUMS + manifest + ELF/Mach-O + zig hash + safe tar + hygiene)
@@ -699,7 +702,7 @@ verify_release_bundle() (
     local extract_root="$vtmp/extract_pkg"
     local actual_files_txt="$vtmp/actual_files.txt"
 
-    python3 - "$bdir" "$expected_commit" "$extract_root" "$actual_files_txt" <<'PY' || return 1
+    python3 - "$bdir" "$expected_commit" "$extract_root" "$actual_files_txt" "$WITH_CLOUDFLARE" <<'PY' || return 1
 import hashlib, os, re, sys, tarfile
 
 bdir, expected_commit, extract_root, actual_files_txt = sys.argv[1:5]
@@ -765,6 +768,12 @@ required_keys = {
     "relay_reproducible",
 }
 
+worker_keys = {"worker_archive", "worker_sha256"}
+with_worker = any(line.startswith("worker_") for line in raw_lines[:sep_idx])
+if sys.argv[5] == "true" and not with_worker:
+    fail("missing requested Worker archive")
+if with_worker:
+    required_keys.update(worker_keys)
 kv = {}
 for line in raw_lines[:sep_idx]:
     if "=" not in line:
@@ -810,6 +819,11 @@ if kv["sdk_reproducible"] != "EXACT_MATCH":
 
 relay_included = kv["relay_included"]
 expected_sum_targets = {kv["sdk_tarball"], "manifest.txt"}
+if with_worker:
+    name = f"octoii-relay-{kv['version']}-{kv['short_sha']}-cloudflare.tar.gz"
+    if kv["worker_archive"] != name or not hex64.fullmatch(kv["worker_sha256"]):
+        fail("invalid Worker archive metadata")
+    expected_sum_targets.add(name)
 relay_binaries_to_check = []  # list of (fname, exp_os, exp_arch, expected_sha)
 
 if relay_included == "false":
@@ -931,6 +945,23 @@ for fname, expected_digest in sorted(sums.items()):
     if actual_digest != expected_digest:
         fail(f"SHA256SUMS mismatch for {fname}: actual={actual_digest} expected={expected_digest}")
 
+if with_worker:
+    name = kv["worker_archive"]
+    if sums[name] != kv["worker_sha256"]:
+        fail("Worker archive checksum differs from manifest")
+    prefix = name[:-7] + "/"
+    must_have = {"LICENSE", "README.md", "package.json", "package-lock.json", "wrangler.jsonc", "src/worker.js", "src/protocol.mjs"}
+    seen = set()
+    with tarfile.open(os.path.join(bdir, name), "r:gz") as tf:
+        for member in tf:
+            path = member.name[len(prefix):]
+            if (not member.name.startswith(prefix) or not member.isfile() or member.size > 2_000_000
+                or path in seen or len(seen) >= 64 or member.mode != 0o644
+                or not (path in must_have or re.fullmatch(r"(?:src|test)/[a-zA-Z0-9_-]+(?:\.test)?\.m?js", path))):
+                fail(f"unsafe Worker archive member: {member.name}")
+            seen.add(path)
+        if not must_have.issubset(seen):
+            fail("incomplete Worker archive")
 if sums[kv["sdk_tarball"]] != kv["sdk_tarball_sha256"]:
     fail("sdk_tarball digest differs between SHA256SUMS and manifest.txt")
 for fname, eos, earch, esha in relay_binaries_to_check:
@@ -1391,6 +1422,43 @@ if [[ "$SKIP_RELAY" != "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# The Worker is an independent source release. No Node installation, account
+# access, dependencies or local configuration participate in packaging.
+if [[ "$WITH_CLOUDFLARE" == true ]]; then
+    WORKER_NAME="octoii-relay-${VERSION}-${SHORT_SHA}-cloudflare.tar.gz"
+    for build in first second; do
+        python3 - "$REPO_ROOT" "$COMMIT_SHA" "$COMMIT_EPOCH" "$WORK_DIR_PHYS/$build.tgz" "${WORKER_NAME%.tar.gz}" <<'PY'
+import gzip, io, re, subprocess, sys, tarfile
+repo, sha, epoch, output, prefix = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args])
+base = "experiments/cloudflare/"
+paths = ["LICENSE"]
+for entry in git("ls-tree", "-r", sha, "--", base).decode().splitlines():
+    info, path = entry.split("\t", 1)
+    rel = path[len(base):]
+    if rel == ".gitignore":
+        continue
+    if not info.startswith("100644 blob ") or not (rel in {"README.md", "package.json", "package-lock.json", "wrangler.jsonc"} or
+            re.fullmatch(r"(?:src|test)/[a-zA-Z0-9_-]+(?:\.test)?\.m?js", rel)):
+        sys.exit(f"Unexpected Worker release input: {path}")
+    paths.append(path)
+with open(output, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+    with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for path in sorted(paths):
+            data = git("show", sha + ":" + path)
+            name = path[len(base):] if path.startswith(base) else path
+            member = tarfile.TarInfo(prefix + "/" + name)
+            member.size, member.mode, member.mtime = len(data), 0o644, int(epoch)
+            tf.addfile(member, io.BytesIO(data))
+PY
+    done
+    cmp "$WORK_DIR_PHYS/first.tgz" "$WORK_DIR_PHYS/second.tgz"
+    cp "$WORK_DIR_PHYS/first.tgz" "$OUT_DIR_PHYS/$WORKER_NAME"
+    WORKER_SHA="$(sha256_file "$OUT_DIR_PHYS/$WORKER_NAME")"
+    echo "[ok] Reproducible standalone Worker archive: $WORKER_NAME"
+fi
+
 # 4. Write manifest.txt and SHA256SUMS (covering ALL artifacts + manifest.txt)
 # ---------------------------------------------------------------------------
 {
@@ -1408,6 +1476,10 @@ fi
     echo "pinned_libjuice_sha256=$LIBJUICE_SHA256"
     echo "host_openssl_info=$HOST_OPENSSL_INFO"
     echo "consumer_libjuice_mode=$CONSUMER_LIBJUICE_MODE"
+    if [[ "$WITH_CLOUDFLARE" == true ]]; then
+        echo "worker_archive=$WORKER_NAME"
+        echo "worker_sha256=$WORKER_SHA"
+    fi
     echo "sdk_tarball=$SDK_NAME"
     echo "sdk_tarball_sha256=$SDK_SHA_1"
     echo "sdk_zig_hash=$SDK_HASH_1"
@@ -1428,6 +1500,9 @@ fi
 
 MANIFEST_SHA="$(sha256_file "$OUT_DIR_PHYS/manifest.txt")"
 {
+    if [[ "$WITH_CLOUDFLARE" == true ]]; then
+        printf '%s  %s\n' "$WORKER_SHA" "$WORKER_NAME"
+    fi
     printf '%s  %s\n' "$SDK_SHA_1" "$SDK_NAME"
     if [[ "$RELAY_INCLUDED" == "true" ]]; then
         if [[ "$RELAY_NAME" != "$RELAY_LINUX_AMD64_NAME" && "$RELAY_NAME" != "$RELAY_LINUX_ARM64_NAME" ]]; then
@@ -1844,6 +1919,16 @@ PY
         fi
     fi
 
+    if [[ "$WITH_CLOUDFLARE" == true ]]; then
+        NEG_WORKER="$WORK_DIR_PHYS/neg_worker"
+        cp -R "$OUT_DIR_PHYS" "$NEG_WORKER"
+        printf X >>"$NEG_WORKER/$WORKER_NAME"
+        if verify_release_bundle "$NEG_WORKER" 2>/dev/null; then
+            echo "ERROR: tampered Worker archive accepted" >&2
+            exit 1
+        fi
+        echo "[ok] Tampered Worker archive rejected"
+    fi
     echo "[ok] Negatives 1-10: corrupt tarball/Relay, manifest version=9.9.9, dropped SHA256SUMS, zig hash mismatch, --ref mismatch, symlink/extra-root/traversal tar, Relay repro mismatch, wrong-arch ELF, dynamic PT_INTERP ELF, invalid smoke status, non-empty --out, and hygiene leaks all rejected"
 fi
 
