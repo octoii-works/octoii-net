@@ -1845,17 +1845,39 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
             }
         }
 
+        fn nextEventDeadlineNs(self: *const @This(), now_ns: i96) ?i96 {
+            var next: ?i96 = null;
+            inline for (.{ self.domain, self.ssl }) |ssl_obj| {
+                var tv: c.struct_timeval = undefined;
+                var infinite: c_int = 0;
+                if (c.SSL_get_event_timeout(ssl_obj, &tv, &infinite) != 1) {
+                    const fallback = now_ns + 5 * std.time.ns_per_ms;
+                    next = if (next) |n| @min(n, fallback) else fallback;
+                } else if (infinite == 0) {
+                    const span: i96 = @as(i96, @max(tv.tv_sec, 0)) * std.time.ns_per_s +
+                        @as(i96, @max(tv.tv_usec, 0)) * std.time.ns_per_us;
+                    const dl = now_ns +| span;
+                    next = if (next) |n| @min(n, dl) else dl;
+                }
+            }
+            return next;
+        }
+
         fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, relay_up: bool) bool {
             const rc = c.SSL_connect(self.ssl);
             if (rc == 1) self.ensureKeys();
             _ = c.SSL_handle_events(self.domain);
+            _ = c.SSL_handle_events(self.ssl);
 
             // Outgoing client -> server
             var buf: [2048]u8 = undefined;
             while (self.pair.drainDatagram(&buf)) |pkt| {
                 if (self.use_direct) {
                     if (self.pipe) |p| {
-                        if (!p.blackhole.load(.acquire)) p.cli_to_srv.push(buf[0..pkt.len]);
+                        if (!p.blackhole.load(.acquire)) {
+                            p.cli_to_srv.push(buf[0..pkt.len]);
+                            eng.reactor_wake.signal();
+                        }
                     }
                 } else if (relay_up) {
                     const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
@@ -1958,13 +1980,39 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     var cli_b = try SimCli.init(dev_id, srv_peer, alpn, logical);
     defer cli_b.deinit();
 
+    const waitProgress = struct {
+        fn call(
+            my_io: std.Io,
+            my_l: *ListenerEngine,
+            seq_before: u64,
+            overall_dl: i96,
+            c1: ?*SimCli,
+            c2: ?*SimCli,
+        ) !void {
+            const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+            var wake_dl = overall_dl;
+            if (c1) |cl| {
+                if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
+            }
+            if (c2) |cl| {
+                if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
+            }
+            const timed_out = try testWaitListenerProgressUntil(my_io, my_l, seq_before, wake_dl);
+            if (timed_out and std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
+        }
+    }.call;
+
     var a_done = false;
     var b_done = false;
-    for (0..300) |_| {
-        if (cli_a.pump(l, r_a, io, true)) a_done = true;
-        if (cli_b.pump(l, r_b, io, true)) b_done = true;
+    const hs_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!a_done or !b_done) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        if (!a_done) a_done = cli_a.pump(l, r_a, io, true);
+        if (!b_done) b_done = cli_b.pump(l, r_b, io, true);
         if (a_done and b_done) break;
-        try io.sleep(.fromMilliseconds(3), .awake);
+        try waitProgress(io, l, seq_before, hs_dl, &cli_a, &cli_b);
     }
     try std.testing.expect(a_done and b_done);
 
@@ -1990,8 +2038,13 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
         const forged_tx: probe.Tx = @splat(0x77);
         var forged_req: [probe.size]u8 = undefined;
         probe.request(&forged_req, forged_tx, cli_b.send_key.?);
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         pipe_a.cli_to_srv.push(&forged_req);
-        try io.sleep(.fromMilliseconds(15), .awake);
+        l.reactor_wake.signal();
+        // Deterministically fence one Reactor ingress turn that drains `r_a`'s direct carrier.
+        try testWaitListenerProgress(io, l, seq_before, std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s);
         // `r_a` MUST NOT reply to `cli_b`'s probe (zero cross-instance key reuse).
         var tmp: [2048]u8 = undefined;
         while (pipe_a.srv_to_cli.pop(&tmp)) |n| {
@@ -2004,11 +2057,15 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     }
 
     // 2. Drive `r_a` direct probes to promotion while `r_b` stays on `.relay`!
-    for (0..120) |_| {
+    const promote_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (conn_a.pathStatus().?.active != .direct) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = cli_a.pump(l, r_a, io, true);
         _ = cli_b.pump(l, r_b, io, true);
         if (conn_a.pathStatus().?.active == .direct) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try waitProgress(io, l, seq_before, promote_dl, &cli_a, &cli_b);
     }
     const st_a = conn_a.pathStatus().?;
     const st_b = conn_b.pathStatus().?;
@@ -2024,10 +2081,15 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     cli_a.use_direct = true;
     const a_relay_probes_before = cli_a.relay_probes_rx;
     const b_relay_probes_before = cli_b.relay_probes_rx;
-    for (0..40) |_| {
+    const probe_sep_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (cli_b.relay_probes_rx <= b_relay_probes_before and cli_a.relay_probes_rx == a_relay_probes_before) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = cli_a.pump(l, r_a, io, true);
         _ = cli_b.pump(l, r_b, io, true);
-        try io.sleep(.fromMilliseconds(5), .awake);
+        if (cli_b.relay_probes_rx > b_relay_probes_before or cli_a.relay_probes_rx != a_relay_probes_before) break;
+        try waitProgress(io, l, seq_before, probe_sep_dl, &cli_a, &cli_b);
     }
     try std.testing.expectEqual(a_relay_probes_before, cli_a.relay_probes_rx);
     try std.testing.expect(cli_b.relay_probes_rx > b_relay_probes_before);
@@ -2072,28 +2134,35 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     defer c.SSL_free(cli_stream);
     const payload = "direct-survives-wss-loss!";
     var wrote_cli: usize = 0;
-    for (0..80) |_| {
+    const write_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (wrote_cli < payload.len) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         if (wrote_cli == 0) {
             var w: usize = 0;
             if (c.SSL_write_ex(cli_stream, payload.ptr, payload.len, &w) == 1) wrote_cli = w;
         }
         _ = cli_a.pump(l, r_a, io, false);
         if (wrote_cli == payload.len) break;
-        try io.sleep(.fromMilliseconds(3), .awake);
+        try waitProgress(io, l, seq_before, write_dl, &cli_a, null);
     }
     try std.testing.expectEqual(payload.len, wrote_cli);
     var srv_stream = try conn_a.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
     defer srv_stream.close();
     var rbuf: [64]u8 = undefined;
     var got: usize = 0;
-    for (0..80) |_| {
+    const read_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (got < payload.len) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = cli_a.pump(l, r_a, io, false);
-        const n = srv_stream.readWithOptions(rbuf[got..], .{ .timeout_ms = 20 }) catch |err| switch (err) {
-            error.DeadlineExceeded => 0,
-            else => return err,
-        };
-        got += n;
-        if (got == payload.len) break;
+        if (try testStreamPendingAtLeast(st, &srv_stream, payload.len - got)) {
+            got += try srv_stream.readWithOptions(rbuf[got..], .{ .timeout_ms = 1000 });
+            continue;
+        }
+        try waitProgress(io, l, seq_before, read_dl, &cli_a, null);
     }
     try std.testing.expectEqualStrings(payload, rbuf[0..got]);
 
@@ -2101,20 +2170,26 @@ test "ephemeral ICE per-instance isolation: A direct + B relay, cross-key reject
     //    `r_a` MUST hit `.fallback`, terminate `conn_a` with `error.ConnectionLost` (NO replay
     //    onto gen-2 Relay!), reap `r_a`, and refund all timers & queue budget to 0!
     pipe_a.blackhole.store(true, .release);
-    for (0..120) |_| {
+    const close_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!conn_a.isClosed()) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         if (conn_a.isClosed()) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
+        try testWaitListenerProgress(io, l, seq_before, close_dl);
     }
     try std.testing.expect(conn_a.isClosed());
     try std.testing.expectEqual(@as(?anyerror, error.ConnectionLost), conn_a.state.?.terminal_err);
 
-    // Wait briefly for `tickEphemeralRoutesLocked` to reap both `r_a` and `r_a_gen2`.
-    for (0..40) |_| {
+    // Wait via Reactor progress for `tickEphemeralRoutesLocked` to reap both `r_a` and `r_a_gen2`.
+    const reap_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (true) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         const rem = l.ephemeral_routes.items.len;
         l.mutex.unlock(io);
         if (rem == 0) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, reap_dl);
     }
     {
         l.mutex.lockUncancelable(io);
