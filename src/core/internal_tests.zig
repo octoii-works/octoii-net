@@ -3737,32 +3737,38 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     // completion slot until host drain!).
     // Switch `c_st` to `.bulk` so wave submissions exercise the exact 256-slot ordinary lane.
     c_st.setClass(.bulk);
+    var cli_gate = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &cli_gate, .wake_fn = TestWakeGate.wake });
+    defer cli.setHostWaker(null) catch {};
     var normal_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer normal_ids.deinit(alloc);
     for (0..8) |_| {
+        const ring_before = testEventRingCount(cli.state.?);
         for (0..32) |_| {
             const wave_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
             const oid = while (true) {
                 if (cli.submitWrite(&c_st, "w")) |id| break id else |err| switch (err) {
                     error.Busy, error.CapacityUnavailable => {
-                        if (std.Io.Clock.awake.now(io).nanoseconds >= wave_dl) return error.DeadlineExceeded;
-                        try io.sleep(.fromMilliseconds(1), .awake);
+                        try cli_gate.waitUntil(&cli, wave_dl);
                     },
                     else => return err,
                 }
             };
             try normal_ids.append(alloc, oid.toInt());
         }
-        try io.sleep(.fromMilliseconds(20), .awake);
+        // Wait (bounded, event-driven) until all 32 completions sit undrained in EventRing:
+        // their pooled write buffers have been released while their completion slots stay held.
+        try testWaitEventRingCount(cli.state.?, ring_before + 32, 3000);
     }
     // Completed-but-undrained ops MUST hold their completion capacity so Wave 5 cannot
     // exceed the 256-slot ordinary cap and cause drops!
     try std.testing.expectEqual(@as(usize, 256), normal_ids.items.len);
+    const overflow_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
         if (cli.submitWrite(&c_st, "overflow")) |_| {
             return error.ExpectedCapacityUnavailable;
         } else |err| switch (err) {
-            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            error.Busy => try cli_gate.waitUntil(&cli, overflow_dl),
             error.CapacityUnavailable => break,
             else => return err,
         }
@@ -3772,21 +3778,17 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     var revoke_ids: [20]u128 = undefined;
     for (0..20) |i| {
         const dummy_peer = PeerId{ .bytes = @splat(@as(u8, @intCast(0xA0 + i))) };
+        const rev_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
         const rid = while (true) {
-            if (cli.submitRevokePeer(dummy_peer)) |id| break id else |err| switch (err) {
-                error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
-                else => return err,
-            }
+            if (try testRetryBusy(&cli_gate, &cli, rev_dl, cli.submitRevokePeer(dummy_peer))) |id| break id;
         };
         revoke_ids[i] = rid.toInt();
     }
 
     // Submit non-blocking shutdown with ZERO drain!
+    const sd_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     const sd_id = (while (true) {
-        if (cli.submitShutdown()) |id| break id else |err| switch (err) {
-            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
-            else => return err,
-        }
+        if (try testRetryBusy(&cli_gate, &cli, sd_dl, cli.submitShutdown())) |id| break id;
     }).toInt();
 
     // Drain EVERY completion in small batches (batch=7) and verify exact-once delivery of ALL
@@ -3799,7 +3801,7 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
     const dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     var batch: [7]endpoint.EndpointEvent = undefined;
     while (total_drained < normal_ids.items.len + revoke_ids.len + 1) {
-        const dr = cli.drainEvents(&batch);
+        const dr = try testDrainWait(&cli, &batch, dl);
         for (batch[0..dr.count]) |ev| {
             total_drained += 1;
             const oid = ev.op_completed.op_id.toInt();
@@ -3831,10 +3833,6 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
             }
             try std.testing.expect(matched);
         }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(5), .awake);
-        }
     }
     for (seen_normal) |cnt| try std.testing.expectEqual(@as(u8, 1), cnt);
     for (seen_revoke) |cnt| try std.testing.expectEqual(@as(u8, 1), cnt);
@@ -3865,11 +3863,12 @@ test "P0-2: zero-drain multi-wave normal ops + >16 lifecycle revokes + shutdown 
 
     // Submit BOTH an async openStream AND an async read, let them complete into EventRing,
     // and NEVER drain them before `shutdown` + `deinit`!
-    _ = try cli2.submitOpenStream(&c2, .{});
-    _ = try cli2.submitRead(&c2_st, 1024);
-    try io.sleep(.fromMilliseconds(60), .awake);
-    _ = try cli2.submitShutdown();
-    try io.sleep(.fromMilliseconds(60), .awake);
+    const op_open = try cli2.submitOpenStream(&c2, .{});
+    const op_read = try cli2.submitRead(&c2_st, 1024);
+    try testWaitEventRingOp(cli2.state.?, op_open, 3000);
+    try testWaitEventRingOp(cli2.state.?, op_read, 3000);
+    const op_sd = try cli2.submitShutdown();
+    try testWaitEventRingOp(cli2.state.?, op_sd, 3000);
 }
 
 test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, scrubs queued reads/handles, survives re-enroll, and reports OOM reliably" {
@@ -3889,6 +3888,9 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     });
     defer srv.deinit();
     try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
+    var srv_gate = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &srv_gate, .wake_fn = TestWakeGate.wake });
+    defer srv.setHostWaker(null) catch {};
 
     var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0x95)),
@@ -3912,7 +3914,8 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     // in `srv`'s EventRing without draining them!
     const op_read_queued = try srv.submitRead(&s_st, 1024);
     const op_open_queued = try srv.submitOpenStream(&s_conn, .{});
-    try io.sleep(.fromMilliseconds(50), .awake);
+    try testWaitEventRingOp(srv.state.?, op_read_queued, 3000);
+    try testWaitEventRingOp(srv.state.?, op_open_queued, 3000);
 
     // Exhaust ALL remaining worker budget on `srv` (so `reserveWorker()` returns ResourceExhausted)
     // AND exhaust ALL ordinary op slots (256/256 full via `.bulk` empty writes)!
@@ -3926,11 +3929,12 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
 
     var filler_ids: std.ArrayListUnmanaged(u128) = .empty;
     defer filler_ids.deinit(alloc);
+    const fill_dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     while (true) {
         if (srv.submitWrite(&s_st, "")) |fid| {
             try filler_ids.append(alloc, fid.toInt());
         } else |err| switch (err) {
-            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
+            error.Busy => try srv_gate.waitUntil(&srv, fill_dl),
             error.CapacityUnavailable => break,
             else => return err,
         }
@@ -3938,11 +3942,9 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     try std.testing.expectEqual(@as(usize, 256), filler_ids.items.len);
 
     // 1. `submitRevokePeer` MUST succeed even when ALL workers AND ALL normal op slots are exhausted!
+    const rev_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     const op_rev = while (true) {
-        if (srv.submitRevokePeer(cli.peerId())) |id| break id else |err| switch (err) {
-            error.Busy => try io.sleep(.fromMilliseconds(1), .awake),
-            else => return err,
-        }
+        if (try testRetryBusy(&srv_gate, &srv, rev_dl, srv.submitRevokePeer(cli.peerId()))) |id| break id;
     };
 
     // 2. BEFORE any drain or Reactor turn: logical fencing MUST ALREADY BE ACTIVE!
@@ -3968,7 +3970,7 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     const dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     var ev_buf: [16]endpoint.EndpointEvent = undefined;
     while (!saw_read_scrubbed or !saw_open_scrubbed or !saw_revoked_ok) {
-        const dr = srv.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&srv, &ev_buf, dl);
         for (ev_buf[0..dr.count]) |ev| {
             const oid = ev.op_completed.op_id.toInt();
             if (oid == op_read_queued.toInt()) {
@@ -4006,10 +4008,6 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
                 }
             }
         }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(5), .awake);
-        }
     }
     try std.testing.expect(s_conn.isClosed());
 
@@ -4042,7 +4040,7 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
     var saw_oom = false;
     const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_oom) {
-        const dr = srv.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&srv, &ev_buf, dl2);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.toInt() == op_rev_oom.toInt()) {
                 saw_oom = true;
@@ -4051,10 +4049,6 @@ test "P0-3: submitRevokePeer fences synchronously under worker+slot exhaustion, 
                     else => return error.ExpectedPeerRevokedOom,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(5), .awake);
         }
     }
 }
@@ -4225,8 +4219,8 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
         io: std.Io,
         mu: std.Io.Mutex = .init,
         target_op: ?endpoint.OpId = null,
-        paused: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        paused_ev: std.Io.Event = .unset,
+        release_ev: std.Io.Event = .unset,
         fn beforePublish(raw: ?*anyopaque, op_id: endpoint.OpId) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.mu.lockUncancelable(self.io);
@@ -4234,10 +4228,8 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
             self.mu.unlock(self.io);
             const t = target orelse return;
             if (!op_id.eql(t)) return;
-            self.paused.store(true, .release);
-            while (!self.release.load(.acquire)) {
-                self.io.sleep(.fromMilliseconds(1), .awake) catch {};
-            }
+            self.paused_ev.set(self.io);
+            self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
         }
     };
     try srv.setHostWaker(null);
@@ -4264,7 +4256,7 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
         as.test_before_publish_ctx = &gate;
         as.test_before_publish_fn = Gate.beforePublish;
         defer {
-            gate.release.store(true, .release);
+            gate.release_ev.set(io);
             as.test_before_publish_fn = null;
             as.test_before_publish_ctx = null;
         }
@@ -4283,27 +4275,26 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
         gate.mu.unlock(io);
 
         // Wait until Reactor has passed its `isPeerOpRevoked` check and paused right BEFORE `pushGuaranteed`!
-        const dl_p = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
-        while (!gate.paused.load(.acquire)) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_p) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
+        gate.paused_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+        };
 
         // While Reactor is paused AFTER its check and BEFORE `pushGuaranteed`:
         // 1) Host calls `submitRevokePeer` (synchronous fence + first scrub see empty ring!)
         const op_rev = try srv.submitRevokePeer(cli.peerId());
         // 2) Host immediately re-enrolls `cli`!
         try srv.enrollPeer(cli.peerId(), &.{});
-        // 3) Unpause Reactor so it executes `pushGuaranteed`, and IMMEDIATELY spin `drainEvents`
+        // 3) Unpause Reactor so it executes `pushGuaranteed`, and IMMEDIATELY drain
         //    to grab `gated_op` BEFORE Reactor's next turn can run `.revoke_peer`!
-        gate.release.store(true, .release);
+        gate.release_ev.set(io);
 
         var saw_gated = false;
         var saw_rev = false;
         var ev_buf: [8]endpoint.EndpointEvent = undefined;
         const dl_d = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
         while (!saw_gated or !saw_rev) {
-            const dr = srv.drainEvents(&ev_buf);
+            const dr = try testDrainWait(&srv, &ev_buf, dl_d);
             for (ev_buf[0..dr.count]) |ev| {
                 if (ev.op_completed.op_id.toInt() == gated_op.toInt()) {
                     saw_gated = true;
@@ -4327,10 +4318,6 @@ test "P0-3b: deterministic publish-vs-revoke gate blocks stale read and stream_o
                         else => return error.ExpectedPeerRevoked,
                     }
                 }
-            }
-            if (dr.count == 0) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_d) return error.DeadlineExceeded;
-                std.atomic.spinLoopHint();
             }
         }
     }
@@ -4392,7 +4379,7 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
     var got_oom = false;
     const dl1 = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
     while (!got_oom) {
-        const dr = cli.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&cli, &ev_buf, dl1);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_oom)) {
                 got_oom = true;
@@ -4402,10 +4389,6 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
                 }
             }
         }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl1) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
     }
 
     // Fault B: Permanent SSL error (`SSL_R_NO_STREAM`) -> immediate `error.OpenSslError`
@@ -4414,7 +4397,7 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
     var got_perm = false;
     const dl2 = std.Io.Clock.awake.now(io).nanoseconds + 1 * std.time.ns_per_s;
     while (!got_perm) {
-        const dr = cli.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&cli, &ev_buf, dl2);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_perm)) {
                 got_perm = true;
@@ -4423,10 +4406,6 @@ test "M2-4: SSL_new_stream null distinguishes remote MAX_STREAMS credit exhausti
                     else => return error.ExpectedOpenSslErrOnNewStream,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl2) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 }
@@ -4447,7 +4426,9 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
     });
     defer srv.deinit();
     try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
-    try srv.setHostWaker(null);
+    var srv_gate = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &srv_gate, .wake_fn = TestWakeGate.wake });
+    defer srv.setHostWaker(null) catch {};
 
     var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0xA4)),
@@ -4477,7 +4458,7 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
     var saw_old_acc = false;
     const dl_a = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_old_acc) {
-        const dr = srv.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&srv, &ev_buf, dl_a);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_old_acc)) {
                 saw_old_acc = true;
@@ -4492,29 +4473,17 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
                 }
             }
         }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
     }
     // Fresh gen-2 accept receives the gen-2 connection cleanly (bounded retry on transient Busy)!
-    const op_new_acc = blk: {
-        const dl_sub = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-        while (true) {
-            if (srv.submitAcceptConnection(alpn)) |id| break :blk id else |err| switch (err) {
-                error.Busy => {
-                    if (std.Io.Clock.awake.now(io).nanoseconds >= dl_sub) return error.DeadlineExceeded;
-                    try io.sleep(.fromMilliseconds(1), .awake);
-                },
-                else => return err,
-            }
-        }
+    const dl_sub = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    const op_new_acc = while (true) {
+        if (try testRetryBusy(&srv_gate, &srv, dl_sub, srv.submitAcceptConnection(alpn))) |id| break id;
     };
     var s_gen2: ?Connection = null;
     defer if (s_gen2) |*sc| sc.close();
     const dl_a2 = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (s_gen2 == null) {
-        const dr = srv.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&srv, &ev_buf, dl_a2);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_new_acc)) {
                 switch (ev.op_completed.result) {
@@ -4522,10 +4491,6 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
                     else => return error.ExpectedGen2Accept,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_a2) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 
@@ -4544,7 +4509,7 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
     var saw_old_dial = false;
     const dl_b = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_old_dial) {
-        const dr = cli.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&cli, &ev_buf, dl_b);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_old_dial)) {
                 saw_old_dial = true;
@@ -4558,10 +4523,6 @@ test "M2-2: submitAcceptConnection binds protocol_gen and submitConnect binds st
                     else => return error.UnexpectedOldDialResult,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_b) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 }
@@ -4587,7 +4548,9 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
         .identity = try Identity.fromSeed(@splat(0xA6)),
     });
     defer cli.deinit();
-    try cli.setHostWaker(null);
+    var cli_gate = TestWakeGate{ .io = io };
+    try cli.setHostWaker(.{ .ctx = &cli_gate, .wake_fn = TestWakeGate.wake });
+    defer cli.setHostWaker(null) catch {};
 
     const srv_addr_udp = srv.listenAddress().?;
     var pa_real = PeerAddress.fromPeerId(srv.peerId());
@@ -4604,7 +4567,8 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
         .candidates = &.{.{ .address = live_sink.address }},
         .timeout_ms = 5000,
     });
-    try io.sleep(.fromMilliseconds(20), .awake);
+    try testReactorFullTurnBarrier(cli.state.?);
+    try std.testing.expectEqual(@as(u32, 2), cli.budgetSnapshot().active_handshakes);
     const cancel_t0 = std.Io.Clock.awake.now(io).nanoseconds;
     cli.cancelOp(op_live_cancel_addr);
     cli.cancelOp(op_live_cancel_peer);
@@ -4612,7 +4576,10 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     var saw_cancel_addr = false;
     var saw_cancel_peer = false;
     while (!saw_cancel_addr or !saw_cancel_peer) {
-        const dr = cli.drainEvents(&cancel_ev_buf);
+        const dr = testDrainWait(&cli, &cancel_ev_buf, cancel_t0 + 500 * std.time.ns_per_ms) catch |err| switch (err) {
+            error.DeadlineExceeded => return error.LiveCancelTooSlow,
+            else => return err,
+        };
         for (cancel_ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_live_cancel_addr)) {
                 try std.testing.expectEqual(endpoint.OpResult{ .err = error.Canceled }, ev.op_completed.result);
@@ -4621,10 +4588,6 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
                 try std.testing.expectEqual(endpoint.OpResult{ .err = error.Canceled }, ev.op_completed.result);
                 saw_cancel_peer = true;
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds - cancel_t0 > 500 * std.time.ns_per_ms) return error.LiveCancelTooSlow;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
     try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - cancel_t0 < 250 * std.time.ns_per_ms);
@@ -4648,7 +4611,7 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     defer if (conn_ovr) |*c_h| c_h.close();
     const dl_ovr = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (conn_ovr == null) {
-        const dr = cli.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&cli, &ev_buf, dl_ovr);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_ovr)) {
                 switch (ev.op_completed.result) {
@@ -4656,10 +4619,6 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
                     else => return error.ExpectedOverrideConnectSuccess,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_ovr) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
     var s_ovr = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
@@ -4682,7 +4641,7 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     defer if (conn_fb) |*c_h| c_h.close();
     const dl_fb = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (conn_fb == null) {
-        const dr = cli.drainEvents(&ev_buf);
+        const dr = try testDrainWait(&cli, &ev_buf, dl_fb);
         for (ev_buf[0..dr.count]) |ev| {
             if (ev.op_completed.op_id.eql(op_fb)) {
                 switch (ev.op_completed.result) {
@@ -4690,10 +4649,6 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
                     else => return error.ExpectedSecondCandidateFallbackSuccess,
                 }
             }
-        }
-        if (dr.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_fb) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(5), .awake);
         }
     }
     var s_fb = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 2000 });
@@ -4704,7 +4659,9 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
         .identity = try Identity.fromSeed(@splat(0xA7)),
     });
     defer rcli.deinit();
-    try rcli.setHostWaker(null);
+    var rcli_gate = TestWakeGate{ .io = io };
+    try rcli.setHostWaker(.{ .ctx = &rcli_gate, .wake_fn = TestWakeGate.wake });
+    defer rcli.setHostWaker(null) catch {};
 
     const st_r = rcli.state.?;
     const cl_r = try ensureClientEngine(st_r, .ip4);
@@ -4761,7 +4718,7 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
             var buf: [4]endpoint.EndpointEvent = undefined;
             const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
             while (true) {
-                const dr = ep.drainEvents(&buf);
+                const dr = try testDrainWait(ep, &buf, dl);
                 for (buf[0..dr.count]) |ev| {
                     if (ev.op_completed.op_id.eql(op_id)) {
                         return switch (ev.op_completed.result) {
@@ -4775,10 +4732,6 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
                         };
                     }
                 }
-                if (dr.count == 0) {
-                    if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                    try my_io.sleep(.fromMilliseconds(2), .awake);
-                }
             }
         }
     }.wait;
@@ -4788,11 +4741,9 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     try pa_wrong_hint.addDirect(trap_dir4.address, null);
     try pa_wrong_hint.addDirect(trap_dir6.address, null);
     try pa_wrong_hint.setRelayHint(.{ .address = svc_b });
+    const dl_wh = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     const op_wh = while (true) {
-        if (rcli.submitConnectAddress(pa_wrong_hint, alpn, .{ .timeout_ms = 500 })) |id| break id else |err| {
-            if (err != error.Busy) return err;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
+        if (try testRetryBusy(&rcli_gate, &rcli, dl_wh, rcli.submitConnectAddress(pa_wrong_hint, alpn, .{ .timeout_ms = 500 }))) |id| break id;
     };
     try std.testing.expectError(error.NoRoute, awaitAsyncErr(&rcli, io, op_wh));
     try std.testing.expect(try checkUdpTrapEmpty(io, &trap_dir4));
@@ -4802,11 +4753,9 @@ test "M2-1: async submitConnect/submitConnectAddress parity (pre-cancel, overrid
     // 4b. Pure Relay-hint-only PeerAddress with matching `svc_a` -> routes strictly via Relay queue (0 UDP on trap_logical)!
     var pa_pure_relay = PeerAddress.fromPeerId(srv.peerId());
     try pa_pure_relay.setRelayHint(.{ .address = svc_a });
+    const dl_pr = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     const op_pr = while (true) {
-        if (rcli.submitConnectAddress(pa_pure_relay, alpn, .{ .timeout_ms = 120 })) |id| break id else |err| {
-            if (err != error.Busy) return err;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
+        if (try testRetryBusy(&rcli_gate, &rcli, dl_pr, rcli.submitConnectAddress(pa_pure_relay, alpn, .{ .timeout_ms = 120 }))) |id| break id;
     };
     try std.testing.expectError(error.DeadlineExceeded, awaitAsyncErr(&rcli, io, op_pr));
     cl_r.mutex.lockUncancelable(io);
@@ -10300,10 +10249,7 @@ fn testEventRingHasOpLocked(as: *@import("async_api.zig").AsyncState, op_id: end
     var i: usize = 0;
     while (i < as.events.count) : (i += 1) {
         const queued = as.events.buf[(as.events.head + i) % cap];
-        switch (queued.event) {
-            .op_completed => |done| if (done.op_id.eql(op_id)) return true,
-            else => {},
-        }
+        if (queued.event.op_completed.op_id.eql(op_id)) return true;
     }
     return false;
 }
