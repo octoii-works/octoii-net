@@ -776,23 +776,51 @@ test "ephemeral routes isolate interleaved delayed admissions, verify inner-vs-o
 
     // 1. Start A on route 1 FIRST so A enters the blocking admission gate; interleave B on route 2
     //    and Rogue on route 7 while A is paused in admission!
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     var a_done = false;
-    var b_done = false;
-    var rogue_rejected = false;
-    for (0..400) |_| {
+    while (!a_done) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        a_done = cli_a.pumpToRoute(l, r1, io);
         if (!a_done) a_done = cli_a.pumpToRoute(l, r1, io);
-        if (gate.calls.load(.acquire) >= 1) {
-            if (!b_done) b_done = cli_b.pumpToRoute(l, r2, io);
-            if (!rogue_rejected) {
-                _ = cli_rogue.pumpToRoute(l, r_mismatch, io);
-                var ci: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
-                if (c.SSL_get_conn_close_info(cli_rogue.ssl, &ci, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
-                    rogue_rejected = true;
-                }
+        if (a_done) break;
+        try testWaitListenerProgress(io, l, seq_before, dl);
+    }
+    gate.first_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
+    try std.testing.expectEqual(@as(u32, 1), gate.calls.load(.acquire));
+
+    var b_done = false;
+    while (!b_done) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        b_done = cli_b.pumpToRoute(l, r2, io);
+        if (!b_done) b_done = cli_b.pumpToRoute(l, r2, io);
+        if (b_done) break;
+        try testWaitListenerProgress(io, l, seq_before, dl);
+    }
+    var rogue_rejected = false;
+    while (!rogue_rejected) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        _ = cli_rogue.pumpToRoute(l, r_mismatch, io);
+        var ci: c.SSL_CONN_CLOSE_INFO = std.mem.zeroes(c.SSL_CONN_CLOSE_INFO);
+        if (c.SSL_get_conn_close_info(cli_rogue.ssl, &ci, @sizeOf(c.SSL_CONN_CLOSE_INFO)) != 1) {
+            _ = cli_rogue.pumpToRoute(l, r_mismatch, io);
+            if (c.SSL_get_conn_close_info(cli_rogue.ssl, &ci, @sizeOf(c.SSL_CONN_CLOSE_INFO)) == 1) {
+                rogue_rejected = true;
+                break;
             }
+        } else {
+            rogue_rejected = true;
+            break;
         }
-        if (a_done and b_done and rogue_rejected) break;
-        try io.sleep(.fromMilliseconds(3), .awake);
+        try testWaitListenerProgress(io, l, seq_before, dl);
     }
     try std.testing.expect(a_done);
     try std.testing.expect(b_done);
@@ -918,8 +946,10 @@ test "ephemeral routes reclaim garbage and uncompleted handshakes without receiv
 
     // Without ever sending `0x04`, both routes MUST be reclaimed within bounded time!
     var reclaimed = false;
-    for (0..80) |_| {
+    const reclaim_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         const remaining = l.ephemeral_routes.items.len;
         const pending_n = l.pending.items.len;
         l.mutex.unlock(io);
@@ -927,7 +957,7 @@ test "ephemeral routes reclaim garbage and uncompleted handshakes without receiv
             reclaimed = true;
             break;
         }
-        try io.sleep(.fromMilliseconds(15), .awake);
+        try testWaitListenerProgress(io, l, seq_before, reclaim_dl);
     }
     try std.testing.expect(reclaimed);
     const snap = srv_ep.budgetSnapshot();
@@ -1104,70 +1134,106 @@ test "ephemeral liveness reclaims silently vanished established client without F
             }
         }
 
-        fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, respond_probes: bool) bool {
-            const rc = c.SSL_connect(self.ssl);
-            if (rc == 1) self.ensureKeys();
-            _ = c.SSL_handle_events(self.domain);
-            var buf: [2048]u8 = undefined;
-            while (self.pair.drainDatagram(&buf)) |pkt| {
-                const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
-                eng.mutex.lockUncancelable(my_io);
-                if (!route.detached and !route.failed and !route.revoked) {
-                    if (route.liveness.phase == .idle) route.last_activity_ns = now_ns;
-                    _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
-                    eng.cond.broadcast(my_io);
-                    eng.reactor_wake.signal();
+        fn nextEventDeadlineNs(self: *const @This(), now_ns: i96) ?i96 {
+            var next: ?i96 = null;
+            inline for (.{ self.domain, self.ssl }) |ssl_obj| {
+                var tv: c.struct_timeval = undefined;
+                var infinite: c_int = 0;
+                if (c.SSL_get_event_timeout(ssl_obj, &tv, &infinite) != 1) {
+                    const fallback = now_ns + 5 * std.time.ns_per_ms;
+                    next = if (next) |n| @min(n, fallback) else fallback;
+                } else if (infinite == 0) {
+                    const span: i96 = @as(i96, @max(tv.tv_sec, 0)) * std.time.ns_per_s +
+                        @as(i96, @max(tv.tv_usec, 0)) * std.time.ns_per_us;
+                    const dl = now_ns +| span;
+                    next = if (next) |n| @min(n, dl) else dl;
                 }
-                eng.mutex.unlock(my_io);
             }
-            while (true) {
-                var is_ctrl = false;
-                var ctrl_tx: probe.Tx = @splat(0);
-                var timeout_ns: i96 = 0;
-                eng.mutex.lockUncancelable(my_io);
-                const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
-                    is_ctrl = true;
-                    ctrl_tx = route.liveness.tx;
-                    timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
-                    break :blk cp;
-                } else route.popPacket();
-                eng.mutex.unlock(my_io);
-                const p = maybe_p orelse break;
-                const now_send = std.Io.Clock.awake.now(my_io).nanoseconds;
-                if (is_ctrl) {
-                    eng.mutex.lockUncancelable(my_io);
-                    if (now_send >= p.expires) {
-                        route.cancelQueuedLivenessLocked(ctrl_tx);
+            return next;
+        }
+
+        fn pump(self: *@This(), eng: *ListenerEngine, route: *EphemeralRelayRoute, my_io: std.Io, respond_probes: bool) bool {
+            var buf: [2048]u8 = undefined;
+            var handshook = false;
+            var guard: usize = 0;
+            while (guard < 1024) : (guard += 1) {
+                var moved = false;
+                _ = c.SSL_handle_events(self.domain);
+                _ = c.SSL_handle_events(self.ssl);
+                if (!handshook) {
+                    const rc = c.SSL_connect(self.ssl);
+                    if (rc == 1) {
+                        handshook = true;
+                        self.ensureKeys();
                     } else {
-                        route.confirmLivenessSentLocked(ctrl_tx, now_send, timeout_ns);
+                        const ec = c.SSL_get_error(self.ssl, rc);
+                        if (ec != c.SSL_ERROR_WANT_READ and ec != c.SSL_ERROR_WANT_WRITE) return false;
                     }
-                    eng.reactor_wake.signal();
-                    eng.mutex.unlock(my_io);
-                    if (now_send >= p.expires) continue;
                 }
-                const data = p.bytes[0..p.len];
-                if (probe.isProbe(data)) {
-                    if (respond_probes) {
-                        if (self.recv_key) |rk| {
-                            if (probe.verify(data, rk)) |msg| {
-                                if (msg.kind == .request) {
-                                    var reply: [probe.size]u8 = undefined;
-                                    probe.success(&reply, msg.tx, self.send_key.?, self.peer_addr);
-                                    const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
-                                    eng.mutex.lockUncancelable(my_io);
-                                    handleEphemeralProbeLocked(eng, route, &reply, now_ns);
-                                    eng.reactor_wake.signal();
-                                    eng.mutex.unlock(my_io);
-                                    self.probe_replies += 1;
+                while (self.pair.drainDatagram(&buf)) |pkt| {
+                    moved = true;
+                    const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    eng.mutex.lockUncancelable(my_io);
+                    if (!route.detached and !route.failed and !route.revoked) {
+                        if (route.liveness.phase == .idle) route.last_activity_ns = now_ns;
+                        _ = route.dgram_pair.injectDatagram(buf[0..pkt.len], route.logical) catch {};
+                        eng.cond.broadcast(my_io);
+                        eng.reactor_wake.signal();
+                    }
+                    eng.mutex.unlock(my_io);
+                }
+                while (true) {
+                    var is_ctrl = false;
+                    var ctrl_tx: probe.Tx = @splat(0);
+                    var timeout_ns: i96 = 0;
+                    eng.mutex.lockUncancelable(my_io);
+                    const maybe_p: ?path.Packet = if (route.popControlPacket()) |cp| blk: {
+                        is_ctrl = true;
+                        ctrl_tx = route.liveness.tx;
+                        timeout_ns = @as(i96, eng.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms;
+                        break :blk cp;
+                    } else route.popPacket();
+                    eng.mutex.unlock(my_io);
+                    const p = maybe_p orelse break;
+                    moved = true;
+                    const now_send = std.Io.Clock.awake.now(my_io).nanoseconds;
+                    if (is_ctrl) {
+                        eng.mutex.lockUncancelable(my_io);
+                        if (now_send >= p.expires) {
+                            route.cancelQueuedLivenessLocked(ctrl_tx);
+                        } else {
+                            route.confirmLivenessSentLocked(ctrl_tx, now_send, timeout_ns);
+                        }
+                        eng.reactor_wake.signal();
+                        eng.mutex.unlock(my_io);
+                        if (now_send >= p.expires) continue;
+                    }
+                    const data = p.bytes[0..p.len];
+                    if (probe.isProbe(data)) {
+                        if (respond_probes) {
+                            if (self.recv_key) |rk| {
+                                if (probe.verify(data, rk)) |msg| {
+                                    if (msg.kind == .request) {
+                                        var reply: [probe.size]u8 = undefined;
+                                        probe.success(&reply, msg.tx, self.send_key.?, self.peer_addr);
+                                        const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+                                        eng.mutex.lockUncancelable(my_io);
+                                        handleEphemeralProbeLocked(eng, route, &reply, now_ns);
+                                        eng.reactor_wake.signal();
+                                        eng.mutex.unlock(my_io);
+                                        self.probe_replies += 1;
+                                    }
                                 }
                             }
                         }
+                        continue;
                     }
-                    continue;
+                    _ = self.pair.injectDatagram(data, self.peer_addr) catch {};
                 }
-                _ = self.pair.injectDatagram(data, self.peer_addr) catch {};
+                if (handshook) return true;
+                if (!moved) break;
             }
-            return rc == 1;
+            return handshook;
         }
     };
 
@@ -1189,14 +1255,44 @@ test "ephemeral liveness reclaims silently vanished established client without F
     var cli_dead = try LiveClientSim.init(dev_id, srv_peer, alpn, logical);
     defer cli_dead.deinit();
 
+    // Wait for either a listener side effect or the next real OpenSSL client timer deadline.
+    // The standalone client has no Reactor driving its QUIC ACK/timer events, so waiting only
+    // on `l.cond` would miss its own due timer; waking at the exact `SSL_get_event_timeout`
+    // deadline keeps the manual client event-driven with zero fixed sleep or busy polling.
+    const waitProgress = struct {
+        fn call(
+            my_io: std.Io,
+            my_l: *ListenerEngine,
+            seq_before: u64,
+            overall_dl: i96,
+            c1: ?*LiveClientSim,
+            c2: ?*LiveClientSim,
+        ) !void {
+            const now_ns = std.Io.Clock.awake.now(my_io).nanoseconds;
+            var wake_dl = overall_dl;
+            if (c1) |cl| {
+                if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
+            }
+            if (c2) |cl| {
+                if (cl.nextEventDeadlineNs(now_ns)) |dl| wake_dl = @min(wake_dl, dl);
+            }
+            const timed_out = try testWaitListenerProgressUntil(my_io, my_l, seq_before, wake_dl);
+            if (timed_out and std.Io.Clock.awake.now(my_io).nanoseconds >= overall_dl) return error.DeadlineExceeded;
+        }
+    }.call;
+
     // Handshake both clients on route 101 (healthy idle) and route 102 (will silently vanish).
     var idle_ok = false;
     var dead_ok = false;
-    for (0..300) |_| {
+    const hs_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!idle_ok or !dead_ok) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         if (!idle_ok) idle_ok = cli_idle.pump(l, r_idle, io, true);
         if (!dead_ok) dead_ok = cli_dead.pump(l, r_dead, io, true);
         if (idle_ok and dead_ok) break;
-        try io.sleep(.fromMilliseconds(3), .awake);
+        try waitProgress(io, l, seq_before, hs_dl, &cli_idle, &cli_dead);
     }
     try std.testing.expect(idle_ok and dead_ok);
 
@@ -1212,12 +1308,20 @@ test "ephemeral liveness reclaims silently vanished established client without F
     defer c.SSL_free(cli_idle_stream);
     var wrote: usize = 0;
     try std.testing.expectEqual(@as(c_int, 1), c.SSL_write_ex(cli_idle_stream, "hi", 2, &wrote));
-    for (0..50) |_| {
-        _ = cli_idle.pump(l, r_idle, io, true);
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
+    _ = cli_idle.pump(l, r_idle, io, true);
     var srv_idle_stream = try conn_idle.acceptStreamWithOptions(.{ .timeout_ms = 2000 });
     defer srv_idle_stream.close();
+    const hi_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (!try testStreamPendingAtLeast(st, &srv_idle_stream, 2)) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        _ = cli_idle.pump(l, r_idle, io, true);
+        if (try testStreamPendingAtLeast(st, &srv_idle_stream, 2)) break;
+        _ = cli_idle.pump(l, r_idle, io, true);
+        if (try testStreamPendingAtLeast(st, &srv_idle_stream, 2)) break;
+        try waitProgress(io, l, seq_before, hi_dl, &cli_idle, null);
+    }
     var init_buf: [2]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 2), try srv_idle_stream.readWithOptions(&init_buf, .{ .timeout_ms = 1000 }));
     try std.testing.expectEqualStrings("hi", &init_buf);
@@ -1238,9 +1342,16 @@ test "ephemeral liveness reclaims silently vanished established client without F
     var room_held = true;
     defer if (room_held) st.tracker.releasePacket(room);
 
-    for (0..90) |_| {
+    const phase_a_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (cli_idle.probe_replies < 2) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = cli_idle.pump(l, r_idle, io, true);
-        try io.sleep(.fromMilliseconds(5), .awake);
+        if (cli_idle.probe_replies >= 2) break;
+        _ = cli_idle.pump(l, r_idle, io, true);
+        if (cli_idle.probe_replies >= 2) break;
+        try waitProgress(io, l, seq_before, phase_a_dl, &cli_idle, null);
     }
     try std.testing.expect(!conn_idle.isClosed());
     // Pre-reserved control slot enabled live probing even while data budget was 100% saturated!
@@ -1254,8 +1365,10 @@ test "ephemeral liveness reclaims silently vanished established client without F
     // Wait until a control probe is queued, force it expired before draining to WSS, and verify
     // it cleanly returns to `.idle` without closing `conn_idle`.
     var saw_queued = false;
-    for (0..60) |_| {
+    const phase_b_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!saw_queued) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         if (r_idle.liveness.phase == .queued and r_idle.liveness_pending_pkt != null) {
             r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
             l.reactor_wake.signal();
@@ -1264,11 +1377,19 @@ test "ephemeral liveness reclaims silently vanished established client without F
             break;
         }
         l.mutex.unlock(io);
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, phase_b_dl);
     }
     try std.testing.expect(saw_queued);
-    // Let listenerLoop tick and expire the unsent control packet.
-    try io.sleep(.fromMilliseconds(20), .awake);
+    // Wait (bounded, event-driven) until listenerLoop expires the unsent control packet.
+    const expire_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
+    while (true) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        const cleared = (r_idle.liveness_pending_pkt == null and r_idle.liveness.phase != .queued);
+        l.mutex.unlock(io);
+        if (cleared) break;
+        try testWaitListenerProgress(io, l, seq_before, expire_dl);
+    }
     try std.testing.expect(!conn_idle.isClosed());
 
     // Phase C (Actual WSS transmission):
@@ -1279,8 +1400,12 @@ test "ephemeral liveness reclaims silently vanished established client without F
     const replies_before_c = cli_idle.probe_replies;
     var dead_reclaimed = false;
     var injected_forged = false;
-    const wait_start = std.Io.Clock.awake.now(io).nanoseconds;
-    while (std.Io.Clock.awake.now(io).nanoseconds - wait_start < 700 * std.time.ns_per_ms) {
+    const phase_c_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!(injected_forged and dead_reclaimed and cli_idle.probe_replies >= replies_before_c + 2)) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
+        _ = cli_idle.pump(l, r_idle, io, true);
         _ = cli_idle.pump(l, r_idle, io, true);
 
         // Simulate `runRelayLink` writing `r_dead`'s control probe to WSS (without any reply or 0x04).
@@ -1305,7 +1430,8 @@ test "ephemeral liveness reclaims silently vanished established client without F
         if (eph_count == 1 and conn_dead.isClosed()) {
             dead_reclaimed = true;
         }
-        try io.sleep(.fromMilliseconds(5), .awake);
+        if (injected_forged and dead_reclaimed and cli_idle.probe_replies >= replies_before_c + 2) break;
+        try waitProgress(io, l, seq_before, phase_c_dl, &cli_idle, null);
     }
 
     try std.testing.expect(injected_forged);
@@ -1322,14 +1448,24 @@ test "ephemeral liveness reclaims silently vanished established client without F
     try srv_idle_stream.writeAllWithOptions("still-alive", .{ .timeout_ms = 1000 });
     var got_buf: [11]u8 = undefined;
     var got_len: usize = 0;
-    for (0..100) |_| {
+    const tail_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (got_len < got_buf.len) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = cli_idle.pump(l, r_idle, io, true);
         var rbytes: usize = 0;
-        if (c.SSL_read_ex(cli_idle_stream, got_buf[got_len..].ptr, got_buf.len - got_len, &rbytes) == 1) {
+        if (c.SSL_read_ex(cli_idle_stream, got_buf[got_len..].ptr, got_buf.len - got_len, &rbytes) == 1 and rbytes > 0) {
             got_len += rbytes;
             if (got_len == got_buf.len) break;
         }
-        try io.sleep(.fromMilliseconds(3), .awake);
+        _ = cli_idle.pump(l, r_idle, io, true);
+        rbytes = 0;
+        if (c.SSL_read_ex(cli_idle_stream, got_buf[got_len..].ptr, got_buf.len - got_len, &rbytes) == 1 and rbytes > 0) {
+            got_len += rbytes;
+            if (got_len == got_buf.len) break;
+        }
+        try waitProgress(io, l, seq_before, tail_dl, &cli_idle, null);
     }
     try std.testing.expectEqualStrings("still-alive", got_buf[0..got_len]);
 }
@@ -1485,10 +1621,15 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
         }
     }.run;
 
-    for (0..300) |_| {
+    const hs_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!done[0] or !done[1]) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         _ = pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, false);
+        if (!(done[0] and done[1])) _ = pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, false);
         if (done[0] and done[1]) break;
-        try io.sleep(.fromMilliseconds(3), .awake);
+        try testWaitListenerProgress(io, l, seq_before, hs_dl);
     }
     try std.testing.expect(done[0] and done[1]);
 
@@ -1500,8 +1641,10 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
     // Wait until a liveness probe is queued on `r`, record which connection signed it, and close THAT connection!
     var closing_first = true;
     var queued = false;
-    for (0..80) |_| {
+    const queued_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!queued) {
         l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
         if (r.liveness.phase == .queued and r.liveness_pending_pkt != null) {
             closing_first = (r.liveness_conn == conn1.state.?);
             queued = true;
@@ -1509,7 +1652,7 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
             break;
         }
         l.mutex.unlock(io);
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, queued_dl);
     }
     try std.testing.expect(queued);
     try std.testing.expect(st.tracker.snapshot().queued_bytes >= probe.size);
@@ -1534,21 +1677,30 @@ test "ephemeral route with multiple connections keeps survivor alive on close an
 
     // Survivor takes over liveness probes using its OWN TLS keys across multiple intervals!
     var survivor_replies: usize = 0;
-    const surv_start = std.Io.Clock.awake.now(io).nanoseconds;
-    while (std.Io.Clock.awake.now(io).nanoseconds - surv_start < 400 * std.time.ns_per_ms) {
+    const surv_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (survivor_replies == 0) {
+        l.mutex.lockUncancelable(io);
+        const seq_before = l.io_progress_seq;
+        l.mutex.unlock(io);
         survivor_replies += pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, true);
-        try io.sleep(.fromMilliseconds(5), .awake);
+        if (survivor_replies >= 1) break;
+        survivor_replies += pumpBoth(io, l, r, dom, &pair, ssls, &done, &keys_s, &keys_r, logical, true);
+        if (survivor_replies >= 1) break;
+        try testWaitListenerProgress(io, l, seq_before, surv_dl);
     }
     try std.testing.expect(survivor_replies >= 1);
     try std.testing.expect(!survivor.isClosed());
 
     // Finally, wait for a queued control slot and trigger WSS generation loss -> queued_bytes MUST return to 0!
-    for (0..80) |_| {
+    var has_ctrl = false;
+    const ctrl_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (!has_ctrl) {
         l.mutex.lockUncancelable(io);
-        const has_ctrl = (r.liveness_pending_pkt != null);
+        const seq_before = l.io_progress_seq;
+        has_ctrl = (r.liveness_pending_pkt != null);
         l.mutex.unlock(io);
         if (has_ctrl) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
+        try testWaitListenerProgress(io, l, seq_before, ctrl_dl);
     }
     var dummy_session = RelaySession{
         .role = .listener,
@@ -10284,6 +10436,37 @@ fn testWaitEventRingOp(ep: *EndpointState, op_id: endpoint.OpId, timeout_ms: u32
         const timed_out = try as.events.test_push_cond.waitCancelable(ep.io, &as.events.mu, dl, null, null, null, null);
         if (timed_out) return error.DeadlineExceeded;
     }
+}
+
+fn testWaitListenerProgressUntil(io: std.Io, l: *ListenerEngine, seq_before: u64, dl_ns: i96) !bool {
+    l.mutex.lockUncancelable(io);
+    defer l.mutex.unlock(io);
+    while (l.io_progress_seq == seq_before) {
+        const timed_out = try l.cond.waitCancelable(io, &l.mutex, dl_ns, null, null, null, null);
+        if (timed_out) return true;
+    }
+    return false;
+}
+
+fn testWaitListenerProgress(io: std.Io, l: *ListenerEngine, seq_before: u64, dl_ns: i96) !void {
+    if (try testWaitListenerProgressUntil(io, l, seq_before, dl_ns)) return error.DeadlineExceeded;
+}
+
+fn testStreamPendingAtLeast(ep: *EndpointState, stream: *endpoint.Stream, want_bytes: usize) !bool {
+    const stream_mod = @import("stream.zig");
+    const st_stream = stream.state orelse return error.StreamClosed;
+    const CheckPendingCmd = struct {
+        node: cmd.CmdNode = .{ .exec = exec },
+        st: *stream_mod.StreamState,
+        pending: c_int = -1,
+        fn exec(n: *cmd.CmdNode) void {
+            const self: *@This() = @fieldParentPtr("node", n);
+            self.pending = if (self.st.ssl) |ssl| c.SSL_pending(ssl) else -1;
+        }
+    };
+    var chk = CheckPendingCmd{ .st = st_stream };
+    if (!ep.submitReactorCmd(&chk.node)) return error.ReactorStopped;
+    return chk.pending >= @as(c_int, @intCast(want_bytes));
 }
 
 fn testWaitStreamPending(ep: *EndpointState, stream: *endpoint.Stream, want_bytes: usize, timeout_ms: u32) !void {
