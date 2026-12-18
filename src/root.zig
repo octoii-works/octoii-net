@@ -70,6 +70,7 @@ pub const RelayInviteOpened = endpoint.RelayInviteOpened;
 pub const AsyncRelayOpOptions = endpoint.AsyncRelayOpOptions;
 pub const ReconnectPolicy = @import("routing/recovery.zig").Policy;
 pub const RelayRole = relay_client.Role;
+pub const RelayBackend = relay_client.Backend;
 pub const RelayConfig = relay_client.Config;
 pub const RelayBinding = endpoint.RelayBinding;
 pub const RelayPeer = endpoint.RelayPeer;
@@ -98,6 +99,7 @@ test {
     _ = @import("transport/net_if.zig");
     _ = @import("transport/ws.zig");
     _ = @import("transport/relay_control.zig");
+    _ = @import("transport/cloudflare_auth.zig");
     _ = @import("transport/relay_client.zig");
     _ = @import("routing/path.zig");
     _ = @import("routing/path_policy.zig");

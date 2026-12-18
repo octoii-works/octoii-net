@@ -3348,6 +3348,7 @@ pub fn submitAttachRelayHost(ep: *EndpointState, config: relay.Config) !OpId {
     if (relay_cfg.role) |r| {
         if (r != .listener) return error.InvalidConfig;
     }
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .listener;
     try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
     if (relay_cfg.reconnect) |policy| try policy.validate();
@@ -3390,6 +3391,7 @@ pub fn submitAttachRelayDialer(ep: *EndpointState, config: relay.Config, target:
     if (relay_cfg.role) |r| {
         if (r != .dialer) return error.InvalidConfig;
     }
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .dialer;
     try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
     if (relay_cfg.reconnect) |policy| try policy.validate();
@@ -3542,6 +3544,7 @@ pub fn submitAttachRelayDialerInvite(
     }
     if (relay_cfg.reconnect != null) return error.InvalidConfig;
     if (relay_control.isAllZero32(claim_secret)) return error.InvalidConfig;
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .dialer;
     try path_policy.checkRelayAttach(ep.path_policy, false, false, false);
     if (target.eql(ep.id.peerId())) return error.InvalidRoute;

@@ -46,6 +46,7 @@ pub fn attachRelay(st: *EndpointState, config: relay.Config, binding: RelayBindi
     if (!st.beginOp()) return error.EndpointClosed;
     defer st.endOp();
     var relay_cfg = config;
+    if (relay_cfg.backend == .cloudflare) return error.UnsupportedCapability;
     const expected_role: relay.Role = switch (binding.role) {
         .listener => .listener,
         .dialer => .dialer,
@@ -203,6 +204,7 @@ pub fn attachRelayPeers(st: *EndpointState, config: relay.Config, peers: []const
     defer st.endOp();
 
     var relay_cfg = config;
+    if (relay_cfg.backend == .cloudflare) return error.UnsupportedCapability;
     if (relay_cfg.role) |r| {
         if (r != .listener) return error.InvalidConfig;
     }
@@ -2762,6 +2764,21 @@ pub fn stepRelayIngressOnReactor(
         }
     }
 
+    // Emit at most one coalesced Cloudflare `0x83` flow-control credit receipt for the
+    // `0x03 DELIVER` payload bytes consumed in this turn (strictly non-blocking, single-slot,
+    // only queued when TX is otherwise drained so probe flush offsets stay exact).
+    if (client.cfNeedsCreditFlush()) {
+        const progressed = client.flushTxNonBlock() catch |err| {
+            out.did_work = true;
+            out.next_deadline_ns = handleRelayLinkFailureOnReactor(ep, session, err, now_ns);
+            return out;
+        };
+        if (progressed) {
+            out.did_work = true;
+            session.tx_stall_deadline_ns = 0;
+        }
+    }
+
     // `stepRecvNonBlock` may flush pending ciphertext while servicing RX; reconcile any
     // liveness probe whose tail byte just completed local TCP delivery.
     if (reconcilePendingLivenessFlushes(ep, session, client, &out.next_deadline_ns)) {
@@ -3180,6 +3197,7 @@ pub fn attachRelayHost(st: *EndpointState, config: relay.Config) !void {
     if (relay_cfg.role) |r| {
         if (r != .listener) return error.InvalidConfig;
     }
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .listener;
     var registration = RelayRegistration{ .config = relay_cfg };
     try startManagedHostSession(st, relay_cfg, &registration);
@@ -3366,6 +3384,7 @@ pub fn attachRelayDialer(st: *EndpointState, config: relay.Config, target: PeerI
     if (relay_cfg.role) |r| {
         if (r != .dialer) return error.InvalidConfig;
     }
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .dialer;
     const start_rev_seq: u64 = blk: {
         st.mutex.lockUncancelable(st.io);
@@ -3404,6 +3423,7 @@ pub fn attachRelayDialerInvite(
     }
     if (relay_cfg.reconnect != null) return error.InvalidConfig;
     if (relay_control.isAllZero32(claim_secret)) return error.InvalidConfig;
+    if (relay_cfg.backend == .cloudflare) try relay.validateBackendConfig(relay_cfg);
     relay_cfg.role = .dialer;
     const start_rev_seq: u64 = blk: {
         st.mutex.lockUncancelable(st.io);

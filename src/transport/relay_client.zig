@@ -5,6 +5,7 @@ const openssl = @import("openssl.zig");
 const net_if = @import("net_if.zig");
 const ws = @import("ws.zig");
 const relay_control = @import("relay_control.zig");
+const cloudflare_auth = @import("cloudflare_auth.zig");
 const wake = @import("../runtime/wake.zig");
 const c = openssl.c;
 
@@ -12,6 +13,14 @@ const PeerId = identity.PeerId;
 const CertBundle = openssl.CertBundle;
 
 pub const Role = ws.Role;
+
+/// Relay service wire backend.
+/// - `.standalone` (default): standard RFC-0004 Go standalone `octoii-relay` (`mTLS` + `octoii-relay.v1` / `octoii-relay-control.v1`).
+/// - `.cloudflare`: experimental 0.6.1 Cloudflare Durable Objects Relay backend (managed F1/F2 only, fixed `/v1/hosts/<targetHex>/relay` URL, post-101 Ed25519 `0x81`/`0x82`/`0x84` auth, `0x83` credit).
+pub const Backend = enum {
+    standalone,
+    cloudflare,
+};
 
 pub const Config = struct {
     address: std.Io.net.IpAddress,
@@ -26,7 +35,23 @@ pub const Config = struct {
     /// `RelayBinding.role` when omitted, and `Endpoint.attachRelayPeers` defaults
     /// it to `.listener`.
     role: ?Role = null,
+    /// Relay backend protocol profile. Defaults to `.standalone` (Go standalone unchanged).
+    backend: Backend = .standalone,
 };
+
+/// Validate backend-specific configuration invariants before allocating session state or
+/// opening sockets.
+pub fn validateBackendConfig(config: Config) ws.WsError!void {
+    if (config.timeout_ms == 0) return error.InvalidConfig;
+    try ws.validateHost(config.server_name);
+    switch (config.backend) {
+        .standalone => try ws.validatePath(config.path),
+        .cloudflare => {
+            try cloudflare_auth.validateConfigPath(config.path);
+            if (config.address.getPort() == 0) return error.InvalidConfig;
+        },
+    }
+}
 
 pub const Event = union(enum) {
     packet: struct {
@@ -131,9 +156,16 @@ pub const Client = struct {
     io: std.Io,
     io_timeout_ms: u32,
     role: Role,
+    backend: Backend = .standalone,
     mode: OpenMode = .{ .static = {} },
     assigned_route_id: u64 = 0,
     control_hello: ?relay_control.Hello = null,
+    /// Cumulative `0x03 DELIVER` payload bytes consumed on this connection (excluding the
+    /// 41-byte `0x03 || src_peer(32) || src_route_id(8)` header). Used ONLY in `.cloudflare`
+    /// backend mode to emit coalesced single-slot `0x83` flow-control credit receipts.
+    cf_consumed_payload_bytes: u64 = 0,
+    /// Cumulative `0x03 DELIVER` payload byte watermark already queued in a `0x83` frame.
+    cf_acked_payload_bytes: u64 = 0,
     closing: ?*const std.atomic.Value(bool),
     /// Handshake-only per-attempt cancel flag (always cleared to `null` before returning `Client`).
     attempt_cancel: ?*const std.atomic.Value(bool) = null,
@@ -228,14 +260,30 @@ pub const Client = struct {
         if (closing) |stop| if (stop.load(.acquire)) return error.Canceled;
         if (attempt_cancel) |ac| if (ac.load(.acquire)) return error.Canceled;
         if (config.timeout_ms == 0) return error.InvalidConfig;
+        if (config.backend == .cloudflare and mode == .static) {
+            return error.UnsupportedCapability;
+        }
         const role: Role = switch (mode) {
             .static => config.role orelse return error.InvalidConfig,
             .managed_listener => .listener,
             .scoped_dialer, .invite_dialer => .dialer,
             .control => .listener,
         };
-        try ws.validateHost(config.server_name);
-        try ws.validatePath(config.path);
+        try validateBackendConfig(config);
+
+        var cf_path_buf: [cloudflare_auth.host_path_bytes]u8 = undefined;
+        var cf_target_host: ?PeerId = null;
+        const effective_path: []const u8 = if (config.backend == .cloudflare) blk: {
+            const th: PeerId = switch (mode) {
+                .control, .managed_listener => try cloudflare_auth.extractRawPublicKey(bundle),
+                .scoped_dialer => |target| target,
+                .invite_dialer => |ic| ic.target,
+                .static => return error.UnsupportedCapability,
+            };
+            cf_target_host = th;
+            break :blk cloudflare_auth.formatHostPath(&cf_path_buf, th);
+        } else config.path;
+        try ws.validatePath(effective_path);
         io.checkCancel() catch return error.Canceled;
 
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
@@ -287,6 +335,7 @@ pub const Client = struct {
             .io_timeout_ms = config.timeout_ms,
             .bound_ifindex = bound_ifindex,
             .role = role,
+            .backend = config.backend,
             .mode = mode,
             .closing = closing,
             .attempt_cancel = attempt_cancel,
@@ -297,12 +346,31 @@ pub const Client = struct {
             .wbio = wbio,
             .parser = ws.Parser.init(),
         };
+        // Wipe single-use invite claim secret and binding nonce from Client memory on both
+        // success and handshake error so secrets never outlive the handshake.
+        defer switch (self.mode) {
+            .invite_dialer => |*id| std.crypto.secureZero(u8, &id.claim_secret),
+            .managed_listener => |*bn| std.crypto.secureZero(u8, bn),
+            else => {},
+        };
 
-        // 1. Drive TLS 1.3 mTLS handshake to completion.
+        // 1. Drive TLS 1.3 handshake to completion (with strict server_name + CA verification).
         try self.driveTlsHandshake(deadline_ns);
 
         // 2. Perform strict RFC 6455 HTTP/1.1 WebSocket upgrade (explicit capability check).
-        try self.performWsUpgrade(config.path, config.server_name, config.address.getPort(), deadline_ns);
+        try self.performWsUpgrade(effective_path, config.server_name, config.address.getPort(), deadline_ns);
+
+        // 2b. Optional Cloudflare DO post-101 per-socket Ed25519 application auth (`0x81`/`0x82`).
+        if (config.backend == .cloudflare) {
+            try self.performCloudflareAuth(
+                bundle,
+                effective_path,
+                config.server_name,
+                config.address.getPort(),
+                cf_target_host.?,
+                deadline_ns,
+            );
+        }
 
         // 3. Complete initial protocol handshake (`0x10 CTRL_HELLO` or `0x01 REGISTERED`).
         switch (mode) {
@@ -310,11 +378,6 @@ pub const Client = struct {
             .static, .managed_listener, .scoped_dialer, .invite_dialer => try self.waitForRegistration(deadline_ns),
         }
 
-        // Wipe single-use invite claim secret from Client memory immediately once handshake completes.
-        switch (self.mode) {
-            .invite_dialer => |*id| std.crypto.secureZero(u8, &id.claim_secret),
-            else => {},
-        }
         self.attempt_cancel = null;
         return self;
     }
@@ -331,7 +394,7 @@ pub const Client = struct {
         attempt_cancel: ?*const std.atomic.Value(bool),
         required_interface: ?[]const u8,
     ) !ManagedHostPair {
-        if (config.timeout_ms == 0) return error.InvalidConfig;
+        try validateBackendConfig(config);
         const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
         const deadline_ns = now_ns + @as(i96, config.timeout_ms) * std.time.ns_per_ms;
 
@@ -347,7 +410,11 @@ pub const Client = struct {
             deadline_ns,
         );
         errdefer ctrl.close();
-        const hello = ctrl.control_hello orelse return error.ProtocolError;
+        var hello = ctrl.control_hello orelse return error.ProtocolError;
+        defer std.crypto.secureZero(u8, &hello.binding_nonce);
+        if (ctrl.control_hello) |*ch| {
+            std.crypto.secureZero(u8, &ch.binding_nonce);
+        }
 
         const data = try openWithModeCancelablePinned(
             allocator,
@@ -449,9 +516,19 @@ pub const Client = struct {
         return self.tx_tcp_bytes_sent;
     }
 
-    /// True while staged ciphertext, OpenSSL `wbio` bytes, or a deferred Pong await TCP write.
+    /// True when `.cloudflare` mode has unacknowledged `0x03 DELIVER` payload bytes waiting
+    /// to be emitted in a single coalesced `0x83` credit receipt frame.
+    pub fn cfNeedsCreditFlush(self: *const Client) bool {
+        return self.backend == .cloudflare and self.cf_consumed_payload_bytes > self.cf_acked_payload_bytes;
+    }
+
+    /// True while staged ciphertext, OpenSSL `wbio` bytes, a deferred Pong, or a coalesced
+    /// Cloudflare `0x83` credit receipt await TCP write.
     pub fn wantsWrite(self: *const Client) bool {
-        return self.tx_out_off < self.tx_out_len or c.BIO_ctrl_pending(self.wbio) > 0 or self.pending_pong_len != null;
+        return self.tx_out_off < self.tx_out_len or
+            c.BIO_ctrl_pending(self.wbio) > 0 or
+            self.pending_pong_len != null or
+            self.cfNeedsCreditFlush();
     }
 
     /// False while RX is paused on TCP TX backpressure (`WANT_WRITE`), so the Reactor
@@ -500,8 +577,9 @@ pub const Client = struct {
     }
 
     /// Flush staged ciphertext, OpenSSL `wbio`, and any backpressure-deferred Pong via
-    /// non-blocking TCP sends. Returns `true` if at least 1 byte was accepted by TCP.
-    pub fn flushTxNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
+    /// non-blocking TCP sends WITHOUT emitting a new Cloudflare `0x83` credit frame
+    /// (used inside `stepNextItemNonBlock` so multi-frame RX turns coalesce into one `0x83`).
+    fn flushTxCoreNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
         var progressed = try self.flushTxBytesNonBlock();
         if (self.pending_pong_len) |plen| {
             const needed = 14 + @as(usize, plen) + 64;
@@ -521,6 +599,31 @@ pub const Client = struct {
         }
         if (progressed and self.rx_blocked == .want_write and self.pending_pong_len == null) {
             self.rx_blocked = .none;
+        }
+        return progressed;
+    }
+
+    /// Flush staged ciphertext, OpenSSL `wbio`, any backpressure-deferred Pong, and (only
+    /// when TX is otherwise drained so probe flush offsets and `wbio` bounds stay exact)
+    /// at most one coalesced Cloudflare `0x83` credit receipt via non-blocking TCP sends.
+    /// Returns `true` if at least 1 byte was accepted by TCP.
+    pub fn flushTxNonBlock(self: *Client) error{ ConnectionLost, Canceled }!bool {
+        var progressed = try self.flushTxCoreNonBlock();
+        if (self.pending_pong_len == null and self.cfNeedsCreditFlush() and self.txPendingBytes() == 0) {
+            var payload: [cloudflare_auth.deliver_credit_frame_bytes]u8 = undefined;
+            const credit = self.cf_consumed_payload_bytes;
+            _ = cloudflare_auth.encodeDeliverCredit(&payload, credit);
+            var mask: [4]u8 = undefined;
+            self.io.random(&mask);
+            var ws_buf: [14 + cloudflare_auth.deliver_credit_frame_bytes]u8 = undefined;
+            const frame = ws.encodeClientFrame(&ws_buf, ws.opcode_binary, &payload, mask) catch return error.ConnectionLost;
+            if (self.tlsWriteNonBlock(frame)) |_| {
+                self.cf_acked_payload_bytes = credit;
+                if (try self.flushTxBytesNonBlock()) progressed = true;
+            } else |err| switch (err) {
+                error.WouldBlock => {},
+                else => return error.ConnectionLost,
+            }
         }
         return progressed;
     }
@@ -577,14 +680,14 @@ pub const Client = struct {
         try self.checkCanceled();
 
         if (self.pending_pong_len != null) {
-            _ = try self.flushTxNonBlock();
+            _ = try self.flushTxCoreNonBlock();
             if (self.pending_pong_len != null) {
                 self.rx_blocked = .want_write;
                 return .need_more;
             }
         }
         if (self.rx_blocked == .want_write) {
-            _ = try self.flushTxNonBlock();
+            _ = try self.flushTxCoreNonBlock();
             if (self.rx_blocked == .want_write) return .need_more;
         }
         if (sock_readable) {
@@ -635,14 +738,14 @@ pub const Client = struct {
             const rc = c.SSL_read_ex(self.ssl, dst.ptr, dst.len, &read_bytes);
             if (rc == 1 and read_bytes > 0) {
                 self.parser.advanceWrite(read_bytes);
-                _ = try self.flushTxNonBlock();
+                _ = try self.flushTxCoreNonBlock();
                 continue;
             }
 
             const err_code = c.SSL_get_error(self.ssl, rc);
             if (err_code == c.SSL_ERROR_ZERO_RETURN) return error.RelayClosed;
             if (err_code == c.SSL_ERROR_WANT_WRITE) {
-                if (try self.flushTxNonBlock()) continue;
+                if (try self.flushTxCoreNonBlock()) continue;
                 self.rx_blocked = .want_write;
                 return .need_more;
             }
@@ -651,7 +754,7 @@ pub const Client = struct {
                 return error.ConnectionLost;
             }
 
-            _ = try self.flushTxNonBlock();
+            _ = try self.flushTxCoreNonBlock();
 
             if (sock_readable and net_reads < max_rx_net_reads_per_step) {
                 net_reads += 1;
@@ -674,7 +777,12 @@ pub const Client = struct {
     /// Single non-blocking Reactor RX step for `octoii-relay-control.v1`.
     pub fn stepControlRecvNonBlock(self: *Client, sock_readable: bool) !StepControlRecvOutcome {
         return switch (try self.stepNextItemNonBlock(sock_readable)) {
-            .binary_message => |msg| .{ .frame = relay_control.decodeServerFrame(msg) catch return error.ProtocolError },
+            .binary_message => |msg| blk: {
+                if (self.backend == .cloudflare and msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                    return cloudflare_auth.decodeAndMapRegError(msg);
+                }
+                break :blk .{ .frame = relay_control.decodeServerFrame(msg) catch return error.ProtocolError };
+            },
             .pong => .pong,
             .control => .control,
             .need_more => .need_more,
@@ -689,9 +797,17 @@ pub const Client = struct {
     pub fn stepRecvNonBlock(self: *Client, sock_readable: bool) !StepRecvOutcome {
         return switch (try self.stepNextItemNonBlock(sock_readable)) {
             .binary_message => |msg| blk: {
+                if (self.backend == .cloudflare and msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                    return cloudflare_auth.decodeAndMapRegError(msg);
+                }
                 const rf = try ws.decodeRelayMessage(msg);
                 break :blk .{ .event = switch (rf) {
-                    .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
+                    .packet => |pkt| p: {
+                        if (self.backend == .cloudflare) {
+                            self.cf_consumed_payload_bytes +|= pkt.data.len;
+                        }
+                        break :p .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } };
+                    },
                     .unavailable => |u| if (u.route_id == 0)
                         .{ .unavailable = u.peer }
                     else
@@ -731,9 +847,18 @@ pub const Client = struct {
         while (true) {
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
+                    if (self.backend == .cloudflare and msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                        return cloudflare_auth.decodeAndMapRegError(msg);
+                    }
                     const rf = try ws.decodeRelayMessage(msg);
                     return .{ .event = switch (rf) {
-                        .packet => |pkt| .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } },
+                        .packet => |pkt| blk: {
+                            if (self.backend == .cloudflare) {
+                                self.cf_consumed_payload_bytes +|= pkt.data.len;
+                                try self.flushCfCreditSync();
+                            }
+                            break :blk .{ .packet = .{ .peer = pkt.peer, .route_id = pkt.route_id, .data = pkt.data } };
+                        },
                         .unavailable => |u| if (u.route_id == 0)
                             .{ .unavailable = u.peer }
                         else
@@ -986,6 +1111,24 @@ pub const Client = struct {
         try self.tlsWriteAll(frame, deadline_ns);
     }
 
+    fn flushCfCreditSync(self: *Client) !void {
+        if (!self.cfNeedsCreditFlush()) return;
+        const credit = self.cf_consumed_payload_bytes;
+        var payload: [cloudflare_auth.deliver_credit_frame_bytes]u8 = undefined;
+        _ = cloudflare_auth.encodeDeliverCredit(&payload, credit);
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        var ws_buf: [14 + cloudflare_auth.deliver_credit_frame_bytes]u8 = undefined;
+        const frame = try ws.encodeClientFrame(&ws_buf, ws.opcode_binary, &payload, mask);
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds +
+            @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
+        self.tlsWriteAll(frame, deadline_ns) catch |err| switch (err) {
+            error.DeadlineExceeded => return error.ConnectionLost,
+            else => return err,
+        };
+        self.cf_acked_payload_bytes = credit;
+    }
+
     fn driveTlsHandshake(self: *Client, deadline_ns: i96) !void {
         while (true) {
             try self.checkCanceled();
@@ -1023,7 +1166,7 @@ pub const Client = struct {
         const expected_accept = ws.computeAcceptKey(&ws_key);
 
         var req_buf: [4096]u8 = undefined;
-        defer if (self.mode == .invite_dialer) std.crypto.secureZero(u8, &req_buf);
+        defer if (self.mode == .invite_dialer or self.mode == .managed_listener) std.crypto.secureZero(u8, &req_buf);
         const req_bytes = switch (self.mode) {
             .control => try relay_control.formatControlUpgradeRequest(&req_buf, path, host, port, &ws_key),
             .static => try ws.formatUpgradeRequest(&req_buf, path, host, port, &ws_key, self.role),
@@ -1056,11 +1199,94 @@ pub const Client = struct {
             .invite_dialer => |ic| try ws.validateUpgradeResponseWithOptions(resp_buf[0..header_end], &expected_accept, true, ic.target),
         }
 
-        // Preserve any WebSocket bytes (such as 0x01 or 0x10) coalesced into the same TLS record.
+        // Preserve any WebSocket bytes (such as 0x01, 0x10, or Cloudflare 0x81) coalesced into the same TLS record.
         const trailing = resp_buf[header_end + 4 .. resp_len];
         if (trailing.len > 0) {
             self.parser.feed(trailing) catch return error.ProtocolError;
         }
+    }
+
+    fn performCloudflareAuth(
+        self: *Client,
+        bundle: *const CertBundle,
+        effective_path: []const u8,
+        server_name: []const u8,
+        port: u16,
+        target_host: PeerId,
+        deadline_ns: i96,
+    ) !void {
+        const challenge = blk: while (true) {
+            try self.checkCanceled();
+            if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline_ns) {
+                return error.DeadlineExceeded;
+            }
+            switch (try self.parser.nextItem()) {
+                .binary_message => |msg| {
+                    if (msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                        return cloudflare_auth.decodeAndMapRegError(msg);
+                    }
+                    break :blk try cloudflare_auth.decodeAuthChallenge(msg);
+                },
+                .ping => |ping_payload| {
+                    var payload_copy: [125]u8 = undefined;
+                    @memcpy(payload_copy[0..ping_payload.len], ping_payload);
+                    try self.sendControl(ws.opcode_pong, payload_copy[0..ping_payload.len]);
+                    continue;
+                },
+                .pong => continue,
+                .close => return error.RelayClosed,
+                .need_more => {},
+            }
+
+            const dst = self.parser.writableSlice();
+            if (dst.len == 0) return error.ProtocolError;
+            const n = try self.tlsReadSome(dst, deadline_ns);
+            if (n == 0) return error.RelayClosed;
+            self.parser.advanceWrite(n);
+        };
+
+        const now_unix_ns = std.Io.Clock.real.now(self.io).nanoseconds;
+        if (now_unix_ns < 0) return error.ProtocolError;
+        const now_unix_ms: u64 = @intCast(@divFloor(now_unix_ns, std.time.ns_per_ms));
+        if (now_unix_ms >= challenge.deadline_ms) {
+            return error.DeadlineExceeded;
+        }
+
+        const cf_role: cloudflare_auth.Role = switch (self.mode) {
+            .managed_listener => .managed_listener,
+            .scoped_dialer => .scoped_dialer,
+            .control => .control,
+            .invite_dialer => .invite_dialer,
+            .static => return error.UnsupportedCapability,
+        };
+
+        var context: [32]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &context);
+        switch (self.mode) {
+            .managed_listener => |bind_nonce| context = bind_nonce,
+            .invite_dialer => |ic| context = relay_control.hashInviteClaimSecret(ic.claim_secret),
+            .scoped_dialer, .control => {},
+            .static => return error.UnsupportedCapability,
+        }
+
+        var proof = try cloudflare_auth.signAuthProof(bundle, .{
+            .path = effective_path,
+            .server_name = server_name,
+            .port = port,
+            .role = cf_role,
+            .target_host = target_host,
+            .challenge = challenge.challenge,
+            .deadline_ms = challenge.deadline_ms,
+            .context = context,
+        });
+        defer std.crypto.secureZero(u8, &proof);
+
+        var mask: [4]u8 = undefined;
+        self.io.random(&mask);
+        var ws_buf: [14 + cloudflare_auth.auth_proof_frame_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ws_buf);
+        const frame = try ws.encodeClientFrame(&ws_buf, ws.opcode_binary, &proof, mask);
+        try self.tlsWriteAll(frame, deadline_ns);
     }
 
     fn waitForControlHello(self: *Client, deadline_ns: i96) !void {
@@ -1090,6 +1316,9 @@ pub const Client = struct {
 
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
+                    if (self.backend == .cloudflare and msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                        return cloudflare_auth.decodeAndMapRegError(msg);
+                    }
                     return relay_control.decodeServerFrame(msg) catch return error.ProtocolError;
                 },
                 .ping => |ping_payload| {
@@ -1119,6 +1348,9 @@ pub const Client = struct {
 
             switch (try self.parser.nextItem()) {
                 .binary_message => |msg| {
+                    if (self.backend == .cloudflare and msg.len > 0 and msg[0] == cloudflare_auth.frame_reg_error) {
+                        return cloudflare_auth.decodeAndMapRegError(msg);
+                    }
                     const rf = try ws.decodeRelayMessage(msg);
                     switch (rf) {
                         .registered => |rid| {
