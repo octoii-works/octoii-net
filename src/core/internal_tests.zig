@@ -1371,13 +1371,15 @@ test "ephemeral liveness reclaims silently vanished established client without F
 
     // Phase B (Queued-in-memory expiry BEFORE WSS write):
     // Wait until a control probe is queued, force it expired before draining to WSS, and verify
-    // it cleanly returns to `.idle` without closing `conn_idle`.
+    // the next probe replaces it without starting a remote timeout or closing `conn_idle`.
+    var expired_tx: probe.Tx = undefined;
     var saw_queued = false;
     const phase_b_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_queued) {
         l.mutex.lockUncancelable(io);
         const seq_before = l.io_progress_seq;
         if (r_idle.liveness.phase == .queued and r_idle.liveness_pending_pkt != null) {
+            expired_tx = r_idle.liveness.tx;
             r_idle.liveness_pending_pkt.?.expires = std.Io.Clock.awake.now(io).nanoseconds - 1;
             l.reactor_wake.signal();
             saw_queued = true;
@@ -1388,14 +1390,26 @@ test "ephemeral liveness reclaims silently vanished established client without F
         try testWaitListenerProgress(io, l, seq_before, phase_b_dl);
     }
     try std.testing.expect(saw_queued);
-    // Wait (bounded, event-driven) until listenerLoop expires the unsent control packet.
+    // The Reactor can immediately requeue after expiry, so .idle is not a stable
+    // observation. Wait for a distinct authenticated request and try a late
+    // send confirmation for the expired one before allowing the client to pump.
     const expire_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
     while (true) {
         l.mutex.lockUncancelable(io);
         const seq_before = l.io_progress_seq;
-        const cleared = (r_idle.liveness_pending_pkt == null and r_idle.liveness.phase != .queued);
+        if (r_idle.liveness_pending_pkt) |pkt| {
+            if (!std.mem.eql(u8, &expired_tx, &r_idle.liveness.tx)) {
+                defer l.mutex.unlock(io);
+                const replacement = probe.verify(pkt.bytes[0..pkt.len], cli_idle.recv_key.?) orelse return error.InvalidProbe;
+                try std.testing.expect(replacement.kind == .request);
+                try std.testing.expectEqual(r_idle.liveness.tx, replacement.tx);
+                r_idle.confirmLivenessSentLocked(expired_tx, std.Io.Clock.awake.now(io).nanoseconds, @as(i96, l.ephemeral_liveness_timeout_ms) * std.time.ns_per_ms);
+                try std.testing.expectEqual(.queued, r_idle.liveness.phase);
+                try std.testing.expectEqual(@as(i96, 0), r_idle.liveness.deadline_ns);
+                break;
+            }
+        }
         l.mutex.unlock(io);
-        if (cleared) break;
         try testWaitListenerProgress(io, l, seq_before, expire_dl);
     }
     try std.testing.expect(!conn_idle.isClosed());
@@ -6733,11 +6747,11 @@ fn runPhaseCTest(io: std.Io, alloc: std.mem.Allocator, fault: PhaseCFault) !void
     const p1_dl = std.Io.Clock.awake.now(io).nanoseconds + 300 * std.time.ns_per_ms;
     const l_a = ep_a.state.?.listener.?;
     while (true) {
-        if (endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).relay_link.udp_rx_wakes > r1_before.udp_rx_wakes) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= p1_dl) return error.DeadlineExceeded;
         l_a.mutex.lockUncancelable(io);
         const seq_before = l_a.io_progress_seq;
         l_a.mutex.unlock(io);
+        if (endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).relay_link.udp_rx_wakes > r1_before.udp_rx_wakes) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= p1_dl) return error.DeadlineExceeded;
         try testWaitListenerProgress(io, l_a, seq_before, p1_dl);
     }
     const d1_after = endpoint.unstable_diagnostics.scheduleSnapshot(&ep_a).reactor;
@@ -6779,6 +6793,8 @@ fn runPhaseCTest(io: std.Io, alloc: std.mem.Allocator, fault: PhaseCFault) !void
     try std.testing.expectEqualStrings("init", &init_buf);
 
     const RelayClientSnap = struct {
+        fd: std.Io.net.Socket.Handle = undefined,
+        sent: u64 = 0,
         has_client: bool = false,
         wants_write: bool = false,
         wants_read: bool = true,
@@ -6802,6 +6818,8 @@ fn runPhaseCTest(io: std.Io, alloc: std.mem.Allocator, fault: PhaseCFault) !void
                     }
                     self.out = .{
                         .has_client = true,
+                        .fd = rc.socketHandle(),
+                        .sent = rc.txTcpBytesSent(),
                         .wants_write = rc.wantsWrite(),
                         .wants_read = rc.wantsRead(),
                         .has_buffered = rc.hasBufferedInput(),
@@ -6828,21 +6846,30 @@ fn runPhaseCTest(io: std.Io, alloc: std.mem.Allocator, fault: PhaseCFault) !void
     const cl_a = rs_a.client.?;
     var payload_fill: [2048]u8 = @splat(0xEF);
     const fill_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
-    var steady_stalls: usize = 0;
-    while (steady_stalls < 12) {
+    var capacity = try wake.WakeSignal.init();
+    defer capacity.deinit();
+    while (true) {
         const snap = inspectRelayClient(st_a, false);
         if (std.Io.Clock.awake.now(io).nanoseconds >= fill_dl) return error.DeadlineExceeded;
         try std.testing.expect(snap.has_client);
         if (!snap.wants_write) {
-            steady_stalls = 0;
             cl_a.mutex.lockUncancelable(io);
             for (0..24) |_| cr_a.enqueue(io, &payload_fill);
             cl_a.mutex.unlock(io);
             st_a.reactor_wake.signal();
-        } else {
-            steady_stalls += 1;
+            try testReactorFullTurnBarrier(st_a);
+            continue;
         }
-        try testReactorFullTurnBarrier(st_a);
+        // A burst of Reactor commands can finish before the next TCP ACK.
+        // Establish sustained backpressure over the original 120 ms window.
+        // A competing writer may drain readiness, so also check the byte counter.
+        const quiet_end = std.Io.Clock.awake.now(io).nanoseconds + 120 * std.time.ns_per_ms;
+        if (quiet_end > fill_dl) return error.DeadlineExceeded;
+        const ready = capacity.waitMulti(io, &.{.{ .fd = snap.fd, .want_read = false, .want_write = true }}, quiet_end);
+        if (ready.hasError(0)) return error.RelayClosed;
+        const after = inspectRelayClient(st_a, false);
+        try std.testing.expect(after.has_client);
+        if (ready.timed_out and after.wants_write and after.sent == snap.sent) break;
     }
     try std.testing.expect(inspectRelayClient(st_a, false).tx_pending <= relay_client.Client.max_tx_pending_bytes);
 
