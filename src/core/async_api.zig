@@ -328,9 +328,8 @@ pub const AsyncState = struct {
     attach_done_head: usize = 0,
     attach_done_count: usize = 0,
 
-    /// Reactor-private flag indicating one or more `.direct_probe` ops in `ops[0..normal_cap]`
-    /// have queued settlements waiting to be flushed via `finishOpOnReactor` outside engine locks.
-    pending_probe_settlements_dirty: bool = false,
+    /// Only the Reactor touches this set. Never scan host-owned slots on completion.
+    pending_probes: std.StaticBitSet(async_ops.max_async_ops_default) = .empty,
 
     /// Intrusive lock-free Treiber stacks handed off from host `drainEvents` (scrubbed
     /// handles and final `ConnectionState` reference drops) to the single-writer Reactor.
@@ -1113,6 +1112,15 @@ pub fn drainEvents(ep: *EndpointState, out: []EndpointEvent) DrainResult {
                 if (!cs.tryReleaseNonLast()) {
                     as.pushDeferredReleaseConn(cs);
                     wake_reactor = true;
+                }
+            }
+            // An unclaimed result can outlive a network change. Preserve the
+            // evidence generation, but never present stale RTT or health as current.
+            if (ev.op_completed.result == .connection_probed) {
+                const result = &ev.op_completed.result.connection_probed;
+                if (result.path_gen != ep.direct_network_epoch.load(.acquire)) {
+                    result.outcome = .invalidated;
+                    result.rtt_ns = null;
                 }
             }
             out[total_drained] = ev;
@@ -2094,6 +2102,7 @@ pub fn nextDeadlineNs(ep: *EndpointState) ?i96 {
 fn finishOpOnReactor(ep: *EndpointState, as: *AsyncState, op: *AsyncOpRecord, result_in: OpResult) void {
     ep.assertReactorWriter();
     const id = op.id;
+    if (op.kind == .direct_probe) as.pending_probes.unset(id.index);
     const conn_ref = op.conn;
     const st_ref = op.stream;
     const dial_m = op.dial_machine;
@@ -3976,11 +3985,10 @@ pub fn queueDirectProbeCompletionBatchOnReactor(ep: *EndpointState, batch: *cons
     const as = ep.async_state_atomic.load(.acquire) orelse return;
     for (batch.slice()) |comp| {
         const slot_idx: u16 = @truncate(comp.waiter_id & 0xFFFF);
-        const slot_gen: u32 = @truncate(comp.waiter_id >> 16);
         if (slot_idx >= as.normal_cap) continue;
         const op = &as.ops[slot_idx];
         if (!op.active or op.kind != .direct_probe or op.probe_settled) continue;
-        if (op.id.index != slot_idx or op.id.gen != slot_gen) continue;
+        if (waiterIdFromOpId(op.id) != comp.waiter_id) continue;
         op.probe_settled = true;
         op.probe_settled_err = null;
         op.probe_settled_res = .{
@@ -3989,7 +3997,7 @@ pub fn queueDirectProbeCompletionBatchOnReactor(ep: *EndpointState, batch: *cons
             .path_gen = comp.path_gen,
             .revocation_epoch = comp.revocation_epoch,
         };
-        as.pending_probe_settlements_dirty = true;
+        as.pending_probes.set(slot_idx);
     }
 }
 
@@ -4006,28 +4014,25 @@ pub fn queueDirectProbeErrorBatchOnReactor(
     const as = ep.async_state_atomic.load(.acquire) orelse return;
     for (batch.slice()) |comp| {
         const slot_idx: u16 = @truncate(comp.waiter_id & 0xFFFF);
-        const slot_gen: u32 = @truncate(comp.waiter_id >> 16);
         if (slot_idx >= as.normal_cap) continue;
         const op = &as.ops[slot_idx];
         if (!op.active or op.kind != .direct_probe or op.probe_settled) continue;
-        if (op.id.index != slot_idx or op.id.gen != slot_gen) continue;
+        if (waiterIdFromOpId(op.id) != comp.waiter_id) continue;
         op.probe_settled = true;
         op.probe_settled_err = term_err;
-        as.pending_probe_settlements_dirty = true;
+        as.pending_probes.set(slot_idx);
     }
 }
 
 /// Flush all queued `.direct_probe` settlements into the unified `EventRing` via standard
 /// `finishOpOnReactor` strictly OUTSIDE all engine mutexes.
-/// O(1) no-op when `pending_probe_settlements_dirty == false`.
 pub fn flushPendingProbeSettlementsOnReactor(ep: *EndpointState) bool {
     ep.assertReactorWriter();
     const as = ep.async_state_atomic.load(.acquire) orelse return false;
-    if (!as.pending_probe_settlements_dirty) return false;
-    as.pending_probe_settlements_dirty = false;
     var flushed = false;
-    for (as.ops[0..as.normal_cap]) |*op| {
-        if (!op.active or op.kind != .direct_probe or !op.probe_settled) continue;
+    while (as.pending_probes.findFirstSet()) |idx| {
+        const op = &as.ops[idx];
+        std.debug.assert(op.active and op.kind == .direct_probe and op.probe_settled);
         const res: OpResult = if (op.probe_settled_err) |e|
             .{ .err = e }
         else

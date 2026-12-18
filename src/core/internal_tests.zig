@@ -16934,6 +16934,20 @@ test "0.6.2 white-box Direct probe: networkChanged invalidates, submitCloseConne
     var s2 = try srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 3000 });
     defer s2.close();
 
+    // Exercise the upper 16 generation bits on normal and terminal completions.
+    const probe_state = try @import("async_api.zig").ensureAsyncState(cli.state.?);
+    probe_state.slots.mu.lockUncancelable(io);
+    probe_state.slots.slots[0].next_gen = 1 << 32;
+    probe_state.slots.mu.unlock(io);
+    const queued = try cli.submitProbeConnection(&c1, .{});
+    try std.testing.expectEqual(@as(u48, 1 << 32), queued.gen);
+    try testWaitEventRingOp(cli.state.?, queued, 2000);
+    cli.networkChanged();
+    const stale = try wg.awaitOp(&cli, queued, 2000);
+    try std.testing.expect(stale == .connection_probed);
+    try std.testing.expectEqual(endpoint.ConnectionProbeOutcome.invalidated, stale.connection_probed.outcome);
+    try std.testing.expect(stale.connection_probed.rtt_ns == null);
+
     // 1. networkChanged invalidates in-flight probe (`.invalidated`), then foreground recheck succeeds on bumped path_gen!
     cli.state.?.test_direct_probe_send_mode.store(1, .release);
     const op_net = try cli.submitProbeConnection(&c1, .{ .local_wait_ms = 1000, .response_budget_ms = 1000 });
