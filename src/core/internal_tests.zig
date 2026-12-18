@@ -10063,6 +10063,110 @@ test "E2 Slice 2: Strict OS interface pinning on direct UDP IPv4/IPv6, kernel ge
     }
 }
 
+const TestWakeGate = struct {
+    io: std.Io,
+    count: std.atomic.Value(u32) = .init(0),
+    ev: std.Io.Event = .unset,
+
+    fn wake(ctx: ?*anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        _ = self.count.fetchAdd(1, .acq_rel);
+        self.ev.set(self.io);
+    }
+
+    fn waitUntil(self: *@This(), ep: *Endpoint, dl_ns: i96) !void {
+        self.ev.reset();
+        if (!ep.rearmHostWaker()) return;
+        const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+        if (now >= dl_ns) return error.DeadlineExceeded;
+        const rem_ns: u64 = @intCast(dl_ns - now);
+        self.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn awaitOp(self: *@This(), ep: *Endpoint, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
+        const dl = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+        var evs: [16]endpoint.EndpointEvent = undefined;
+        while (true) {
+            const dr = ep.drainEvents(&evs);
+            for (evs[0..dr.count]) |ev| switch (ev) {
+                .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
+            };
+            if (dr.has_more) continue;
+            try self.waitUntil(ep, dl);
+        }
+    }
+};
+
+fn testReactorFullTurnBarrier(st: *EndpointState) !void {
+    const Noop = struct {
+        fn exec(_: *cmd.CmdNode) void {}
+    };
+    for (0..4) |_| {
+        var node: cmd.CmdNode = .{ .exec = Noop.exec };
+        if (!st.submitReactorCmd(&node)) return error.ReactorStopped;
+    }
+}
+
+/// Causal TCP+TLS FIFO wire-flush fence for `active_control`:
+/// 1. Executes `testReactorFullTurnBarrier` so any control-channel egress scheduled before this
+///    call has already been queued/flushed on the Reactor.
+/// 2. Queues a fresh random-token WS PING strictly AFTER step 1 and waits (bounded) until the
+///    peer's WS reader observes that exact 8-byte ping tag. Because TCP+TLS is strictly FIFO,
+///    any erroneously transmitted control frame would have been parsed BEFORE this sentinel PING.
+fn testAwaitControlWireFlush(
+    st: *EndpointState,
+    sess: *RelaySession,
+    io: std.Io,
+    last_ping_tag: *std.atomic.Value(u64),
+    ping_ev: *std.Io.Event,
+    timeout_ms: u32,
+) !void {
+    const dl = std.Io.Clock.awake.now(io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    try testReactorFullTurnBarrier(st);
+
+    const QueuePingCmd = struct {
+        node: cmd.CmdNode,
+        sess: *RelaySession,
+        queued: bool = false,
+        tag: u64 = 0,
+        fn exec(n: *cmd.CmdNode) void {
+            const self: *@This() = @fieldParentPtr("node", n);
+            const ctrl = self.sess.active_control orelse return;
+            ctrl.queuePingNonBlock() catch return;
+            self.tag = std.mem.readInt(u64, ctrl.ping_token.?[0..8], .big);
+            self.queued = true;
+        }
+    };
+
+    var tag: u64 = 0;
+    while (true) {
+        var qp = QueuePingCmd{ .node = .{ .exec = QueuePingCmd.exec }, .sess = sess };
+        if (!st.submitReactorCmd(&qp.node)) return error.EndpointClosed;
+        if (qp.queued) {
+            tag = qp.tag;
+            break;
+        }
+        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
+        try testReactorFullTurnBarrier(st);
+    }
+    st.reactor_wake.signal();
+
+    while (last_ping_tag.load(.acquire) != tag) {
+        ping_ev.reset();
+        if (last_ping_tag.load(.acquire) == tag) break;
+        const now = std.Io.Clock.awake.now(io).nanoseconds;
+        if (now >= dl) return error.DeadlineExceeded;
+        const rem_ns: u64 = @intCast(dl - now);
+        ping_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(rem_ns), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => return error.DeadlineExceeded,
+            error.Canceled => return error.Canceled,
+        };
+    }
+}
+
 test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK prunes removed routes, and write stall reconnects" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -10124,6 +10228,10 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
         ctx: *c.SSL_CTX,
         stop: std.atomic.Value(bool) = .init(false),
         hold_ack: std.atomic.Value(bool) = .init(false),
+        release_ack_ev: std.Io.Event = .unset,
+        rx_rev3_ev: std.Io.Event = .unset,
+        last_ping_tag: std.atomic.Value(u64) = .init(0),
+        ping_ev: std.Io.Event = .unset,
         rx_sync_count: std.atomic.Value(u32) = .init(0),
         last_rx_rev: std.atomic.Value(u64) = .init(0),
         sessions_bound: std.atomic.Value(u32) = .init(0),
@@ -10268,6 +10376,10 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
                 }
                 if (opcode == relay_ws.opcode_close) return;
                 if (opcode == relay_ws.opcode_ping) {
+                    if (plen >= 8) {
+                        self.last_ping_tag.store(std.mem.readInt(u64, payload_buf[0..8], .big), .release);
+                        self.ping_ev.set(self.io);
+                    }
                     // Reply with Pong.
                     var phdr: [2]u8 = .{ 0x80 | @as(u8, relay_ws.opcode_pong), @intCast(plen) };
                     _ = tlsWriteAll(ctrl.ssl, &phdr);
@@ -10278,9 +10390,10 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
                 const sc = relay_control.decodeSyncContacts(payload_buf[0..plen]) catch return;
                 self.last_rx_rev.store(sc.revision, .release);
                 _ = self.rx_sync_count.fetchAdd(1, .acq_rel);
+                if (sc.revision >= 3) self.rx_rev3_ev.set(self.io);
 
-                while (self.hold_ack.load(.acquire) and !self.stop.load(.acquire)) {
-                    self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+                if (self.hold_ack.load(.acquire) and !self.stop.load(.acquire)) {
+                    _ = self.release_ack_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch return;
                 }
                 if (self.stop.load(.acquire)) return;
 
@@ -10309,6 +10422,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
     defer {
         srv.stop.store(true, .release);
         srv.hold_ack.store(false, .release);
+        srv.release_ack_ev.set(io);
         srv_grp.cancel(io);
     }
 
@@ -10324,21 +10438,8 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
         h1.shutdown();
         h1.deinit();
     }
-
-    const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-            var evs: [16]endpoint.EndpointEvent = undefined;
-            while (true) {
-                const dr = ep.drainEvents(&evs);
-                for (evs[0..dr.count]) |ev| switch (ev) {
-                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
-                };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
-    }.f;
+    var wc = TestWakeGate{ .io = io };
+    try h1.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
 
     try h1.attachRelayHost(.{
         .address = relay_addr,
@@ -10350,7 +10451,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
 
     // Baseline sync rev 1 [A] -> succeeds cleanly.
     const op1 = try h1.submitSyncRelayContacts(1, &.{peer_a}, .{ .timeout_ms = 2000 });
-    const r1 = try awaitOp(&h1, io, op1, 2500);
+    const r1 = try wc.awaitOp(&h1, op1, 2500);
     try std.testing.expectEqual(@as(u64, 1), r1.relay_contacts_synced.applied_revision);
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
 
@@ -10394,40 +10495,33 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
     // 1a. Unsent WouldBlock-staged cancel: MUST NOT send on wire and MUST NOT set remote_outcome_unknown!
     try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
     const op2_cancel = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
-    // Wait until staged into pending_ctrl_tx on Reactor.
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
-        }
-    }
+    // Causal barrier: guarantees Reactor drained inbox and staged rev 2 into pending_ctrl_tx.
+    try testReactorFullTurnBarrier(ep_st);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.sync_pending);
     h1.cancelOp(op2_cancel);
-    const r2_can = try awaitOp(&h1, io, op2_cancel, 2000);
+    const r2_can = try wc.awaitOp(&h1, op2_cancel, 2000);
     try std.testing.expectEqual(@as(anyerror, error.Canceled), r2_can.err);
     try std.testing.expect(try runCtrlAction(ep_st, rs, .check_no_pending));
     try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
-    // Unfreeze TX -> server MUST NOT receive rev 2!
+    // Unfreeze TX + TCP FIFO sentinel-ping fence -> server parsed past sentinel and saw ZERO rev 2!
     _ = try runCtrlAction(ep_st, rs, .unfreeze);
-    ep_st.reactor_wake.signal();
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
 
     // 1b. Unsent WouldBlock-staged timeout (same rev 2 retry!): MUST NOT transmit after deadline!
     try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
     const op2_to = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 40 });
-    const r2_to = try awaitOp(&h1, io, op2_to, 2000);
+    const r2_to = try wc.awaitOp(&h1, op2_to, 2000);
     try std.testing.expectEqual(@as(anyerror, error.DeadlineExceeded), r2_to.err);
     try std.testing.expect(try runCtrlAction(ep_st, rs, .check_no_pending));
     try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
     _ = try runCtrlAction(ep_st, rs, .unfreeze);
-    ep_st.reactor_wake.signal();
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
 
     // 1c. Same-revision retry (rev 2 [A, B]) now transmits cleanly and succeeds!
     const op2_ok = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
-    const r2_ok = try awaitOp(&h1, io, op2_ok, 2500);
+    const r2_ok = try wc.awaitOp(&h1, op2_ok, 2500);
     try std.testing.expectEqual(@as(u64, 2), r2_ok.relay_contacts_synced.applied_revision);
     try std.testing.expectEqual(@as(u32, 2), srv.rx_sync_count.load(.acquire));
 
@@ -10443,26 +10537,22 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
 
     srv.hold_ack.store(true, .release);
     const op3 = try h1.submitSyncRelayContacts(3, &.{peer_b}, .{ .timeout_ms = 2000 });
-    // Wait until server actually received rev 3 on the wire (proving handed_to_transport == true!).
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-        while (srv.last_rx_rev.load(.acquire) < 3) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-    }
+    // Wait (bounded Event) until server actually received rev 3 on the wire (proving handed_to_transport == true!).
+    try srv.rx_rev3_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
     h1.cancelOp(op3);
-    const r3_can = try awaitOp(&h1, io, op3, 2000);
+    const r3_can = try wc.awaitOp(&h1, op3, 2000);
     try std.testing.expectEqual(@as(anyerror, error.Canceled), r3_can.err);
     try std.testing.expect(h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
 
     // Release late ACK -> Reactor receives `.applied_canceled`, prunes peer_a, keeps peer_b, zero double-settle!
     srv.hold_ack.store(false, .release);
+    srv.release_ack_ev.set(io);
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (h1.relayStatus().?.managed_contacts.?.applied_revision < 3) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            try std.testing.expectEqual(@as(usize, 0), h1.drainEvents(&evs).count);
+            try wc.waitUntil(&h1, dl);
         }
     }
     try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
@@ -10472,6 +10562,7 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
     try std.testing.expect(findExistingEphemeralRouteLocked(l, peer_b, 22, 1) != null);
     l.mutex.unlock(io);
     // Verify ZERO stray/double-settlement events arrived for op3!
+    try testReactorFullTurnBarrier(ep_st);
     {
         var evs: [8]endpoint.EndpointEvent = undefined;
         try std.testing.expectEqual(@as(usize, 0), h1.drainEvents(&evs).count);
@@ -10481,17 +10572,18 @@ test "F1 control TX staging: unsent cancel/timeout never transmits, late ACK pru
     //    tears down gen 1, settles active sync with ConnectionLost, and reconnects cleanly to gen 2!
     try std.testing.expect(try runCtrlAction(ep_st, rs, .freeze_and_ping));
     const op4_stall = try h1.submitSyncRelayContacts(4, &.{}, .{ .timeout_ms = 5000 });
-    const r4_stall = try awaitOp(&h1, io, op4_stall, 3000);
+    const r4_stall = try wc.awaitOp(&h1, op4_stall, 3000);
     try std.testing.expectEqual(@as(anyerror, error.ConnectionLost), r4_stall.err);
 
-    // Wait for automatic reconnect to generation 2 (starting empty with reused lease_id=10!).
+    // Wait via HostWaker for automatic reconnect to generation 2 (starting empty with reused lease_id=10!).
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (true) {
             const st = h1.relayStatus().?;
             if (st.phase == .online and st.generation >= 2) break;
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(5), .awake) catch {};
+            _ = h1.drainEvents(&evs);
+            try wc.waitUntil(&h1, dl);
         }
     }
     const gen2_mc = h1.relayStatus().?.managed_contacts.?;
@@ -11422,6 +11514,8 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         io: std.Io,
         ctx: *c.SSL_CTX,
         stop: std.atomic.Value(bool) = .init(false),
+        last_ping_tag: std.atomic.Value(u64) = .init(0),
+        ping_ev: std.Io.Event = .unset,
         rx_sync_count: std.atomic.Value(u32) = .init(0),
         last_rx_rev: std.atomic.Value(u64) = .init(0),
 
@@ -11560,6 +11654,10 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
                 }
                 if (opcode == relay_ws.opcode_close) return;
                 if (opcode == relay_ws.opcode_ping) {
+                    if (plen >= 8) {
+                        self.last_ping_tag.store(std.mem.readInt(u64, payload_buf[0..8], .big), .release);
+                        self.ping_ev.set(self.io);
+                    }
                     var phdr: [2]u8 = .{ 0x80 | @as(u8, relay_ws.opcode_pong), @intCast(plen) };
                     _ = tlsWriteAll(ctrl.ssl, &phdr);
                     if (plen > 0) _ = tlsWriteAll(ctrl.ssl, payload_buf[0..plen]);
@@ -11602,21 +11700,8 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         h1.shutdown();
         h1.deinit();
     }
-
-    const awaitOp = struct {
-        fn f(ep: *Endpoint, my_io: std.Io, op_id: endpoint.OpId, timeout_ms: u32) !endpoint.OpResult {
-            const dl = std.Io.Clock.awake.now(my_io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
-            var evs: [16]endpoint.EndpointEvent = undefined;
-            while (true) {
-                const dr = ep.drainEvents(&evs);
-                for (evs[0..dr.count]) |ev| switch (ev) {
-                    .op_completed => |done| if (done.op_id.eql(op_id)) return done.result,
-                };
-                if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                my_io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-        }
-    }.f;
+    var wc = TestWakeGate{ .io = io };
+    try h1.setHostWaker(.{ .ctx = &wc, .wake_fn = TestWakeGate.wake });
 
     try h1.attachRelayHost(.{
         .address = relay_addr,
@@ -11627,7 +11712,7 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
 
     // Baseline rev 1 [A] -> succeeds cleanly (`rx_sync_count == 1`).
     const op1 = try h1.submitSyncRelayContacts(1, &.{peer_a}, .{ .timeout_ms = 2000 });
-    const r1 = try awaitOp(&h1, io, op1, 2000);
+    const r1 = try wc.awaitOp(&h1, op1, 2000);
     try std.testing.expectEqual(@as(u64, 1), r1.relay_contacts_synced.applied_revision);
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
 
@@ -11652,24 +11737,6 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         }
     }.f;
 
-    // -----------------------------------------------------------------------
-    // 1A. Same-turn POLLOUT race: stage `pending_ctrl_tx` at rev 2, pause Reactor
-    //     at `drained_pre` (BEFORE `stepRelayControlOnReactor` and `async_api.stepOnReactor`),
-    //     call `cancelOp` (WITHOUT awaiting settlement!), unfreeze TX, and release the
-    //     VERY SAME Reactor turn -> Relay MUST NEVER receive rev 2!
-    // -----------------------------------------------------------------------
-    try freezeAndPing(ep_st, rs);
-    const op2a = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
-        }
-    }
-
-    var gate_entered: std.Io.Event = .unset;
-    var gate_release: std.Io.Event = .unset;
     const PauseCmd = struct {
         node: cmd.CmdNode,
         my_io: std.Io,
@@ -11678,34 +11745,54 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
         fn exec(n: *cmd.CmdNode) void {
             const self: *@This() = @fieldParentPtr("node", n);
             self.entered.set(self.my_io);
-            self.release.waitUncancelable(self.my_io);
+            _ = self.release.waitTimeout(self.my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
         }
     };
-    var pause_grp: std.Io.Group = .init;
-    try pause_grp.concurrent(io, struct {
-        fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
-            var pc = PauseCmd{
-                .node = .{ .exec = PauseCmd.exec },
-                .my_io = my_io,
-                .entered = ent,
-                .release = rel,
-            };
-            _ = ep.submitReactorCmd(&pc.node);
+
+    // -----------------------------------------------------------------------
+    // 1A. Same-turn POLLOUT race: stage `pending_ctrl_tx` at rev 2, pause Reactor
+    //     at `drained_pre` (BEFORE `stepRelayControlOnReactor` and `async_api.stepOnReactor`),
+    //     call `cancelOp` (WITHOUT awaiting settlement!), unfreeze TX, and release the
+    //     VERY SAME Reactor turn -> Relay MUST NEVER receive rev 2!
+    // -----------------------------------------------------------------------
+    try freezeAndPing(ep_st, rs);
+    const op2a = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
+    try testReactorFullTurnBarrier(ep_st);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.sync_pending);
+
+    {
+        var gate_entered: std.Io.Event = .unset;
+        var gate_release: std.Io.Event = .unset;
+        var pause_grp: std.Io.Group = .init;
+        try pause_grp.concurrent(io, struct {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+                var pc = PauseCmd{
+                    .node = .{ .exec = PauseCmd.exec },
+                    .my_io = my_io,
+                    .entered = ent,
+                    .release = rel,
+                };
+                _ = ep.submitReactorCmd(&pc.node);
+            }
+        }.run, .{ ep_st, io, &gate_entered, &gate_release });
+        defer {
+            gate_release.set(io);
+            pause_grp.await(io) catch {};
         }
-    }.run, .{ ep_st, io, &gate_entered, &gate_release });
-    gate_entered.waitUncancelable(io);
+        try gate_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
 
-    // Reactor is now paused right BEFORE `stepRelayControlOnReactor` on this turn!
-    // Cancel op2a (returns immediately, NOT awaited!), restore TX writability, and release turn!
-    h1.cancelOp(op2a);
-    rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-    gate_release.set(io);
-    pause_grp.await(io) catch {};
+        // Reactor is now paused right BEFORE `stepRelayControlOnReactor` on this turn!
+        // Cancel op2a (returns immediately, NOT awaited!), restore TX writability, and release turn!
+        h1.cancelOp(op2a);
+        rs.active_control.?.test_tx_byte_budget.store(-1, .release);
+        gate_release.set(io);
+        pause_grp.await(io) catch {};
+    }
 
-    const r2a = try awaitOp(&h1, io, op2a, 2000);
+    const r2a = try wc.awaitOp(&h1, op2a, 2000);
     try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r2a));
     try std.testing.expectEqual(@as(anyerror, error.Canceled), r2a.err);
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     // CRITICAL ASSERTIONS: Relay received ZERO rev-2 frames, exact-once settlement,
     // and `remote_outcome_unknown` remains FALSE because frame never hit transport!
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
@@ -11719,26 +11806,24 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     // 1B. Async lane backlog + same-revision retry: stage rev 2 again, hold
     //     `as.test_pause_step = true` (simulating heavy async lane backlog so
     //     `stepLaneRange` doesn't visit `op2b`), call `cancelOp(op2b)`, unfreeze TX,
-    //     let `stepRelayControlOnReactor` run multiple turns -> STILL 0 rev-2 frames!
+    //     let `stepRelayControlOnReactor` run multiple turns + flush wire -> STILL 0 rev-2 frames!
     // -----------------------------------------------------------------------
     try freezeAndPing(ep_st, rs);
     const op2b = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
+    try testReactorFullTurnBarrier(ep_st);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.sync_pending);
     {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
-        }
+        as.test_pause_step.store(true, .release);
+        defer as.test_pause_step.store(false, .release);
+        h1.cancelOp(op2b);
+        rs.active_control.?.test_tx_byte_budget.store(-1, .release);
+        // Causal proof: multiple full Reactor control-step turns + wire flush past sentinel PING
+        // ran while `as.test_pause_step == true`, yet ZERO rev-2 frame hit the wire!
+        try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     }
-    as.test_pause_step.store(true, .release);
-    h1.cancelOp(op2b);
-    rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-    ep_st.reactor_wake.signal();
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
-    as.test_pause_step.store(false, .release);
     ep_st.reactor_wake.signal();
 
-    const r2b = try awaitOp(&h1, io, op2b, 2000);
+    const r2b = try wc.awaitOp(&h1, op2b, 2000);
     try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r2b));
     try std.testing.expectEqual(@as(anyerror, error.Canceled), r2b.err);
     try std.testing.expectEqual(@as(u32, 1), srv.rx_sync_count.load(.acquire));
@@ -11752,7 +11837,7 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     // 1C. Same-revision retry (rev 2 [A, B]) now transmits ONCE and succeeds!
     // -----------------------------------------------------------------------
     const op2_ok = try h1.submitSyncRelayContacts(2, &.{ peer_a, peer_b }, .{ .timeout_ms = 2000 });
-    const r2_ok = try awaitOp(&h1, io, op2_ok, 2000);
+    const r2_ok = try wc.awaitOp(&h1, op2_ok, 2000);
     try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .relay_contacts_synced), std.meta.activeTag(r2_ok));
     try std.testing.expectEqual(@as(u64, 2), r2_ok.relay_contacts_synced.applied_revision);
     try std.testing.expectEqual(@as(u32, 2), srv.rx_sync_count.load(.acquire));
@@ -11766,37 +11851,39 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
     // -----------------------------------------------------------------------
     try freezeAndPing(ep_st, rs);
     const op3_exp = try h1.submitSyncRelayContacts(3, &.{peer_a}, .{ .timeout_ms = 25 });
+    try testReactorFullTurnBarrier(ep_st);
+    try std.testing.expect(h1.relayStatus().?.managed_contacts.?.sync_pending);
     {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
-        while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
+        var exp_entered: std.Io.Event = .unset;
+        var exp_release: std.Io.Event = .unset;
+        var exp_grp: std.Io.Group = .init;
+        try exp_grp.concurrent(io, struct {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+                var pc = PauseCmd{
+                    .node = .{ .exec = PauseCmd.exec },
+                    .my_io = my_io,
+                    .entered = ent,
+                    .release = rel,
+                };
+                _ = ep.submitReactorCmd(&pc.node);
+            }
+        }.run, .{ ep_st, io, &exp_entered, &exp_release });
+        defer {
+            exp_release.set(io);
+            exp_grp.await(io) catch {};
         }
+        try exp_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        // Genuine real-clock deadline-expiry wait: advance Clock.awake past op3_exp's 25ms timeout while Reactor is paused.
+        io.sleep(.fromMilliseconds(40), .awake) catch {};
+        rs.active_control.?.test_tx_byte_budget.store(-1, .release);
+        exp_release.set(io);
+        exp_grp.await(io) catch {};
     }
-    var exp_entered: std.Io.Event = .unset;
-    var exp_release: std.Io.Event = .unset;
-    var exp_grp: std.Io.Group = .init;
-    try exp_grp.concurrent(io, struct {
-        fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
-            var pc = PauseCmd{
-                .node = .{ .exec = PauseCmd.exec },
-                .my_io = my_io,
-                .entered = ent,
-                .release = rel,
-            };
-            _ = ep.submitReactorCmd(&pc.node);
-        }
-    }.run, .{ ep_st, io, &exp_entered, &exp_release });
-    exp_entered.waitUncancelable(io);
-    io.sleep(.fromMilliseconds(40), .awake) catch {};
-    rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-    exp_release.set(io);
-    exp_grp.await(io) catch {};
 
-    const r3_exp = try awaitOp(&h1, io, op3_exp, 2000);
+    const r3_exp = try wc.awaitOp(&h1, op3_exp, 2000);
     try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(r3_exp));
     try std.testing.expectEqual(@as(anyerror, error.DeadlineExceeded), r3_exp.err);
-    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     try std.testing.expectEqual(@as(u32, 2), srv.rx_sync_count.load(.acquire));
     try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
 
@@ -11818,36 +11905,47 @@ test "F1 race 1: pending_ctrl_tx canceled before same-turn POLLOUT and under asy
             }
         }
     }.run, .{ &h1, peer_a, &sync_tok, &sync_res_err });
+    defer {
+        sync_tok.cancel();
+        sync_grp.await(io) catch {};
+    }
     {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 1000 * std.time.ns_per_ms;
+        const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
+        var evs: [8]endpoint.EndpointEvent = undefined;
         while (!h1.relayStatus().?.managed_contacts.?.sync_pending) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(1), .awake) catch {};
+            _ = h1.drainEvents(&evs);
+            try wc.waitUntil(&h1, dl);
         }
     }
-    var sc_entered: std.Io.Event = .unset;
-    var sc_release: std.Io.Event = .unset;
-    var sc_grp: std.Io.Group = .init;
-    try sc_grp.concurrent(io, struct {
-        fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
-            var pc = PauseCmd{
-                .node = .{ .exec = PauseCmd.exec },
-                .my_io = my_io,
-                .entered = ent,
-                .release = rel,
-            };
-            _ = ep.submitReactorCmd(&pc.node);
+    {
+        var sc_entered: std.Io.Event = .unset;
+        var sc_release: std.Io.Event = .unset;
+        var sc_grp: std.Io.Group = .init;
+        try sc_grp.concurrent(io, struct {
+            fn run(ep: *EndpointState, my_io: std.Io, ent: *std.Io.Event, rel: *std.Io.Event) void {
+                var pc = PauseCmd{
+                    .node = .{ .exec = PauseCmd.exec },
+                    .my_io = my_io,
+                    .entered = ent,
+                    .release = rel,
+                };
+                _ = ep.submitReactorCmd(&pc.node);
+            }
+        }.run, .{ ep_st, io, &sc_entered, &sc_release });
+        defer {
+            sc_release.set(io);
+            sc_grp.await(io) catch {};
         }
-    }.run, .{ ep_st, io, &sc_entered, &sc_release });
-    sc_entered.waitUncancelable(io);
-    sync_tok.cancel();
-    rs.active_control.?.test_tx_byte_budget.store(-1, .release);
-    sc_release.set(io);
-    sc_grp.await(io) catch {};
+        try sc_entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+        sync_tok.cancel();
+        rs.active_control.?.test_tx_byte_budget.store(-1, .release);
+        sc_release.set(io);
+        sc_grp.await(io) catch {};
+    }
     sync_grp.await(io) catch {};
 
     try std.testing.expectEqual(@as(?anyerror, error.Canceled), sync_res_err);
-    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    try testAwaitControlWireFlush(ep_st, rs, io, &srv.last_ping_tag, &srv.ping_ev, 4000);
     try std.testing.expectEqual(@as(u32, 2), srv.rx_sync_count.load(.acquire));
     try std.testing.expect(!h1.relayStatus().?.managed_contacts.?.remote_outcome_unknown);
 
