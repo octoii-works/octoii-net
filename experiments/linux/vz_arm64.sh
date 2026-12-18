@@ -1161,6 +1161,9 @@ VEOF
     LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$VPS_TMP/host.key" 2>/dev/null
     chmod 600 "\$VPS_TMP/host.key"
     LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -new -x509 -key "\$VPS_TMP/host.key" -out "\$VPS_TMP/host.crt" -days 1 -config "\$VPS_TMP/cli.cnf" 2>/dev/null
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" genpkey -algorithm ED25519 -out "\$VPS_TMP/dialer.key" 2>/dev/null
+    chmod 600 "\$VPS_TMP/dialer.key"
+    LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" req -new -x509 -key "\$VPS_TMP/dialer.key" -out "\$VPS_TMP/dialer.crt" -days 1 -config "\$VPS_TMP/cli.cnf" 2>/dev/null
     HOST_HEX="\$(LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" x509 -in "\$VPS_TMP/host.crt" -pubkey -noout | LD_LIBRARY_PATH="\$OSSL_CACHE/lib64" "\$OSSL_CACHE/bin/openssl" pkey -pubin -outform DER 2>/dev/null | python3 -c 'import sys; d=sys.stdin.buffer.read(); assert len(d)==44; print(d[12:].hex())')"
     printf '# Provision Host once (no -allow file needed)\n%s\n' "\$HOST_HEX" > "\$VPS_TMP/managed-hosts.txt"
     VPS_PORT="\$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -1178,24 +1181,34 @@ VEOF
         VOK="false"
         for _ in \$(seq 1 60); do
             kill -0 "\$VPID" 2>/dev/null || break
-            if python3 -E - "\$VPS_PORT" "\$VPS_TMP/server.crt" "\$VPS_TMP/host.crt" "\$VPS_TMP/host.key" "\$HOST_HEX" <<'PY' 2>/dev/null
+            if python3 -E - "\$VPS_PORT" "\$VPS_TMP/server.crt" "\$VPS_TMP/host.crt" "\$VPS_TMP/host.key" "\$VPS_TMP/dialer.crt" "\$VPS_TMP/dialer.key" "\$HOST_HEX" <<'PY' 2>"\$VPS_TMP/vps_gen\${gen}.err"
 import base64, hashlib, os, socket, ssl, struct, sys
 port = int(sys.argv[1])
-ca, hcrt, hkey, hhex = sys.argv[2:6]
-ctx = ssl.create_default_context(cafile=ca)
-ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-ctx.check_hostname = True
-ctx.verify_mode = ssl.CERT_REQUIRED
-ctx.load_cert_chain(certfile=hcrt, keyfile=hkey)
-# 1. Empty-table readiness: dialer targeting configured-but-unsynced Host receives 503
+ca, hcrt, hkey, dcrt, dkey, hhex = sys.argv[2:8]
+def mk(crt, key):
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_cert_chain(certfile=crt, keyfile=key)
+    return ctx
+hctx = mk(hcrt, hkey)
+dctx = mk(dcrt, dkey)
+# 1. Empty-table readiness: distinct dialer targeting configured-but-unsynced Host receives 503; unknown target receives 403
 with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
-    with ctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
+    with dctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
         tls.sendall((f"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-WebSocket-Protocol: octoii-relay.v1\r\nX-Octoii-Relay-Role: dialer\r\nX-Octoii-Relay-Target: {hhex}\r\nConnection: close\r\n\r\n").encode())
-        assert tls.recv(256).startswith(b"HTTP/1.1 503")
+        resp = tls.recv(256)
+        assert resp.startswith(b"HTTP/1.1 503"), f"expected 503, got {resp!r}"
+with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
+    with dctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
+        tls.sendall(("GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-WebSocket-Protocol: octoii-relay.v1\r\nX-Octoii-Relay-Role: dialer\r\nX-Octoii-Relay-Target: " + "00"*31 + "01\r\nConnection: close\r\n\r\n").encode())
+        resp = tls.recv(256)
+        assert resp.startswith(b"HTTP/1.1 403"), f"expected 403, got {resp!r}"
 # 2. Managed Host control channel connects and receives 41B 0x10 CTRL_HELLO
 k = base64.b64encode(os.urandom(16)).decode()
 with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
-    with ctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
+    with hctx.wrap_socket(s, server_hostname="127.0.0.1") as tls:
         tls.sendall((f"GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {k}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: octoii-relay-control.v1\r\n\r\n").encode())
         raw = bytearray()
         while b"\r\n\r\n" not in raw:
@@ -1203,13 +1216,13 @@ with socket.create_connection(("127.0.0.1", port), timeout=1.5) as s:
             if not c: raise EOFError()
             raw.extend(c)
         i = raw.index(b"\r\n\r\n")
-        assert raw[:i].startswith(b"HTTP/1.1 101")
+        assert raw[:i].startswith(b"HTTP/1.1 101"), f"expected 101, got {raw[:i]!r}"
         rest = bytearray(raw[i+4:])
         while len(rest) < 43:
             c = tls.recv(256)
             if not c: raise EOFError()
             rest.extend(c)
-        assert rest[0] == 0x82 and rest[1] == 41 and rest[2] == 0x10
+        assert rest[0] == 0x82 and rest[1] == 41 and rest[2] == 0x10, f"bad CTRL_HELLO {rest[:4].hex()}"
 PY
             then
                 VOK="true"
@@ -1221,6 +1234,7 @@ PY
         wait "\$VPID"
         if [[ "\$VOK" != "true" ]]; then
             echo "FAIL: minimal VPS gen \${gen} check failed" >&2
+            cat "\$VPS_TMP/vps_gen\${gen}.err" >&2 || true
             cat "\$VPS_TMP/relay_gen\${gen}.log" >&2 || true
             exit 1
         fi
