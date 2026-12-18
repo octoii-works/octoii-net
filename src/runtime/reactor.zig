@@ -976,6 +976,9 @@ fn reactorLoop(ep: *EndpointState) void {
                 if (ep.tracker.reserveWorker()) |_| {
                     ep.group.concurrent(ep.io, struct {
                         fn run(a: Args) void {
+                            defer if (@import("builtin").is_test) {
+                                if (a.ep.test_admission_worker_done_ev) |ev| ev.set(a.ep.io);
+                            };
                             defer openssl.threadStop();
                             defer a.ep.tracker.releaseWorker();
                             completeInboundAdmission(

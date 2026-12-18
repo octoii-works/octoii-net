@@ -10111,6 +10111,17 @@ fn testReactorFullTurnBarrier(st: *EndpointState) !void {
     }
 }
 
+fn testWaitEventRingCount(ep: *EndpointState, want: usize, timeout_ms: u32) !void {
+    const as = ep.async_state_atomic.load(.acquire) orelse return error.MissingAsyncState;
+    const dl = std.Io.Clock.awake.now(ep.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+    as.events.mu.lockUncancelable(ep.io);
+    defer as.events.mu.unlock(ep.io);
+    while (as.events.count < want) {
+        const timed_out = try as.events.test_push_cond.waitCancelable(ep.io, &as.events.mu, dl, null, null, null, null);
+        if (timed_out) return error.DeadlineExceeded;
+    }
+}
+
 /// Causal TCP+TLS FIFO wire-flush fence for `active_control`:
 /// 1. Executes `testReactorFullTurnBarrier` so any control-channel egress scheduled before this
 ///    call has already been queued/flushed on the Reactor.
@@ -13741,6 +13752,7 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
             return .admit;
         }
     };
+    var admission_done_ev: std.Io.Event = .unset;
     var gate = Gate{ .io = io };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = host_id,
@@ -13925,16 +13937,14 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     var conn_a = try cli.connect(host_peer, "octoii.pair/1");
     defer conn_a.close();
 
-    // Wait until the admitted connection sits UNCLAIMED in `accept_queue`.
+    // Wait (event-driven via `st_srv.cond`) until the admitted connection sits UNCLAIMED in `accept_queue`.
     {
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-        while (true) {
-            st_srv.mutex.lockUncancelable(io);
-            const qlen = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
-            st_srv.mutex.unlock(io);
-            if (qlen == 1) break;
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+        st_srv.mutex.lockUncancelable(io);
+        defer st_srv.mutex.unlock(io);
+        while (st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len < 1) {
+            const timed_out = try st_srv.cond.waitCancelable(io, &st_srv.mutex, dl, null, null, null, null);
+            if (timed_out) return error.DeadlineExceeded;
         }
     }
 
@@ -13966,6 +13976,8 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     }
 
     // --- Part B: Slow `AdmissionFn` paused while invite closes MUST reject late `.admit` ---
+    admission_done_ev.reset();
+    st_srv.test_admission_worker_done_ev = &admission_done_ev;
     gate.pause_enabled.store(true, .release);
     const inv_r2 = try installInvite(st_srv, l_srv, cli_peer, ws.route_id_invite_flag | 102, 102);
     inv_r2.retain();
@@ -13985,14 +13997,10 @@ test "F2 invite teardown purges unclaimed accept_queue connections and rejects s
     // Now release the slow AdmissionFn so it returns `.admit` late.
     gate.release_ev.set(io);
 
-    // Wait for admission worker to finish rejecting and draining.
-    {
-        const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-        while (srv.budgetSnapshot().active_workers > base_workers) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-    }
+    // Causal proof: admission worker finished rejecting, released worker budget, and exited!
+    try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    st_srv.test_admission_worker_done_ev = null;
+    try std.testing.expectEqual(base_workers, srv.budgetSnapshot().active_workers);
     try testReactorFullTurnBarrier(st_srv);
     st_srv.mutex.lockUncancelable(io);
     const qlen_b = st_srv.protocols.get("octoii.pair/1").?.accept_queue.items.len;
@@ -14022,6 +14030,8 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         srv.shutdown();
         srv.deinit();
     }
+    var wc_srv = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &wc_srv, .wake_fn = TestWakeGate.wake });
     var inv_cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = inv_cli_id,
     });
@@ -14221,16 +14231,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
 
     const waitEventRingCount = struct {
         fn f(ep: *EndpointState, want: usize) !void {
-            const as = ep.async_state_atomic.load(.acquire) orelse return error.MissingAsyncState;
-            const dl = std.Io.Clock.awake.now(ep.io).nanoseconds + 3000 * std.time.ns_per_ms;
-            while (true) {
-                as.events.mu.lockUncancelable(ep.io);
-                const cnt = as.events.count;
-                as.events.mu.unlock(ep.io);
-                if (cnt >= want) return;
-                if (std.Io.Clock.awake.now(ep.io).nanoseconds >= dl) return error.DeadlineExceeded;
-                ep.io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
+            return testWaitEventRingCount(ep, want, 3000);
         }
     }.f;
 
@@ -14426,7 +14427,7 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
         br4.join();
         teardownInvite(st_srv, l_srv, 204, error.PeerRevoked);
 
-        // Drain all events (rep_rd, sib_rd, and rev2_op completion).
+        // Drain all events via HostWaker (rep_rd, sib_rd, and rev2_op completion).
         var got_rep_rev = false;
         var got_sib_ok = false;
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
@@ -14444,8 +14445,9 @@ test "F2 EventRing fencing: undrained invite handles and bytes scrubbed on close
                     got_sib_ok = true;
                 }
             }
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-            io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (got_rep_rev and got_sib_ok) break;
+            if (d2.has_more) continue;
+            try wc_srv.waitUntil(&srv, dl);
         }
     }
 }
@@ -14457,6 +14459,24 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
     const cli_id = try Identity.fromSeed(@splat(0x92));
     const alpn = "octoii.060.slow-origin/1";
 
+    const Gate = struct {
+        io: std.Io,
+        entered_ev: std.Io.Event = .unset,
+        release_ev: std.Io.Event = .unset,
+        saw_direct: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            if (info.origin == .direct) self.saw_direct.store(true, .release);
+            self.entered_ev.set(self.io);
+            _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            return .admit;
+        }
+    };
+    var admission_done_ev: std.Io.Event = .unset;
+    var gate = Gate{ .io = io };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = srv_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
@@ -14465,26 +14485,8 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
         srv.shutdown();
         srv.deinit();
     }
-
-    const Gate = struct {
-        io: std.Io,
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
-        saw_direct: std.atomic.Value(bool) = .init(false),
-        calls: std.atomic.Value(u32) = .init(0),
-
-        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            _ = self.calls.fetchAdd(1, .acq_rel);
-            if (info.origin == .direct) self.saw_direct.store(true, .release);
-            self.entered.store(true, .release);
-            while (!self.release.load(.acquire)) {
-                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-            return .admit;
-        }
-    };
-    var gate = Gate{ .io = io };
+    defer gate.release_ev.set(io);
+    srv.state.?.test_admission_worker_done_ev = &admission_done_ev;
     try srv.registerProtocol(alpn, .{
         .admission_fn = Gate.admit,
         .admission_ctx = &gate,
@@ -14514,13 +14516,13 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
     var dctx = DialCtx{ .ep = &cli, .addr = srv_addr };
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, DialCtx.run, .{&dctx});
-
-    // Wait until the Direct connection enters the slow `AdmissionFn`.
-    const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-    while (!gate.entered.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    defer {
+        gate.release_ev.set(io);
+        grp.await(io) catch {};
     }
+
+    // Wait (bounded Event) until the Direct connection enters the slow `AdmissionFn`.
+    try gate.entered_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
     try std.testing.expect(gate.saw_direct.load(.acquire));
 
     // While callback is in-flight, replace the ALPN with `.relay_only` -> advances generation & tightens origin!
@@ -14529,8 +14531,11 @@ test "0.6.0 slow admission callback fenced when ALPN allowed_origin is tightened
         .admission_ctx = &gate,
         .allowed_origin = .relay_only,
     });
-    gate.release.store(true, .release);
+    gate.release_ev.set(io);
+    try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    srv.state.?.test_admission_worker_done_ev = null;
     grp.await(io) catch {};
+    try testReactorFullTurnBarrier(srv.state.?);
 
     // Late-finishing Direct callback MUST be fenced at atomic publish — zero accepted connections!
     try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions(alpn, .{ .timeout_ms = 80 }));
@@ -14551,6 +14556,24 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
     const target_id = try Identity.fromSeed(@splat(0x94));
     const pair_alpn = "octoii.060.dir-slow/1";
 
+    const Gate = struct {
+        io: std.Io,
+        entered_ev: std.Io.Event = .unset,
+        release_ev: std.Io.Event = .unset,
+        saw_targeted: std.atomic.Value(bool) = .init(false),
+
+        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (info.origin == .direct_window and info.origin.direct_window.targeted_repair) {
+                self.saw_targeted.store(true, .release);
+            }
+            self.entered_ev.set(self.io);
+            _ = self.release_ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch {};
+            return .admit;
+        }
+    };
+    var admission_done_ev: std.Io.Event = .unset;
+    var gate = Gate{ .io = io };
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = srv_id,
         .listen_address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0),
@@ -14559,26 +14582,8 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
         srv.shutdown();
         srv.deinit();
     }
-
-    const Gate = struct {
-        io: std.Io,
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
-        saw_targeted: std.atomic.Value(bool) = .init(false),
-
-        fn admit(ctx: ?*anyopaque, info: AdmissionInfo) AdmissionDecision {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (info.origin == .direct_window and info.origin.direct_window.targeted_repair) {
-                self.saw_targeted.store(true, .release);
-            }
-            self.entered.store(true, .release);
-            while (!self.release.load(.acquire)) {
-                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
-            }
-            return .admit;
-        }
-    };
-    var gate = Gate{ .io = io };
+    defer gate.release_ev.set(io);
+    srv.state.?.test_admission_worker_done_ev = &admission_done_ev;
     try srv.registerProtocol(pair_alpn, .{
         .admission_fn = Gate.admit,
         .admission_ctx = &gate,
@@ -14615,18 +14620,21 @@ test "0.6.0 slow admission callback on targeted Direct repair window fenced when
     var dctx = DialCtx{ .ep = &cli, .addr = srv_addr };
     var grp: std.Io.Group = .init;
     try grp.concurrent(io, DialCtx.run, .{&dctx});
-
-    const dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-    while (!gate.entered.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    defer {
+        gate.release_ev.set(io);
+        grp.await(io) catch {};
     }
+
+    try gate.entered_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
     try std.testing.expect(gate.saw_targeted.load(.acquire));
 
     // Close the Direct repair window while callback is still in flight.
     try srv.closeDirectPairingWindow(opened.window_id);
-    gate.release.store(true, .release);
+    gate.release_ev.set(io);
+    try admission_done_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    srv.state.?.test_admission_worker_done_ev = null;
     grp.await(io) catch {};
+    try testReactorFullTurnBarrier(srv.state.?);
 
     // Late-finishing callback MUST be fenced at publish — zero accepted connections!
     try std.testing.expectError(error.DeadlineExceeded, srv.acceptConnectionWithOptions(pair_alpn, .{ .timeout_ms = 80 }));
@@ -14649,6 +14657,8 @@ test "0.6.0 queued undrained EventRing events for Direct window scrubbed on clos
         srv.shutdown();
         srv.deinit();
     }
+    var wc_srv = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &wc_srv, .wake_fn = TestWakeGate.wake });
     const admitAll = struct {
         fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
@@ -14686,17 +14696,8 @@ test "0.6.0 queued undrained EventRing events for Direct window scrubbed on clos
     var sib_conn = try sib_cli.connectAddressWithOptions(srv_addr, svc_alpn, .{ .timeout_ms = 3000 });
     defer sib_conn.close();
 
-    // Wait until BOTH `.connection_accepted` events are sitting undrained in `EventRing`!
-    const as = srv.state.?.async_state_atomic.load(.acquire).?;
-    const wait_dl = std.Io.Clock.awake.now(io).nanoseconds + 3000 * std.time.ns_per_ms;
-    while (true) {
-        as.events.mu.lockUncancelable(io);
-        const cnt = as.events.count;
-        as.events.mu.unlock(io);
-        if (cnt >= 2) break;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
-    }
+    // Wait (event-driven via EventRing push cond) until BOTH `.connection_accepted` events sit undrained!
+    try testWaitEventRingCount(srv.state.?, 2, 3000);
 
     // Close the Direct window BEFORE calling `drainEvents` -> repair connection event MUST be scrubbed,
     // while sibling connection event MUST still deliver cleanly!
@@ -14720,8 +14721,9 @@ test "0.6.0 queued undrained EventRing events for Direct window scrubbed on clos
                 got_sib_conn = true;
             }
         }
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dr_dl) return error.DeadlineExceeded;
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
+        if (got_rep_err and got_sib_conn) break;
+        if (dr.has_more) continue;
+        try wc_srv.waitUntil(&srv, dr_dl);
     }
 }
 
@@ -14739,6 +14741,8 @@ test "0.6.0 async submitOpenDirectPairingWindow canceled before Reactor dispatch
         srv.shutdown();
         srv.deinit();
     }
+    var wc_srv = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &wc_srv, .wake_fn = TestWakeGate.wake });
     const admitAll = struct {
         fn f(_: ?*anyopaque, _: AdmissionInfo) AdmissionDecision {
             return .admit;
@@ -14749,6 +14753,7 @@ test "0.6.0 async submitOpenDirectPairingWindow canceled before Reactor dispatch
     const async_api_mod = @import("async_api.zig");
     const as = try async_api_mod.ensureAsyncState(srv.state.?);
     as.test_pause_step.store(true, .release);
+    defer as.test_pause_step.store(false, .release);
     const op_id = try srv.submitOpenDirectPairingWindow(.{
         .alpn = pair_alpn,
         .ttl_ms = 5000,
@@ -14757,20 +14762,9 @@ test "0.6.0 async submitOpenDirectPairingWindow canceled before Reactor dispatch
     as.test_pause_step.store(false, .release);
     srv.state.?.reactor_wake.signal();
 
-    var evs: [4]endpoint.EndpointEvent = undefined;
-    const dl = std.Io.Clock.awake.now(io).nanoseconds + 2000 * std.time.ns_per_ms;
-    var got_canceled = false;
-    while (!got_canceled) {
-        const dr = srv.drainEvents(&evs);
-        for (evs[0..dr.count]) |ev| {
-            if (ev.op_completed.op_id == op_id) {
-                try std.testing.expectEqual(@as(anyerror, error.Canceled), ev.op_completed.result.err);
-                got_canceled = true;
-            }
-        }
-        if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.DeadlineExceeded;
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
-    }
+    const res = try wc_srv.awaitOp(&srv, op_id, 2000);
+    try std.testing.expectEqual(@as(std.meta.Tag(endpoint.OpResult), .err), std.meta.activeTag(res));
+    try std.testing.expectEqual(@as(anyerror, error.Canceled), res.err);
     // Confirm ZERO Direct windows were left open on the Endpoint.
     srv.state.?.mutex.lockUncancelable(io);
     const next_dl = srv.state.?.direct_windows.nextDeadlineNs();

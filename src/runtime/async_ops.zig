@@ -1008,6 +1008,7 @@ pub fn EventRing(comptime EventType: type) type {
         /// Number of `HostWaker.trigger()` invocations currently executing outside `self.mu`.
         /// `setWaker` waits for this count to reach 0 after replacing `self.waker` so host
         /// unregister (`setHostWaker(null)`) is a strict callback barrier before freeing `ctx`.
+        test_push_cond: if (@import("builtin").is_test) sync.NotifyCond else void = if (@import("builtin").is_test) .{} else {},
         in_flight_wakes: usize = 0,
         waker_owner_tid: std.atomic.Value(u64) = .init(0),
         waker_barrier_cond: sync.NotifyCond = .{},
@@ -1130,6 +1131,7 @@ pub fn EventRing(comptime EventType: type) type {
             const tail = (self.head + self.count) % cap;
             self.buf[tail] = event;
             self.count += 1;
+            if (@import("builtin").is_test) self.test_push_cond.waiters.notifyAll();
             if (self.waker_armed) {
                 if (self.waker) |w| {
                     self.waker_armed = false;
@@ -1195,6 +1197,7 @@ pub fn EventRing(comptime EventType: type) type {
             const tail = (self.head + self.count) % cap;
             self.buf[tail] = event;
             self.count += 1;
+            if (@import("builtin").is_test) self.test_push_cond.waiters.notifyAll();
             if (self.waker_armed) {
                 if (self.waker) |w| {
                     self.waker_armed = false;
