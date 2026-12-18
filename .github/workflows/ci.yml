@@ -128,6 +128,9 @@ jobs:
           zig build test -Dopenssl-prefix="$OCTOII_SSL_PREFIX" --summary all
           zig build test -Dopenssl-prefix="$OCTOII_SSL_PREFIX" -Doptimize=ReleaseSafe --summary all
 
+      - name: Verify Direct probe and early Relay handover
+        run: zig build exp-early-handover -Doptimize=ReleaseSafe -j2 -Dopenssl-prefix="$OCTOII_SSL_PREFIX"
+
       - name: Run external consumer minimal and public API contract suites (zero-ICE default)
         shell: bash
         run: |
@@ -188,6 +191,9 @@ jobs:
             --build-openssl \
             --openssl-libdir lib64 \
             --openssl-out "${RUNNER_TEMP}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64"
+
+      - name: Verify Direct probe and early Relay handover
+        run: zig build exp-early-handover -Doptimize=ReleaseSafe -j2 -Dopenssl-prefix="${{ runner.temp }}/octoii-openssl-${{ steps.deps.outputs.openssl_version }}-x86_64-lib64"
 
       - uses: actions/setup-node@v5
         with:

@@ -47,11 +47,6 @@ const WakeFlag = struct {
     fn waker(self: *@This()) net.HostWaker {
         return .{ .ctx = self, .wake_fn = cb };
     }
-
-    fn wait(self: *@This(), timeout_ms: u32) void {
-        self.ev.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }) catch {};
-        self.ev.reset();
-    }
 };
 
 fn drainUntilCount(
@@ -68,12 +63,12 @@ fn drainUntilCount(
         const dr = ep.drainEvents(out[total..expected]);
         total += dr.count;
         if (total >= expected) break;
-        if (dr.has_more) continue;
-        if (!ep.rearmHostWaker()) continue;
         const now = std.Io.Clock.awake.now(io).nanoseconds;
         if (now >= dl) return error.EventWaitTimeout;
-        const rem_ms: u32 = @intCast(@max(@as(i96, 1), @min(@divTrunc(dl - now + std.time.ns_per_ms - 1, std.time.ns_per_ms), 250)));
-        wf.wait(rem_ms);
+        if (dr.has_more) continue;
+        wf.ev.reset();
+        if (!ep.rearmHostWaker()) continue;
+        try wf.ev.waitTimeout(io, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(dl - now)), .clock = .awake } });
     }
     return total;
 }
@@ -383,14 +378,13 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
     const close_op = try cli.submitCloseConnection(&cli_conns[5]);
 
     var evs: [32]net.EndpointEvent = undefined;
-    var got: usize = 0;
+    var claimed = @as([16]bool, @splat(false));
     var opened_stream: ?net.Stream = null;
     var closed_5 = false;
     var probes_done: usize = 0;
     const dl = std.Io.Clock.awake.now(io).nanoseconds + 5 * std.time.ns_per_s;
     while (probes_done < 16 or opened_stream == null or !closed_5) {
         const n = try drainUntilCount(io, &cli, &wf, evs[0..1], 1, 4000);
-        got += n;
         for (evs[0..n]) |ev| {
             const id = ev.op_completed.op_id;
             const res = ev.op_completed.result;
@@ -402,7 +396,13 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
                 closed_5 = true;
             } else {
                 try std.testing.expect(res == .connection_probed and res.connection_probed.outcome == .reachable);
-                probes_done += 1;
+                for (probe_ops, 0..) |submitted, idx| {
+                    if (!id.eql(submitted)) continue;
+                    try std.testing.expect(!claimed[idx]);
+                    claimed[idx] = true;
+                    probes_done += 1;
+                    break;
+                } else return error.UnexpectedOpId;
             }
         }
         if (std.Io.Clock.awake.now(io).nanoseconds >= dl) return error.InterleaveTimeout;
@@ -411,13 +411,15 @@ test "0.6.2 public API: low capacity, mixed event interleaving, protected intera
     // Complete interactive echo on the interleaved stream!
     var st = opened_stream.?;
     const wr_op = try cli.submitWrite(&st, "interleaved-ok");
+    var st_evs: [4]net.EndpointEvent = undefined;
+    _ = try drainUntilCount(io, &cli, &wf, &st_evs, 1, 4000);
+    const written = findOpResult(st_evs[0..1], wr_op) orelse return error.UnexpectedOpId;
+    try std.testing.expect(written == .stream_written and written.stream_written == "interleaved-ok".len);
     const fin_op = try cli.submitFinishWrite(&st);
     const rd_op = try cli.submitRead(&st, 64);
-    var st_evs: [4]net.EndpointEvent = undefined;
-    try std.testing.expectEqual(@as(usize, 3), try drainUntilCount(io, &cli, &wf, &st_evs, 3, 4000));
-    try std.testing.expect(findOpResult(st_evs[0..3], wr_op).? == .stream_written);
-    try std.testing.expect(findOpResult(st_evs[0..3], fin_op).? == .stream_finished);
-    const rd = findOpResult(st_evs[0..3], rd_op).?.stream_read;
+    _ = try drainUntilCount(io, &cli, &wf, &st_evs, 2, 4000);
+    try std.testing.expect(findOpResult(st_evs[0..2], fin_op).? == .stream_finished);
+    const rd = findOpResult(st_evs[0..2], rd_op).?.stream_read;
     defer cli.releaseEventBuffer(rd.buf);
     try std.testing.expectEqualStrings("interleaved-ok", rd.buf.slice());
     st.close();
