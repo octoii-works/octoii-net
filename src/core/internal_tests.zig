@@ -4777,15 +4777,16 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         }
     };
 
-    const WakeCounter = struct {
-        fires: std.atomic.Value(u32) = .init(0),
-        fn wakeFn(raw: ?*anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.fires.fetchAdd(1, .acq_rel);
+    var srv_waker = TestWakeGate{ .io = io };
+    var cli_waker = TestWakeGate{ .io = io };
+    const awaitReady = struct {
+        fn wait(my_io: std.Io, ev: *std.Io.Event) !void {
+            ev.waitTimeout(my_io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => return error.DeadlineExceeded,
+                error.Canceled => return error.Canceled,
+            };
         }
-    };
-    var srv_waker = WakeCounter{};
-    var cli_waker = WakeCounter{};
+    }.wait;
 
     var srv = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
         .identity = try Identity.fromSeed(@splat(0xA8)),
@@ -4794,7 +4795,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     });
     defer srv.deinit();
     try srv.registerProtocol(alpn, .{ .admission_fn = AdmitAll.admit });
-    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = WakeCounter.wakeFn });
+    try srv.setHostWaker(.{ .ctx = &srv_waker, .wake_fn = TestWakeGate.wake });
     defer srv.setHostWaker(null) catch {};
 
     var cli = try Endpoint.initWithRuntime(.{ .allocator = alloc, .io = io }, .{
@@ -4802,7 +4803,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         .limits = .{ .max_workers = 8, .max_connections = 8, .max_streams_per_connection = 16 },
     });
     defer cli.deinit();
-    try cli.setHostWaker(.{ .ctx = &cli_waker, .wake_fn = WakeCounter.wakeFn });
+    try cli.setHostWaker(.{ .ctx = &cli_waker, .wake_fn = TestWakeGate.wake });
     defer cli.setHostWaker(null) catch {};
     try cli.enrollPeer(srv.peerId(), &.{.{ .address = srv.listenAddress().? }});
 
@@ -4830,21 +4831,21 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     //    `submitAcceptConnection`, `submitRevokePeer`, `submitConnect`, `submitConnectAddress`
     //    MUST return `error.Busy` in < 25ms with ZERO partial fence, AND unlock MUST fire HostWaker!
     {
-        const before_srv_wakes = srv_waker.fires.load(.acquire);
-        const before_cli_wakes = cli_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_srv_wakes = srv_waker.count.load(.acquire);
+        const before_cli_wakes = cli_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.Io.Event) void {
                 a.mutex.lockUncancelable(my_io);
                 defer a.mutex.unlock(my_io);
                 b.mutex.lockUncancelable(my_io);
                 defer b.mutex.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, srv_st, cli_st, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, srv_st, cli_st, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, srv.submitAcceptConnection(alpn));
@@ -4859,8 +4860,8 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try g.await(io);
 
         // Unlocking `ep.mutex` MUST have fired BOTH HostWakers and made `rearmHostWaker()` report retry!
-        try std.testing.expect(srv_waker.fires.load(.acquire) > before_srv_wakes);
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_cli_wakes);
+        try std.testing.expect(srv_waker.count.load(.acquire) > before_srv_wakes);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_cli_wakes);
         try std.testing.expect(!srv.rearmHostWaker());
         try std.testing.expect(!cli.rearmHostWaker());
     }
@@ -4869,19 +4870,19 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     //    2a. On `cli` (which called `setHostWaker(waker)` setup barrier), Reactor is ALREADY started,
     //        so `submitConnect` + `submitAcceptConnection` on `srv` MUST NOT stall and succeed immediately!
     {
-        var held = std.atomic.Value(bool).init(false);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, a: *EndpointState, b: *EndpointState, ready: *std.Io.Event) void {
                 a.client_init_mutex.lockUncancelable(my_io);
                 defer a.client_init_mutex.unlock(my_io);
                 b.client_init_mutex.lockUncancelable(my_io);
                 defer b.client_init_mutex.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, srv_st, cli_st, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, srv_st, cli_st, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         const op_acc = try srv.submitAcceptConnection(alpn);
@@ -4891,10 +4892,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(dt_us < 25_000);
         var tmp_ev: [4]endpoint.EndpointEvent = undefined;
         const dl_c = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-        while (srv.drainEvents(&tmp_ev).count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_c) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+        try std.testing.expectEqual(@as(usize, 1), (try testDrainWait(&srv, &tmp_ev, dl_c)).count);
     }
 
     //    2b. On a fresh client WITHOUT `setHostWaker(non_null)` (Reactor not yet started),
@@ -4907,17 +4905,17 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         defer cold.deinit();
         try cold.setHostWaker(null);
         const cold_st = cold.state.?;
-        var held = std.atomic.Value(bool).init(false);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, st: *EndpointState, ready: *std.Io.Event) void {
                 st.client_init_mutex.lockUncancelable(my_io);
                 defer st.client_init_mutex.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, cold_st, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, cold_st, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, cold.submitConnectAddress(pa_srv, alpn, .{}));
@@ -4938,18 +4936,18 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     //    `rearmHostWaker` returns `true` (unlock-wake ALREADY armed -> safe to sleep without busy-spinning!),
     //    both in < 25ms, AND unlock fires HostWaker!
     {
-        const before_wakes = cli_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = cli_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.events.mu.lockUncancelable(my_io);
                 defer as_ptr.events.mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, cli_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, cli_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         var ev_buf: [4]endpoint.EndpointEvent = undefined;
@@ -4962,31 +4960,27 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(!dr.has_more);
         try std.testing.expect(dr.contended);
         try std.testing.expect(rearmed);
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_wakes);
     }
 
     // 4. Hold `as.slots.mu` (80ms): `submitRead` returns `error.Busy` in < 25ms, `drainEvents`
     //    STILL drains a completed event without blocking (lock-free `releaseSlot`), and unlock wakes!
     {
         const op_w = try cli.submitWrite(&c_st, "slot-drain");
-        const dl_w = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-        while (cli_as.events.count == 0) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= dl_w) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
-        }
+        try testWaitEventRingCount(cli.state.?, 1, 2000);
 
-        const before_wakes = cli_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = cli_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.slots.mu.lockUncancelable(my_io);
                 defer as_ptr.slots.mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, cli_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, cli_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, cli.submitRead(&c_st, 64));
@@ -4997,7 +4991,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(dt_us < 25_000);
         try std.testing.expectEqual(@as(usize, 1), dr.count);
         try std.testing.expect(evsMatchOp(ev_buf[0], op_w));
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_wakes);
     }
 
     // 5. Hold `as.inbox_mu` (80ms) -> `.bulk` `submitWrite` returns `error.Busy` in < 25ms
@@ -5006,18 +5000,18 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
     {
         c_st.setClass(.bulk);
         const before_slots = cli_as.slots.active_count.load(.acquire);
-        const before_wakes = cli_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = cli_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.inbox_mu.lockUncancelable(my_io);
                 defer as_ptr.inbox_mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, cli_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, cli_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, cli.submitWrite(&c_st, "inbox-busy"));
@@ -5025,21 +5019,21 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try g.await(io);
         try std.testing.expect(dt_us < 25_000);
         try std.testing.expectEqual(before_slots, cli_as.slots.active_count.load(.acquire));
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_wakes);
 
         c_st.setClass(.interactive);
         const before_slots_p = cli_as.slots.active_count.load(.acquire);
-        const before_wakes_p = cli_waker.fires.load(.acquire);
-        var held_p = std.atomic.Value(bool).init(false);
+        const before_wakes_p = cli_waker.count.load(.acquire);
+        var ready_ev_p: std.Io.Event = .unset;
         try g.concurrent(io, struct {
-            fn holdP(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn holdP(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.protected_inbox.mu.lockUncancelable(my_io);
                 defer as_ptr.protected_inbox.mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.holdP, .{ io, cli_as, &held_p });
-        while (!held_p.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.holdP, .{ io, cli_as, &ready_ev_p });
+        try awaitReady(io, &ready_ev_p);
 
         const tp0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, cli.submitWrite(&c_st, "prot-busy"));
@@ -5047,7 +5041,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try g.await(io);
         try std.testing.expect(dtp_us < 25_000);
         try std.testing.expectEqual(before_slots_p, cli_as.slots.active_count.load(.acquire));
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes_p);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_wakes_p);
     }
 
     // 6. Hold `as.pool.mu` (80ms): `submitWrite("x")` returns `error.Busy`, AND `releaseEventBuffer`
@@ -5059,30 +5053,26 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         var held_buf: endpoint.EventBuffer = .{};
         const dl_r = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
         while (held_buf.isEmpty()) {
-            const dr = srv.drainEvents(&ev_buf);
+            const dr = try testDrainWait(&srv, &ev_buf, dl_r);
             for (ev_buf[0..dr.count]) |ev| {
                 if (ev.op_completed.op_id.eql(op_rd)) {
                     held_buf = ev.op_completed.result.stream_read.buf;
                 }
             }
-            if (held_buf.isEmpty()) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_r) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
-            }
         }
 
-        const before_wakes = srv_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = srv_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.pool.mu.lockUncancelable(my_io);
                 defer as_ptr.pool.mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, srv_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, srv_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, srv.submitWrite(&s_st, "pool-busy"));
@@ -5090,24 +5080,24 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
         try g.await(io);
         try std.testing.expect(dt_us < 25_000);
-        try std.testing.expect(srv_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(srv_waker.count.load(.acquire) > before_wakes);
     }
 
     // 7. Hold `as.revoke_inbox_mu` (80ms) -> `submitRevokePeer` returns `error.Busy` in < 25ms with
     //    ZERO partial fence, unlock wakes, AND retry `submitRevokePeer` synchronously linearizes!
     {
-        const before_wakes = srv_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = srv_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.revoke_inbox_mu.lockUncancelable(my_io);
                 defer as_ptr.revoke_inbox_mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, srv_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, srv_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, srv.submitRevokePeer(cli.peerId()));
@@ -5115,7 +5105,7 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         try std.testing.expect(!s_conn.state.?.revoked_atomic.load(.acquire));
         try g.await(io);
         try std.testing.expect(dt_us < 25_000);
-        try std.testing.expect(srv_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(srv_waker.count.load(.acquire) > before_wakes);
 
         // Pause Reactor step BEFORE retrying `submitRevokePeer` to prove synchronous linearization!
         srv_as.test_pause_step.store(true, .release);
@@ -5130,51 +5120,43 @@ test "M2-3: host async steps are bounded, retryable, and wake-on-unlock under lo
         var saw_rev = false;
         const dl_rev = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
         while (!saw_rev) {
-            const dr = srv.drainEvents(&ev_buf);
+            const dr = try testDrainWait(&srv, &ev_buf, dl_rev);
             for (ev_buf[0..dr.count]) |ev| {
                 if (ev.op_completed.op_id.eql(rev_op)) saw_rev = true;
-            }
-            if (!saw_rev) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_rev) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
             }
         }
     }
 
     // 8. Hold `as.shutdown_mu` (80ms) -> `submitShutdown` returns `error.Busy` in < 25ms, unlock wakes, retry succeeds!
     {
-        const before_wakes = cli_waker.fires.load(.acquire);
-        var held = std.atomic.Value(bool).init(false);
+        const before_wakes = cli_waker.count.load(.acquire);
+        var ready_ev: std.Io.Event = .unset;
         var g: std.Io.Group = .init;
         try g.concurrent(io, struct {
-            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.atomic.Value(bool)) void {
+            fn hold(my_io: std.Io, as_ptr: *AsyncStateType, ready: *std.Io.Event) void {
                 as_ptr.shutdown_mu.lockUncancelable(my_io);
                 defer as_ptr.shutdown_mu.unlock(my_io);
-                ready.store(true, .release);
+                ready.set(my_io);
                 my_io.sleep(.fromMilliseconds(80), .awake) catch {};
             }
-        }.hold, .{ io, cli_as, &held });
-        while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+        }.hold, .{ io, cli_as, &ready_ev });
+        try awaitReady(io, &ready_ev);
 
         const t0 = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expectError(error.Busy, cli.submitShutdown());
         const dt_us = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_us);
         try g.await(io);
         try std.testing.expect(dt_us < 25_000);
-        try std.testing.expect(cli_waker.fires.load(.acquire) > before_wakes);
+        try std.testing.expect(cli_waker.count.load(.acquire) > before_wakes);
 
         const sd_op = try cli.submitShutdown();
         var ev_buf: [4]endpoint.EndpointEvent = undefined;
         var saw_sd = false;
         const dl_sd = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
         while (!saw_sd) {
-            const dr = cli.drainEvents(&ev_buf);
+            const dr = try testDrainWait(&cli, &ev_buf, dl_sd);
             for (ev_buf[0..dr.count]) |ev| {
                 if (ev.op_completed.op_id.eql(sd_op)) saw_sd = true;
-            }
-            if (!saw_sd) {
-                if (std.Io.Clock.awake.now(io).nanoseconds >= dl_sd) return error.DeadlineExceeded;
-                try io.sleep(.fromMilliseconds(2), .awake);
             }
         }
     }
@@ -5507,13 +5489,8 @@ test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (ow
     // Queue a completed `.stream_read` in `srv`'s EventRing so `qev.conn` retains `cs`.
     const op_rd = try srv.submitRead(&s_st, 64);
     const srv_st = srv.state.?;
-    const srv_as = srv_st.async_state_atomic.load(.acquire).?;
     const cs_ptr = s_conn.state.?;
-    const wait_dl = std.Io.Clock.awake.now(io).nanoseconds + 2 * std.time.ns_per_s;
-    while (srv_as.events.count == 0) {
-        if (std.Io.Clock.awake.now(io).nanoseconds >= wait_dl) return error.DeadlineExceeded;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try testWaitEventRingCount(srv_st, 1, 2000);
 
     // Close `s_st` and `s_conn` so `qev.conn` inside `srv`'s EventRing is now the VERY LAST ref (`refs == 1`)!
     s_st.close();
@@ -5521,17 +5498,20 @@ test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (ow
     try std.testing.expectEqual(@as(usize, 1), cs_ptr.refs.load(.acquire));
 
     // Hold `srv.owned_mutex` for 80ms: `drainEvents` MUST NOT call `cs.release()` (`1 -> 0`) on host thread!
-    var held = std.atomic.Value(bool).init(false);
+    var ready_ev: std.Io.Event = .unset;
     var g: std.Io.Group = .init;
     try g.concurrent(io, struct {
-        fn hold(my_io: std.Io, st: *EndpointState, ready: *std.atomic.Value(bool)) void {
+        fn hold(my_io: std.Io, st: *EndpointState, ready: *std.Io.Event) void {
             st.owned_mutex.lockUncancelable(my_io);
             defer st.owned_mutex.unlock(my_io);
-            ready.store(true, .release);
+            ready.set(my_io);
             my_io.sleep(.fromMilliseconds(80), .awake) catch {};
         }
-    }.hold, .{ io, srv_st, &held });
-    while (!held.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    }.hold, .{ io, srv_st, &ready_ev });
+    ready_ev.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => return error.DeadlineExceeded,
+        error.Canceled => return error.Canceled,
+    };
 
     const t0 = std.Io.Clock.awake.now(io).nanoseconds;
     var ev_buf: [4]endpoint.EndpointEvent = undefined;
@@ -5561,16 +5541,12 @@ test "M2-3d: drainEvents never drops last ConnectionState ref on host thread (ow
     var saw_sd = false;
     const sd_dl = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
     while (!saw_sd) {
-        const dr2 = srv.drainEvents(&ev_buf);
+        const dr2 = try testDrainWait(&srv, &ev_buf, sd_dl);
         for (ev_buf[0..dr2.count]) |ev| {
             if (ev.op_completed.op_id.eql(sd_op)) {
                 try std.testing.expectEqual(endpoint.OpResult.shutdown_complete, ev.op_completed.result);
                 saw_sd = true;
             }
-        }
-        if (!saw_sd) {
-            if (std.Io.Clock.awake.now(io).nanoseconds >= sd_dl) return error.DeadlineExceeded;
-            try io.sleep(.fromMilliseconds(2), .awake);
         }
     }
 }
@@ -5610,34 +5586,28 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
         cli_b.deinit();
     }
 
+    var wake_gate = TestWakeGate{ .io = io };
+    try srv.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer srv.setHostWaker(null) catch {};
+    try cli_a.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_a.setHostWaker(null) catch {};
+    try cli_b.setHostWaker(.{ .ctx = &wake_gate, .wake_fn = TestWakeGate.wake });
+    defer cli_b.setHostWaker(null) catch {};
+
     const submitAcceptRetry = struct {
-        fn call(ep: *Endpoint, proto: []const u8, my_io: std.Io) !endpoint.OpId {
+        fn call(ep: *Endpoint, proto: []const u8, gate: *TestWakeGate, my_io: std.Io) !endpoint.OpId {
             const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
             while (true) {
-                return ep.submitAcceptConnection(proto) catch |err| switch (err) {
-                    error.Busy => {
-                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                        try my_io.sleep(.fromMilliseconds(1), .awake);
-                        continue;
-                    },
-                    else => return err,
-                };
+                if (try testRetryBusy(gate, ep, dl, ep.submitAcceptConnection(proto))) |id| return id;
             }
         }
     }.call;
 
     const submitDialRetry = struct {
-        fn call(ep: *Endpoint, addr: anytype, proto: []const u8, my_io: std.Io) !endpoint.OpId {
+        fn call(ep: *Endpoint, addr: anytype, proto: []const u8, gate: *TestWakeGate, my_io: std.Io) !endpoint.OpId {
             const dl = std.Io.Clock.awake.now(my_io).nanoseconds + 3 * std.time.ns_per_s;
             while (true) {
-                return ep.submitConnectAddress(addr, proto, .{ .timeout_ms = 3000 }) catch |err| switch (err) {
-                    error.Busy => {
-                        if (std.Io.Clock.awake.now(my_io).nanoseconds >= dl) return error.DeadlineExceeded;
-                        try my_io.sleep(.fromMilliseconds(1), .awake);
-                        continue;
-                    },
-                    else => return err,
-                };
+                if (try testRetryBusy(gate, ep, dl, ep.submitConnectAddress(addr, proto, .{ .timeout_ms = 3000 }))) |id| return id;
             }
         }
     }.call;
@@ -5647,12 +5617,12 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
     for (0..6) |round| {
         const cancel_idx = round % 3;
         const acc_ops = [3]endpoint.OpId{
-            try submitAcceptRetry(&srv, alpn, io),
-            try submitAcceptRetry(&srv, alpn, io),
-            try submitAcceptRetry(&srv, alpn, io),
+            try submitAcceptRetry(&srv, alpn, &wake_gate, io),
+            try submitAcceptRetry(&srv, alpn, &wake_gate, io),
+            try submitAcceptRetry(&srv, alpn, &wake_gate, io),
         };
-        const dial_a = try submitDialRetry(&cli_a, srv_addr, alpn, io);
-        const dial_b = try submitDialRetry(&cli_b, srv_addr, alpn, io);
+        const dial_a = try submitDialRetry(&cli_a, srv_addr, alpn, &wake_gate, io);
+        const dial_b = try submitDialRetry(&cli_b, srv_addr, alpn, &wake_gate, io);
         srv.cancelOp(acc_ops[cancel_idx]);
 
         var ca: ?endpoint.Connection = null;
@@ -5672,6 +5642,7 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
 
         const dl = std.Io.Clock.awake.now(io).nanoseconds + 4 * std.time.ns_per_s;
         var ev_buf: [8]endpoint.EndpointEvent = undefined;
+        var wake_seq = wake_gate.count.load(.acquire);
         while (ca == null or cb == null or accepted_n < 2 or (accepted_n + canceled_n) < 3) {
             if (std.Io.Clock.awake.now(io).nanoseconds >= dl) {
                 std.debug.print(
@@ -5746,9 +5717,24 @@ test "M2 concurrent multi-waiter submitAcceptConnection cancel vs arrival loses 
                     }
                 }
             }
-            if (dra.count == 0 and drb.count == 0 and drs.count == 0) {
-                try io.sleep(.fromMilliseconds(1), .awake);
+            if (dra.count > 0 or drb.count > 0 or drs.count > 0 or dra.has_more or drb.has_more or drs.has_more) {
+                wake_seq = wake_gate.count.load(.acquire);
+                continue;
             }
+            const cur_seq = wake_gate.count.load(.acquire);
+            if (cur_seq == wake_seq) {
+                wake_gate.waitCountAfter(cur_seq, dl) catch |err| switch (err) {
+                    error.DeadlineExceeded => {
+                        std.debug.print(
+                            "multi-accept timeout: round={d} cancel_idx={d} ca={} cb={} accepted={d} canceled={d} done={any}\n",
+                            .{ round, cancel_idx, ca != null, cb != null, accepted_n, canceled_n, acc_done },
+                        );
+                        return error.DeadlineExceeded;
+                    },
+                    else => return err,
+                };
+            }
+            wake_seq = wake_gate.count.load(.acquire);
         }
         try std.testing.expectEqual(@as(usize, 2), accepted_n);
         try std.testing.expectEqual(@as(usize, 1), canceled_n);
